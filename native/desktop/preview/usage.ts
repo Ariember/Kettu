@@ -1,8 +1,9 @@
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import type { AgentStatus, PlanLimit } from '@shared/agent-host'
+import type { AgentAccount, AgentStatus, PlanLimit } from '@shared/agent-host'
 import type { ContextBreakdown, ContextList } from '@shared/context'
 import { limitsForModel, windowParts, type WindowParts } from '@shared/plan-limits'
+import { CACHE_NOTICE_MIN_TOKENS, cacheExpiry, knownExpiry } from '@shared/prompt-cache'
 import type { SessionUsage, SessionView } from '@shared/thread'
 
 const MAX_PLAN = /^(.*\b)max(?:\s+(\d+x))?$/i
@@ -49,6 +50,20 @@ function displayLabel(value: string): boolean {
     value.length <= 160 &&
     !/[@\p{Cc}\ud800-\udfff]|:\/\//u.test(value)
   )
+}
+
+// Only the account kind affects a provider's documented minimum cache lifetime.
+// Keep the account identity, raw provider data and pricing off the desktop pipe.
+export function displayCacheExpiry(session: SessionView, accountKind: AgentAccount['kind'] | null) {
+  const used = count(session.usage?.used)
+  if (used === null || used < CACHE_NOTICE_MIN_TOKENS || !session.usage?.cache) return null
+  const account = accountKind === null ? null : { kind: accountKind, email: null, label: '' }
+  const expiry = knownExpiry(cacheExpiry(session, account))
+  if (!expiry) return null
+  const lastRequestAt = count(expiry.lastRequestAt)
+  const expiresAt = count(expiry.expiresAt)
+  if (!lastRequestAt || !expiresAt || expiresAt <= lastRequestAt) return null
+  return { used, lastRequestAt, expiresAt, estimate: expiry.estimate }
 }
 
 // Preserve cache reads and writes separately. The renderer includes both in its input totals.
@@ -192,6 +207,7 @@ function planLimit(limit: PlanLimit): PlanLimit | null {
 export class PreviewPlan {
   constructor(private readonly agent: AgentStatus['id']) {}
 
+  accountKind: AgentAccount['kind'] | null = null
   private label: string | null = null
   private limits: PlanLimit[] = []
   private configurations = new WeakMap<SessionView['config'], DisplayPlan>()
@@ -215,7 +231,14 @@ export class PreviewPlan {
         ? joinPlanTier(account.label, account.tier)
         : account?.tier
     const nextLabel = label && displayLabel(label) ? label : null
-    if (nextLabel === this.label && isDeepStrictEqual(limits, this.limits)) return false
+    const kind = account?.kind ?? null
+    if (
+      kind === this.accountKind &&
+      nextLabel === this.label &&
+      isDeepStrictEqual(limits, this.limits)
+    )
+      return false
+    this.accountKind = kind
     this.label = nextLabel
     this.limits = limits
     this.configurations = new WeakMap()

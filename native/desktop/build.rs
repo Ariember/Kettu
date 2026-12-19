@@ -33,11 +33,26 @@ fn main() {
     for path in [
         "src",
         "assets.mjs",
+        "badge-image.mjs",
+        "settings-assets.mjs",
+        "settings-rows.mjs",
+        "../../src/shared/settings-catalog.ts",
         "../../pnpm-lock.yaml",
         "../../tools/lint/contrast.mjs",
         "../../src/shared/shortcuts.ts",
+        "../../src/shared/notification-sounds.ts",
+        "../../src/shared/locales/en/common.json",
+        "../../src/shared/locales/zh-CN/common.json",
         "../../src/shared/locales/en/settings.json",
         "../../src/shared/locales/zh-CN/settings.json",
+        "../../src/shared/locales/en/marketplace.json",
+        "../../src/shared/locales/zh-CN/marketplace.json",
+        "../../src/shared/locales/en/report.json",
+        "../../src/shared/locales/zh-CN/report.json",
+        "../../src/shared/locales/en/updates.json",
+        "../../src/shared/locales/zh-CN/updates.json",
+        "../../src/shared/locales/en/usage.json",
+        "../../src/shared/locales/zh-CN/usage.json",
         "../../src/shared/locales/en/session.json",
         "../../src/shared/locales/zh-CN/session.json",
         "../../src/shared/locales/en/shell.json",
@@ -45,6 +60,11 @@ fn main() {
         "assets",
     ] {
         println!("cargo:rerun-if-changed={path}");
+    }
+    if env::var_os("CARGO_FEATURE_VISUAL_TESTS").is_some() {
+        // themes-fixture.mjs also reports each of its imported TS sources.
+        println!("cargo:rerun-if-changed=preview/themes-fixture.mjs");
+        println!("cargo:rerun-if-changed=../../src/shared/theme-fixtures");
     }
     let status = Command::new("node")
         .arg("assets.mjs")

@@ -126,6 +126,7 @@ export async function verifyLiveMarket(MarketService) {
 
   const makePlugin = (enabled) => ({
     id: pluginId,
+    channelKinds: { mail: ['turnEnded'] },
     source: { kind: 'local', path: LOCAL_PATH },
     development: true,
     enabled,
@@ -136,6 +137,10 @@ export async function verifyLiveMarket(MarketService) {
     contents: {
       name: 'telegram-bridge',
       title: 'Telegram Bridge',
+      channels: [
+        { id: 'mail', title: { en: 'Inbox', 'zh-CN': '收件箱' }, description: { en: SECRET } },
+        { id: 'pager', title: { en: 'Pager' } },
+      ],
       description: `Bridge bots via ${PRIVATE_URL} contact ${EMAIL}`,
       version: '1.2.3',
       author: 'Kettu Team',
@@ -606,6 +611,12 @@ export async function verifyLiveMarket(MarketService) {
           case 'plugins.list':
             if (failPluginsList) throw new Error(`${RAW_ERR} token=${HOST_PLAN_TOKEN}`)
             return { plugins: installedPlugins.map((p) => ({ ...p })) }
+          case 'plugins.setChannelKinds': {
+            const current = installedPlugins.find((p) => p.id === params.pluginId)
+            assert.ok(current)
+            current.channelKinds[params.channel] = params.kinds
+            return current
+          }
           case 'plugins.setEnabled': {
             assert.equal(params.pluginId, pluginId)
             pluginEnabled = params.enabled
@@ -994,6 +1005,30 @@ export async function verifyLiveMarket(MarketService) {
     [{ action: 'detail', kind: 'skill', id: '../etc/passwd' }, 'invalid_request'],
     [{ action: 'detail', kind: 'builtin-skill', id: '../bad' }, 'invalid_request'],
     [{ action: 'detail', kind: 'mcp', id: 'bad id with spaces' }, 'invalid_request'],
+    [{ action: 'getPluginChannels', token: SECRET }, 'unexpected_field'],
+    [
+      { action: 'setPluginChannel', pluginId, channel: '../mail', kind: 'error', enabled: true },
+      'invalid_request',
+    ],
+    [
+      { action: 'setPluginChannel', pluginId, channel: 'mail', kind: 'updates', enabled: true },
+      'invalid_request',
+    ],
+    [
+      { action: 'setPluginChannel', pluginId, channel: 'mail', kind: 'error', enabled: 'yes' },
+      'invalid_request',
+    ],
+    [
+      {
+        action: 'setPluginChannel',
+        pluginId,
+        channel: 'mail',
+        kind: 'error',
+        enabled: true,
+        token: SECRET,
+      },
+      'unexpected_field',
+    ],
     [{ action: 'setPluginEnabled', pluginId: 'bad', enabled: true }, 'invalid_request'],
     [{ action: 'setPluginEnabled', pluginId, enabled: 'yes' }, 'invalid_request'],
     [{ action: 'setPluginEnabled', pluginId, enabled: false, extra: 1 }, 'unexpected_field'],
@@ -1041,6 +1076,52 @@ export async function verifyLiveMarket(MarketService) {
   assert.equal(overview.mcp.servers[0].checkReason, 'timeout')
   assert.equal(overview.mcp.servers[0].pendingToolChanges, 1)
   assert.equal(overview.mcp.servers[0].keysSetCount, 1)
+
+  // Notifications reads a minimal local projection and edits one explicit kind at a time.
+  calls.length = 0
+  const listedChannels = await service.handle(0, 231, { action: 'getPluginChannels' })
+  assertNoCanaries(listedChannels, 'notification channels')
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    ['plugins.list'],
+  )
+  assert.deepEqual(listedChannels.sources, [
+    {
+      id: pluginId,
+      state: overview.plugins.installed[0].state,
+      title: 'Telegram 桥接',
+      channels: [
+        { id: 'mail', title: '收件箱', kinds: ['turnEnded'] },
+        { id: 'pager', title: 'Pager', kinds: [] },
+      ],
+    },
+  ])
+  const addKind = {
+    action: 'setPluginChannel',
+    pluginId,
+    channel: 'mail',
+    kind: 'error',
+    enabled: true,
+  }
+  await assert.rejects(() => service.handle(0, 232, { ...addKind, channel: 'missing' }), {
+    code: 'not_found',
+  })
+  await assert.rejects(() => service.handle(0, 233, { ...addKind, pluginId: unknownPluginId }), {
+    code: 'not_found',
+  })
+  assert.ok(!calls.some(([method]) => method === 'plugins.setChannelKinds'))
+  const enabledChannel = await service.handle(0, 234, addKind)
+  assertNoCanaries(enabledChannel, 'updated plugin channels')
+  assert.deepEqual(enabledChannel.plugin.channels[0].kinds, ['turnEnded', 'error'])
+  const removeKind = await service.handle(0, 235, { ...addKind, enabled: false })
+  assert.deepEqual(removeKind.plugin.channels[0].kinds, ['turnEnded'])
+  assert.deepEqual(
+    calls.filter(([method]) => method === 'plugins.setChannelKinds'),
+    [
+      ['plugins.setChannelKinds', { pluginId, channel: 'mail', kinds: ['turnEnded', 'error'] }],
+      ['plugins.setChannelKinds', { pluginId, channel: 'mail', kinds: ['turnEnded'] }],
+    ],
+  )
 
   // 3. Async discover uses { cached: true } by default and returns immediately while slow sources are pending.
   calls.length = 0

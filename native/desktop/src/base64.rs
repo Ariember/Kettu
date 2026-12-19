@@ -1,4 +1,24 @@
-//! Strict canonical base64 decoder with a hard output byte cap.
+//! Canonical base64 for bounded local IPC payloads.
+
+pub(crate) fn encode_base64(raw: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(raw.len().div_ceil(3) * 4);
+    for chunk in raw.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        let digit = |n: u8| TABLE[usize::from(n & 63)] as char;
+        encoded.push(digit(a >> 2));
+        encoded.push(digit((a << 4) | (b >> 4)));
+        encoded.push(if chunk.len() >= 2 {
+            digit((b << 2) | (c >> 6))
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() == 3 { digit(c) } else { '=' });
+    }
+    encoded
+}
 
 pub(crate) fn decode_base64(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
     let raw = input.as_bytes();

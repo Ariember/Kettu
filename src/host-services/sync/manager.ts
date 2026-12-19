@@ -67,6 +67,7 @@ import {
   type LocalBotOwnerIdentity,
   type LocalSyncInput,
   type PortableBotPersonaItem,
+  type PortableClientPrefsItem,
   type PortableRoutineItem,
   type PortableThemeItem,
   type SyncProviderOptions,
@@ -85,6 +86,14 @@ export interface SyncApplyBatch {
 
 /** Per-item apply status returned by a local sync adapter after applying remote changes. */
 export type SyncApplyItemStatus = 'applied' | 'deferred' | 'failed'
+
+/** Host-only change preview, held before either side of a reviewed sync is written. */
+export interface CollectionChangePlan {
+  before: ExportedSyncItems
+  incoming: SyncApplyBatch
+  outgoing: SyncApplyBatch
+  generation: number
+}
 
 /** Per-item outcome for an upsert or delete inside `SyncApplyBatch`. */
 export interface SyncApplyItemOutcome {
@@ -210,6 +219,17 @@ export interface ConfigSyncManagerOptions {
   adapter: LocalSyncAdapter
   peerNotifier?: SyncPeerNotifier
   enabledDomains?: readonly ConfigSyncDomain[]
+  /** Narrow desktop clients review this collection on first contact and preserve
+   * remote-only fields when projecting their next local update. */
+  reviewedClientPrefs?: (
+    local: PortableClientPrefsItem,
+    baseline: unknown,
+  ) => PortableClientPrefsItem
+  /** Optional additional consent check for clients that review collection changes.
+   * A refusal must stop before the local apply, backend writes or cursor advance. */
+  reviewCollections?: (plan: CollectionChangePlan) => void
+  /** Preserve a peer's setting when a required resource is unavailable locally. */
+  canReplaceSetting?: (key: string, baseline: unknown) => boolean
   optionalDomains?: Partial<SyncOptionalDomains>
   /** 是否对来自其他设备的可执行资产启用 S6 逐项确认门禁（引擎默认 true 兼容旧单测；主服务默认 false 高信任）。 */
   requireExecutableGate?: boolean
@@ -310,7 +330,7 @@ function optionalDomainKeyOf(itemId: string, value?: unknown): keyof SyncOptiona
 }
 
 /** 判断某集合条目所属托管子域当前是否不可用（如 agent-host 暂未就绪或钥匙串不可读）。 */
-function isScopeUnavailable(
+export function isScopeUnavailable(
   domain: Exclude<ConfigSyncDomain, 'settings'>,
   itemId: string,
   unavailableScopes: ReadonlySet<SyncUnavailableScope>,
@@ -1045,11 +1065,34 @@ export class ConfigSyncManager {
     return this.gate.listPending()
   }
 
+  /** Recheck the reviewed remote revision without pulling in unrelated
+   * changes. An updated or removed item needs a new review before applying. */
+  async reviewedRemoteUnchanged(domain: ConfigSyncDomain, itemId: string): Promise<boolean> {
+    if (!this.options.reviewCollections || domain === 'settings' || this.disposed) return false
+    await this.ensureLoaded()
+    const entry = this.state.items[itemKey(domain, itemId)]
+    if (!entry?.remoteItemId || !this.isItemEnabled(domain, itemId, entry.record.value))
+      return false
+    const remote = await this.options.backend.get(domain, entry.remoteItemId)
+    return (
+      !this.disposed &&
+      remote !== null &&
+      (remote.deleted || remote.vaultGeneration === this.state.vaultGeneration) &&
+      remote.revision === entry.revision &&
+      (!remote.etag || remote.etag === entry.etag)
+    )
+  }
+
   /** 批准指定可执行资产并立即将暂存的远端条目应用到本机（应用前自动留本地快照）。 */
   async approveExecutables(ids: readonly string[]): Promise<PendingExecutableApproval[]> {
     return this.runSerialized(async () => {
       if (this.disposed) throw new Error('Config sync manager has been disposed')
       await this.ensureLoaded()
+      // A review may have been interrupted before the staged records were
+      // committed. Never acknowledge a missing payload as an applied change.
+      if (this.options.reviewCollections && ids.some((id) => !this.state.stagedExecutables[id])) {
+        throw new Error('Missing staged sync item')
+      }
       const approved = await this.gate.approve(ids)
       if (approved.length === 0) return []
 
@@ -1153,9 +1196,21 @@ export class ConfigSyncManager {
         if (loaded) this.hydrateEncryptedSecretState(loaded.masterKey)
       }
 
+      const reviewedCollection =
+        this.options.reviewCollections &&
+        conflict.domain !== 'settings' &&
+        conflict.domain !== 'client-prefs'
+      const snapshotBefore = reviewedCollection
+        ? exportPortableWorkspace(await this.options.adapter.readLocalInput(), this.providerOptions)
+        : undefined
+      // A conflict can outlive the corresponding file. "Keep local" always
+      // retains the current content, including subsequent edits or removals.
+      const keepLocal = snapshotBefore && choice === 'local'
       const chosenValue =
         choice === 'local'
-          ? conflict.localValue
+          ? keepLocal
+            ? (snapshotBefore[conflict.domain][conflict.itemId] ?? null)
+            : conflict.localValue
           : choice === 'remote'
             ? conflict.remoteValue
             : customValue
@@ -1244,12 +1299,31 @@ export class ConfigSyncManager {
               updatedAt: now,
               deviceId: this.options.deviceId,
               baseChecksum:
-                choice === 'remote' ? chosenChecksum : (prev?.record.baseChecksum ?? null),
+                choice === 'remote'
+                  ? chosenChecksum
+                  : keepLocal && conflict.remoteChecksum && conflict.remoteChecksum !== 'deleted'
+                    ? conflict.remoteChecksum
+                    : (prev?.record.baseChecksum ?? null),
             }),
           }
         }
+        if (
+          !keepLocal &&
+          snapshotBefore &&
+          conflict.domain !== 'secrets' &&
+          (batch.upserts.length || batch.deletes.length)
+        ) {
+          await this.backupStore.createBackup({
+            reason: 'pre-approval-apply',
+            domains: [conflict.domain],
+            optionalDomains: { ...this.optionalDomains },
+            itemCount: 1,
+            state: this.sanitizeBackupState(snapshotBefore),
+            now,
+          })
+        }
         const applyResult =
-          batch.upserts.length > 0 || batch.deletes.length > 0
+          !keepLocal && (batch.upserts.length > 0 || batch.deletes.length > 0)
             ? await this.options.adapter.applyRemoteChanges(batch)
             : undefined
         this.state.lamport = nextLamport
@@ -1467,9 +1541,16 @@ export class ConfigSyncManager {
       const dirtyGroups = isBootstrapSync
         ? new Set<string>()
         : this.reconcileLocalSettings(exportedLocal.settings, now, draftState)
-      const dirtyItemKeys = isBootstrapSync
-        ? new Set<string>()
-        : this.reconcileLocalCollections(exportedLocal, now, draftState, selfOwner)
+      const dirtyItemKeys =
+        isBootstrapSync && !this.options.reviewedClientPrefs && !this.options.reviewCollections
+          ? new Set<string>()
+          : this.reconcileLocalCollections(
+              exportedLocal,
+              now,
+              draftState,
+              selfOwner,
+              isBootstrapSync && !this.options.reviewCollections,
+            )
 
       // 清理过期 90 天墓碑
       const allRecords: Record<string, CollectionItemRecord> = {}
@@ -1986,6 +2067,34 @@ export class ConfigSyncManager {
         })
       }
 
+      const reviewedUploads = new Set<string>()
+      if (this.options.reviewCollections) {
+        const outgoing: SyncApplyBatch = { settings: {}, upserts: [], deletes: [] }
+        for (const key of dirtyItemKeys) {
+          const entry = draftState.items[key]
+          if (!entry || entry.gated || entry.conflictHold || entry.pendingApply) continue
+          const { domain, itemId, value, deleted } = entry.record
+          if (domain === 'settings' || domain === 'client-prefs') continue
+          if (!this.isItemEnabled(domain, itemId, value)) continue
+          if (isScopeUnavailable(domain, itemId, unavailableScopes)) continue
+          reviewedUploads.add(key)
+          if (deleted) outgoing.deletes.push({ domain, itemId })
+          else outgoing.upserts.push({ domain, itemId, value: structuredClone(value) })
+        }
+        this.options.reviewCollections({
+          before: exportedLocal,
+          generation: draftState.vaultGeneration,
+          incoming: {
+            settings: {},
+            upserts: [...applyBatch.upserts, ...pendingRetryUpserts].filter(
+              (u) => u.domain !== 'client-prefs',
+            ),
+            deletes: applyBatch.deletes.filter((d) => d.domain !== 'client-prefs'),
+          },
+          outgoing,
+        })
+      }
+
       const pulledChangeCount =
         Object.keys(applyBatch.settings).length +
         applyBatch.upserts.length +
@@ -2109,6 +2218,8 @@ export class ConfigSyncManager {
           now,
           this.state,
           this.localBotOwner(postBootstrapRaw.optional?.botOwner?.hostId),
+          // New local items appeared after review. Leave them for the next run.
+          !!this.options.reviewCollections,
         )) {
           dirtyItemKeys.add(k)
         }
@@ -2179,6 +2290,14 @@ export class ConfigSyncManager {
         const entry = this.state.items[key]
         if (!entry) continue
         const domain = entry.record.domain
+        // Applying a batch may produce new local edits (e.g. a Bot owned by
+        // this machine keeps its copy). Leave those for a fresh review.
+        if (
+          this.options.reviewCollections &&
+          domain !== 'client-prefs' &&
+          !reviewedUploads.has(key)
+        )
+          continue
         if (entry.conflictHold || this.hasUnresolvedConflict(domain, entry.record.itemId)) {
           continue
         }
@@ -2410,6 +2529,14 @@ export class ConfigSyncManager {
     state: PersistedSyncState = this.state,
   ): Set<string> {
     const dirtyGroups = new Set<string>()
+    // The reviewed client projection reads its input from desktop settings
+    // even when only client-prefs is enabled. Those source fields must not
+    // become pending desktop uploads while that domain is off.
+    if (
+      (this.options.reviewedClientPrefs || this.options.reviewCollections) &&
+      !this.enabledDomains.has('settings')
+    )
+      return dirtyGroups
     const grouped: Record<string, Record<string, unknown>> = {}
     for (const [key, value] of Object.entries(localSettings)) {
       const groupId = settingsGroupOf(key)
@@ -2426,6 +2553,12 @@ export class ConfigSyncManager {
       let changed = false
       for (const [fieldKey, val] of Object.entries(fields)) {
         const existing = stateGroup.fields[fieldKey]
+        if (
+          existing &&
+          !existing.deleted &&
+          this.options.canReplaceSetting?.(fieldKey, existing.value) === false
+        )
+          continue
         const nextChecksum = computeSyncChecksum(val)
         const prevChecksum =
           existing && !existing.deleted ? computeSyncChecksum(existing.value) : null
@@ -2461,18 +2594,20 @@ export class ConfigSyncManager {
     now: number,
     state: PersistedSyncState = this.state,
     selfOwner: LocalBotOwnerScope = this.localBotOwner(),
+    onlyClientPrefs = false,
   ): Set<string> {
     const dirtyKeys = new Set<string>()
     const unavailableScopes = new Set<SyncUnavailableScope>(exported.unavailableScopes ?? [])
     const failedThemeIds = new Set<string>(exported.failedThemeIds ?? [])
 
     for (const domain of CONFIG_SYNC_COLLECTION_DOMAINS) {
-      if (!this.enabledDomains.has(domain)) continue
+      if (!this.enabledDomains.has(domain) || (onlyClientPrefs && domain !== 'client-prefs'))
+        continue
       const currentMap = exported[domain] as Record<string, unknown>
       const seenItemIds = new Set<string>()
 
-      for (const [itemId, value] of Object.entries(currentMap)) {
-        if (!this.isItemEnabled(domain, itemId, value)) continue
+      for (const [itemId, rawValue] of Object.entries(currentMap)) {
+        if (!this.isItemEnabled(domain, itemId, rawValue)) continue
         if (isScopeUnavailable(domain, itemId, unavailableScopes)) continue
         seenItemIds.add(itemId)
         const key = itemKey(domain, itemId)
@@ -2480,6 +2615,13 @@ export class ConfigSyncManager {
         if (existing?.conflictHold || this.hasUnresolvedConflict(domain, itemId, state)) {
           continue
         }
+        const value =
+          domain === 'client-prefs' && this.options.reviewedClientPrefs
+            ? this.options.reviewedClientPrefs(
+                exported['client-prefs'][itemId]!,
+                existing?.record.value,
+              )
+            : rawValue
         const checksum = computeSyncChecksum(value)
 
         if (!existing) {
@@ -2637,6 +2779,9 @@ export class ConfigSyncManager {
     if (domain === 'optional') {
       const opt = value as { kind?: string }
       if (opt.kind === 'bot_persona') {
+        if (this.options.reviewCollections && ('forceInstantiate' in opt || 'relocatedTo' in opt)) {
+          throw new Error('Invalid remote Bot ownership instruction')
+        }
         const prepared = prepareBotPersonaForApply(opt as PortableBotPersonaItem, {
           sourceDeviceId,
         })
@@ -2865,6 +3010,10 @@ export class ConfigSyncManager {
         return { status: 'generation_mismatch', serverGeneration: putRes.serverGeneration }
       }
       if (putRes.reason === 'etag_mismatch') {
+        // A newer remote value was never in the approved plan. Pull it in a
+        // new round, where it will be sanitized and reviewed before applying.
+        if (this.options.reviewCollections && domain !== 'client-prefs')
+          return { status: 'skipped' }
         // 412 乐观锁冲突：拉取远端最新版本执行三方合并后再决定重试或保留冲突副本
         const latest = await this.options.backend.get(domain, wireItemId)
         if (!latest || latest.deleted) {
@@ -3038,6 +3187,7 @@ export class ConfigSyncManager {
       const memoryUpserts: SyncApplyBatch['upserts'] = []
       for (const entry of Object.values(this.state.items)) {
         if (
+          (this.options.reviewCollections && !this.enabledDomains.has('memory')) ||
           entry.record.domain !== 'memory' ||
           entry.record.deleted ||
           entry.record.value === null
@@ -3068,7 +3218,7 @@ export class ConfigSyncManager {
       const personaOutcome = applyResult?.upserts?.find(
         (u) => u.domain === 'optional' && u.itemId === itemId,
       )
-      if (personaOutcome && personaOutcome.status === 'failed') {
+      if (personaOutcome && personaOutcome.status !== 'applied') {
         throw new Error(personaOutcome.reason || `Failed to take over Bot "${botId}"`)
       }
 

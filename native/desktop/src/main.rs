@@ -121,6 +121,8 @@ enum Scene {
 }
 
 struct Options {
+    opened_at_login: bool,
+    safe_theme: bool,
     width: f32,
     height: f32,
     dark: Option<bool>,
@@ -136,6 +138,8 @@ struct Options {
 impl Options {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut result = Self {
+            opened_at_login: false,
+            safe_theme: false,
             width: 1280.,
             height: 820.,
             dark: None,
@@ -152,6 +156,7 @@ impl Options {
             suite: visual_tests::Suite::Initial,
         };
         let mut scene_selected = false;
+        let mut debug_run = false;
         while let Some(arg) = args.next() {
             if matches!(
                 arg.as_str(),
@@ -185,7 +190,17 @@ impl Options {
                 "--test-host" => result.scene = Scene::Host,
                 "--local" => result.scene = Scene::Local,
                 "--live" => result.scene = Scene::Live,
+                "--debug-run" if !debug_run => debug_run = true,
+                "--opened-at-login" if cfg!(feature = "bundled-host") => {
+                    result.opened_at_login = true;
+                }
                 "--reduce-motion" => result.reduced = true,
+                "--" => break,
+                "--safe-theme" | "--safe-mode" => result.safe_theme = true,
+                flag if flag.starts_with("--safe-theme=") || flag.starts_with("--safe-mode=") => {
+                    let value = flag.split_once('=').unwrap().1.to_ascii_lowercase();
+                    result.safe_theme |= !matches!(value.as_str(), "" | "0" | "off" | "false");
+                }
                 "--size" => {
                     let invalid = || "Expected --size WIDTHxHEIGHT (at least 640x600)".to_string();
                     let value = args.next().ok_or_else(invalid)?;
@@ -199,8 +214,8 @@ impl Options {
                     result.height = h as f32;
                 }
                 #[cfg(feature = "visual-tests")]
-                "--capture" | "--capture-suite" | "--capture-uia" | "--capture-services"
-                | "--capture-remote" | "--check-services" => {
+                "--capture" | "--capture-suite" | "--capture-settings" | "--capture-uia"
+                | "--capture-services" | "--capture-remote" | "--check-services" => {
                     result.capture = Some(args.next().ok_or("Missing capture directory")?.into());
                     result.suite = match arg.as_str() {
                         "--capture-uia" => visual_tests::Suite::Accessibility,
@@ -208,11 +223,18 @@ impl Options {
                         "--capture-remote" => visual_tests::Suite::Remote,
                         "--check-services" => visual_tests::Suite::CheckServices,
                         "--capture-suite" => visual_tests::Suite::Full,
+                        "--capture-settings" => visual_tests::Suite::Settings,
                         _ => visual_tests::Suite::Initial,
                     };
                 }
                 _ => return Err("Unknown option. Use --help to see supported options.".into()),
             }
+        }
+        if result.opened_at_login && result.scene != Scene::Live {
+            return Err("A login launch needs the local service.".into());
+        }
+        if debug_run && (result.opened_at_login || result.scene != Scene::Live) {
+            return Err("Debug mode needs an explicit local restart.".into());
         }
         #[cfg(feature = "visual-tests")]
         if matches!(result.scene, Scene::Live | Scene::Local) && result.capture.is_some() {
@@ -221,6 +243,12 @@ impl Options {
         #[cfg(feature = "visual-tests")]
         if result.suite == visual_tests::Suite::Accessibility && result.scene != Scene::Host {
             return Err("--capture-uia needs --test-host".into());
+        }
+        #[cfg(feature = "visual-tests")]
+        if result.suite == visual_tests::Suite::Settings
+            && !matches!(result.scene, Scene::Workbench | Scene::Empty)
+        {
+            return Err("--capture-settings needs --demo or --empty".into());
         }
         #[cfg(feature = "visual-tests")]
         if matches!(
@@ -377,6 +405,20 @@ impl Workbench {
             Scene::Workbench | Scene::History | Scene::Permissions
         );
         let mut settings = settings::Settings::default();
+        if options.scene == Scene::Empty {
+            settings.preview_agents.clear();
+            settings.default_agent_id = None;
+        }
+        settings.set_system_motion(theme.reduce_motion);
+        if options.safe_theme {
+            settings.launch_safe_theme();
+        }
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if this.settings.color_mode == settings::ColorMode::System {
+                this.apply_color_mode(window, cx);
+            }
+        })
+        .detach();
         if let Some(zh) = options.zh {
             settings.language = if zh {
                 settings::LanguagePref::Chinese
@@ -479,6 +521,9 @@ impl Workbench {
         if matches!(options.scene, Scene::Host | Scene::Live) {
             app.connect_host(window, cx);
         }
+        if options.opened_at_login {
+            window.minimize_window();
+        }
         app
     }
 
@@ -529,7 +574,7 @@ fn main() -> ExitCode {
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
     {
         println!(
-            "Kettu GPUI desktop {}\n\n  --local | --live | --demo | --empty | --welcome | --history | --permissions\n  --light | --dark    --en | --zh    --size WIDTHxHEIGHT    --reduce-motion\n  --version           Print the app version and build type.\n\n--local asks before connecting. --live connects immediately to local agents in a separate GPUI profile.",
+            "Kettu GPUI desktop {}\n\n  --local | --live | --demo | --empty | --welcome | --history | --permissions\n  --light | --dark    --en | --zh    --size WIDTHxHEIGHT    --reduce-motion\n  --safe-theme | --safe-mode   Start with the built-in theme.\n  --version           Print the app version and build type.\n\n--local asks before connecting. --live connects immediately to local agents in a separate GPUI profile.",
             env!("KETTU_APP_VERSION")
         );
         if cfg!(feature = "bundled-host") {
@@ -541,7 +586,7 @@ fn main() -> ExitCode {
         }
         #[cfg(feature = "visual-tests")]
         println!(
-            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-services DIR Capture service controls with --empty and isolated data.\n  --capture-remote DIR Capture remote host, remote desktop and provider views with --empty.\n  --check-services DIR Test the real local host in a temporary profile with --empty."
+            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-settings DIR Test all settings sections with --demo or --empty.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-services DIR Capture service controls with --empty and isolated data.\n  --capture-remote DIR Capture remote host, remote desktop and provider views with --empty.\n  --check-services DIR Test the real local host in a temporary profile with --empty."
         );
         return ExitCode::SUCCESS;
     }
@@ -559,6 +604,9 @@ fn main() -> ExitCode {
     gpui_platform::application()
         .with_assets(ui::Assets)
         .run(move |cx: &mut App| {
+            // Match the renderer's antialiasing on composited Windows surfaces.
+            #[cfg(windows)]
+            cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
             if let Err(error) = ui::register_fonts(cx) {
                 eprintln!("Could not load Kettu fonts: {error}");
                 exit.set(ExitCode::FAILURE);
@@ -643,6 +691,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn safe_theme_flags_respect_explicit_false_values_and_option_terminator() {
+        let safe = |args: &str| {
+            Options::parse(args.split_whitespace().map(str::to_owned))
+                .unwrap()
+                .safe_theme
+        };
+        for args in [
+            "--safe-theme",
+            "--live --safe-mode",
+            "--local --safe-mode=yes",
+            "--safe-theme=ON --safe-mode=false",
+            "--safe-theme=1 --",
+        ] {
+            assert!(safe(args), "{args}");
+        }
+        for args in [
+            "",
+            "--safe-mode=off",
+            "--safe-theme=FALSE",
+            "--safe-mode=",
+            "--safe-theme=0",
+            "-- --safe-mode",
+        ] {
+            assert!(!safe(args), "{args}");
+        }
+    }
+
+    #[test]
     fn startup_validates_size_and_keeps_local_data_isolated() {
         let parse = |values: &str| Options::parse(values.split_whitespace().map(str::to_owned));
         if cfg!(feature = "bundled-host") {
@@ -661,9 +737,15 @@ mod tests {
         assert!(parse("--welcome --local").is_err());
         assert!(parse("--local --capture frames").is_err());
         assert_eq!(parse("--live --zh").unwrap().scene, Scene::Live);
+        assert!(parse("--debug-run").is_err());
+        assert!(parse("--local --debug-run").is_err());
+        assert!(parse("--live --debug-run --debug-run").is_err());
+        assert_eq!(parse("--live --debug-run").unwrap().scene, Scene::Live);
         assert!(parse("--test-host --live").is_err());
         assert!(parse("--live --empty").is_err());
         assert!(parse("--live --capture-suite frames").is_err());
+        assert!(parse("--live --capture-settings frames").is_err());
+        assert!(parse("--welcome --capture-settings frames").is_err());
         assert!(parse("--live --capture-services frames").is_err());
         assert!(parse("--live --capture-remote frames").is_err());
         assert!(parse("--local --capture-remote frames").is_err());
@@ -674,6 +756,10 @@ mod tests {
         assert!(parse("--capture-remote frames").is_err());
         #[cfg(feature = "visual-tests")]
         {
+            assert_eq!(
+                parse("--demo --capture-settings frames").unwrap().suite,
+                visual_tests::Suite::Settings
+            );
             assert_eq!(
                 parse("--empty --capture-services frames").unwrap().suite,
                 visual_tests::Suite::Services

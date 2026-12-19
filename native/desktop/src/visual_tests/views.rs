@@ -1,3 +1,4 @@
+mod settings_routes;
 use gpui::{AsyncWindowContext, Entity, Result, point, px};
 use std::path::Path;
 
@@ -184,6 +185,10 @@ pub(super) async fn settings(
         "Shift+Tab and Enter return to General",
         |app, _| app.settings.section == General,
     )?;
+    if cx.update(|_, cx| view.read(cx).demo)? {
+        super::controls::language_menu(dir, view, cx).await?;
+    }
+    super::controls::settings_host_menu(dir, view, cx).await?;
     for binding in ["mod-f", "b", "o", "t"] {
         key(binding, cx).await?;
     }
@@ -206,6 +211,25 @@ pub(super) async fn settings(
                 && app.overlay == Some(crate::actions::Overlay::Settings)
         },
     )?;
+    for binding in [
+        "mod-f", "g", "l", "o", "b", "a", "l", "space", "h", "o", "t", "k", "e", "y",
+    ] {
+        key(binding, cx).await?;
+    }
+    super::controls::hit("setting-result-shortcut-global-toggle", cx).await?;
+    check(
+        view,
+        cx,
+        "search result clears the query and reveals the global hotkey",
+        |app, _| {
+            app.settings.section == Shortcuts
+                && app.settings.search_query().is_empty()
+                && app.settings.row_state().flashed == Some("shortcut-global-toggle")
+        },
+    )?;
+    frame(dir, "settings-search-jump", cx).await?;
+    // Compare the navigation in document order. Cross-section jumps later
+    // in this test intentionally retain the previous navigation scroll.
     for section in [
         Appearance,
         Conversation,
@@ -240,6 +264,35 @@ pub(super) async fn settings(
         let name = format!("settings-{}", format!("{section:?}").to_lowercase());
         frame(dir, &name, cx).await?;
         check(view, cx, &name, |app, _| app.settings.section == section)?;
+        if section == About {
+            settings_routes::search(dir, view, cx).await?;
+        }
+        if section == Appearance
+            && cx.update(|_, cx| view.read(cx).demo && view.read(cx).live.is_none())?
+        {
+            settings_routes::appearance(dir, view, cx).await?;
+        }
+        if section == Workflows && cx.update(|_, cx| view.read(cx).demo)? {
+            settings_routes::workflows(dir, view, cx).await?;
+        }
+        if matches!(
+            section,
+            Notifications | Account | Browser | General | Agents
+        ) && cx.update(|window, cx| {
+            view.read(cx).demo && window.viewport_size().height >= gpui::px(560.)
+        })? {
+            if section == Agents {
+                settings_routes::agents_models(dir, view, cx).await?;
+            } else if section == Notifications {
+                super::controls::client_settings::notifications(dir, view, cx).await?;
+            } else if section == Account {
+                super::controls::client_settings::cloud_sync(dir, view, cx).await?;
+            } else if section == Browser {
+                super::controls::client_settings::remembered_sites(dir, view, cx).await?;
+            } else {
+                super::controls::client_settings::quit_hint(dir, view, cx).await?;
+            }
+        }
         if section == Shortcuts
             && cx.update(|window, cx| {
                 view.read(cx).demo && window.viewport_size().width >= gpui::px(1060.)

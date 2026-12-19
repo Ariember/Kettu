@@ -12,8 +12,24 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 const PROJECT: &str = "/workspace/Orbit";
+mod browser;
 mod pages;
+mod permissions;
 mod session;
+mod sync;
+mod system_dialogs;
+
+pub(super) fn desktop_permissions() -> Value {
+    system_dialogs::permissions()
+}
+
+pub(super) fn project_consents() -> Value {
+    system_dialogs::projects()
+}
+
+pub(super) fn roles_list() -> Value {
+    json!({"roles":[]})
+}
 
 pub(super) async fn exercise(
     path: &Path,
@@ -77,9 +93,16 @@ pub(super) async fn exercise(
     })?;
     let tracker = pages::Tracker::default();
     let response_tracker = tracker.clone();
+    let reports = system_dialogs::Reports::default();
+    let response_reports = reports.clone();
+    let developer = system_dialogs::Developer::default();
+    let response_developer = developer.clone();
     let weak = view.downgrade();
     cx.spawn(async move |cx| {
         let mut chat = session::Chat::default();
+        let mut storage = sync::Storage::default();
+        let mut permissions = desktop_permissions();
+        let mut connector = browser::Connector::default();
         while let Ok(line) = commands.recv().await {
             let Some(view) = weak.upgrade() else {break};
             let id = line.id;
@@ -97,7 +120,14 @@ pub(super) async fn exercise(
                     }
                     ("options","list") => app.receive_options(id,token,Ok(session::options()),window,cx),
                     ("options","draft") => app.receive_options(id,token,Ok(session::draft_options()),window,cx),
+                    ("settings", "themeState" | "themeAssets") => {
+                        let reply = crate::settings::themes::visual::response(&data);
+                        app.receive_settings(id, token, Ok(reply), window, cx);
+                    }
+                    ("settings","browserConnection") =>
+                        app.receive_settings(id,token,Ok(connector.respond(&data)),window,cx),
                     ("settings","get"|"patch") => {
+                        response_developer.observe(&data);
                         let saved = crate::settings_live::capture(&app.settings);
                         app.receive_settings(id,token,Ok(saved),window,cx);
                     }
@@ -153,6 +183,104 @@ pub(super) async fn exercise(
                             cx,
                         );
                     }
+                    ("ssh", "get") => {
+                        assert_eq!(data, json!({"action": "get"}));
+                        app.receive_ssh(
+                            id, token, Ok(json!({
+                                "revision": 1, "enabled": false, "encryptedSecrets": true,
+                                "servers": [], "credentials": [], "audit": [],
+                                "activeLeases": 0, "activeForwards": 0,
+                            })), window, cx,
+                        );
+                    }
+                    ("settings", "siteVisits") => {
+                        assert_eq!(data, json!({"action": "siteVisits", "op":"load"}));
+                        app.receive_settings(id, token, Ok(json!({"visits": []})), window, cx);
+                    }
+                    ("settings", "gitTools") => {
+                        assert_eq!(data, json!({"action": "gitTools"}));
+                        app.receive_settings(
+                            id, token, Ok(json!({
+                                "gitFound": true, "gitVersion": "2.48.0",
+                                "ghState": "not-installed"
+                            })), window, cx,
+                        );
+                    }
+                    ("settings", "developerPaths") => {
+                        assert_eq!(data, json!({"action": "developerPaths"}));
+                        app.receive_settings(
+                            id, token, Ok(json!({"shellPath": null, "worktreeRoot": null})), window, cx,
+                        );
+                    }
+                    ("settings", "systemName") => {
+                        assert_eq!(data, json!({"action": "systemName"}));
+                        app.receive_settings(id, token, Ok(json!({"system": "Windows 11 · x64"})), window, cx);
+                    }
+                    ("admin", "projectConsents") => {
+                        assert_eq!(data, json!({"action":"projectConsents"}));
+                        app.receive_admin(id, token, Ok(project_consents()), window, cx);
+                    }
+                    ("settings", "desktopPermissions") => {
+                        assert_eq!(data, json!({"action":"desktopPermissions"}));
+                        app.receive_settings(id, token, Ok(permissions.clone()), window, cx);
+                    }
+                    ("settings", "forgetComputerApp") => {
+                        assert_eq!(data, json!({"action":"forgetComputerApp","id":"com.example.reader"}));
+                        assert_eq!(permissions["allowedApps"][0]["id"], "com.example.reader");
+                        permissions["allowedApps"] = json!([]);
+                        app.receive_settings(id, token, Ok(permissions.clone()), window, cx);
+                    }
+                    ("admin", "artifactConsents") => {
+                        assert_eq!(data, json!({"action":"artifactConsents"}));
+                        app.receive_admin(id, token, Ok(json!({
+                            "action":"artifactConsents","revision":1,"items":[]
+                        })), window, cx);
+                    }
+                    ("settings", "browserSites") => {
+                        assert_eq!(data, json!({"action":"browserSites"}));
+                        app.receive_settings(id, token, Ok(json!({"revision":1,"sites":[]})), window, cx);
+                    }
+                    ("access", "list") => {
+                        assert_eq!(data, json!({"action":"list"}));
+                        app.receive_access(id, token, Ok(super::remote::access_snapshot()), window, cx);
+                    }
+                    ("roles", "list") => {
+                        assert_eq!(data, json!({"action":"list"}));
+                        app.receive_roles(id, token, Ok(roles_list()), window, cx);
+                    }
+                    ("hosting", "status") => {
+                        assert_eq!(data, json!({"action":"status"}));
+                        app.receive_hosting(id, token, Ok(super::remote::hosting_snapshot()), window, cx);
+                    }
+                    ("providers", "list") => {
+                        assert_eq!(data, json!({"action":"list","catalog":true}));
+                        app.receive_providers(id, token, Ok(super::remote::providers_snapshot()), window, cx);
+                    }
+                    ("settings", "releaseNotes") => {
+                        app.receive_settings(id, token, Ok(system_dialogs::release_notes(&data)), window, cx);
+                    }
+                    ("settings", "networkProxy" | "browserProxy") => {
+                        assert_eq!(data, json!({"action":action}));
+                        let mode = if action == "networkProxy" { "environment" } else { "follow" };
+                        app.receive_settings(id, token, Ok(json!({"mode":mode})), window, cx);
+                    }
+                    ("settings", "diagnostics") => {
+                        app.receive_settings(id, token, Ok(response_reports.respond(&data)), window, cx);
+                    }
+                    ("settings", "extensionStatus") => {
+                        assert_eq!(data, json!({"action": "extensionStatus"}));
+                        app.receive_settings(
+                            id, token, Ok(json!({
+                                "available":0, "review":0, "deferred": 0, "failed":false, "names":"", "byKind":{}
+                            })), window, cx,
+                        );
+                    }
+                    ("settings", "repositoryStar") => {
+                        assert_eq!(data, json!({"action": "repositoryStar", "operation": "status"}));
+                        app.receive_settings(
+                            id, token, Ok(json!({"gh": false, "starred": false, "revision": 1})), window, cx,
+                        );
+                    }
                     ("settings","today") => app.receive_settings(id,token,Ok(json!({
                         "total":48320,"cost":1.84,"unpriced":0,"recorded":true,"logs":[],"scanning":false
                     })),window,cx),
@@ -160,6 +288,8 @@ pub(super) async fn exercise(
                     ("settings","agentsOverview") => {
                         app.receive_settings(id,token,Ok(pages::agents_overview()),window,cx)
                     }
+                    ("account","syncBackends" | "syncStatus") =>
+                        app.receive_account(id,token,Ok(storage.respond(&data)),window,cx),
                     ("account","status") => app.receive_account(id,token,Ok(json!({
                         "revision":1,"cloud":true,"account":{"state":"signed-out"},
                         "agents":[{"id":"codex","name":"Codex","state":"available"}]
@@ -365,10 +495,20 @@ pub(super) async fn exercise(
                         "cloudEnabled":false,
                         "signedIn":false
                     })),window,cx),
-                    ("bots","list") => app.receive_bots(id,token,Ok(json!({
-                        "bots":[],
-                        "requests":[]
-                    })),window,cx),
+                    ("hosts", "list") => {
+                        assert_eq!(data, json!({"action": "list"}));
+                        app.receive_hosts(id, token, Ok(json!({"revision": 1, "hosts": []})), window, cx);
+                    }
+                    ("bots","list") => {
+                        assert_eq!(data, json!({"action": "list"}));
+                        app.receive_bots(
+                            id,
+                            token,
+                            Ok(json!({"action": "list", "bots": [], "requests": []})),
+                            window,
+                            cx,
+                        );
+                    }
                     (other_service, other_action) => {
                         panic!(
                             "unexpected service request in visual_tests::services: ({other_service:?}, {other_action:?}) payload={data}"
@@ -387,18 +527,35 @@ pub(super) async fn exercise(
         ("preferences", SectionId::General),
         ("shortcuts", SectionId::Shortcuts),
         ("account", SectionId::Account),
+        ("browser", SectionId::Browser),
         ("developer", SectionId::Devtools),
         ("usage-settings", SectionId::Usage),
+        ("advanced", SectionId::Advanced),
         ("about", SectionId::About),
     ] {
         cx.update(|window, cx| {
             view.update(cx, |app, cx| {
                 app.settings.open_section(section);
                 app.navigate(Page::Settings, window, cx);
+                if section == SectionId::Advanced {
+                    app.flash_setting("advanced-report", cx);
+                }
             })
         })?;
         frame(path, name, cx).await?;
+        if section == SectionId::About {
+            system_dialogs::notes(path, view, cx).await?;
+        } else if section == SectionId::Advanced {
+            reports.exercise(path, view, cx).await?;
+        } else if section == SectionId::Devtools {
+            developer.exercise(path, view, cx).await?;
+        } else if section == SectionId::Account {
+            sync::exercise(path, view, cx).await?;
+        } else if section == SectionId::Browser {
+            browser::exercise(path, view, cx).await?;
+        }
     }
+    permissions::exercise(path, view, cx).await?;
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
             app.close_settings(window, cx);

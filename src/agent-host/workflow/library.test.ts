@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { workflowHash } from './format'
 import {
   emptyWorkflowsFile,
   migrateWorkflowsV1ToV2,
@@ -22,6 +23,47 @@ function tempDir(): string {
   dirs.push(dir)
   return dir
 }
+
+it('checks the saved GitHub source and file again before a reviewed update', async () => {
+  const root = tempDir()
+  const dir = path.join(root, 'workflows')
+  const url = 'https://github.com/kettu-fixture/demo/blob/main/notes.yaml'
+  const original = 'format: 1\nname: Notes\nsteps: []\n'
+  let text = original
+  let duringFetch: (() => void) | undefined
+  let reads = 0
+  const lib = new WorkflowLibrary({
+    dir,
+    file: workflowsFile(root, () => {}),
+    knownTools: () => ({ mcp: new Set(), skills: new Set() }),
+    log: () => {},
+    fetch: async () => {
+      reads++
+      duringFetch?.()
+      return new Response(text)
+    },
+  })
+  await lib.load()
+  const saved = await lib.add({ kind: 'url', url })
+  const reviewed = { hash: saved.hash, sourceHash: workflowHash(url) }
+  const conflict = { code: 'conflict' }
+  await expect(
+    lib.update(saved.id, { ...reviewed, sourceHash: 'f'.repeat(64) }),
+  ).rejects.toMatchObject(conflict)
+  expect(reads).toBe(1)
+  expect((await lib.update(saved.id, reviewed)).changed).toBe(false)
+  text = original.replace('Notes', 'New notes')
+  const local = original.replace('Notes', 'Local changes')
+  duringFetch = () => writeFileSync(saved.file, local, 'utf8')
+  await expect(lib.update(saved.id, reviewed)).rejects.toMatchObject(conflict)
+  expect(readFileSync(saved.file, 'utf8')).toBe(local)
+  duringFetch = undefined
+  const next = await lib.update(saved.id, { ...reviewed, hash: workflowHash(local) })
+  expect(next.changed).toBe(true)
+  expect(next.entry.approval).not.toBe('approved')
+  expect(readFileSync(saved.file, 'utf8')).toBe(text)
+  await expect(lib.update(saved.id, reviewed)).rejects.toMatchObject(conflict)
+})
 
 describe('WorkflowLibrary autoPick migration & candidate pool (#4935)', () => {
   it('migrates legacy v1 flat autoPick map cleanly to v2 on disk load', async () => {

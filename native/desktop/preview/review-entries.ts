@@ -1539,8 +1539,22 @@ function projectDeviceAccess(entry: DeviceAccessEntry): ProjectedReviewEntry {
   }
 }
 
-function projectComputerApp(entry: ComputerAppEntry): ProjectedReviewEntry {
+function projectComputerApp(
+  entry: ComputerAppEntry,
+  scope?: ComputerReviewScope,
+): ProjectedReviewEntry {
   const pending = entry.decision === null
+  const grantable =
+    pending &&
+    scope !== undefined &&
+    scope.generation !== undefined &&
+    !entry.device &&
+    !entry.workSessionId &&
+    Number.isSafeInteger(entry.requestId) &&
+    typeof entry.appId === 'string' &&
+    entry.appId.length > 0 &&
+    typeof entry.appName === 'string' &&
+    entry.appName.trim().length > 0
   const rows: WireReviewRow[] = []
   pushRow(rows, 'Application', entry.appName || 'Desktop app')
   if (entry.workSessionTitle) pushRow(rows, 'From session', entry.workSessionTitle)
@@ -1560,18 +1574,32 @@ function projectComputerApp(entry: ComputerAppEntry): ProjectedReviewEntry {
       kind: entry.kind,
       id: entry.id,
       appName: entry.appName,
+      appId: entry.appId,
+      requestId: entry.requestId,
+      workSessionId: entry.workSessionId,
+      ...(grantable ? { scope } : {}),
       decision: entry.decision,
     }),
     risk: pending ? 'high' : 'info',
     summary: pending
-      ? 'Granting desktop app control is disabled here; you may explicitly deny it.'
+      ? grantable
+        ? 'Allow the agent to use this desktop app?'
+        : 'Granting desktop app control is disabled here; you may explicitly deny it.'
       : `App access ${entry.decision ?? ''}`,
     rows,
     warning: pending
       ? 'Allowing desktop app control lets the agent inspect and operate windows in this app.'
       : undefined,
-    actions: pending ? [{ id: 'decline', style: 'danger' }] : [],
-    ...(pending ? { unsupported: 'unsupported_kind' as const } : {}),
+    actions: grantable
+      ? [
+          { id: 'use', style: 'primary', confirm: true },
+          { id: 'all', style: 'secondary', confirm: true },
+          { id: 'decline', style: 'danger' },
+        ]
+      : pending
+        ? [{ id: 'decline', style: 'danger' }]
+        : [],
+    ...(pending && !grantable ? { unsupported: 'unsupported_kind' as const } : {}),
   }
   return {
     title: sanitizeLine(`Computer use · ${entry.appName || 'App'}`, MAX_TITLE_CHARS),
@@ -2302,7 +2330,15 @@ export const reviewProjectHelpers: GenUiProjectHelpers = {
  * Projects non-tool ThreadEntry approvals, artifacts, and milestones into safe GPUI cards.
  * Returns null for ordinary messages, tools, permissions, thoughts, plans, notices, and compactions.
  */
-export function projectReviewEntry(entry: ThreadEntry): ProjectedReviewEntry | null {
+export interface ComputerReviewScope {
+  sessionId: string
+  generation: number | undefined
+}
+
+export function projectReviewEntry(
+  entry: ThreadEntry,
+  scope?: ComputerReviewScope,
+): ProjectedReviewEntry | null {
   switch (entry.kind) {
     case 'genui':
       return projectGenUiEntry(entry, reviewProjectHelpers)
@@ -2331,7 +2367,7 @@ export function projectReviewEntry(entry: ThreadEntry): ProjectedReviewEntry | n
     case 'device_access':
       return projectDeviceAccess(entry)
     case 'computer_app':
-      return projectComputerApp(entry)
+      return projectComputerApp(entry, scope)
     case 'computer_setup':
       return projectComputerSetup(entry)
     case 'browser_origin':

@@ -298,6 +298,44 @@ export class LiveCredentials {
     if (target) pushMarketKeys(target, contents)
   }
 
+  // Host-internal only. The backup encryption key never leaves this profile.
+  syncSecrets(assertAlive: () => void, patch?: Parameters<MarketKeys['applySyncSecrets']>[0]) {
+    return this.runExclusive(async () => {
+      assertAlive()
+      if (
+        this.closed ||
+        !this.store.canSyncEncrypted() ||
+        !(await this.cipher.available()) ||
+        this.cipher.plainText()
+      )
+        throw new PreviewError('operation_restricted')
+      if (patch) await this.prepareWrite()
+      else await checkStorePaths(this.profile, this.file)
+      assertAlive()
+      if (this.closed) throw new PreviewError('session_closed')
+      if (patch) await this.store.applySyncSecrets(patch, { requireEncryption: true })
+      assertAlive()
+      const {
+        providerKeys,
+        values,
+        oauth,
+        agentEnv,
+        pluginSecrets,
+        botWebhookSecrets,
+        botChannelSecrets,
+      } = this.store.contentsForHost()
+      return {
+        providerKeys,
+        mcpValues: values,
+        mcpOauth: oauth,
+        agentEnv,
+        pluginSecrets,
+        botWebhookSecrets,
+        botChannelSecrets,
+      }
+    })
+  }
+
   private async prepareWrite(): Promise<void> {
     await checkStorePaths(this.profile, this.file)
     if (process.platform !== 'win32') await privateFolder(this.profile)

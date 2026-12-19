@@ -116,7 +116,9 @@ fn has_unsent_settings_delta(state: &super::State, settings: &Settings) -> bool 
 }
 
 fn settings_write_in_flight(state: &super::State) -> bool {
-    state.pending.as_ref().is_some_and(|p| p.sent.is_some())
+    state.desktop.login_write_pending()
+        || state.pending.as_ref().is_some_and(|p| p.sent.is_some())
+        || state.system.network.iter().any(|net| net.pending.is_some())
         || state.remembering.is_some()
         || state.remembering_project.is_some()
 }
@@ -173,6 +175,96 @@ impl Workbench {
     }
 
     pub(crate) fn can_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.live_settings.close_prompt {
+            return false;
+        }
+        if self.background_on_close() {
+            self.clear_quit_hint();
+            self.commit_live_settings_inputs(window, cx);
+            self.sync_live_settings(cx);
+            self.flush_all_live_drafts(cx);
+            self.move_to_background(window);
+            return false;
+        }
+        self.can_quit_window(window, cx)
+    }
+
+    pub(crate) fn can_quit_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.check_window_exit(None, window, cx)
+    }
+
+    pub(super) fn restart_with_exit_guard(
+        &mut self,
+        debug: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_some()
+            && !self.is_remote_workspace()
+            && self.check_window_exit(Some(debug), window, cx)
+        {
+            self.prepare_local_restart(debug, cx);
+        }
+    }
+
+    fn check_window_exit(
+        &mut self,
+        restart: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let t = self.theme;
+        let remote = self.is_remote_workspace();
+        self.check_window_exit_with(restart, window, cx, |window, cx, reason| {
+            let (title, detail, confirm) = close_prompt_copy(remote, reason, t);
+            let (title, confirm) = if restart.is_some() {
+                (
+                    t.tr("Restart Kettu?", "重启 Kettu？"),
+                    t.tr("Restart", "重启"),
+                )
+            } else {
+                (title, confirm)
+            };
+            let choice = window.prompt(
+                PromptLevel::Warning,
+                title,
+                Some(detail),
+                &[
+                    PromptButton::cancel(t.tr("Cancel", "取消")),
+                    PromptButton::new(confirm),
+                ],
+                cx,
+            );
+            async move { matches!(choice.await, Ok(1)) }
+        })
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn fixture_cancel_computer_quit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let allowed = self.check_window_exit_with(None, window, cx, |_, _, reason| {
+            assert_eq!(reason, Warning::Unsaved);
+            std::future::ready(false)
+        });
+        assert!(!allowed && self.live_settings.close_prompt);
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn fixture_quit_pending(&self) -> bool {
+        self.live_settings.close_prompt
+    }
+
+    fn check_window_exit_with<F: Future<Output = bool> + 'static>(
+        &mut self,
+        restart: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        prompt: impl FnOnce(&mut Window, &mut Context<Self>, Warning) -> F,
+    ) -> bool {
+        self.clear_quit_hint();
         if self.live.is_none() {
             return true;
         }
@@ -197,12 +289,15 @@ impl Workbench {
                 had_unsent_delta,
             )
         };
-        let dirty = self
-            .live_files
-            .projects
-            .values()
-            .any(|workspace| workspace.documents.values().any(Document::dirty));
-        let writing = self.live_git.writing()
+        let (computer_dirty, computer_writing) = self.computer_file_exit_risks(cx);
+        let dirty = computer_dirty
+            || self
+                .live_files
+                .projects
+                .values()
+                .any(|workspace| workspace.documents.values().any(Document::dirty));
+        let writing = computer_writing
+            || self.live_git.writing()
             || self
                 .live_files
                 .projects
@@ -240,25 +335,16 @@ impl Workbench {
             }
             return true;
         };
-        let t = self.theme;
-        let (title, detail, confirm) = close_prompt_copy(remote, reason, t);
         self.live_settings.close_prompt = true;
-        let choice = window.prompt(
-            PromptLevel::Warning,
-            title,
-            Some(detail),
-            &[
-                PromptButton::cancel(t.tr("Cancel", "取消")),
-                PromptButton::new(confirm),
-            ],
-            cx,
-        );
+        let choice = prompt(window, cx, reason);
         cx.spawn_in(window, async move |this, cx| {
-            let quit = matches!(choice.await, Ok(1));
+            let quit = choice.await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     this.live_settings.close_prompt = false;
-                    if quit {
+                    if quit && let Some(debug) = restart {
+                        this.prepare_local_restart(debug, cx);
+                    } else if quit {
                         if this.is_remote_workspace() {
                             this.begin_remote_window_close(cx);
                         }

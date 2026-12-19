@@ -15,6 +15,11 @@ import { platformName } from '@shared/platform'
 import type { PortChannel } from '@shared/port-channel'
 import { PortRequestError, type PortError, type PortErrorCode } from '@shared/port-rpc'
 import { MAX_DEVICE_FIELD, normalizeDeviceName } from '@shared/remote/device'
+import type { RunningWork } from '@shared/ipc'
+import type { RemoteStatus } from '@shared/remote/status'
+import type { HostAdminParams, HostInfo, HostSettingsPart } from '@shared/remote/host-admin'
+import type { SettingsPatch } from '@shared/settings'
+import type { UpdateConfirmationAction, UpdateStatus } from '@shared/updates'
 import {
   hostDisplayName,
   HOSTS_FILE,
@@ -93,6 +98,7 @@ export interface RemoteHubOptions {
   createRelay?: (client: () => HostClient | null, changed: () => void) => LiveRemoteRelay
   createClient?: (options: HostClientOptions) => HostClient
   hostName?: () => string
+  relayPreference?: () => string
   platform?: () => Promise<string>
   version?: string
   maxInFlight?: number
@@ -533,6 +539,56 @@ class RemoteHostPort implements PortChannel, HostRequester {
     }
   }
 
+  // This capability is used only by the main window's Settings host selector.
+  // A remote workspace never receives the admin requester or a method name.
+  asSettingsPort() {
+    type Update = HostAdminParams<'settings.update'>
+    const request = (params?: Update): Promise<HostSettingsPart> => {
+      if (this.closed || !this.hooks.isActive()) throw new PreviewError('session_closed')
+      if (!this.hooks.isOnline()) throw new PreviewError('agent_unavailable')
+      return this.enqueueRequest(
+        params ? 'settings.update' : 'settings.get',
+        params,
+        false,
+      ) as Promise<HostSettingsPart>
+    }
+    return {
+      generation: this.generation,
+      get: () => request(),
+      update: (patch: SettingsPatch, expectedComputerApps?: Update['expectedComputerApps']) =>
+        request(expectedComputerApps === undefined ? { patch } : { patch, expectedComputerApps }),
+    }
+  }
+
+  // Keep the host-admin scope finite. Never forward a method supplied by the view.
+  asUpdatesPort() {
+    const request = <T = UpdateStatus>(method: string, params?: unknown): Promise<T> => {
+      if (this.closed || !this.hooks.isActive()) throw new PreviewError('session_closed')
+      if (!this.hooks.isOnline()) throw new PreviewError('agent_unavailable')
+      return this.enqueueRequest(method, params, false) as Promise<T>
+    }
+    return {
+      generation: this.generation,
+      info: () => request<HostInfo>('host.info'),
+      runningWork: () => request<RunningWork>('updates.runningWork'),
+      paired: async (deviceId: string) => {
+        const status = await request<RemoteStatus>('remote.status')
+        return (
+          status.state === 'on' &&
+          status.online.includes(deviceId) &&
+          status.devices.some((device) => device.id === deviceId)
+        )
+      },
+      status: () => request('updates.status'),
+      check: () => request('updates.check'),
+      download: () => request('updates.download'),
+      restart: () => request('updates.restart'),
+      cancel: () => request('updates.cancel'),
+      confirm: (requestId: string, action: UpdateConfirmationAction) =>
+        request('updates.confirm', { requestId, action }),
+    }
+  }
+
   asTerminalPort(): RemoteTerminalPort {
     return {
       request: <M extends TerminalMethod>(method: M, params: TerminalParams<M>) =>
@@ -965,6 +1021,21 @@ export class RemoteHub {
     return this.activeOnlinePort(hostId).asRequester()
   }
 
+  settingsGeneration(hostId: string): number | null {
+    const port = this.ports.get(hostId)
+    return !this.closed && this.hostClient?.online(hostId) && port && !port.isClosed
+      ? port.generation
+      : null
+  }
+
+  settingsPort(hostId: string) {
+    return this.activeOnlinePort(hostId).asSettingsPort()
+  }
+
+  updatesPort(hostId: string) {
+    return this.activeOnlinePort(hostId).asUpdatesPort()
+  }
+
   terminalPort(hostId: string): RemoteTerminalPort {
     return this.activeOnlinePort(hostId).asTerminalPort()
   }
@@ -1102,6 +1173,7 @@ export class RemoteHub {
       browser: false,
       // Disable background auto-heal discovery; relay discovery is explicit-only.
       autoHealMs: null,
+      ...(this.options.relayPreference ? { relayPreference: this.options.relayPreference() } : {}),
       name: () => normalizeDeviceName(hostName()) ?? 'Kettu',
       openMainPort: (hostId) => this.openMainPort(hostId),
       hostPortClosed: (hostId) => this.handleHostPortClosed(hostId),

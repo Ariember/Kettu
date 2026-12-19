@@ -235,6 +235,8 @@ export async function verifyLiveHosting(deps) {
       const snap = assertNoSecrets(await service.handle(0, ++token, { action: 'status' }))
       assert.equal(snap.revision, 1)
       assert.equal(snap.state, 'off')
+      assert.equal(snap.webAvailable, false)
+      assert.equal(snap.webEnabled, false)
       assert.equal(snap.port, undefined)
       assert.equal(snap.reason, undefined)
       assert.equal(snap.plainTextKey, false)
@@ -282,6 +284,37 @@ export async function verifyLiveHosting(deps) {
       assert.equal(existsSync(path.join(profile, 'remote')), false)
       assert.equal(logs.length, 0)
       await service.close()
+    }
+
+    {
+      const profile = path.join(root, 'web-profile')
+      const webRoot = path.join(root, 'web-resources')
+      await mkdir(path.join(profile, 'remote'), { recursive: true })
+      const config = path.join(profile, 'remote', 'gpui-web.json')
+      const service = new HostingService(createCtx(profile, []), createFakeAgentHost().host, {
+        cipher: makeTestCipher(),
+        webRoot,
+      })
+      cleanups.push(() => service.close())
+      const status = async () =>
+        assertNoSecrets(await service.handle(0, ++token, { action: 'status' }))
+      assert.equal((await status()).webAvailable, false)
+      await mkdir(path.join(webRoot, 'assets'), { recursive: true })
+      await writeFile(path.join(webRoot, 'index.html'), 'test app')
+      assert.equal((await status()).webAvailable, true)
+      await writeFile(config, JSON.stringify({ version: 2, enabled: true }))
+      const unknown = await status()
+      assert.equal(unknown.webEnabled, false)
+      assert.equal(unknown.webError, true)
+      assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), { version: 2, enabled: true })
+      await writeFile(config, '{')
+      const malformed = await status()
+      assert.equal(malformed.webEnabled, false)
+      assert.equal(malformed.webError, true)
+      await rm(config)
+      const recovered = await status()
+      assert.equal(recovered.webError, false)
+      assert.equal(recovered.webEnabled, false)
     }
 
     // 2. Profile safety (symlink/relative), identity anti-rewrite on decrypt failure, newer devices.json guard.
@@ -636,6 +669,17 @@ export async function verifyLiveHosting(deps) {
       )
       assertNoSecrets(onlineSnap, [acceptCopy.link, acceptSecret])
       const pairedDeviceId = onlineSnap.devices[0].id
+      const joins = () => emitted.filter(({ data }) => data.event === 'deviceJoined')
+      assert.equal(joins().length, 1)
+      const joined = joins()[0].data
+      assert.deepEqual(Object.keys(joined).sort(), ['deviceId', 'event', 'revision'])
+      assert.equal(joined.deviceId, pairedDeviceId)
+      assert.ok(
+        emitted.some(
+          ({ data }) =>
+            data.revision === joined.revision && data.devices?.some((d) => d.id === pairedDeviceId),
+        ),
+      )
       assert.equal(onlineSnap.devices[0].name, 'PeerLaptop')
       assert.equal(fakeHost.connections.length, 1)
       // Side browser must be stripped even though client requested browser: true.
@@ -697,6 +741,7 @@ export async function verifyLiveHosting(deps) {
       await waitFor(() => fakeHost.connections.length === 2, {
         label: 'paired device reconnected after restart',
       })
+      assert.equal(joins().length, 1, 'reconnecting a paired device must not re-notify')
       const currentSnap = await service.handle(0, ++token, { action: 'status' })
       assert.equal(currentSnap.devices[0].online, true)
 
@@ -1026,6 +1071,7 @@ if (import.meta.main) {
             `export { FakeRelays } from '@shared/remote/fake-relay'`,
             `export { RELAY_URL } from '@shared/remote/relay'`,
             `export { checkOwnRelay } from '@shared/remote/own-relay'`,
+            `export { sendBytesToInbox } from ${toImportPath(path.join(repoRoot, 'src/remote-host/inbox.ts'))}`,
             `export { HostClient } from ${toImportPath(path.join(repoRoot, 'src/remote-host/client.ts'))}`,
             `export { DirectListener,connectTransport } from ${toImportPath(path.join(repoRoot, 'src/remote-host/direct.ts'))}`,
             `export { HostStore } from ${toImportPath(path.join(repoRoot, 'src/remote-host/hosts.ts'))}`,
@@ -1207,10 +1253,44 @@ async function verifyInboundRelay(deps, root, cleanups) {
   })
   await assert.rejects(() => configure('pool', true, 'own:bad/slot'), { code: 'invalid_request' })
   await assert.rejects(() => configure('name', '\nBad'), { code: 'invalid_request' })
+  for (const value of ['https://example.org:6600', 'host', '[::1]:65536', 'abc:0', 1234]) {
+    await assert.rejects(() => configure('addAddress', value), { code: 'invalid_request' })
+  }
+  await configure('addAddress', 'Direct.Example.org:5033')
+  const addresses = await configure('addAddress', '[2001:db8::2]:5833')
+  assert.deepEqual(addresses.ownAddresses, ['Direct.Example.org:5033', '[2001:db8::2]:5833'])
+  await assert.rejects(() => configure('addAddress', 'direct.example.org:5033'), {
+    code: 'conflict',
+  })
+  await assert.rejects(() => configure('removeAddress', 'direct.example.org:5034'), {
+    code: 'not_found',
+  })
+  assert.deepEqual((await configure('removeAddress', 'direct.example.org:5033')).ownAddresses, [
+    '[2001:db8::2]:5833',
+  ])
   await configure('name', 'Studio')
   await configure('port', 52488)
   await configure('direct', false)
   await configure('pool', true, 'official')
+  await assert.rejects(() => configure('relayMode', 'any'), { code: 'invalid_request' })
+  const priority = await configure('relayMode', 'priority')
+  const automatic = await configure('relayMode', 'auto')
+  assert.equal(priority.relay.mode, 'priority')
+  assert.equal(automatic.relay.mode, 'auto')
+  assert.equal(settings.snapshot().remote.relayMode, 'auto')
+  await assert.rejects(
+    () =>
+      send('configure', {
+        field: 'pool',
+        slot: 'official',
+        value: false,
+        confirmed: true,
+        revision: priority.revision,
+      }),
+    { code: 'conflict' },
+  )
+  assert.equal(settings.snapshot().remote.officialRelay, true)
+  await configure('relayMode', 'priority')
   await configure('move', -1, 'community')
   assert.equal(grants, 0)
   assert.equal(main.sockets.length, 0)
@@ -1231,6 +1311,11 @@ async function verifyInboundRelay(deps, root, cleanups) {
   assert.equal(connected.addresses.length, 0)
   assert.equal(grants, 1)
   assert.equal(connected.configuredPort, 52488)
+  assert.deepEqual(connected.ownAddresses, ['[2001:db8::2]:5833'])
+  const removedAddress = await configure('removeAddress', '[2001:db8::2]:5833')
+  assert.equal(removedAddress.ownAddresses, undefined)
+  assert.equal(removedAddress.directEnabled, false)
+  assert.deepEqual(controller.applies.at(-1).addresses, [])
   await configure('name', 'Office PC')
   await waitFor(() => listed()[0]?.name === 'Office PC', { label: 'profile rename' })
   await configure('discoverable', false)
@@ -1350,6 +1435,9 @@ async function verifyInboundRelay(deps, root, cleanups) {
   })
   assert.equal((await status()).devices.length, 2)
   assert.equal((await status()).discovery, undefined)
+  const added = emitted.filter(({ data }) => data.event === 'deviceJoined')
+  assert.equal(added.length, 2)
+  assert.equal(new Set(added.map(({ data }) => data.deviceId)).size, 2)
   assert.deepEqual(await (await second.port()).call('projects.list'), FAKE_PROJECTS)
 
   // HarmonyOS tablets use the same mobile link, verification and session protocol.
@@ -1397,6 +1485,34 @@ async function verifyInboundRelay(deps, root, cleanups) {
   })
   const withOwn = await status()
   const ownSlot = withOwn.relay.pools.find(({ slot }) => slot.startsWith('own:')).slot
+  const editRelay = (params) =>
+    configure('updateRelay', { id: ownSlot.slice(4), address: ownUrl, name: 'Studio', ...params })
+  const renamed = await editRelay({ key: null })
+  const privateRoute = renamed.relay.pools.find(({ slot }) => slot === ownSlot)
+  assert.equal(privateRoute.name, 'Studio')
+  assert.equal(privateRoute.url, ownUrl)
+  assert.equal(privateRoute.pinned, false)
+  assertNoSecrets(renamed, [ownKey])
+  await assert.rejects(editRelay({ address: 'https://other.example.org' }), {
+    code: 'auth_required',
+  })
+  await assert.rejects(editRelay({ name: 'a'.repeat(65) }), { code: 'invalid_request' })
+  await assert.rejects(editRelay({ address: 'https://user@other.example.org' }), {
+    code: 'invalid_request',
+  })
+  await assert.rejects(editRelay({ key: 'access-denied-example' }), { code: 'relay_key_refused' })
+  await assert.rejects(editRelay({ key: 'access-denied-#-example' }), { code: 'relay_key_refused' })
+  await assert.rejects(editRelay({ address: 'http://other.example.org', key: ownKey }), {
+    code: 'relay_http',
+  })
+  await assert.rejects(editRelay({ key: 'https://other.example.org/#key=' + ownKey }), {
+    code: 'invalid_request',
+  })
+  await assert.rejects(configure('addRelay', ownUrl + '#key=' + ownKey), {
+    code: 'relay_duplicate',
+  })
+  assert.equal(settings.snapshot().remote.ownRelays[0].url, ownUrl)
+  assertNoSecrets(await editRelay({ key: ownKey, name: null }), [ownKey])
   assert.equal(main.hosts.size, 1)
   await assert.rejects(() => configure('move', 'own:bad/slot', 'official'), {
     code: 'invalid_request',
@@ -1425,6 +1541,14 @@ async function verifyInboundRelay(deps, root, cleanups) {
   const restored = new LiveSettings(profile, 'en')
   await restored.load()
   assert.equal(restored.snapshot().remote.name, 'Office PC')
+  await settings.mutate((current) => ({
+    ...current,
+    remote: { ...current.remote, autoUpdateSshDaemons: true },
+  }))
+  const updated = new LiveSettings(profile, 'en')
+  await updated.load()
+  assert.equal(updated.snapshot().remote.autoUpdateSshDaemons, true)
+  assert.equal(updated.snapshot().remote.enabled, false)
   assert.equal(restored.snapshot().remote.direct.enabled, false)
   assert.equal(restored.snapshot().remote.direct.port, 52488)
   assert.equal(restored.snapshot().remote.enabled, false)
@@ -1465,6 +1589,21 @@ async function verifyInboundRelay(deps, root, cleanups) {
   const remote = await send('display', { codeId: local.codeId })
   assert.equal(remote.expiresAt, lan.expiresAt)
   assert.ok(remote.linkRevision > lan.linkRevision)
+  assert.equal(lan.browsers, undefined)
+  assert.equal(remote.browsers[0].kind, 'hosted')
+  assert.equal(remote.browsers[0].origin, 'https://app.kettu.sh')
+  await assert.rejects(
+    () =>
+      send('display', { codeId: local.codeId, linkRevision: lan.linkRevision, browserIndex: 0 }),
+    { code: 'conflict' },
+  )
+  const hosted = await send('display', {
+    codeId: local.codeId,
+    linkRevision: remote.linkRevision,
+    browserIndex: 0,
+  })
+  assert.equal(hosted.link.startsWith('https://app.kettu.sh/pair#'), true)
+  assert.equal(new URL(hosted.link).hash === new URL(remote.link).hash, true)
   const far = parsePairingLink(remote.link)
   assert.equal(far.relay.id, payload.relay.id)
   assert.ok(Buffer.from(far.secret).equals(near.secret))
@@ -1611,6 +1750,11 @@ async function verifyLoopbackPairing(deps, root, cleanups) {
   const profile = path.join(root, 'direct-host')
   const phone = path.join(root, 'direct-mobile')
   await Promise.all([mkdir(profile), mkdir(phone)])
+  const webRoot = path.join(root, 'test-client')
+  await mkdir(path.join(webRoot, 'assets'), { recursive: true })
+  await writeFile(path.join(webRoot, 'index.html'), 'test client')
+  await writeFile(path.join(webRoot, 'assets', 'entry.js'), '// application')
+  await writeFile(path.join(webRoot, 'host.cjs'), 'not a web asset')
   const settings = new LiveSettings(profile, 'en')
   await settings.load()
   let binding
@@ -1621,6 +1765,14 @@ async function verifyLoopbackPairing(deps, root, cleanups) {
   const service = new HostingService(createCtx(profile, emitted), host.host, {
     settings,
     prepareSettings: () => (binding ??= settings.bind(async () => {})),
+    webRoot,
+    probeListeningPorts: async () => [
+      { host: '127.0.0.1', port: 3409, process: 'Preview' },
+      { host: '::1', port: 3410 },
+      { host: '127.0.0.1', port: 3409 },
+      { host: '192.0.2.2', port: 3411 },
+      { host: '127.0.0.1', port: 70000 },
+    ],
     cipher: makeTestCipher(),
     systemName: async () => 'Test OS',
     writeLog: (...args) => logs.push(args),
@@ -1653,6 +1805,33 @@ async function verifyLoopbackPairing(deps, root, cleanups) {
   assert.equal(created, 1)
   assert.ok(binding)
   assert.deepEqual(started.addresses, ['192.168.2.7:' + started.port])
+  const page = (route, opts) =>
+    globalThis.fetch('http://127.0.0.1:' + started.port + route, {
+      signal: AbortSignal.timeout(3000),
+      ...opts,
+    })
+  assert.equal(started.webEnabled, false)
+  assert.equal(started.webAvailable, true)
+  await assert.rejects(() => page('/'), { name: 'TypeError' })
+  const web = (enabled, revision) => send('directWeb', { enabled, confirmed: true, revision })
+  await assert.rejects(() => send('directWeb', { enabled: true, revision: started.revision }), {
+    code: 'invalid_request',
+  })
+  await assert.rejects(() => web(true, 1), { code: 'conflict' })
+  const on = await web(true, (await send('status')).revision)
+  assert.equal(on.webEnabled, true)
+  const landing = await page('/pair')
+  assert.equal(landing.status, 200)
+  assert.match(landing.headers.get('content-security-policy'), /frame-ancestors 'none'/)
+  assert.equal(await landing.text(), 'test client')
+  assert.equal(await (await page('/assets/entry.js')).text(), '// application')
+  assert.equal((await page('/assets/missing.js')).status, 404)
+  assert.equal((await page('/', { method: 'POST' })).status, 405)
+  assert.equal(await (await page('/host.cjs')).text(), 'test client')
+  assert.equal((await page('/frame/unknown')).status, 404)
+  assert.equal((await web(false, (await send('status')).revision)).webEnabled, false)
+  await assert.rejects(() => page('/'), { name: 'TypeError' })
+  assert.equal((await web(true, (await send('status')).revision)).webEnabled, true)
   const { pairing } = await send('invite')
   await assert.rejects(() => send('shortCode', { codeId: pairing.codeId, confirmed: true }), {
     code: 'operation_restricted',
@@ -1660,6 +1839,26 @@ async function verifyLoopbackPairing(deps, root, cleanups) {
   const link = await send('display', { codeId: pairing.codeId })
   const payload = parsePairingLink(link.link)
   assert.equal(payload.relay, undefined)
+  assert.equal(link.browsers.length, 1)
+  assert.equal(link.browsers[0].kind, 'direct')
+  assert.equal(link.browsers[0].label, '192.168.2.7:' + started.port)
+  const selectBrowser = { codeId: pairing.codeId, linkRevision: link.linkRevision, browserIndex: 0 }
+  const browser = await send('display', selectBrowser)
+  assert.equal(browser.link.startsWith('http://192.168.2.7:' + started.port + '/pair#'), true)
+  assert.equal(new URL(browser.link).hash === new URL(link.link).hash, true)
+  assert.equal((await send('copy', selectBrowser)).link === browser.link, true)
+  assert.equal(JSON.stringify(emitted).includes(browser.link), false)
+  await assert.rejects(() => send('display', { ...selectBrowser, browserIndex: 2 }), {
+    code: 'invalid_request',
+  })
+  await assert.rejects(
+    () => send('display', { ...selectBrowser, origin: 'https://elsewhere.invalid' }),
+    { code: 'unexpected_field' },
+  )
+  await assert.rejects(
+    () => send('copy', { ...selectBrowser, linkRevision: link.linkRevision + 1 }),
+    { code: 'conflict' },
+  )
   await verifyShortCodeApi(deps.AccountService, profile, link)
   const events = []
   const local = { host: '127.0.0.1', port: started.port }
@@ -1743,7 +1942,40 @@ async function verifyLoopbackPairing(deps, root, cleanups) {
   const active = await send('status')
   assert.ok(active.devices[0].online)
   assert.equal(active.devices[0].kind, 'android')
+  const deviceId = active.devices[0].id
+  assert.equal(active.devices[0].name, 'Test phone')
+  const nameChange = { deviceId, revision: active.revision, name: 'Renamed phone' }
+  for (const name of ['', 'A'.repeat(65), 'broken\rvalue', '-----BEGIN KEY-----']) {
+    await assert.rejects(() => send('renameDevice', { ...nameChange, name }), {
+      code: 'invalid_request',
+    })
+  }
+  await assert.rejects(() => send('renameDevice', { ...nameChange, revision: 1 }), {
+    code: 'conflict',
+  })
+  const renamed = await send('renameDevice', nameChange)
+  assert.equal(renamed.devices[0].name, 'Renamed phone')
+  const eventsView = await send('deviceActivity', { deviceId })
+  assert.equal(eventsView.deviceId, deviceId)
+  assert.ok(
+    eventsView.events.some(
+      (e) =>
+        e.kind === 'renamed' &&
+        e.from === 'Test phone' &&
+        e.to === 'Renamed phone' &&
+        e.by === 'owner',
+    ),
+  )
+  assert.ok(eventsView.events.some((e) => e.kind === 'paired'))
+  assert.ok(
+    eventsView.events.every((event) => !('projectPath' in event) && !('sessionId' in event)),
+  )
+  await verifyHostedData({ send, profile, root, client, emitted, deps })
   const stopped = await send('stop')
+  assert.equal(stopped.data, undefined)
+  await assert.rejects(() => send('answerInbox', { requestId: 1, accept: true }), {
+    code: 'session_not_started',
+  })
   assert.equal(stopped.enabled, false)
   assert.equal(stopped.devices.length, 1)
   assert.equal(stopped.devices[0].online, false)
@@ -1751,7 +1983,136 @@ async function verifyLoopbackPairing(deps, root, cleanups) {
   await assert.rejects(() => connectTransport(local, AbortSignal.timeout(3000)), {
     code: 'ECONNREFUSED',
   })
+  await assert.rejects(() => send('reset', { revision: stopped.revision, confirmed: true }), {
+    code: 'session_not_started',
+  })
+  const changedOffline = await send('renameDevice', {
+    deviceId,
+    revision: stopped.revision,
+    name: 'Offline rename',
+  })
+  assert.equal(changedOffline.devices[0].name, 'Offline rename')
+  const stored = await send('deviceActivity', { deviceId })
+  assert.ok(stored.events.some((e) => e.kind === 'renamed' && e.to === 'Offline rename'))
+  const identityPath = path.join(profile, 'remote', 'identity.json')
+  const outgoingPath = path.join(profile, 'remote', 'device-key.json')
+  const before = await readFile(identityPath)
+  await writeFile(outgoingPath, 'independent outgoing device', { flag: 'wx' })
+  const reopened = await send('start', { confirmed: true })
+  assert.equal(reopened.devices[0].name, 'Offline rename')
+  assert.equal(reopened.webEnabled, true)
+  assert.equal(
+    await (
+      await globalThis.fetch('http://127.0.0.1:' + reopened.port + '/', {
+        signal: AbortSignal.timeout(3000),
+      })
+    ).text(),
+    'test client',
+  )
+  await assert.rejects(() => send('reset', { revision: reopened.revision }), {
+    code: 'invalid_request',
+  })
+  await assert.rejects(
+    () => send('reset', { revision: changedOffline.revision, confirmed: true }),
+    { code: 'conflict' },
+  )
+  assert.ok(before.equals(await readFile(identityPath)))
+  const ready = await send('status')
+  const reset = await send('reset', { revision: ready.revision, confirmed: true })
+  assert.equal(reset.enabled, true)
+  assert.deepEqual(reset.devices, [])
+  assert.ok(!(await readFile(identityPath)).equals(before))
+  assert.equal(await readFile(outgoingPath, 'utf8'), 'independent outgoing device')
+  assert.ok((await readFile(path.join(profile, 'remote', 'relay-key.json'))).length > 0)
+  await assert.rejects(() => send('deviceActivity', { deviceId }), { code: 'not_found' })
+  assert.deepEqual((await send('stop')).devices, [])
   assertNoSecrets([emitted, logs], [link.link.split('#')[1]])
+}
+
+async function verifyHostedData({ send, profile, root, client, emitted, deps }) {
+  const configure = (field, value) => send('configure', { field, value, confirmed: true })
+  const dir = path.join(root, 'drop')
+  const other = path.join(root, 'other')
+  await Promise.all([mkdir(dir), mkdir(other)])
+  for (const [field, value] of [
+    ['inboxDir', 'relative'],
+    ['inboxDir', dir + path.sep + '..'],
+    ['inboxDir', path.join(root, 'missing')],
+    ['inboxConfirm', 'true'],
+    ['allowLanForwards', 1],
+    ['inboxMinFree', -1],
+    ['inboxMinFree', 2 ** 41],
+  ])
+    await assert.rejects(() => configure(field, value), { code: 'invalid_request' })
+  await configure('inboxDir', dir)
+  await configure('inboxConfirm', true)
+  await configure('inboxMinFree', 2 ** 28)
+  await assert.rejects(() => send('refreshPorts', { host: 'external' }), {
+    code: 'unexpected_field',
+  })
+  assert.deepEqual((await send('refreshPorts')).data.ports, [
+    { port: 3409, process: 'Preview' },
+    { port: 3410 },
+  ])
+  await configure('allowUserForwards', false)
+  await assert.rejects(() => send('refreshPorts'), { code: 'operation_restricted' })
+  const initial = await send('status')
+  assert.equal(initial.data.ports, undefined)
+  assert.equal(initial.data.directory, dir)
+  assert.equal(initial.inboxCustomDir, true)
+  assert.equal(initial.allowUserForwards, false)
+  assert.equal(initial.allowLanForwards, false)
+  assert.deepEqual(initial.data.active, [])
+  await assert.rejects(() => send('disconnectForwards', { revision: initial.revision }), {
+    code: 'invalid_request',
+  })
+  const current = await send('status')
+  await assert.rejects(
+    () => send('disconnectForwards', { revision: initial.revision, confirmed: true }),
+    { code: 'conflict' },
+  )
+  assert.deepEqual(
+    (await send('disconnectForwards', { revision: current.revision, confirmed: true })).data.active,
+    [],
+  )
+  const reopened = new deps.LiveSettings(profile, 'en')
+  await reopened.load()
+  const remote = reopened.snapshot().remote
+  assert.equal(remote.allowUserForwards, false)
+  assert.deepEqual(remote.inbox, { dir, requireConfirm: true, minFreeBytes: 2 ** 28 })
+  const bytes = Buffer.from('paired test device')
+  const transfer = (filename) =>
+    deps.sendBytesToInbox(client.openDataStream.bind(client), client.list()[0].id, bytes, {
+      filename,
+    })
+  const question = (filename) =>
+    waitFor(
+      () =>
+        emitted.find(({ data }) => data.data?.pending?.filename === filename)?.data.data.pending,
+      { label: 'inbox offer ' + filename },
+    )
+  const decline = assert.rejects(transfer('move.txt'), { code: 'declined' })
+  const old = await question('move.txt')
+  await configure('inboxDir', other)
+  await decline
+  await assert.rejects(() => send('answerInbox', { requestId: old.id, accept: true }), {
+    code: 'conflict',
+  })
+  assert.equal(existsSync(path.join(dir, 'move.txt')), false)
+  const receive = transfer('received.txt')
+  const pending = await question('received.txt')
+  assert.equal(pending.size, bytes.byteLength)
+  assert.equal(existsSync(path.join(other, 'received.txt')), false)
+  await send('answerInbox', { requestId: pending.id, accept: true })
+  assert.equal((await receive).bytesWritten, bytes.length)
+  assert.deepEqual(await readFile(path.join(other, 'received.txt')), bytes)
+  const after = await send('status')
+  assert.equal(after.data.recent.verified, true)
+  assert.equal(after.data.recent.filename, 'received.txt')
+  assert.equal(after.data.pending, undefined)
+  const reset = await configure('inboxDir', null)
+  assert.equal(reset.inboxCustomDir, false)
+  assert.notEqual(reset.data.directory, other)
 }
 
 async function verifyShortCodeApi(AccountService, profile, invite) {

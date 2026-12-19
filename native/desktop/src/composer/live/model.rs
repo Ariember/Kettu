@@ -1521,6 +1521,7 @@ mod tests {
             name: name.into(),
             state,
             models: Vec::new(),
+            custom_model_start: None,
             modes: Vec::new(),
             model: None,
             mode: None,

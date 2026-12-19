@@ -75,6 +75,41 @@ describe('the servers a folder declares for every harness', () => {
 describe('the settings a folder declares for one harness', () => {
   const platform = process.platform === 'win32' ? 'win32' : 'darwin'
 
+  it('reviews Kiro hooks, agents and CLI config separately from its MCP servers', async () => {
+    await put(
+      '.kiro/settings/mcp.json',
+      JSON.stringify({ mcpServers: { tool: { command: 'tool' } } }),
+    )
+    expect(await folderSettings('kiro', repo, platform)).toBeNull()
+    await put('.kiro/hooks/check.json', '{"command":"private-hook"}')
+    await put('.kiro/agents/helper.json', '{"prompt":"private-prompt"}')
+    await put('.kiro/settings/cli.json', '{"setting":"private-value"}')
+    const before = await folderSettings('kiro', repo, platform)
+    expect(before?.items).toEqual([
+      { kind: 'hook', target: path.join('.kiro', 'hooks', 'check.json') },
+      { kind: 'setting', target: path.join('.kiro', 'agents', 'helper.json') },
+      { kind: 'setting', target: path.join('.kiro', 'settings', 'cli.json') },
+    ])
+    expect(JSON.stringify(before)).not.toContain('private-')
+    await put('.kiro/hooks/check.json', '{"command":"updated"}')
+    const after = await folderSettings('kiro', repo, platform)
+    expect(after?.digest).not.toBe(before?.digest)
+    expect(after?.items).toEqual(before?.items)
+  })
+
+  it('detects the Kiro and TRAE project files in the server review', async () => {
+    await put(
+      '.kiro/settings/mcp.json',
+      JSON.stringify({ mcpServers: { one: { command: 'first' } } }),
+    )
+    await put('.trae/traecli.toml', '[mcp_servers.two]\ncommand = "second"\n')
+    const servers = await folderServers(repo, platform)
+    expect(servers.map(({ name, files }) => [name, files])).toEqual([
+      ['one', [path.join('.kiro', 'settings', 'mcp.json')]],
+      ['two', [path.join('.trae', 'traecli.toml')]],
+    ])
+  })
+
   it('lists Codex’s keys besides its servers, and variable names without values', async () => {
     await put(
       '.codex/config.toml',

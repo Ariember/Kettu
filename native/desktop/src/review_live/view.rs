@@ -193,6 +193,12 @@ fn action_label(review: &Review, decision: ReviewDecision, t: Theme) -> &'static
         },
         ReviewDecision::Decline => t.tr("Decline", "拒绝"),
         ReviewDecision::Stop => t.tr("Stop rollout", "停止发布"),
+        ReviewDecision::Use if review.kind == ReviewKind::ComputerApp => {
+            t.tr("Allow for session", "仅本会话允许")
+        }
+        ReviewDecision::All if review.kind == ReviewKind::ComputerApp => {
+            t.tr("Always allow", "始终允许")
+        }
         ReviewDecision::Use => t.tr("Allow listed", "允许以上项"),
         ReviewDecision::All => t.tr("Allow all", "始终允许此目录"),
         ReviewDecision::Undo => t.tr("Undo", "撤销"),
@@ -236,6 +242,18 @@ fn confirm_prompt(
             .tr(
                 "Confirm answering that none of these options fit?",
                 "再次确认提交“都不选”？",
+            )
+            .to_owned(),
+        ReviewDecision::Use if review.kind == ReviewKind::ComputerApp => t
+            .tr(
+                "Let the agent read and control this app during this session?",
+                "允许智能体在本会话中读取并控制此应用？",
+            )
+            .to_owned(),
+        ReviewDecision::All if review.kind == ReviewKind::ComputerApp => t
+            .tr(
+                "Always let agents read and control this app without asking?",
+                "以后允许智能体读取并控制此应用，无需再次询问？",
             )
             .to_owned(),
         ReviewDecision::All => t

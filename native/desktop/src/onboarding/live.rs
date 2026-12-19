@@ -583,6 +583,7 @@ mod tests {
             name: id.to_owned(),
             state,
             models: Vec::new(),
+            custom_model_start: None,
             modes: Vec::new(),
             model: None,
             mode: None,

@@ -25,12 +25,18 @@ import {
   type HarnessId,
 } from '@shared/agents'
 import { compactSteps, takesAutoCompact, type CompactUnit } from '@shared/auto-compact'
+import { decodeProviderModelChoice, supportsModelProviders } from '@shared/agent-providers'
+import { workflowAgents } from '../../../src/agent-host/workflow/host-agents'
+import { awaitsPackage, hasProgram, isHarnessInstalled } from '@shared/harness-install-state'
 import type { IdleReleaseState } from '@shared/idle-release'
 import { redactLogText } from '@shared/log/process-log'
 import { limitLevel, summarizeAgentPlanLimits, type LimitLevel } from '@shared/plan-limits'
 import { portErrorCode } from '@shared/port-rpc'
 import { agentColor, type SettingsFile } from '@shared/settings'
 import { selectChoices } from './live-agents'
+import { signInMethods, type WireSignIn } from './live-agent-signin'
+import { googleSignIn, type WireGoogleSignIn } from './live-agent-google'
+import { publicProxy } from './live-network-preferences'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
@@ -74,12 +80,17 @@ export interface WireSettingsAgent {
   apiKeySet: boolean | null
   canLogout: boolean
   signedIn: boolean
+  signInMethods: WireSignIn[]
+  googleSignIn: WireGoogleSignIn | null
+  proxy: ReturnType<typeof publicProxy>
+  sharesSignIn: boolean
   isolationMode: 'file' | 'keychain' | null
   isolationSharedConfig: boolean | null
   takesStartMode: boolean
   startMode: string | null
   modes: WireSettingsChoice[]
   models: WireSettingsChoice[]
+  roleEfforts: Record<string, WireSettingsChoice[]>
   pinnedModels: string[]
   takesAutoCompact: boolean
   updateAvailable: boolean
@@ -192,6 +203,11 @@ export interface WireAddableHarness {
   version: string | null
   canUseDefault: boolean
   multiAgent: boolean
+  isolationMinimum: string | null
+  takesKey: boolean
+  providers: boolean
+  nativeSources: boolean
+  command: string | null
 }
 
 export interface WireIdleReleaseRule {
@@ -207,8 +223,38 @@ export interface WireIdleReleaseState {
   fallback: string[]
 }
 
+// Catalog rows are independent of the accounts attached to a harness. In
+// particular, never expose credentials, paths, command lines or account data
+// from an unregistered default agent just to render its installation status.
+export interface WireHarness {
+  id: HarnessId
+  name: string
+  state: WireSettingsAgent['state']
+  installed: boolean
+  version: string | null
+  packageName: string | null
+  packageInstalled: boolean
+  sdk: boolean
+  command: string | null
+  onPath: boolean
+  customProgram: boolean
+  canRemoveProgram: boolean
+  managed: boolean
+  autoUpdate: boolean | null
+  canInstall: boolean
+  canUpdate: boolean
+  canUpdateCli: boolean
+  updateVersion: string | null
+  checked: boolean
+  taskState: 'failed' | 'running' | null
+  taskHasError: boolean
+  updating: boolean
+  warning: 'unsupported' | 'broken' | null
+}
+
 export interface WireAgentsOverview {
   agents: WireSettingsAgent[]
+  harnesses: WireHarness[]
   addable: WireAddableHarness[]
   idleRelease: WireIdleReleaseState | null
   environment: WireEnvironmentInfo | null
@@ -267,7 +313,7 @@ function toWireLimit(limit: PlanLimit): WireSettingsLimit {
 function safeChoices(
   agentId: AgentId,
   entry: AgentOptions | undefined,
-  category: 'model' | 'mode',
+  category: 'model' | 'mode' | 'thought_level',
 ): WireSettingsChoice[] {
   if (!entry) return []
   const opt = entry.config.find((item) => item.category === category && item.type === 'select')
@@ -431,6 +477,53 @@ export function findActiveAgentStatus(
   return null
 }
 
+/** Installation is also available from the catalog before an agent is registered. */
+export function findHarnessTaskStatus(statuses: readonly AgentStatus[], id: AgentId) {
+  if (!isDefaultAgent(id) || id === 'fake-agent') return findActiveAgentStatus(statuses, id)
+  return statuses.find((s) => s.id === id && s.harnessId === id && s.isDefault) ?? null
+}
+
+function harnessRow(status: AgentStatus, settings: SettingsFile): WireHarness {
+  const installed = isHarnessInstalled(status)
+  const disabled = status.disabled === true || settings.disabledAgents.includes(status.id)
+  const running = status.task?.state === 'running'
+  const failed = status.task?.state === 'failed'
+  const managed = Boolean(status.release || status.package?.installed)
+  const command = status.program?.command ?? status.cli?.command ?? status.binaryCommand
+  const commandName = command ? basename(command) : ''
+  const updateVersion =
+    status.cli?.update?.version ?? status.cli?.newerVersion ?? managedUpdateVersionOf(status)
+  return {
+    id: status.harnessId,
+    name: safeText(status.harnessName, 80) ?? status.harnessId,
+    state: stateOf(status),
+    installed,
+    version: versionOf(status) ?? safeText(status.cli?.installed?.version, 48),
+    packageName: safeText(status.package?.name, 80),
+    packageInstalled: status.package?.installed === true,
+    sdk: status.package?.isSdk === true,
+    command: /^[a-z0-9_.+-]+$/i.test(commandName) ? safeText(commandName, 64) : null,
+    onPath: status.program?.onPath === true,
+    customProgram: !!status.binaryOverride,
+    canRemoveProgram: !!status.uninstallCommand,
+    managed,
+    autoUpdate: status.automatic && !status.automatic.noChecksum ? status.automatic.on : null,
+    canInstall: !disabled && !running && !installed,
+    canUpdate: !disabled && !running && !!status.update && !status.automatic?.noChecksum,
+    canUpdateCli: !disabled && !running && !!status.cli?.update,
+    updateVersion: safeText(updateVersion, 48),
+    checked: typeof status.updateCheckedAt === 'number',
+    taskState: running ? 'running' : failed ? 'failed' : null,
+    taskHasError: failed,
+    updating: status.task?.kind === 'update',
+    warning: status.versionWarning
+      ? status.versionWarning.broken
+        ? 'broken'
+        : 'unsupported'
+      : null,
+  }
+}
+
 function projectInstallRoute(agentId: AgentId, route: InstallRoute): WireInstallRoute | null {
   // Never execute vendor shell scripts directly from Settings > Agents.
   if (!isSafeInstallRouteId(route.id)) return null
@@ -514,7 +607,7 @@ export function projectInstallOffer(
   disabled: boolean,
 ): WireInstallOffer {
   const busy = status.task?.state === 'running'
-  const missing = stateOf(status) === 'missing' || status.package?.installed === false
+  const missing = !isHarnessInstalled(status) || status.package?.installed === false
   const eligible = !disabled && !busy && missing
   const rawRoutes = Array.isArray(offer.routes) ? offer.routes : []
   const routes = rawRoutes
@@ -542,7 +635,7 @@ export function projectUpdatePlan(
   disabled: boolean,
 ): WireUpdatePlan {
   const busy = status.task?.state === 'running'
-  const hasUpdate = status.update !== null && status.automatic?.noChecksum !== true
+  const hasUpdate = !!status.update && status.automatic?.noChecksum !== true
   const eligible = !disabled && !busy && hasUpdate
   const currentVersion = safeText(
     status.release?.version ?? status.package?.version ?? status.version ?? null,
@@ -590,7 +683,7 @@ export function projectUpdatePlan(
 
 export function verifyInstallPostStatus(
   postStatus: AgentStatus | null,
-  updated: WireSettingsAgent | undefined,
+  updated: WireSettingsAgent | WireHarness | undefined,
   route: WireInstallRoute,
   cancelRequested: boolean,
 ): 'succeeded' | 'cancelled' | 'running' | 'failed' {
@@ -609,7 +702,9 @@ export function verifyInstallPostStatus(
     updated.state !== 'missing' &&
     updated.state !== 'failed' &&
     updated.state !== 'unchecked' &&
-    !updated.canInstall &&
+    // The local uninstalled flag is cleared only after verifying the actual installation.
+    (!updated.canInstall ||
+      (postStatus.uninstalled && isHarnessInstalled({ ...postStatus, uninstalled: false }))) &&
     !(postStatus.package && !postStatus.package.installed)
   if (!installed) return cancelRequested ? 'cancelled' : 'failed'
   if (route.managedByKettu && route.version) {
@@ -627,7 +722,7 @@ export function verifyInstallPostStatus(
 
 export function verifyUpdatePostStatus(
   postStatus: AgentStatus | null,
-  updated: WireSettingsAgent | undefined,
+  updated: WireSettingsAgent | WireHarness | undefined,
   plan: WireUpdatePlan,
   cancelRequested: boolean,
 ): 'succeeded' | 'cancelled' | 'running' | 'failed' {
@@ -708,6 +803,117 @@ export function projectAutoCompact(
   }
 }
 
+interface LightModelChoice {
+  id: string
+  name: string
+  group: string | null
+  provider: boolean
+}
+
+async function lightSources(port: HostRequester) {
+  const [listed, light, options, configs] = await Promise.all([
+    port.request('agents.list', undefined),
+    port.request('agents.lightAgents', undefined),
+    port.request('agents.options', undefined),
+    port.request('agentProviders.listAll', undefined),
+  ])
+  const byId = new Map(listed.map((status) => [status.id, status]))
+  // Preserve the host's order. In particular, an empty list means there are no
+  // agents that can remove their temporary sessions without leaving history.
+  const statuses = light.agents.flatMap(({ agentId }) => {
+    const status = byId.get(agentId)
+    if (
+      !status ||
+      !isAgentId(agentId) ||
+      harnessOf(agentId) === 'fake-agent' ||
+      status.registered === false ||
+      status.uninstalled ||
+      status.hidden ||
+      status.disabled
+    )
+      return []
+    return [{ ...status, harnessId: harnessOf(agentId) }]
+  })
+  return { statuses, configs, options: new Map(options.map((entry) => [entry.agentId, entry])) }
+}
+
+/** The first read may launch a CLI. Only the explicit menu-open path requests it. */
+export async function lightModelChoices(port: HostRequester, read: boolean) {
+  let sources = await lightSources(port)
+  const failures = new Set<AgentId>()
+  if (read) {
+    const first = sources.statuses.filter(({ id, harnessId }) => {
+      const entry = sources.options.get(id)
+      return (
+        (!entry || entry.provisional) &&
+        !(supportsModelProviders(harnessId) && sources.configs[id]?.officialDisabled)
+      )
+    })
+    await Promise.all(
+      first.map(async ({ id }) => {
+        try {
+          await port.request('agents.readFirstOptions', { agentId: id })
+        } catch {
+          failures.add(id)
+        }
+      }),
+    )
+    // Reading options can change availability, bindings or sign-in status.
+    if (first.length) sources = await lightSources(port)
+  }
+  const { statuses, configs, options } = sources
+  const providers = statuses.some(
+    ({ id, harnessId }) => supportsModelProviders(harnessId) && configs[id]?.bindings.length,
+  )
+    ? await port.request('providers.list', undefined)
+    : []
+  // Let the execution-time resolver handle endpoint compatibility, enabled models
+  // and bindings with a main model but no model catalog.
+  const bound = workflowAgents({
+    statuses,
+    options: () => null,
+    catalog: [],
+    marketplace: { mcp: [], skills: [] },
+    agentProviders: (id) => configs[id],
+    providers,
+  })
+  const byProvider = new Map(providers.map((provider) => [provider.id, provider]))
+  return statuses.map(({ id, harnessId }) => {
+    const models: LightModelChoice[] = []
+    if (!(supportsModelProviders(harnessId) && configs[id]?.officialDisabled)) {
+      const option = options
+        .get(id)
+        ?.config.find((o) => o.category === 'model' && o.type === 'select')
+      if (option) {
+        const choices = (option.choices ?? []).filter(
+          (c) =>
+            c.shownAs === undefined &&
+            !c.value.startsWith('kettu_') &&
+            !decodeProviderModelChoice(c.value),
+        )
+        const groups = new Map(choices.map((c) => [c.value, safeText(c.group, 128)]))
+        try {
+          for (const choice of selectChoices(id, { ...option, choices })) {
+            models.push({ ...choice, group: groups.get(choice.id) ?? null, provider: false })
+          }
+        } catch {
+          failures.add(id)
+        }
+      }
+    }
+    for (const model of bound.find((agent) => agent.id === id)?.models ?? []) {
+      const decoded = decodeProviderModelChoice(model.value)
+      if (!decoded || safeText(model.value, 1024) !== model.value) continue
+      const provider = byProvider.get(decoded.providerId)
+      const entry = provider?.models.find((m) => m.id === decoded.modelId)
+      const name = safeText(entry?.name, 256) ?? decoded.modelId
+      const group = safeText(provider?.name, 128)
+      models.push({ id: model.value, name, group, provider: true })
+    }
+    return { id, models, failed: failures.has(id) }
+  })
+}
+
 export async function buildAgentsOverview(
   port: HostRequester,
   settings: SettingsFile,
@@ -734,8 +940,8 @@ export async function buildAgentsOverview(
   for (const entry of optionsList) optionsById.set(entry.agentId, entry)
 
   const lightIds = new Set<AgentId>(lightResult.agents.map((a) => a.agentId))
-  const hasLightList = lightIds.size > 0
   const byId = new Map<AgentId, AgentStatus>()
+  const harnesses = new Map<HarnessId, WireHarness>()
   const addable: WireAddableHarness[] = []
 
   for (const status of statuses) {
@@ -749,10 +955,10 @@ export async function buildAgentsOverview(
     if (status.registered !== false && !status.uninstalled && !status.hidden) {
       byId.set(status.id, status)
     }
-    const installed =
-      !status.uninstalled &&
-      status.state !== 'not-installed' &&
-      !(status.package && !status.package.installed)
+    if (isDefaultAgent(status.id) && status.harnessId === status.id && status.isDefault) {
+      harnesses.set(status.id, harnessRow(status, settings))
+    }
+    const installed = !status.uninstalled && hasProgram(status) && !awaitsPackage(status)
     if (
       isDefaultAgent(status.id) &&
       installed &&
@@ -763,7 +969,13 @@ export async function buildAgentsOverview(
         harnessName: safeText(status.harnessName, 80) ?? status.harnessId,
         version: versionOf(status),
         canUseDefault: status.registered === false || status.hidden === true,
+        takesKey: !!status.apiKey,
+        providers: supportsModelProviders(status.harnessId),
+        nativeSources: status.modelProviders !== undefined,
+        command: safeText(status.cli?.command, 80),
         multiAgent: MULTI_AGENT_HARNESSES.includes(status.harnessId),
+        isolationMinimum:
+          status.isolation?.supported === false ? safeText(status.isolation.minVersion, 32) : null,
       })
     }
   }
@@ -816,7 +1028,18 @@ export async function buildAgentsOverview(
     const canInstall =
       !disabled && !taskRunning && (state === 'missing' || status.package?.installed === false)
     const canUpdate =
-      !disabled && !taskRunning && status.update !== null && status.automatic?.noChecksum !== true
+      !disabled && !taskRunning && !!status.update && status.automatic?.noChecksum !== true
+    const models = safeChoices(id, entry, 'model')
+    const roleEfforts = new Map<string, WireSettingsChoice[]>([
+      ['', safeChoices(id, entry, 'thought_level')],
+    ])
+    for (const model of models) {
+      const level = entry?.levels?.[model.id]
+      if (entry && level?.type === 'select' && level.category === 'thought_level') {
+        const choices = safeChoices(id, { ...entry, config: [level] }, 'thought_level')
+        if (choices.length) roleEfforts.set(model.id, choices)
+      }
+    }
     agents.push({
       id,
       name: safeText(status.name, 80) ?? id,
@@ -844,13 +1067,18 @@ export async function buildAgentsOverview(
       apiKeySet: status.apiKey ? status.apiKey.set : null,
       canLogout: status.canLogout === true,
       signedIn: status.signIn === 'signed-in',
+      signInMethods: status.harnessId === 'antigravity' ? [] : signInMethods(status),
+      googleSignIn: googleSignIn(status),
+      proxy: publicProxy(settings.agentProxies[id] ?? { mode: 'follow' }),
+      sharesSignIn: status.sharesSignIn === true,
       isolationMode: status.isolation?.mode ?? null,
       isolationSharedConfig:
         typeof status.isolation?.sharedConfig === 'boolean' ? status.isolation.sharedConfig : null,
       takesStartMode: takesStartMode(id),
       startMode: settings.startModes?.[id] ?? null,
       modes: safeChoices(id, entry, 'mode'),
-      models: safeChoices(id, entry, 'model'),
+      models,
+      roleEfforts: Object.fromEntries(roleEfforts),
       pinnedModels: safePinnedModels(entry?.pinned),
       takesAutoCompact: takesAutoCompact(id),
       updateAvailable,
@@ -874,12 +1102,13 @@ export async function buildAgentsOverview(
       taskState,
       taskMethod,
       taskHasError: taskState === 'failed',
-      canBeLightTask: hasLightList ? lightIds.has(id) : !disabled,
+      canBeLightTask: !disabled && lightIds.has(id),
     })
   }
 
   return {
     agents,
+    harnesses: [...harnesses.values()],
     addable,
     idleRelease: projectIdleRelease(idleResult),
     environment: projectEnvironment(envResult),

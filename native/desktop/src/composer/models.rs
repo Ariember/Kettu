@@ -18,7 +18,7 @@ pub(super) enum PickerHint {
 }
 
 pub(super) struct Picker {
-    input: Entity<InputState>,
+    pub(super) input: Entity<InputState>,
     _change: Subscription,
     pub(super) words: Vec<String>,
     pub(super) highlighted: Option<usize>,
@@ -27,6 +27,7 @@ pub(super) struct Picker {
     pub(super) effort_expanded: bool,
     pub(super) effort_pinned: bool,
     pub(super) more_open: bool,
+    pub(super) saving_model: Option<(usize, String, String)>,
     reset: bool,
     pub(super) scroll: ScrollHandle,
     pub(super) more_scroll: ScrollHandle,
@@ -41,6 +42,7 @@ impl Picker {
             }
             let text = input.read(cx).text().to_string();
             let picker = &mut this.composer.model_picker;
+            picker.saving_model = None;
             picker.words = text.split_whitespace().map(str::to_lowercase).collect();
             picker.highlighted = None;
             picker.scroll.scroll_to_top_of_item(0);
@@ -59,6 +61,7 @@ impl Picker {
             effort_expanded: false,
             effort_pinned: false,
             more_open: false,
+            saving_model: None,
             reset: true,
             scroll: ScrollHandle::default(),
             more_scroll: ScrollHandle::default(),
@@ -74,6 +77,7 @@ impl Picker {
         self.effort_expanded = false;
         self.effort_pinned = false;
         self.more_open = false;
+        self.saving_model = None;
         self.scroll.scroll_to_top_of_item(0);
         self.more_scroll.scroll_to_top_of_item(0);
     }
@@ -133,8 +137,10 @@ impl Workbench {
         if !self.composer.model_picker.reset {
             return;
         }
+        self.refresh_custom_draft_models();
+        let custom = self.custom_models_enabled();
         let rows = self.model_rows();
-        if rows.is_empty() {
+        if rows.is_empty() && !custom {
             return;
         }
         let picker = &mut self.composer.model_picker;
@@ -148,7 +154,7 @@ impl Workbench {
             if state.text().len() > 0 {
                 state.set_value("", window, cx);
             }
-            if super::live::show_model_filter(rows.len()) {
+            if custom || super::live::show_model_filter(rows.len()) {
                 state.focus(window, cx);
             }
         });
@@ -289,6 +295,7 @@ impl Workbench {
             .or_else(|| rows.iter().find(|(_, selected)| *selected))
             .or_else(|| rows.first())
         else {
+            self.use_custom_draft_model(cx);
             return true;
         };
         let id = self.active;

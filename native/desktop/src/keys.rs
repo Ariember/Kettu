@@ -12,6 +12,43 @@ pub(crate) fn is_ime_preedit(stroke: &Keystroke) -> bool {
     stroke.is_ime_in_progress()
 }
 
+/// GPUI on Windows turns Shift plus a punctuation or digit key into its
+/// printable symbol and removes Shift from the modifiers. Compare and record
+/// the same physical shortcut without changing the character sent to editors.
+pub(crate) fn shortcut_parts(stroke: &Keystroke) -> (Modifiers, &str) {
+    let mut mods = stroke.modifiers;
+    let key = stroke.key.as_str();
+    if !mods.shift && !cfg!(windows) {
+        return (mods, key);
+    }
+    let base = match key {
+        "<" => ",",
+        ">" => ".",
+        ":" => ";",
+        "\"" => "'",
+        "|" => "\\",
+        "{" => "[",
+        "}" => "]",
+        "?" => "/",
+        "+" => "=",
+        "~" => "`",
+        "_" => "-",
+        "!" => "1",
+        "@" => "2",
+        "#" => "3",
+        "$" => "4",
+        "%" => "5",
+        "^" => "6",
+        "&" => "7",
+        "*" => "8",
+        "(" => "9",
+        ")" => "0",
+        _ => return (mods, key),
+    };
+    mods.shift = true;
+    (mods, base)
+}
+
 pub(crate) fn matches_binding(stroke: &Keystroke, binding: &str) -> bool {
     let mut parts = binding.split('+');
     let Some(key) = parts.next_back() else {
@@ -28,25 +65,25 @@ pub(crate) fn matches_binding(stroke: &Keystroke, binding: &str) -> bool {
             _ => return false,
         }
     }
-    if stroke.modifiers != required {
+    let (mods, actual) = shortcut_parts(stroke);
+    if mods != required {
         return false;
     }
-    let actual = match stroke.key.as_str() {
-        "<" if required.shift => ",",
-        ">" if required.shift => ".",
-        ":" if required.shift => ";",
-        "\"" if required.shift => "'",
-        "|" if required.shift => "\\",
-        "{" if required.shift => "[",
-        "}" if required.shift => "]",
-        "?" if required.shift => "/",
-        "+" if required.shift => "=",
-        "~" if required.shift => "`",
-        "_" if required.shift => "-",
-        "escape" => "Esc",
-        other => other,
-    };
+    let actual = if actual == "escape" { "Esc" } else { actual };
     actual.eq_ignore_ascii_case(key)
+}
+
+fn handles_quit_shortcut(
+    overlay: Option<Overlay>,
+    recording: bool,
+    terminal: bool,
+    mac: bool,
+) -> bool {
+    match overlay {
+        Some(Overlay::Settings) => !recording,
+        None => mac || !terminal,
+        _ => false,
+    }
 }
 
 fn terminal_copy_key(stroke: &Keystroke, is_mac: bool, is_live: bool, ctrl_c_copy: bool) -> bool {
@@ -95,11 +132,38 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.hosting_dialog_open() {
+        if self.report_dialog_open() {
             if matches_binding(&event.keystroke, "Esc")
                 || matches_binding(&event.keystroke, "Mod+W")
             {
                 if !event.is_held {
+                    self.dismiss_report_dialog(window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.installed_notes_open() || self.browser_update_focus().is_some() {
+            if matches_binding(&event.keystroke, "Esc")
+                || matches_binding(&event.keystroke, "Mod+W")
+            {
+                if !event.is_held && !self.close_browser_update(window, cx) {
+                    self.close_installed_notes(window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.hosting_dialog_open() {
+            if matches_binding(&event.keystroke, "Esc")
+                || matches_binding(&event.keystroke, "Mod+W")
+            {
+                if !event.is_held
+                    && !(matches_binding(&event.keystroke, "Esc")
+                        && self.close_pair_address_menu(cx))
+                {
                     self.dismiss_hosting_pair(cx);
                 }
                 window.prevent_default();
@@ -170,6 +234,13 @@ impl Workbench {
                 return;
             }
         } else if matches("Esc") {
+            if self.overlay.is_none()
+                && self.page == crate::Page::Bots
+                && self.close_channel_editor(cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
             if self.query.read(cx).is_composing()
                 || self.composer.is_composing(cx)
                 || self.composer.worktree.is_composing(cx)
@@ -178,7 +249,42 @@ impl Workbench {
             {
                 return;
             }
-            if self.overlay == Some(Overlay::Settings) && self.settings.consume_escape(window, cx) {
+            if self.overlay == Some(Overlay::Settings)
+                && self
+                    .live_settings
+                    .system
+                    .diagnostics
+                    .editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.description.read(cx).is_composing())
+            {
+                return;
+            }
+            if self.overlay.is_none()
+                && self.page == crate::Page::Marketplace
+                && self.dismiss_plugin_review(cx)
+            {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.overlay == Some(Overlay::Settings)
+                && (self.handle_ssh_escape(window, cx) || self.handle_archives_escape(window, cx))
+            {
+                return;
+            }
+            if self.overlay == Some(Overlay::Settings)
+                && (self.close_computer_files(window, cx)
+                    || self.close_route_dialog(window, cx)
+                    || self.close_sync_dialog(window, cx)
+                    || self.close_add_computer(window, cx)
+                    || self.escape_relay_editor(window, cx)
+                    || self.cancel_hosting_port(window, cx)
+                    || self.cancel_device_name(window, cx)
+                    || self.cancel_host_name_edit(window, cx)
+                    || self.handle_catalog_escape(window, cx)
+                    || self.settings.consume_escape(window, cx))
+            {
                 cx.notify();
             } else if self.consume_worktree_escape(window, cx) {
                 return;
@@ -201,7 +307,21 @@ impl Workbench {
             && matches("Mod+F")
             && self.settings.shortcuts.recording.is_none()
         {
-            self.focus_settings_search(window, cx);
+            if !self.focus_computer_files_filter(window, cx) {
+                self.focus_settings_search(window, cx);
+            }
+        } else if matches("Mod+Q")
+            && !self.composer.is_composing(cx)
+            && handles_quit_shortcut(
+                self.overlay,
+                self.settings.shortcuts.recording.is_some(),
+                self.terminal_inner_focused(window, cx),
+                cfg!(target_os = "macos"),
+            )
+        {
+            if !event.is_held {
+                self.request_quit_by_shortcut(window, cx);
+            }
         } else if (self.overlay.is_none()
             || self.overlay == Some(Overlay::Settings)
                 && self.settings.shortcuts.recording.is_none())
@@ -295,10 +415,6 @@ impl Workbench {
                 self.close_split(self.active, window, cx);
             } else if self.page == Page::Chat {
                 self.leave_active_session(window, cx);
-            }
-        } else if matches("Mod+Q") {
-            if self.can_close_window(window, cx) {
-                window.remove_window();
             }
         } else {
             let Some((definition, _)) = SHORTCUT_DEFS
@@ -401,6 +517,39 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_shifted_printables_recover_shift_without_mutating_input() {
+        let mut stroke = Keystroke::parse("ctrl-a").unwrap();
+        for (glyph, base) in [
+            ("!", "1"),
+            ("@", "2"),
+            ("#", "3"),
+            ("$", "4"),
+            ("%", "5"),
+            ("^", "6"),
+            ("&", "7"),
+            ("*", "8"),
+            ("(", "9"),
+            (")", "0"),
+            ("?", "/"),
+            ("+", "="),
+            ("{", "["),
+            ("}", "]"),
+            ("_", "-"),
+        ] {
+            stroke.key = glyph.into();
+            stroke.key_char = Some(glyph.into());
+            assert!(matches_binding(&stroke, &format!("Ctrl+Shift+{base}")));
+            assert!(!matches_binding(&stroke, &format!("Ctrl+{base}")));
+            assert_eq!(stroke.key_char.as_deref(), Some(glyph));
+            assert!(!stroke.modifiers.shift);
+        }
+        stroke.key = "/".into();
+        assert!(matches_binding(&stroke, "Ctrl+/"));
+        assert!(!matches_binding(&stroke, "Ctrl+Shift+/"));
+    }
+
     #[test]
     fn registry_substitutes_command_only_for_the_platform_modifier() {
         let stroke = Keystroke::parse("ctrl-k").unwrap();
@@ -410,6 +559,31 @@ mod tests {
         );
         assert!(matches_binding(&stroke, "Ctrl+K"));
         assert!(!matches_binding(&stroke, "Alt+K"));
+    }
+
+    #[test]
+    fn quit_shortcut_in_settings_respects_recording_and_terminal_focus() {
+        assert!(handles_quit_shortcut(
+            Some(Overlay::Settings),
+            false,
+            true,
+            false
+        ));
+        assert!(!handles_quit_shortcut(
+            Some(Overlay::Settings),
+            true,
+            false,
+            false
+        ));
+        assert!(!handles_quit_shortcut(
+            Some(Overlay::History),
+            false,
+            false,
+            false
+        ));
+        assert!(!handles_quit_shortcut(None, false, true, false));
+        assert!(handles_quit_shortcut(None, false, true, true));
+        assert!(handles_quit_shortcut(None, false, false, false));
     }
 
     #[test]

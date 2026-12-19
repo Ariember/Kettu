@@ -44,7 +44,7 @@ export const MULTI_RELAY_PAIRING_VERSION = 5
 /** The version of a code without the relay. */
 export const DIRECT_PAIRING_VERSION = 1
 
-/** The page that opens a code, in the installed app. */
+/** The page that opens a code, in the app where it is installed or in the web client. */
 export const PAIRING_URL = 'https://kettu.sh/pair'
 
 /**
@@ -533,6 +533,66 @@ export function parsePairingLink(link: string): PairingPayload | null {
   const at = link.indexOf('#')
   if (at < 0 || link.slice(0, at) !== PAIRING_URL) return null
   return decodePairing(link.slice(at + 1))
+}
+
+/** The path of the web client's pairing page on a host, the code in its fragment. */
+export const BROWSER_PAIRING_PATH = '/pair'
+
+/** The hosted web client, which reaches hosts through the Kettu relay from any network. */
+export const HOSTED_WEB_URL = 'https://app.kettu.sh'
+
+/** The link a browser opens a code with on any network: the hosted web client, for a relay code. */
+export function hostedPairingLink(payload: PairingPayload): string | null {
+  if (!payload.relay) return null
+  return `${HOSTED_WEB_URL}${BROWSER_PAIRING_PATH}#${encodePairing(payload)}`
+}
+
+/**
+ * The link a browser opens a code on a relay the owner runs with: the web client that relay
+ * serves at `origin`. Null when no relay is present or when the relay is certificate-pinned.
+ */
+export function ownRelayPairingLink(payload: PairingPayload, origin: string): string | null {
+  if (!payload.relay) return null
+  const matchingOwn = pairingOwnsOf(payload.relay).find((entry) => entry.url === origin)
+  if (matchingOwn?.pin) return null
+  if (!matchingOwn && (payload.relay.pin || payload.relay.own?.pin)) return null
+  if (
+    !needsMultiRelayVersion(payload.relay) &&
+    !payload.relay.own &&
+    payload.relay.urls[0] === origin
+  ) {
+    return `${origin}${BROWSER_PAIRING_PATH}#${encodePairing(payload)}`
+  }
+  const ownOnly: PairingPayload = {
+    ...payload,
+    version: PAIRING_VERSION,
+    relay: { id: payload.relay.id, urls: [origin] },
+  }
+  return `${origin}${BROWSER_PAIRING_PATH}#${encodePairing(ownOnly)}`
+}
+
+/**
+ * The link a browser opens a code with: the web client the host serves at one of its addresses.
+ * Null for an address a browser cannot open, such as an IPv6 one with a zone.
+ */
+export function browserPairingLink(address: DirectAddress, payload: PairingPayload): string | null {
+  if (address.host.includes('%')) return null
+  const host = address.host.includes(':') ? `[${address.host}]` : address.host
+  return `http://${host}:${address.port}${BROWSER_PAIRING_PATH}#${encodePairing(payload)}`
+}
+
+/**
+ * The payload of a link a browser was given: a browser link to any host's web client, or the
+ * app's link, which carries the same code.
+ */
+export function parseBrowserPairingLink(link: string): PairingPayload | null {
+  const text = link.trim()
+  const app = parsePairingLink(text)
+  if (app) return app
+  const url = URL.parse(text)
+  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) return null
+  if (url.pathname !== BROWSER_PAIRING_PATH || url.hash.length < 2) return null
+  return decodePairing(url.hash.slice(1))
 }
 
 /**

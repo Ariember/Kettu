@@ -35196,6 +35196,18 @@ describe('Bot host inbox suppression, local worktree diff, and inter-session wak
     expect(remainingForWork.map((item) => item.id)).toEqual([explicitDecision.id])
 
     await sessions.shutdown()
+    // The inbox has its own write queue. Check the user's remaining decision
+    // after a restart, and finish all writes before removing the test profile.
+    await inbox.flush()
+    const reopened = new AgentInboxStore({ file: agentInboxFile(dir, log) })
+    await reopened.load()
+    expect(
+      reopened
+        .list({ status: 'open' })
+        .filter((item) => item.sessionId === optedInFailCont)
+        .map((item) => item.id),
+    ).toEqual([explicitDecision.id])
+    await reopened.flush()
   })
 
   it('botWorkChange reports only the worktree commit diff when local main is ahead of origin/main (#6052)', async () => {

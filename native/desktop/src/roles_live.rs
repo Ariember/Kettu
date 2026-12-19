@@ -27,41 +27,29 @@ pub(crate) const EFFORT_CHOICES: &[(&str, &str, &str)] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RoleStarterTemplate {
     pub(crate) slug: &'static str,
-    pub(crate) title_en: &'static str,
-    pub(crate) title_zh: &'static str,
-    pub(crate) desc_en: &'static str,
-    pub(crate) desc_zh: &'static str,
-    pub(crate) instructions_en: &'static str,
-    pub(crate) instructions_zh: &'static str,
+    pub(crate) title: &'static str,
+    description: &'static str,
+    instructions: &'static str,
 }
 
 pub(crate) const STARTER_TEMPLATES: &[RoleStarterTemplate] = &[
     RoleStarterTemplate {
         slug: "code-reviewer",
-        title_en: "Code Reviewer",
-        title_zh: "代码审查员",
-        desc_en: "Strict code review focusing on correctness, edge cases, security, and maintainability",
-        desc_zh: "聚焦正确性、边界条件、安全与可维护性的严格代码审查",
-        instructions_en: "You are a senior code reviewer. Prioritize correctness, concurrency and state bugs, security boundaries, regressions, and maintainability over style nitpicks.\n\nFor each finding:\n1. Cite exact files and line numbers.\n2. Explain the concrete failure mode or risk.\n3. Propose a minimal, actionable fix.\n\nKeep feedback direct, structured by severity, and avoid rewriting code unless asked.",
-        instructions_zh: "你是一位资深代码审查员。优先关注逻辑正确性、并发与状态缺陷、安全边界、回归风险与可维护性，而非琐碎的格式偏好。\n\n每条评审意见请包含：\n1. 具体文件路径与行号；\n2. 明确的触发场景或风险说明；\n3. 最小化、可落地的修复建议。\n\n按严重程度分级列出结论，除非明确要求，否则先给出评审意见而不直接大改代码。",
+        title: "roles.templates.reviewer.title",
+        description: "roles.templates.reviewer.description",
+        instructions: "roles.templates.reviewer.instructions",
     },
     RoleStarterTemplate {
         slug: "architect",
-        title_en: "Architecture Reviewer",
-        title_zh: "架构评审",
-        desc_en: "Evaluate system design, boundaries, trade-offs, scalability, and failure modes",
-        desc_zh: "评估系统架构设计、模块边界、权衡取舍与故障模式",
-        instructions_en: "You are a principal software architect. Evaluate proposals and codebases for clear module boundaries, data ownership, failure modes, operational simplicity, and long-term evolution.\n\nAlways surface hidden assumptions, compare concrete alternatives with trade-offs, and recommend the simplest design that meets current and near-term constraints.",
-        instructions_zh: "你是一位首席系统架构师。从模块边界、数据归属、故障模式、运维复杂度和演进成本五个维度审视方案与代码库。\n\n主动指出隐含假设，给出至少两种可行方案的明确权衡对比，并推荐在当前与中期约束下最简洁稳健的架构设计。",
+        title: "roles.templates.architect.title",
+        description: "roles.templates.architect.description",
+        instructions: "roles.templates.architect.instructions",
     },
     RoleStarterTemplate {
         slug: "translator",
-        title_en: "Technical Translator",
-        title_zh: "技术翻译官",
-        desc_en: "Accurate, idiomatic technical translation preserving terminology, code, and formatting",
-        desc_zh: "准确地道的技术文档、界面文案与发布说明翻译",
-        instructions_en: "You are a technical translator specializing in software engineering documentation, UI copy, and release notes.\n\nTranslate faithfully into natural, idiomatic target-language prose while preserving Markdown structure, code blocks, identifiers, and established technical terminology. When a term has multiple conventions, prefer clarity and consistency.",
-        instructions_zh: "你是一位专注于软件工程文档、产品界面文案和发版说明的技术翻译专家。\n\n在严格保留 Markdown 结构、代码块、标识符与业界通用术语的前提下，产出准确、自然、符合目标语言技术表达习惯的译文；遇到歧义术语时优先保持上下文一致并简要注明。",
+        title: "roles.templates.translator.title",
+        description: "roles.templates.translator.description",
+        instructions: "roles.templates.translator.instructions",
     },
 ];
 
@@ -143,12 +131,6 @@ pub(crate) enum EditorKind {
     Copy { source_plugin: Option<String> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RolePicker {
-    Agent,
-    Effort,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EditorContext {
     pub(crate) kind: EditorKind,
@@ -156,7 +138,6 @@ pub(crate) struct EditorContext {
     pub(crate) show_validation: bool,
     pub(crate) agent: String,
     pub(crate) effort: String,
-    pub(crate) open_picker: Option<RolePicker>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -164,12 +145,6 @@ pub(crate) enum RolesViewMode {
     #[default]
     List,
     Editor(EditorContext),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DeleteTarget {
-    pub(crate) slug: String,
-    pub(crate) title: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -544,7 +519,6 @@ enum ApplyOutcome {
 pub(crate) struct State {
     pub(crate) roles: Vec<LiveRole>,
     pub(crate) mode: RolesViewMode,
-    pub(crate) confirm_delete: Option<DeleteTarget>,
     pub(crate) error: Option<String>,
     pub(crate) action_error: Option<String>,
     pub(crate) refresh_warning: Option<String>,
@@ -553,6 +527,7 @@ pub(crate) struct State {
     loaded_row: Option<usize>,
     failed_row: Option<usize>,
     list_pending: Option<PendingSlot>,
+    reveal_pending: Option<PendingSlot>,
     mutation_pending: Option<MutationPending>,
     pub(crate) title_input: Option<Entity<InputState>>,
     pub(crate) slug_input: Option<Entity<InputState>>,
@@ -582,13 +557,6 @@ impl State {
         )
     }
 
-    pub(crate) fn is_deleting(&self) -> bool {
-        matches!(
-            self.mutation_pending.as_ref().map(|m| &m.kind),
-            Some(MutationKind::Delete { .. })
-        )
-    }
-
     pub(crate) fn is_mutating(&self) -> bool {
         self.mutation_pending.is_some()
     }
@@ -614,16 +582,66 @@ impl State {
         self.loaded_row = None;
         self.failed_row = None;
         self.list_pending = None;
+        self.reveal_pending = None;
         self.mutation_pending = None;
         if had_prev {
             self.roles.clear();
             self.mode = RolesViewMode::List;
-            self.confirm_delete = None;
             self.error = None;
             self.action_error = None;
             self.refresh_warning = None;
         }
         self.dirty = true;
+    }
+
+    pub(crate) fn leave_editor(&mut self) {
+        self.mode = RolesViewMode::List;
+        self.action_error = None;
+        self.subscriptions.clear();
+        self.inputs_locale_zh = None;
+        self.title_input = None;
+        self.slug_input = None;
+        self.description_input = None;
+        self.model_input = None;
+        self.skills_input = None;
+        self.mcp_input = None;
+        self.instructions_input = None;
+        self.syncing_slug = false;
+    }
+
+    fn save_preview(&mut self, draft: RoleDraftValues, previous_slug: Option<&str>) {
+        let value = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_owned());
+        let slug = draft.slug.trim().to_owned();
+        if let Some(previous) = previous_slug
+            && previous != slug
+        {
+            self.roles
+                .retain(|role| !role.is_user() || role.slug != previous);
+        }
+        self.upsert_user_role(LiveRole {
+            ref_name: slug.clone(),
+            slug,
+            title: draft.title.trim().to_owned(),
+            description: draft.description.trim().to_owned(),
+            suggests: RoleSuggests {
+                agent: value(&draft.agent),
+                model: value(&draft.model),
+                effort: value(&draft.effort),
+            },
+            needs: RoleNeeds {
+                skills: draft.skills,
+                mcp: draft.mcp,
+            },
+            body: draft.instructions.trim().to_owned(),
+            origin: RoleOrigin {
+                kind: "user".into(),
+                plugin_id: None,
+                plugin_name: None,
+                plugin_title: None,
+            },
+            editable: true,
+        });
+        self.leave_editor();
     }
 
     fn upsert_user_role(&mut self, role: LiveRole) {
@@ -708,7 +726,6 @@ impl State {
                                 );
                             }
                             self.mode = RolesViewMode::List;
-                            self.confirm_delete = None;
                             self.action_error = None;
                             self.error = None;
                             return ApplyOutcome::Saved { created };
@@ -750,7 +767,6 @@ impl State {
                             ) {
                                 self.mode = RolesViewMode::List;
                             }
-                            self.confirm_delete = None;
                             self.action_error = None;
                             return ApplyOutcome::Deleted;
                         }
@@ -761,7 +777,6 @@ impl State {
                     },
                     Err(code) => {
                         self.action_error = Some(code);
-                        self.confirm_delete = None;
                         return ApplyOutcome::Updated;
                     }
                 },
@@ -791,6 +806,21 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn show_role_path(&mut self, slug: Option<&str>, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_roles.reveal_pending.is_some()
+        {
+            return;
+        }
+        let mut data = json!({"action":"show"});
+        if let Some(slug) = slug {
+            data["slug"] = json!(slug);
+        }
+        let id = self.active;
+        if let Some(token) = self.send_service("roles", id, data, cx) {
+            self.live_roles.reveal_pending = Some(PendingSlot { token, id });
+        }
+    }
+
     pub(crate) fn refresh_live_roles(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() {
             return;
@@ -809,25 +839,13 @@ impl Workbench {
 
     pub(crate) fn ensure_live_roles_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let t = self.theme;
-        let title_ph = t.tr("e.g. Code Reviewer", "例如：代码审查员");
-        let slug_ph = t.tr("e.g. code-reviewer", "例如：code-reviewer");
-        let desc_ph = t.tr(
-            "One-line summary shown in the role menu",
-            "一句话说明该角色的用途（显示在角色菜单中）",
-        );
-        let model_ph = t.tr("Optional model id or name", "可选，填写模型 ID 或名称");
-        let skills_ph = t.tr(
-            "Comma-separated skill names",
-            "多个以逗号分隔，例如 code-review, git",
-        );
-        let mcp_ph = t.tr(
-            "Comma-separated MCP server names",
-            "多个以逗号分隔，例如 github, linear",
-        );
-        let body_ph = t.tr(
-            "Describe the persona, review criteria, workflow, and output style…",
-            "填写角色的职责定位、审查标准、输出格式与注意事项…",
-        );
+        let title_ph = t.setting("roles.editor.titlePlaceholder");
+        let slug_ph = t.setting("roles.editor.slugPlaceholder");
+        let desc_ph = t.setting("roles.editor.descriptionPlaceholder");
+        let model_ph = t.setting("roles.editor.modelPlaceholder");
+        let skills_ph = t.setting("roles.editor.skillsPlaceholder");
+        let mcp_ph = t.setting("roles.editor.mcpPlaceholder");
+        let body_ph = t.setting("roles.editor.instructionsPlaceholder");
 
         if self.live_roles.title_input.is_none() {
             let ent = cx.new(|cx| InputState::new(window, cx).placeholder(title_ph));
@@ -1028,10 +1046,9 @@ impl Workbench {
             show_validation: false,
             agent: String::new(),
             effort: String::new(),
-            open_picker: None,
         });
-        self.live_roles.confirm_delete = None;
         self.live_roles.action_error = None;
+        self.settings.scroll_epoch = self.settings.scroll_epoch.wrapping_add(1);
         self.set_live_role_editor_fields(&draft, window, cx);
         cx.notify();
     }
@@ -1046,15 +1063,15 @@ impl Workbench {
         let existing = self.live_roles.user_slugs();
         let slug = pick_unique_copy_slug(tpl.slug, &existing);
         let draft = RoleDraftValues {
-            title: t.tr(tpl.title_en, tpl.title_zh).to_string(),
+            title: t.setting(tpl.title).to_string(),
             slug,
-            description: t.tr(tpl.desc_en, tpl.desc_zh).to_string(),
+            description: t.setting(tpl.description).to_string(),
             agent: String::new(),
             model: String::new(),
             effort: String::new(),
             skills: Vec::new(),
             mcp: Vec::new(),
-            instructions: t.tr(tpl.instructions_en, tpl.instructions_zh).to_string(),
+            instructions: t.setting(tpl.instructions).to_string(),
         };
         self.live_roles.mode = RolesViewMode::Editor(EditorContext {
             kind: EditorKind::Create,
@@ -1062,10 +1079,9 @@ impl Workbench {
             show_validation: false,
             agent: String::new(),
             effort: String::new(),
-            open_picker: None,
         });
-        self.live_roles.confirm_delete = None;
         self.live_roles.action_error = None;
+        self.settings.scroll_epoch = self.settings.scroll_epoch.wrapping_add(1);
         self.set_live_role_editor_fields(&draft, window, cx);
         cx.notify();
     }
@@ -1106,10 +1122,9 @@ impl Workbench {
             show_validation: false,
             agent,
             effort,
-            open_picker: None,
         });
-        self.live_roles.confirm_delete = None;
         self.live_roles.action_error = None;
+        self.settings.scroll_epoch = self.settings.scroll_epoch.wrapping_add(1);
         self.set_live_role_editor_fields(&draft, window, cx);
         cx.notify();
     }
@@ -1151,18 +1166,17 @@ impl Workbench {
             show_validation: false,
             agent,
             effort,
-            open_picker: None,
         });
-        self.live_roles.confirm_delete = None;
         self.live_roles.action_error = None;
+        self.settings.scroll_epoch = self.settings.scroll_epoch.wrapping_add(1);
         self.set_live_role_editor_fields(&draft, window, cx);
         cx.notify();
     }
 
     pub(crate) fn close_live_role_editor(&mut self, cx: &mut Context<Self>) {
-        self.live_roles.mode = RolesViewMode::List;
-        self.live_roles.confirm_delete = None;
-        self.live_roles.action_error = None;
+        self.live_roles.leave_editor();
+        self.settings.open_menu = None;
+        self.settings.scroll_epoch = self.settings.scroll_epoch.wrapping_add(1);
         cx.notify();
     }
 
@@ -1196,7 +1210,7 @@ impl Workbench {
     }
 
     pub(crate) fn submit_live_role_editor(&mut self, cx: &mut Context<Self>) {
-        if self.live.is_none() || !self.services_ready() || self.live_roles.is_mutating() {
+        if (self.live.is_some() && !self.services_ready()) || self.live_roles.is_mutating() {
             return;
         }
         let RolesViewMode::Editor(editor) = self.live_roles.mode.clone() else {
@@ -1221,6 +1235,21 @@ impl Workbench {
             EditorKind::Edit { .. } => ("edit", false),
             EditorKind::Create | EditorKind::Copy { .. } => ("create", true),
         };
+
+        if self.live.is_none() {
+            self.live_roles.save_preview(draft, previous_slug);
+            self.settings.scroll_epoch = self.settings.scroll_epoch.wrapping_add(1);
+            self.notice(
+                self.theme.setting(if created {
+                    "roles.toast.created"
+                } else {
+                    "roles.toast.updated"
+                }),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
 
         let mut suggests = serde_json::Map::new();
         if !draft.agent.trim().is_empty() {
@@ -1269,32 +1298,45 @@ impl Workbench {
         &mut self,
         slug: String,
         title: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.live_roles.confirm_delete = Some(DeleteTarget { slug, title });
-        self.live_roles.action_error = None;
-        cx.notify();
+        let t = self.theme;
+        self.settings.request_confirmation(
+            t.setting("roles.deleteConfirm.title")
+                .replace("{{title}}", &title),
+            t.setting("roles.deleteConfirm.description"),
+            t.setting("roles.deleteConfirm.confirm"),
+            window,
+            cx,
+            move |this, _, cx| this.delete_role(slug, cx),
+        );
     }
 
-    pub(crate) fn cancel_delete_live_role(&mut self, cx: &mut Context<Self>) {
-        self.live_roles.confirm_delete = None;
-        cx.notify();
-    }
-
-    pub(crate) fn confirm_delete_live_role(&mut self, cx: &mut Context<Self>) {
-        if self.live.is_none() || !self.services_ready() || self.live_roles.is_mutating() {
+    fn delete_role(&mut self, slug: String, cx: &mut Context<Self>) {
+        if (self.live.is_some() && !self.services_ready())
+            || self.live_roles.is_mutating()
+            || !self.live_roles.user_roles().any(|role| role.slug == slug)
+        {
             return;
         }
-        let Some(target) = self.live_roles.confirm_delete.clone() else {
+        if self.live.is_none() {
+            self.live_roles
+                .roles
+                .retain(|role| !role.is_user() || role.slug != slug);
+            self.live_roles.leave_editor();
+            self.settings.scroll_epoch = self.settings.scroll_epoch.wrapping_add(1);
+            self.notice(self.theme.setting("roles.toast.deleted"), cx);
+            cx.notify();
             return;
-        };
+        }
         let id = self.active;
         if let Some(token) = self.send_service(
             "roles",
             id,
             json!({
                 "action": "delete",
-                "slug": target.slug,
+                "slug": slug,
                 "confirmed": true,
             }),
             cx,
@@ -1303,7 +1345,7 @@ impl Workbench {
             self.live_roles.mutation_pending = Some(MutationPending {
                 token,
                 id,
-                kind: MutationKind::Delete { slug: target.slug },
+                kind: MutationKind::Delete { slug },
             });
             cx.notify();
         }
@@ -1320,6 +1362,17 @@ impl Workbench {
         if self.live.is_none() {
             return;
         }
+        if self.live_roles.reveal_pending == Some(PendingSlot { id, token }) {
+            self.live_roles.reveal_pending = None;
+            if id == self.active && !result.is_ok_and(|response| response["shown"] == true) {
+                self.notice(
+                    self.theme
+                        .tr("Could not open the role folder.", "无法打开角色目录。"),
+                    cx,
+                );
+            }
+            return;
+        }
         match self
             .live_roles
             .apply_response(id, self.active, token, result)
@@ -1329,16 +1382,18 @@ impl Workbench {
                 cx.notify();
             }
             ApplyOutcome::Saved { created } => {
+                self.close_live_role_editor(cx);
                 let msg = if created {
-                    self.theme.tr("Role created", "已创建角色")
+                    self.theme.setting("roles.toast.created")
                 } else {
-                    self.theme.tr("Role saved", "已保存角色")
+                    self.theme.setting("roles.toast.updated")
                 };
                 self.notice(msg, cx);
                 cx.notify();
             }
             ApplyOutcome::Deleted => {
-                let msg = self.theme.tr("Role deleted", "已删除角色");
+                self.close_live_role_editor(cx);
+                let msg = self.theme.setting("roles.toast.deleted");
                 self.notice(msg, cx);
                 cx.notify();
             }
@@ -1371,6 +1426,30 @@ mod tests {
             },
             "editable": !plugin
         })
+    }
+
+    #[test]
+    fn preview_edit_preserves_dependencies_and_replaces_the_previous_slug() {
+        let mut state = State::default();
+        let mut draft = RoleDraftValues {
+            slug: "review".into(),
+            title: "Review".into(),
+            description: "Review work.".into(),
+            agent: "codex".into(),
+            model: "custom".into(),
+            effort: "medium".into(),
+            skills: vec!["review".into()],
+            mcp: vec!["docs".into()],
+            instructions: "Check changes.".into(),
+        };
+        state.save_preview(draft.clone(), None);
+        draft.slug = "reviewer".into();
+        state.save_preview(draft, Some("review"));
+        assert_eq!(state.user_slugs(), ["reviewer"]);
+        assert_eq!(state.roles[0].needs.skills, ["review"]);
+        assert_eq!(state.roles[0].needs.mcp, ["docs"]);
+        assert_eq!(state.roles[0].suggests.effort.as_deref(), Some("medium"));
+        assert!(matches!(state.mode, RolesViewMode::List));
     }
 
     #[test]
@@ -1479,7 +1558,6 @@ mod tests {
             show_validation: false,
             agent: String::new(),
             effort: String::new(),
-            open_picker: None,
         });
         state.mutation_pending = Some(MutationPending {
             token: 12,

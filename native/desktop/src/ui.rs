@@ -142,7 +142,9 @@ impl Theme {
 
     pub(crate) fn c(self, name: &str) -> Hsla {
         let pair: [u32; 2] = include!(concat!(env!("OUT_DIR"), "/colors.rs"));
-        let mut color = rgba(pair[usize::from(self.dark)]);
+        let mut color = rgba(
+            crate::settings::themes::color(name, self.dark).unwrap_or(pair[usize::from(self.dark)]),
+        );
         if self.reduce_transparency
             && matches!(
                 name,
@@ -172,8 +174,9 @@ impl Theme {
             theme.font_size = px(self.ui);
             theme.mono_font_family = settings.code_family().into();
             theme.mono_font_size = px(settings.code_px());
-            theme.radius = px(6.);
-            theme.radius_lg = px(12.);
+            crate::settings::themes::apply_syntax(self, &mut theme.highlight_theme);
+            theme.radius = px(crate::settings::themes::radius("radius", 6.));
+            theme.radius_lg = px(crate::settings::themes::radius("radius-card", 12.));
             theme.background = self.c("bg-app");
             theme.foreground = self.c("shell-row");
             theme.muted = self.c("bg-subtle");
@@ -198,12 +201,62 @@ pub(crate) fn col() -> Div {
     div().flex().flex_col()
 }
 
-pub(crate) fn icon(name: &'static str, size: f32, color: Hsla) -> Svg {
-    svg()
-        .path(name)
-        .size(px(size))
-        .flex_shrink_0()
-        .text_color(color)
+/// Built-in glyphs use the original SVG element and interaction state. A
+/// package replacement is a full-color image, not a monochrome SVG mask.
+pub(crate) struct Glyph {
+    builtin: Svg,
+    artwork: Option<std::sync::Arc<gpui::RenderImage>>,
+}
+
+impl Styled for Glyph {
+    fn style(&mut self) -> &mut gpui::StyleRefinement {
+        self.builtin.style()
+    }
+}
+
+impl InteractiveElement for Glyph {
+    fn interactivity(&mut self) -> &mut gpui::Interactivity {
+        self.builtin.interactivity()
+    }
+}
+
+impl IntoElement for Glyph {
+    type Element = gpui::AnyElement;
+    fn into_element(mut self) -> Self::Element {
+        if let Some(image) = self.artwork {
+            let mut themed = gpui::img(image).object_fit(gpui::ObjectFit::Contain);
+            std::mem::swap(themed.interactivity(), self.builtin.interactivity());
+            themed.into_any_element()
+        } else {
+            self.builtin.into_any_element()
+        }
+    }
+}
+
+impl Glyph {
+    pub(crate) fn with_transformation(mut self, transform: gpui::Transformation) -> Self {
+        // GPUI applies rotations to SVG paths only. Keep direction-sensitive
+        // chevrons and live spinners animated even with an icon pack active.
+        self.artwork = None;
+        self.builtin = self.builtin.with_transformation(transform);
+        self
+    }
+
+    pub(crate) fn for_path(mut self, path: &str, folder: bool, open: bool) -> Self {
+        self.artwork = crate::settings::themes::file_icon(path, folder, open).or(self.artwork);
+        self
+    }
+}
+
+pub(crate) fn icon(name: &'static str, size: f32, color: Hsla) -> Glyph {
+    Glyph {
+        builtin: svg()
+            .path(name)
+            .size(px(size))
+            .flex_shrink_0()
+            .text_color(color),
+        artwork: crate::settings::themes::ui_icon(name),
+    }
 }
 
 pub(crate) fn sheet(t: Theme) -> Div {

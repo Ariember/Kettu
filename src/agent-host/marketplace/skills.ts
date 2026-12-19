@@ -30,6 +30,7 @@ import {
   MARKET_KEPT_MS,
   SKILL_NAME,
   catalogSkillId,
+  githubSkillUpdateUrl,
   skillRepositoryId,
   type AgentOwnSkill,
   type BuiltinSkillInfo,
@@ -46,6 +47,7 @@ import {
   type SkillRepository,
   type SkillSource,
   type SkillUpdateInfo,
+  type SkillUpdateReview,
   type SkillUpdatesResult,
 } from '@shared/marketplace'
 import type { Platform } from '@shared/platform'
@@ -1135,10 +1137,25 @@ export class MarketSkillsService {
   }
 
   /** Copies a skill's files onto the host and returns the entry the settings then keep. */
-  async add(source: SkillSource): Promise<MarketSkill> {
-    if (source.kind === 'catalog') return this.addFromCatalog(source.id)
-    if (source.kind === 'github') return this.addFromGithub(source.url)
-    if (source.kind === 'kettu') return this.addFromKettu(source.id)
+  async add(source: SkillSource, reviewed?: SkillUpdateReview): Promise<MarketSkill> {
+    if (reviewed) {
+      const current = this.deps.settings().find((skill) => skill.id === reviewed.id)
+      if (
+        !current ||
+        current.source !== source.kind ||
+        current.version !== reviewed.current ||
+        reviewed.next === reviewed.current ||
+        source.kind === 'local' ||
+        (source.kind === 'catalog' && source.id !== current.id) ||
+        (source.kind === 'github' && source.url !== githubSkillUpdateUrl(current)) ||
+        (source.kind === 'kettu' && source.id !== listingIdOf(current.id))
+      ) {
+        throw new HostError('conflict', t('marketSkills.updateChanged'))
+      }
+    }
+    if (source.kind === 'catalog') return this.addFromCatalog(source.id, reviewed)
+    if (source.kind === 'github') return this.addFromGithub(source.url, reviewed)
+    if (source.kind === 'kettu') return this.addFromKettu(source.id, reviewed)
     return this.addFromFolder(source.path)
   }
 
@@ -1428,7 +1445,20 @@ export class MarketSkillsService {
     plugins.set(agentId, folder)
   }
 
-  private async addFromCatalog(id: string): Promise<MarketSkill> {
+  private ensureReviewedVersion(id: string, version: string | null, reviewed?: SkillUpdateReview) {
+    if (!reviewed) return
+    const current = this.deps.settings().find((skill) => skill.id === id)
+    if (
+      !current ||
+      reviewed.id !== id ||
+      current.version !== reviewed.current ||
+      version !== reviewed.next
+    ) {
+      throw new HostError('conflict', t('marketSkills.updateChanged'))
+    }
+  }
+
+  private async addFromCatalog(id: string, reviewed?: SkillUpdateReview): Promise<MarketSkill> {
     const parsed = catalogSkillId(id)
     const spec = parsed && this.specs.find((item) => repositoryId(item) === parsed.repository)
     if (!parsed || !spec) {
@@ -1446,6 +1476,7 @@ export class MarketSkillsService {
     }
     const files = await readFolder(path.join(this.catalogDir(spec, copy.dir), listed.name))
     const info = skillInfo(skillText(files), listed.name)
+    this.ensureReviewedVersion(id, copy.commit, reviewed)
     await this.keep(id, info.name, files)
     return {
       id,
@@ -1459,7 +1490,7 @@ export class MarketSkillsService {
     }
   }
 
-  private async addFromGithub(url: string): Promise<MarketSkill> {
+  private async addFromGithub(url: string, reviewed?: SkillUpdateReview): Promise<MarketSkill> {
     const source = githubSource(url)
     if (!source) {
       throw new HostError('invalid_params', t('marketSkills.needsGithub'))
@@ -1479,6 +1510,9 @@ export class MarketSkillsService {
     const files = await this.within(() => folderFiles(tarball, folder, SKILL_LIMITS))
     const info = skillInfo(skillText(files), folder.split('/').pop() || source.repo)
     const id = `github:${source.owner}/${source.repo}${folder ? `/${folder}` : ''}`
+    const version =
+      tarball.commit ?? (source.ref && source.ref !== DEFAULT_GITHUB_REF ? source.ref : null)
+    this.ensureReviewedVersion(id, version, reviewed)
     await this.keep(id, info.name, files)
     return {
       id,
@@ -1486,19 +1520,22 @@ export class MarketSkillsService {
       description: info.description,
       source: 'github',
       origin: githubOriginUrl(source, folder),
-      version:
-        tarball.commit ?? (source.ref && source.ref !== DEFAULT_GITHUB_REF ? source.ref : null),
+      version,
       agents: 'all',
       on: true,
     }
   }
 
   /** Nothing is written unless every file of the version matched what the service listed. */
-  private async addFromKettu(listingId: string): Promise<MarketSkill> {
+  private async addFromKettu(
+    listingId: string,
+    reviewed?: SkillUpdateReview,
+  ): Promise<MarketSkill> {
     const { listing, files } = await this.deps.kettu(listingId)
     const copied = files.map((file) => ({ ...file, mode: modeOf(file.data) }))
     const info = skillInfo(skillText(copied), listing.slug)
     const id = kettuId(listing.id)
+    this.ensureReviewedVersion(id, listing.version, reviewed)
     await this.keep(id, info.name, copied)
     return {
       id,
@@ -1748,6 +1785,12 @@ export class MarketSkillsService {
           1,
           isManagedTarget,
         )
+      case 'kiro':
+      case 'trae':
+        // Each reads its skills from its own folder, which KIRO_HOME or TRAE_HOME moves.
+        return config
+          ? readSkillFolders(agentId, [path.join(config, 'skills')], 1, isManagedTarget)
+          : []
       default:
         return []
     }

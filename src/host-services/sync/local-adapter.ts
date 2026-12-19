@@ -82,6 +82,7 @@ import {
   type PortableThemeItem,
   type PortableWorkflowItem,
 } from './provider'
+import { mergeSyncedRelayOrder, portableRelayOrder } from './relay-order'
 
 const FILE_MODE = 0o600
 const SAFE_NAME_RE = /^[a-zA-Z0-9._-]+$/
@@ -105,7 +106,14 @@ export interface DesktopLocalSyncLogger {
 
 export interface DesktopLocalSyncAdapterDeps {
   userDataPath: string
-  settings: SettingsStore
+  settings: Pick<
+    SettingsStore,
+    'get' | 'addOwnRelay' | 'updateOwnRelay' | 'removeOwnRelay' | 'useOwnRelay'
+  > & {
+    update(
+      patch: unknown,
+    ): ReturnType<SettingsStore['update']> | Promise<ReturnType<SettingsStore['update']>>
+  }
   themes?: ThemeStore
   sshVault?: SshVault
   /** 可选：本机市场/模型服务商/MCP/Bot/插件凭据存储（用于 `secrets` E2EE 凭据库域）。 */
@@ -219,66 +227,6 @@ function optionalDomainKeyOf(itemId: string, value?: unknown): keyof SyncOptiona
     }
   }
   return null
-}
-
-function insertOwnRelaySlotInOrder(order: readonly string[], id: string): string[] {
-  const slot = `own:${id}`
-  const filtered = order.filter((item) => item !== slot)
-  const communityIdx = filtered.indexOf('community')
-  if (communityIdx >= 0) {
-    filtered.splice(communityIdx, 0, slot)
-    return filtered
-  }
-  return [...filtered, slot]
-}
-
-function defaultRelayOrderFor(
-  nonOwnOrder: readonly string[],
-  ownRelays: readonly Pick<OwnRelayConfig, 'id'>[],
-): string[] {
-  let order = [...nonOwnOrder]
-  for (const entry of ownRelays) {
-    order = insertOwnRelaySlotInOrder(order, entry.id)
-  }
-  return order
-}
-
-/**
- * Strips default-positioned `own:<id>` slots from `relayOrder` on export so adding or removing
- * per-ID self-hosted relays never mutates `relay-prefs:default` unless the user explicitly reordered them.
- */
-function portableRelayOrder(
-  relayOrder: readonly string[],
-  ownRelays: readonly Pick<OwnRelayConfig, 'id'>[],
-): string[] {
-  const nonOwnOrder = relayOrder.filter((slot) => !slot.startsWith('own:'))
-  const expectedDefault = defaultRelayOrderFor(nonOwnOrder, ownRelays)
-  if (
-    expectedDefault.length === relayOrder.length &&
-    expectedDefault.every((slot, index) => slot === relayOrder[index])
-  ) {
-    return nonOwnOrder
-  }
-  return [...relayOrder]
-}
-
-/** Merges a synced `relayOrder` with the local `ownRelays` list without displacing or dropping relays. */
-function mergeSyncedRelayOrder(
-  incomingOrder: readonly string[],
-  ownRelays: readonly Pick<OwnRelayConfig, 'id'>[],
-): string[] {
-  const hasExplicitOwnSlot = incomingOrder.some((slot) => slot.startsWith('own:'))
-  if (!hasExplicitOwnSlot) {
-    return defaultRelayOrderFor(incomingOrder, ownRelays)
-  }
-  let merged = [...incomingOrder]
-  for (const entry of ownRelays) {
-    const slot = `own:${entry.id}`
-    if (!merged.includes(slot)) {
-      merged = insertOwnRelaySlotInOrder(merged, entry.id)
-    }
-  }
-  return merged
 }
 
 /** 按稳定 id 更新或新增市场条目，并在出现不同 id 的同名冲突时跳过告警以防整批设置校验失败。 */
@@ -1690,7 +1638,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     }
 
     if (Object.keys(settingsPatch).length > 0) {
-      this.deps.settings.update(settingsPatch)
+      await this.deps.settings.update(settingsPatch)
     }
 
     // Apply synced theme deletions after settings so removing the chosen theme falls back to Kettu.

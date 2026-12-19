@@ -430,13 +430,10 @@ fn render_devices_section(
 ) -> Div {
     let mut section = col().child(group_head(
         t,
-        t.tr("Devices agents can use", "智能体可操作的移动设备"),
+        t.setting("devices.groups.allowed"),
         snapshot.devices.count(),
         refresh_control,
-        Some(t.tr(
-            "Mobile devices agents are always allowed to use on this computer. Remove always-allowed access here, or revoke current-session access separately.",
-            "智能体在这台电脑上可长期使用的移动设备。可在此移除长期允许，或在活跃会话中单独撤回当前会话权限。",
-        )),
+        None,
     ));
 
     match &snapshot.devices {
@@ -461,16 +458,16 @@ fn render_devices_section(
             ));
         }
         Section::Ok { items } if items.is_empty() => {
-            section = section.child(empty_state_card(
-                t,
-                "SmartPhone01Icon",
-                t.tr("No allowed mobile devices", "暂无已允许的移动设备"),
-                t.tr(
-                    "No simulators or USB devices are allowed on this computer right now.",
-                    "这台电脑目前没有处于允许列表中的模拟器或移动设备。",
+            section = section.child(
+                card(t, false).child(
+                    div()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .child(t.setting("devices.allowed.none")),
                 ),
-                None,
-            ));
+            );
         }
         Section::Ok { items } => {
             let row_ctx = RowCtx {
@@ -916,11 +913,84 @@ fn render_forward_row(
 }
 
 impl Workbench {
+    pub(crate) fn render_allowed_devices(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let state = &self.live_access;
+        let narrow = self.settings.narrow_page;
+        let busy = state.is_busy();
+        let mut section = col();
+        if let Some(error) = state.last_error.as_deref() {
+            section = section.child(render_section_problem(
+                t,
+                "perm-devices-retry",
+                false,
+                error,
+                busy,
+                cx,
+            ));
+        }
+        let Some(snapshot) = state.snapshot.as_ref() else {
+            return section
+                .child(group_head(
+                    t,
+                    t.setting("devices.groups.allowed"),
+                    None,
+                    None,
+                    None,
+                ))
+                .when(state.last_error.is_none(), |el| {
+                    el.child(card(t, false).child(
+                        div().p(px(16.)).text_color(t.c("shell-muted")).child(
+                            if self.live.is_none() {
+                                t.setting("devices.allowed.none")
+                            } else {
+                                t.setting("devices.allowed.loading")
+                            },
+                        ),
+                    ))
+                });
+        };
+        if let Some(mutation @ (Mutation::ForgetDevice { .. } | Mutation::RevokeDevice { .. })) =
+            state.confirm.as_ref()
+            && let Some(banner) = render_confirmation_card(t, narrow, snapshot, mutation, cx)
+        {
+            section = section.child(banner);
+        }
+        section.child(render_devices_section(
+            t,
+            narrow,
+            busy,
+            None,
+            snapshot,
+            state.confirm.as_ref(),
+            cx,
+        ))
+    }
+
     pub(crate) fn render_live_access_settings(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        if let Some(crate::settings::SubPage::HostDetail(id)) = self.settings.subpage.clone() {
+            return self.render_computer_detail(&id, cx);
+        }
+        if let Some(crate::settings::SubPage::DeviceDetail(id)) = self.settings.subpage.clone() {
+            return self.render_device_detail(&id, cx);
+        }
+        if self.live.is_none() {
+            self.prepare_hosting_preview();
+            let t = self.theme;
+            return col()
+                .child(page_header(
+                    t,
+                    t.setting("sections.remote"),
+                    t.setting("pages.remote"),
+                ))
+                .child(self.render_live_hosting_section(window, cx))
+                .children(self.relay_sync_preferences(cx))
+                .child(self.render_live_hosts_section(window, cx));
+        }
         self.sync_live_access_row();
         let ready = self.services_ready();
         if ready {
@@ -935,10 +1005,7 @@ impl Workbench {
         let mut page = col().child(page_header(
             t,
             t.tr("Remote control", "远程控制"),
-            t.tr(
-                "Connect phones and other computers to this computer. Manage devices, relays, direct connections and port forwarding.",
-                "让手机和其他电脑连到这台电脑，管理设备、中继、直连和端口转发。",
-            ),
+            t.setting("pages.remote"),
         ));
 
         if !ready {
@@ -967,6 +1034,7 @@ impl Workbench {
         // Hosting and outbound connections work independently of session permissions.
         page = page
             .child(self.render_live_hosting_section(window, cx))
+            .children(self.relay_sync_preferences(cx))
             .child(self.render_live_hosts_section(window, cx));
 
         let snapshot = self.live_access.snapshot.clone();
@@ -976,6 +1044,9 @@ impl Workbench {
         let confirm = self.live_access.confirm.clone();
 
         let Some(snapshot) = snapshot else {
+            if !failed {
+                return page;
+            }
             page = page.child(group_head(
                 t,
                 t.tr("Local device & SSH access", "本机设备与 SSH 授权"),
@@ -983,46 +1054,43 @@ impl Workbench {
                 None,
                 None,
             ));
-            if failed {
-                let reason = last_error.as_deref().map_or_else(
-                    || {
-                        t.tr(
-                            "Could not load access details from this computer.",
-                            "无法从这台电脑读取访问权限。",
-                        )
-                    },
-                    |code| safe_error_message(t, code),
-                );
-                return page.child(empty_state_card(
-                    t,
-                    "AlertCircleIcon",
-                    t.tr("Failed to load access state", "读取访问权限失败"),
-                    reason,
-                    Some(
-                        secondary_btn(
-                            t,
-                            "live-access-retry-initial",
-                            t.tr("Retry", "重试"),
-                            Some("RefreshIcon"),
-                            cx,
-                            |this, _, cx| this.refresh_live_access(cx),
-                        )
-                        .into_any_element(),
-                    ),
-                ));
-            }
+            let reason = last_error.as_deref().map_or_else(
+                || {
+                    t.tr(
+                        "Could not load access details from this computer.",
+                        "无法从这台电脑读取访问权限。",
+                    )
+                },
+                |code| safe_error_message(t, code),
+            );
             return page.child(empty_state_card(
                 t,
-                "Shield01Icon",
-                t.tr("Loading access state…", "正在读取访问权限…"),
-                t.tr(
-                    "Reading allowed devices, active SSH leases, and local port forwards.",
-                    "正在读取已允许设备、活跃 SSH 租约与本地端口转发。",
+                "AlertCircleIcon",
+                t.tr("Failed to load access state", "读取访问权限失败"),
+                reason,
+                Some(
+                    secondary_btn(
+                        t,
+                        "live-access-retry-initial",
+                        t.tr("Retry", "重试"),
+                        Some("RefreshIcon"),
+                        cx,
+                        |this, _, cx| this.refresh_live_access(cx),
+                    )
+                    .into_any_element(),
                 ),
-                None,
             ));
         };
-
+        let leases = snapshot.leases.count() != Some(0);
+        let forwards = snapshot.forwards.count() != Some(0);
+        if !leases
+            && !forwards
+            && last_error.is_none()
+            && last_notice.is_none()
+            && confirm.is_none()
+        {
+            return page;
+        }
         let refresh_control = if busy {
             status_pill(
                 t,
@@ -1059,17 +1127,15 @@ impl Workbench {
         }
 
         let now_ms = now_unix_ms();
-        page = page
-            .child(render_devices_section(
-                t,
-                narrow,
-                busy,
-                Some(refresh_control),
-                &snapshot,
-                confirm.as_ref(),
-                cx,
-            ))
-            .child(render_leases_section(
+        page = page.child(group_head(
+            t,
+            t.tr("SSH access", "SSH 授权"),
+            None,
+            Some(refresh_control),
+            None,
+        ));
+        if leases {
+            page = page.child(render_leases_section(
                 t,
                 narrow,
                 busy,
@@ -1077,8 +1143,10 @@ impl Workbench {
                 &snapshot,
                 confirm.as_ref(),
                 cx,
-            ))
-            .child(render_forwards_section(
+            ));
+        }
+        if forwards {
+            page = page.child(render_forwards_section(
                 t,
                 narrow,
                 busy,
@@ -1086,7 +1154,7 @@ impl Workbench {
                 confirm.as_ref(),
                 cx,
             ));
-
+        }
         page
     }
 }

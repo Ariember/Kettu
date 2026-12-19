@@ -513,6 +513,22 @@ export async function verifyLiveRemoteHub(RemoteHub, logHelpers) {
       assert.deepEqual(await rpcB, { host: 'B' })
       assert.deepEqual(await preQueued, { host: 'A' })
 
+      // Ordinary writes keep their existing wire shape. Removing a displayed
+      // grant includes the exact list the host must still have at commit.
+      const adminA = hub.settingsPort(hostA)
+      const ordinary = { git: { backgroundFetch: true } }
+      const removal = { computerUse: { allowedApps: [] } }
+      const expectedComputerApps = [{ id: 'editor.exe', name: 'Text Editor' }]
+      for (const params of [{ patch: ordinary }, { patch: removal, expectedComputerApps }]) {
+        const updating = adminA.update(params.patch, params.expectedComputerApps)
+        const sent = seenA1.at(-1)
+        assert.equal(sent.method, 'settings.update')
+        assert.deepEqual(sent.params, params)
+        portA1.send({ type: 'response', id: sent.id, result: params.patch })
+        assert.deepEqual(await updating, params.patch)
+      }
+      assert.equal(seenB1.length, 1)
+
       // Error normalization (PortRequestError) and already_answered data preservation.
       const errRpc = reqA1.request('sessions.open', { sessionId: 's1' })
       const errId = seenA1[seenA1.length - 1].id
@@ -585,6 +601,10 @@ export async function verifyLiveRemoteHub(RemoteHub, logHelpers) {
       assert.deepEqual(events, [{ type: 'closed', hostId: hostA }])
       assert.throws(() => hub.port(hostA), { name: 'PreviewError', code: 'agent_unavailable' })
       // Closed gen 1 requester keeps session_closed even while hostA is offline.
+      assert.throws(() => adminA.update(removal, expectedComputerApps), {
+        name: 'PreviewError',
+        code: 'session_closed',
+      })
       await assert.rejects(() => reqA1.request('sessions.list', {}), {
         name: 'PreviewError',
         code: 'session_closed',

@@ -3,11 +3,15 @@
 // HostClient's existing APIs with strict schema validation, pairing link
 // secrecy, SSH deploy confirmation, snapshot-bound known-ID checks, and safe errors.
 import { isDeepStrictEqual } from 'node:util'
-import { DEVICE_ID } from '@shared/remote/device'
+import { DEVICE_ID, isDeviceName } from '@shared/remote/device'
+import { addressText, isPort, parseDirectAddress } from '@shared/remote/address'
 import {
   hostDisplayName,
+  hostOriginalName,
+  nextRemoteHostName,
   parseHostPairingState,
   parseSshAddress,
+  type ClientRelayNodes,
   type HostPairingFailure,
   type HostPairingState,
   type HostStatus,
@@ -16,7 +20,8 @@ import {
   type SshAddress,
   type SshStep,
 } from '@shared/remote/hosts'
-import { PAIRING_URL, parsePairingLink } from '@shared/remote/pairing'
+import { PAIRING_URL, normalizeShortPairingCode, parsePairingLink } from '@shared/remote/pairing'
+import type { RedeemShortPairingResult } from '@shared/remote/short-pairing'
 import type { RemoteEvent, RemoteHostRow, RemoteHub, RemoteIdentityStatus } from './live-remote-hub'
 import type {
   LiveRemoteRelay,
@@ -27,6 +32,20 @@ import type {
 } from './live-remote-relay'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
+import { readHostSettings, type HostSettingsView } from './live-host-settings'
+import { HostFiles, type HostFilesView } from './live-host-files'
+import {
+  hostAddresses,
+  hostMode,
+  hostRoutes,
+  clientRelayNodes,
+  type HostRoutes,
+  type RelayNodes,
+} from './live-host-routes'
+import { buildHostRelayChain } from '@shared/remote/relay-ui-model'
+import { isRegionId } from '@shared/remote/relay-regions'
+import type { LiveSettings } from './live-settings'
+import { FleetUpdates, type FleetView } from './live-fleet-updates'
 
 export type {
   WireRelayCandidate,
@@ -43,6 +62,7 @@ const ADD_SSH_KEYS = new Set(['action', 'target', 'sshPort', 'identityFile', 'co
 const CANCEL_PAIRING_KEYS = new Set(['action', 'pairId'])
 const DISMISS_PAIRING_KEYS = new Set(['action'])
 const RECONNECT_KEYS = new Set(['action', 'hostId'])
+const RENAME_KEYS = new Set(['action', 'hostId', 'generation', 'expectedRevision', 'name'])
 const REMOVE_KEYS = new Set(['action', 'hostId', 'confirmed', 'expectedRevision'])
 const ENABLE_RELAY_KEYS = new Set(['action', 'confirmed', 'revision'])
 const REFRESH_RELAY_KEYS = new Set(['action'])
@@ -96,6 +116,12 @@ export interface WireHost {
   isSsh: boolean
   sshTarget?: string
   lastOnlineAt: number | null
+  addedAt?: number
+  sshPort?: number
+  directAddresses?: string[]
+  routes?: HostRoutes
+  deviceName?: string
+  generation?: number
 }
 
 export type WirePairingPhase = 'connecting' | 'confirm' | 'ssh' | 'added' | 'failed' | 'cancelled'
@@ -114,13 +140,21 @@ export interface WirePairing {
   addedHostId?: string
   addedHostName?: string
   updated?: boolean
-  reason?: HostPairingFailure
+  reason?:
+    | HostPairingFailure
+    | 'code_not_found'
+    | 'code_rate_limited'
+    | 'code_unavailable'
+    | 'cloud_disabled'
 }
 
 export type WireIdentityStatus = RemoteIdentityStatus
 
 export interface WireHostsSnapshot {
   revision: number
+  autoUpdateSshDaemons?: boolean
+  relayNodes?: RelayNodes
+  relayPreferenceUnavailable?: boolean
   hosts: WireHost[]
   pairing: WirePairing | null
   identity: WireIdentityStatus
@@ -133,15 +167,36 @@ type RelayDiscoveryController = Pick<
 >
 
 type SnapshotBody = Omit<WireHostsSnapshot, 'revision'>
+interface HostProjection {
+  body: SnapshotBody
+  displayedRoutes: Map<string, string[]>
+}
 
 type ParsedRequest =
   | { action: 'list' | 'refresh' }
+  | {
+      action: 'hostAddresses' | 'hostRoute'
+      hostId: string
+      selection: unknown
+      expectedRevision: number
+    }
+  | { action: 'relayPreference'; selection: string | null; expectedRevision: number }
+  | { action: 'measureNodes'; expectedRevision: number }
+  | { action: 'sshAutoUpdate'; enabled: boolean; expectedRevision: number }
   | { action: 'pair'; link: string }
+  | { action: 'updateRelay'; link: string; hostId: string; expectedRevision: number }
   | { action: 'addSsh'; address: SshAddress }
   | { action: 'cancelPairing'; pairId: number }
   | { action: 'dismissPairing' }
   | { action: 'reconnect'; hostId: string }
   | { action: 'remove'; hostId: string; expectedRevision: number }
+  | {
+      action: 'rename' | 'renameDevice'
+      hostId: string
+      generation: number
+      expectedRevision: number
+      name: string
+    }
   | { action: 'enableRelay'; revision: number }
   | { action: 'refreshRelay' }
   | { action: 'disableRelay' }
@@ -252,6 +307,8 @@ function parseLinkParam(value: unknown): string {
     throw new PreviewError('invalid_request')
   }
   const trimmed = value.trim()
+  const short = normalizeShortPairingCode(trimmed)
+  if (short) return short
   if (!trimmed || parsePairingLink(trimmed) === null) {
     throw new PreviewError('invalid_request')
   }
@@ -288,9 +345,46 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'refresh':
       checkAllowedKeys(data, LIST_KEYS)
       return { action: data.action }
+    case 'sshAutoUpdate':
+      checkAllowedKeys(data, new Set(['action', 'enabled', 'expectedRevision']))
+      if (typeof data.enabled !== 'boolean') throw new PreviewError('invalid_request')
+      return {
+        action: data.action,
+        enabled: data.enabled,
+        expectedRevision: requirePositiveInt(data.expectedRevision),
+      }
+    case 'hostAddresses':
+    case 'hostRoute':
+      checkAllowedKeys(data, new Set(['action', 'hostId', 'selection', 'expectedRevision']))
+      return {
+        action: data.action,
+        hostId: parseHostIdParam(data.hostId),
+        selection: data.selection,
+        expectedRevision: requirePositiveInt(data.expectedRevision),
+      }
+    case 'relayPreference':
+      checkAllowedKeys(data, new Set(['action', 'selection', 'expectedRevision']))
+      if (data.selection !== null && !isRegionId(data.selection))
+        throw new PreviewError('invalid_request')
+      return {
+        action: data.action,
+        selection: data.selection,
+        expectedRevision: requirePositiveInt(data.expectedRevision),
+      }
+    case 'measureNodes':
+      checkAllowedKeys(data, new Set(['action', 'expectedRevision']))
+      return { action: data.action, expectedRevision: requirePositiveInt(data.expectedRevision) }
     case 'pair':
       checkAllowedKeys(data, PAIR_KEYS)
       return { action: 'pair', link: parseLinkParam(data.link) }
+    case 'updateRelay':
+      checkAllowedKeys(data, new Set(['action', 'link', 'hostId', 'expectedRevision']))
+      return {
+        action: data.action,
+        link: parseLinkParam(data.link),
+        hostId: parseHostIdParam(data.hostId),
+        expectedRevision: requirePositiveInt(data.expectedRevision),
+      }
     case 'addSsh':
       checkAllowedKeys(data, ADD_SSH_KEYS)
       return { action: 'addSsh', address: parseSshAddParams(data) }
@@ -303,6 +397,26 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'reconnect':
       checkAllowedKeys(data, RECONNECT_KEYS)
       return { action: 'reconnect', hostId: parseHostIdParam(data.hostId) }
+    case 'rename':
+    case 'renameDevice': {
+      checkAllowedKeys(data, RENAME_KEYS)
+      if (
+        typeof data.name !== 'string' ||
+        (data.name !== '' &&
+          (!isDeviceName(data.name) || sanitizeText(data.name, MAX_LABEL_CHARS) === null))
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      if (data.action === 'renameDevice' && data.name === '')
+        throw new PreviewError('invalid_request')
+      return {
+        action: data.action,
+        hostId: parseHostIdParam(data.hostId),
+        expectedRevision: requirePositiveInt(data.expectedRevision),
+        generation: requirePositiveInt(data.generation),
+        name: data.name,
+      }
+    }
     case 'remove':
       checkAllowedKeys(data, REMOVE_KEYS)
       if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
@@ -422,7 +536,7 @@ function projectHostRow(row: RemoteHostRow, detail: HostStatus | null): WireHost
 
   const detailName = detail ? sanitizeText(hostDisplayName(detail), MAX_LABEL_CHARS) : null
   const name = detailName ?? sanitizeText(row.name, MAX_LABEL_CHARS) ?? id
-  const rawSystem = detail?.systemName ? sanitizeText(detail.systemName, MAX_LABEL_CHARS) : null
+  const rawSystem = detail ? sanitizeText(hostOriginalName(detail), MAX_LABEL_CHARS) : null
   const systemName = rawSystem && rawSystem !== name ? rawSystem : undefined
 
   const platform = sanitizeText(detail?.platform ?? row.platform, 32) ?? 'unknown'
@@ -447,6 +561,15 @@ function projectHostRow(row: RemoteHostRow, detail: HostStatus | null): WireHost
     : undefined
   const via = sanitizeText(row.via, MAX_VIA_CHARS) ?? (isSsh ? 'ssh' : undefined)
   const lastOnlineAt = detail ? sanitizeTimestamp(detail.lastOnlineAt) : null
+  const deviceName = sanitizeText(detail?.deviceName, MAX_LABEL_CHARS)
+  const addedAt = sanitizeTimestamp(detail?.addedAt)
+  const directAddresses =
+    !isSsh && Array.isArray(detail?.addresses)
+      ? detail.addresses.flatMap((raw) => {
+          const addr = parseDirectAddress(raw)
+          return addr ? [addressText(addr)] : []
+        })
+      : []
 
   return {
     id,
@@ -462,6 +585,10 @@ function projectHostRow(row: RemoteHostRow, detail: HostStatus | null): WireHost
     isSsh,
     ...(sshTarget !== undefined ? { sshTarget } : {}),
     lastOnlineAt,
+    ...(addedAt !== null ? { addedAt } : {}),
+    ...(deviceName ? { deviceName } : {}),
+    ...(isPort(detail?.ssh?.sshPort) ? { sshPort: detail.ssh.sshPort } : {}),
+    ...(directAddresses.length ? { directAddresses } : {}),
   }
 }
 
@@ -473,16 +600,32 @@ export class HostsService {
   private revision = 0
   private nextPairId = 0
   private activePairing: WirePairing | null = null
+  private redeeming: AbortController | null = null
   private suppressEmit = false
   private lastBody: SnapshotBody | null = null
+  private displayedRoutes = new Map<string, string[]>()
   private shownHostIds = new Set<string>()
+  private readonly fleet: FleetUpdates
+  private readonly files: HostFiles
   private shownRelayCandidateIds = new Set<string>()
   private relayOpSeq = 0
 
   constructor(
     private readonly ctx: ServiceContext,
     private readonly hub: RemoteHub,
-  ) {}
+    private readonly redeem?: (
+      code: string,
+      signal: AbortSignal,
+    ) => Promise<RedeemShortPairingResult>,
+    private readonly settings?: LiveSettings,
+  ) {
+    this.fleet = new FleetUpdates(
+      hub,
+      (host) => this.shownHostIds.has(host),
+      this.settings ? { profile: ctx.profile, settings: this.settings } : undefined,
+    )
+    this.files = new HostFiles(hub)
+  }
 
   private getRelay(): RelayDiscoveryController | null {
     const relay: unknown = this.hub.relay
@@ -529,7 +672,20 @@ export class HostsService {
     if (this.closed) throw new PreviewError('operation_restricted')
   }
 
-  private collectHosts(): WireHost[] {
+  private relayProjection(): { relay?: WireRelayDiscovery; nodes?: ClientRelayNodes } {
+    const relay = this.readOptionalRelaySnapshot()
+    if (!this.started || !this.ctx.cloud() || !relay?.enabled) return { relay }
+    try {
+      return { relay, nodes: this.hub.client().relayNodes?.() }
+    } catch {
+      return { relay: { state: 'failed', enabled: false, reason: 'unavailable', candidates: [] } }
+    }
+  }
+
+  private collectHosts(
+    nodes?: ClientRelayNodes,
+    displayedRoutes?: Map<string, string[]>,
+  ): WireHost[] {
     const rows = this.hub.list()
     const client = this.hub.client()
     const seen = new Set<string>()
@@ -540,6 +696,12 @@ export class HostsService {
       const detail = typeof client.statusOf === 'function' ? client.statusOf(row.id) : null
       const projected = projectHostRow(row, detail)
       if (!projected) continue
+      if (detail && !detail.ssh && !detail.removed)
+        projected.routes = hostRoutes(detail, nodes, sanitizeRelayText, displayedRoutes)
+      if (projected.online) {
+        const generation = this.hub.settingsGeneration(projected.id)
+        if (generation !== null) projected.generation = generation
+      }
       hosts.push(projected)
       if (hosts.length >= MAX_HOSTS) break
     }
@@ -561,23 +723,69 @@ export class HostsService {
     return { plainTextKey, keyFailed, degraded }
   }
 
-  private buildBody(): SnapshotBody {
-    const hosts = this.started ? this.collectHosts() : []
-    const relay = this.readOptionalRelaySnapshot()
-    return {
+  private buildBody(): HostProjection {
+    // Use exactly one relay snapshot for the wire labels and the private
+    // slot list. Re-reading the live routes here can bind a label to a new slot.
+    const { relay, nodes } = this.relayProjection()
+    const displayedRoutes = new Map<string, string[]>()
+    const hosts = this.started ? this.collectHosts(nodes, displayedRoutes) : []
+    const choices =
+      nodes && this.settings
+        ? clientRelayNodes(
+            nodes,
+            this.settings.snapshot().remote.relayPreference,
+            this.ctx.locale(),
+            sanitizeRelayText,
+          )
+        : undefined
+    const body: SnapshotBody = {
       hosts,
+      ...(choices?.relayNodes.length ? choices : {}),
+      ...(this.settings && hosts.some((h) => h.isSsh)
+        ? { autoUpdateSshDaemons: this.settings.snapshot().remote.autoUpdateSshDaemons }
+        : {}),
       pairing: this.activePairing ? { ...this.activePairing } : null,
       identity: this.readIdentityStatus(),
       ...(relay !== undefined ? { relay } : {}),
     }
+    return { body, displayedRoutes }
   }
 
-  private commitSnapshot(body: SnapshotBody, alwaysIncrement: boolean): WireHostsSnapshot | null {
-    if (!alwaysIncrement && this.lastBody && isDeepStrictEqual(this.lastBody, body)) {
+  private async setSshAutoUpdate(
+    expectedRevision: number,
+    enabled: boolean,
+  ): Promise<WireHostsSnapshot> {
+    if (!this.settings || this.lastBody?.autoUpdateSshDaemons === undefined)
+      throw new PreviewError('operation_restricted')
+    await this.settings.mutate((current) => {
+      if (
+        this.closed ||
+        this.revision !== expectedRevision ||
+        current.remote.autoUpdateSshDaemons !== this.lastBody?.autoUpdateSshDaemons ||
+        !this.collectHosts().some((h) => h.isSsh && this.shownHostIds.has(h.id))
+      )
+        throw new PreviewError('conflict')
+      return { ...current, remote: { ...current.remote, autoUpdateSshDaemons: enabled } }
+    })
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private commitSnapshot(
+    { body, displayedRoutes }: HostProjection,
+    alwaysIncrement: boolean,
+  ): WireHostsSnapshot | null {
+    if (
+      !alwaysIncrement &&
+      this.lastBody &&
+      isDeepStrictEqual(this.lastBody, body) &&
+      isDeepStrictEqual(this.displayedRoutes, displayedRoutes)
+    ) {
       return null
     }
+    this.displayedRoutes = displayedRoutes
     this.lastBody = body
     this.shownHostIds = new Set(body.hosts.map((host) => host.id))
+    this.fleet.syncHosts(this.shownHostIds)
     this.shownRelayCandidateIds = new Set(
       body.relay?.enabled ? body.relay.candidates.map((candidate) => candidate.id) : [],
     )
@@ -700,15 +908,81 @@ export class HostsService {
     }
   }
 
-  private async startLinkPairing(link: string): Promise<WireHostsSnapshot> {
+  // The client also checks that the payload belongs to this host before dialing.
+  private canUpdateRelay(hostId: string): boolean {
+    const row = this.lastBody?.hosts.find((item) => item.id === hostId)
+    if (!row || row.isSsh || row.stopReason === 'removed' || row.stopReason === 'other_account')
+      return false
+    const host = this.hub.client().statusOf(hostId)
+    return (
+      !!host &&
+      host.id === hostId &&
+      !host.ssh &&
+      !host.removed &&
+      (host.connection.state !== 'stopped' ||
+        (host.connection.reason !== 'removed' && host.connection.reason !== 'other_account'))
+    )
+  }
+
+  private async resolvePairingCode(
+    code: string,
+    pairId: number,
+    request: AbortController,
+    expectedHostId?: string,
+  ): Promise<void> {
+    const current = () =>
+      !this.closed &&
+      this.activePairing?.pairId === pairId &&
+      this.activePairing.phase === 'connecting' &&
+      !request.signal.aborted
+    const fail = (reason: NonNullable<WirePairing['reason']>) => {
+      if (!current()) return
+      this.activePairing = { pairId, mode: 'link', phase: 'failed', reason }
+      this.emitIfChanged()
+    }
+    try {
+      if (!this.redeem || !this.ctx.cloud()) return fail('cloud_disabled')
+      const result = await this.redeem(code, request.signal)
+      if (!current()) return
+      if (!this.ctx.cloud()) return fail('cloud_disabled')
+      if (!result.ok) {
+        if (result.reason === 'rate_limited') return fail('code_rate_limited')
+        if (result.reason === 'not_found' || result.reason === 'invalid')
+          return fail('code_not_found')
+        return fail('code_unavailable')
+      }
+      const payload = parsePairingLink(result.link)
+      if (!payload || (result.expiresAt > 0 && result.expiresAt <= Date.now()))
+        return fail('code_not_found')
+      if (this.readIdentityStatus().keyFailed) return fail('code_unavailable')
+      if (expectedHostId && !this.canUpdateRelay(expectedHostId)) return fail('other_host')
+      this.redeeming = null
+      this.hub.client().pair(pairId, payload, DEVICE_MODEL, expectedHostId)
+    } catch {
+      fail(this.ctx.cloud() ? 'code_unavailable' : 'cloud_disabled')
+    } finally {
+      if (this.redeeming === request) this.redeeming = null
+    }
+  }
+
+  private async startLinkPairing(
+    link: string,
+    update?: Extract<ParsedRequest, { action: 'updateRelay' }>,
+  ): Promise<WireHostsSnapshot> {
     if (isPairingInFlight(this.activePairing)) {
       throw new PreviewError('session_busy')
     }
-    const payload = parsePairingLink(link)
-    if (!payload) {
+    const short = normalizeShortPairingCode(link)
+    const payload = short ? null : parsePairingLink(link)
+    if (!payload && !short) {
       throw new PreviewError('invalid_request')
     }
+    if (short && (!this.ctx.cloud() || !this.redeem)) throw new PreviewError('operation_restricted')
     await this.ensureStarted()
+    if (update) {
+      if (this.revision !== update.expectedRevision) throw new PreviewError('conflict')
+      if (!this.canUpdateRelay(update.hostId)) throw new PreviewError('operation_restricted')
+    }
     if (this.readIdentityStatus().keyFailed) {
       throw new PreviewError('host_start_failed')
     }
@@ -720,9 +994,16 @@ export class HostsService {
       mode: 'link',
       phase: 'connecting',
     }
+    if (short) {
+      const request = new AbortController()
+      this.redeeming = request
+      const snapshot = this.commitSnapshot(this.buildBody(), true)!
+      void this.resolvePairingCode(short, pairId, request, update?.hostId)
+      return snapshot
+    }
     this.suppressEmit = true
     try {
-      this.hub.client().pair(pairId, payload, DEVICE_MODEL)
+      this.hub.client().pair(pairId, payload!, DEVICE_MODEL, update?.hostId)
     } catch (error) {
       this.activePairing = previous
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
@@ -775,6 +1056,11 @@ export class HostsService {
       phase: 'cancelled',
       ...(current.sshTarget ? { sshTarget: current.sshTarget } : {}),
     }
+    if (this.redeeming) {
+      this.redeeming.abort()
+      this.redeeming = null
+      return this.commitSnapshot(this.buildBody(), true)!
+    }
     try {
       this.hub.client().closePairing(pairId)
     } catch (error) {
@@ -818,6 +1104,146 @@ export class HostsService {
       }
     } else {
       await client.reconnect(hostId)
+    }
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  // Canonical names live on the computer itself. HostClient.rename changes the
+  // connecting device name instead, so the Settings action uses settings.update.
+  private async renameHost({
+    action,
+    hostId,
+    name,
+    generation,
+    expectedRevision,
+  }: Extract<ParsedRequest, { action: 'rename' | 'renameDevice' }>): Promise<WireHostsSnapshot> {
+    if (!this.started || !this.shownHostIds.has(hostId))
+      throw new PreviewError('operation_restricted')
+    const displayed = this.lastBody?.hosts.find((h) => h.id === hostId)
+    if (
+      this.revision !== expectedRevision ||
+      !displayed?.online ||
+      displayed.generation !== generation
+    )
+      throw new PreviewError('conflict')
+    const client = this.hub.client()
+    const host = client.statusOf(hostId)
+    const admin = this.hub.settingsPort(hostId)
+    if (
+      !host ||
+      host.connection.state !== 'online' ||
+      admin.generation !== generation ||
+      sanitizeText(hostDisplayName(host), MAX_LABEL_CHARS) !== displayed.name
+    )
+      throw new PreviewError('conflict')
+    if (action === 'renameDevice') {
+      if (sanitizeText(host.deviceName, MAX_LABEL_CHARS) !== displayed.deviceName)
+        throw new PreviewError('conflict')
+      if (host.deviceName !== name && !client.rename(hostId, name))
+        throw new PreviewError('agent_unavailable')
+      // Do not synthesize an acknowledgement. The peer publishes the new
+      // device name in a subsequent 'renamed' event if it accepts it.
+      return this.commitSnapshot(this.buildBody(), true)!
+    }
+    const next = nextRemoteHostName(host, name)
+    if (next.changed) {
+      const saved = await admin.update({ remote: { name: next.value } })
+      if (
+        this.closed ||
+        this.hub.settingsGeneration(hostId) !== generation ||
+        !this.shownHostIds.has(hostId)
+      )
+        throw new PreviewError('session_closed')
+      if (saved?.remote?.name !== next.value) throw new PreviewError('request_failed')
+      if (host.displayName !== undefined) {
+        if (client.statusOf(hostId)?.displayName !== host.displayName)
+          throw new PreviewError('conflict')
+        if (!client.setDisplayName(hostId, null)) throw new PreviewError('request_failed')
+      }
+    }
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private async saveRoute({
+    hostId,
+    action,
+    selection,
+    expectedRevision,
+  }: Extract<
+    ParsedRequest,
+    { action: 'hostAddresses' | 'hostRoute' }
+  >): Promise<WireHostsSnapshot> {
+    if (!this.started || !this.shownHostIds.has(hostId))
+      throw new PreviewError('operation_restricted')
+    if (this.revision !== expectedRevision) throw new PreviewError('conflict')
+    const client = this.hub.client()
+    const host = client.statusOf(hostId)
+    const displayed = this.lastBody?.hosts.find((row) => row.id === hostId)
+    if (
+      !host ||
+      !displayed ||
+      host.ssh ||
+      host.removed ||
+      host.id !== hostId ||
+      displayed.isSsh ||
+      displayed.stopReason === 'other_account'
+    )
+      throw new PreviewError('operation_restricted')
+    const { nodes } = this.relayProjection()
+    if (
+      !isDeepStrictEqual(
+        this.collectHosts(nodes).find((row) => row.id === hostId),
+        displayed,
+      )
+    )
+      throw new PreviewError('conflict')
+    if (action === 'hostAddresses') {
+      const next = hostAddresses(selection)
+      if (!client.setAddresses(hostId, next)) throw new PreviewError('request_failed')
+    } else {
+      const slots = buildHostRelayChain(host, nodes).map((item) => item.slot)
+      if (!isDeepStrictEqual(slots, this.displayedRoutes.get(hostId) ?? []))
+        throw new PreviewError('conflict')
+      const next = hostMode(host, nodes, selection)
+      if (!client.setHostRelayRoute(hostId, next)) throw new PreviewError('request_failed')
+    }
+    if (!(await client.options.hosts.flushWritten())) throw new PreviewError('request_failed')
+    if (this.closed || !this.isLiveHostId(hostId)) throw new PreviewError('session_closed')
+    return this.commitSnapshot(this.buildBody(), true)!
+  }
+
+  private async chooseNode(
+    request: Extract<ParsedRequest, { action: 'relayPreference' | 'measureNodes' }>,
+  ): Promise<WireHostsSnapshot> {
+    if (!this.started || !this.settings || !this.lastBody?.relayNodes?.length || !this.ctx.cloud())
+      throw new PreviewError('operation_restricted')
+    if (
+      this.revision !== request.expectedRevision ||
+      !this.relayProjection().nodes?.official.length
+    )
+      throw new PreviewError('conflict')
+    const client = this.hub.client()
+    if (request.action === 'measureNodes') {
+      if (!(client.options.relay?.regions ?? client.options.relay?.discovered)?.measureClientRelays)
+        throw new PreviewError('operation_restricted')
+      await client.measureRelays()
+    } else {
+      const id = request.selection
+      if (id !== null && !this.lastBody.relayNodes.some((node) => node.id === id))
+        throw new PreviewError('invalid_request')
+      const next = id === null ? 'auto' : 'official:' + id
+      await this.settings.mutate((current) => {
+        const { nodes } = this.relayProjection()
+        if (
+          this.closed ||
+          !nodes ||
+          this.revision !== request.expectedRevision ||
+          (id !== null && !nodes.official.some((node) => node.id === id))
+        )
+          throw new PreviewError('conflict')
+        return { ...current, remote: { ...current.remote, relayPreference: next } }
+      })
+      client.setRelayPreference(next)
     }
     return this.commitSnapshot(this.buildBody(), true)!
   }
@@ -955,12 +1381,55 @@ export class HostsService {
     return this.commitSnapshot(this.buildBody(), true)!
   }
 
-  async handle(id: number, _token: number, data: unknown): Promise<WireHostsSnapshot> {
+  async handle(
+    id: number,
+    _token: number,
+    data: unknown,
+  ): Promise<WireHostsSnapshot | HostSettingsView | FleetView | HostFilesView> {
     if (this.closed) throw new PreviewError('operation_restricted')
     if (!Number.isSafeInteger(id) || id < 0) throw new PreviewError('invalid_session_id')
+    if (isRecord(data) && data.action === 'fleetUpdates') {
+      if (id !== 0) throw new PreviewError('invalid_session_id')
+      try {
+        return await this.fleet.handle(parseHostIdParam(data.hostId), data)
+      } catch (error) {
+        throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+      }
+    }
+    if (isRecord(data) && data.action === 'hostFiles') {
+      if (id !== 0) throw new PreviewError('invalid_session_id')
+      try {
+        const view = await this.files.handle(data, this.shownHostIds)
+        if (this.closed || !this.shownHostIds.has(view.hostId))
+          throw new PreviewError('session_closed')
+        return view
+      } catch (error) {
+        throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+      }
+    }
+    if (isRecord(data) && data.action === 'hostSettings') {
+      if (id !== 0) throw new PreviewError('invalid_session_id')
+      checkAllowedKeys(data, new Set(['action', 'hostId', 'section', 'edit']))
+      const hostId = parseHostIdParam(data.hostId)
+      if (!this.shownHostIds.has(hostId)) throw new PreviewError('operation_restricted')
+      try {
+        const view = await readHostSettings(this.hub, hostId, data.section, data.edit, sanitizeText)
+        if (this.closed || !this.shownHostIds.has(hostId)) throw new PreviewError('session_closed')
+        return view
+      } catch (error) {
+        throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+      }
+    }
     const request = parseRequest(data)
     if (
-      (request.action === 'enableRelay' ||
+      (request.action === 'rename' ||
+        request.action === 'renameDevice' ||
+        request.action === 'sshAutoUpdate' ||
+        request.action === 'hostAddresses' ||
+        request.action === 'hostRoute' ||
+        request.action === 'relayPreference' ||
+        request.action === 'measureNodes' ||
+        request.action === 'enableRelay' ||
         request.action === 'refreshRelay' ||
         request.action === 'disableRelay' ||
         request.action === 'pairRelay') &&
@@ -974,8 +1443,18 @@ export class HostsService {
         case 'refresh':
           await this.ensureStarted()
           return this.commitSnapshot(this.buildBody(), true)!
+        case 'sshAutoUpdate':
+          return await this.setSshAutoUpdate(request.expectedRevision, request.enabled)
+        case 'hostAddresses':
+        case 'hostRoute':
+          return await this.saveRoute(request)
+        case 'relayPreference':
+        case 'measureNodes':
+          return await this.chooseNode(request)
         case 'pair':
           return await this.startLinkPairing(request.link)
+        case 'updateRelay':
+          return await this.startLinkPairing(request.link, request)
         case 'addSsh':
           return await this.startSshAdd(request.address)
         case 'cancelPairing':
@@ -984,6 +1463,9 @@ export class HostsService {
           return await this.dismissPairing()
         case 'reconnect':
           return await this.reconnectHost(request.hostId)
+        case 'rename':
+        case 'renameDevice':
+          return await this.renameHost(request)
         case 'remove':
           return await this.removeHost(request.hostId, request.expectedRevision)
         case 'enableRelay':
@@ -1003,9 +1485,13 @@ export class HostsService {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.fleet.close()
     ++this.relayOpSeq
     this.shownRelayCandidateIds.clear()
-    const inFlightPairId = isPairingInFlight(this.activePairing) ? this.activePairing!.pairId : null
+    const inFlightPairId =
+      !this.redeeming && isPairingInFlight(this.activePairing) ? this.activePairing!.pairId : null
+    this.redeeming?.abort()
+    this.redeeming = null
     this.activePairing = null
     this.unsubscribe?.()
     this.unsubscribe = null
@@ -1024,5 +1510,6 @@ export class HostsService {
         // Best-effort cleanup during shutdown.
       }
     }
+    await this.files.close()
   }
 }

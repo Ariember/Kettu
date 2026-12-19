@@ -286,6 +286,7 @@ import { buildHostActivitySnapshot } from './live-activity'
 import { MediaService } from './media'
 import { MemoryError, type MemoryErrorCode } from './memory/errors'
 import { MemoryService } from './memory/service'
+import { isMemoryToolName } from './memory/tools'
 import { catalogFile, MarketCatalogService } from './marketplace/catalog'
 import { bundlesFile, MarketBundlesService } from './marketplace/bundles'
 import { MarketCommunityService } from './marketplace/community'
@@ -647,6 +648,7 @@ const FOLDER_HELD_HARNESSES: ReadonlySet<HarnessId> = new Set([
   'opencode',
   'kilo',
   'qwen',
+  'kiro',
 ])
 
 export interface HostOptions {
@@ -2152,7 +2154,8 @@ export class AgentHost {
         ),
         ...this.workflowLibrary.listingIds(),
       ],
-      installWorkflow: (text, origin) => this.workflowLibrary.installListing(text, origin),
+      installWorkflow: (text, origin, reviewed) =>
+        this.workflowLibrary.installListing(text, origin, reviewed),
       approveWorkflow: (id, hash) => this.workflowLibrary.approve(id, hash),
       icon: (icon) => marketIcons.waited(icon),
       themeImage: (image) => marketIcons.waitedPreview(image),
@@ -3182,9 +3185,9 @@ export class AgentHost {
           harnessDigests: servers
             .filter((server) => server.files.some((file) => relative.has(file)))
             .map((server) => server.digest),
-          // OpenCode and Kilo Code have no way to turn one of a folder's servers off that Kettu
-          // checked.
-          turnsOff: harness !== 'opencode' && harness !== 'kilo',
+          // OpenCode, Kilo Code and Kiro CLI have no way to turn one of a folder's servers off
+          // that Kettu checked.
+          turnsOff: harness !== 'opencode' && harness !== 'kilo' && harness !== 'kiro',
         }
       },
       trustGeminiFolder: async (agentId, cwd) => {
@@ -3379,7 +3382,7 @@ export class AgentHost {
         toolsChanged: (sessionId) => {
           void this.artifactService.notifySessionToolsChanged(sessionId)
         },
-        guide: (agentId, suggests, plan = true, record) => {
+        guide: (agentId, suggests, plan = true, record, sessionId) => {
           const listing =
             record?.provider && harnessOf(agentId) === 'claude-code'
               ? 'core'
@@ -3389,8 +3392,11 @@ export class AgentHost {
             listing,
             suggests,
             plan,
+            sessionId,
           )
         },
+        memoryDisabled: () => this.artifactService.isMemoryGroupDisabled(),
+        memoryTools: (sessionId) => this.artifactService.memoryAccessFor(sessionId),
         turnEnded: (sessionId) => {
           this.artifacts.stopUsing(sessionId)
           this.computer?.turnEnded(sessionId)
@@ -4081,7 +4087,11 @@ export class AgentHost {
         this.options.send({ type: 'host:bot-remote-events', needed }),
       memoryCount: async (botId) =>
         (await this.memory.list({ layer: 'bot', botId }).catch(() => [])).length,
-      memoryIndex: (botId) => this.memory.botIndex(botId),
+      memoryIndex: (botId) =>
+        this.memory.botEnabled && !this.artifactService.isMemoryGroupDisabled()
+          ? this.memory.botIndex(botId)
+          : Promise.resolve(''),
+      globalMemoryEnabled: () => this.memory.enabled,
       fetchProject: async (projectPath) => {
         await this.git?.fetch(projectPath)
       },
@@ -5395,6 +5405,17 @@ export class AgentHost {
     ) {
       void this.artifactService.notifyBuiltinConfigChanged()
       void this.ownSkillsChanged()
+      const prevMemGroup = previous.mcp.kettu.disabledGroups?.includes('memory') === true
+      const nextMemGroup = next.mcp.kettu.disabledGroups?.includes('memory') === true
+      const prevMemTools = (previous.mcp.kettu.disabledTools ?? []).filter(isMemoryToolName).sort()
+      const nextMemTools = (next.mcp.kettu.disabledTools ?? []).filter(isMemoryToolName).sort()
+      if (
+        prevMemGroup !== nextMemGroup ||
+        JSON.stringify(prevMemTools) !== JSON.stringify(nextMemTools)
+      ) {
+        this.sessions.memorySwitched()
+        this.bots.markAllBotContextsDirty()
+      }
     }
     this.countCommunity(previous.marketplace, next.marketplace)
     if (JSON.stringify(previous.webhookRoute) !== JSON.stringify(next.webhookRoute)) {
@@ -6168,6 +6189,7 @@ export class AgentHost {
     facts['harnesses.installed'] = harnesses.size
     facts['archived.sessions'] = this.sessions.archivedSessionCount()
     facts['memory.enabled'] = this.memory.enabled
+    facts['memory.botEnabled'] = this.memory.botEnabled
     const memoryProviders = this.memory.providersConfig()
     facts['memory.defaultBackend'] = memoryProviders.defaultBackend
     facts['memory.layerOverrides.global'] = memoryProviders.layerOverrides?.global ?? null
@@ -7626,6 +7648,19 @@ export class AgentHost {
       requestId,
       sessions: this.sessions.interruptedByUpdate(),
     })
+  }
+
+  /** Local GPUI service only. This bridge is never exposed through an agent port. */
+  localConfigSync(): ReturnType<AgentHostSyncBridge['forLocalDesktop']> {
+    return this.syncBridge.forLocalDesktop()
+  }
+
+  /** Only for the desktop's local encrypted storage adapter. Never registered on a port. */
+  localSyncPlugins() {
+    return {
+      list: () => this.plugins.syncBackends(this.settings.locale),
+      invoke: (call: PluginSyncBackendCall) => this.pluginSyncBackends.invoke(call),
+    }
   }
 
   /** `host:sync-snapshot-request`：读取 agent-host 托管的 5 个云同步域快照并回复主进程。 */
@@ -9492,7 +9527,7 @@ export class AgentHost {
         this.marketSkills.skills(refresh === true, cached === true),
       'market.skillRepository': ({ id, refresh }) =>
         this.marketSkills.repository(id, refresh === true),
-      'market.addSkill': ({ source }) => this.marketSkills.add(source),
+      'market.addSkill': ({ source, reviewed }) => this.marketSkills.add(source, reviewed),
       'market.skillFiles': (params) => this.marketSkills.skillFiles(params),
       'market.reloadSkill': async ({ id }) => {
         const updated = await this.marketSkills.reloadSkill(id)
@@ -9792,8 +9827,8 @@ export class AgentHost {
       'market.communityWorkflow': ({ id }) => this.marketCommunity.workflow(id),
       'market.communityInstalled': ({ refresh }) =>
         this.marketCommunity.installed(refresh === true),
-      'market.addCommunityWorkflow': ({ id, approve }) =>
-        this.marketCommunity.installWorkflow(id, approve ? { approve: true } : undefined),
+      'market.addCommunityWorkflow': ({ id, approve, reviewed }) =>
+        this.marketCommunity.installWorkflow(id, { approve, reviewed }),
       'market.reportCommunity': ({ id, message }) => this.marketCommunity.report(id, message),
       'market.bundlePrepare': ({ id }) => this.marketBundles.prepare(id),
       'market.bundlePrepareLocal': ({ path: filePath }) =>
@@ -10624,14 +10659,15 @@ export class AgentHost {
         await this.pluginScripts.whenReady()
         return { plugins }
       },
-      'plugins.applyUpdate': async ({ pluginId }) => {
-        const plugin = await this.plugins.applyUpdate(pluginId)
+      'plugins.applyUpdate': async ({ pluginId, expectedUpdate }) => {
+        const plugin = await this.plugins.applyUpdate(pluginId, expectedUpdate)
         await this.pluginScripts.whenReady()
         return plugin
       },
-      'plugins.declineUpdate': ({ pluginId }) => this.plugins.declineUpdate(pluginId),
-      'plugins.rollBack': async ({ pluginId }) => {
-        const plugin = await this.plugins.rollBack(pluginId)
+      'plugins.declineUpdate': ({ pluginId, expectedUpdate }) =>
+        this.plugins.declineUpdate(pluginId, expectedUpdate),
+      'plugins.rollBack': async ({ pluginId, expectedUpdate }) => {
+        const plugin = await this.plugins.rollBack(pluginId, expectedUpdate)
         await this.pluginScripts.whenReady()
         return plugin
       },
@@ -10679,7 +10715,8 @@ export class AgentHost {
       'workflows.add': (source) => this.workflowLibrary.add(source),
       'workflows.save': (params) => this.workflowLibrary.saveUserWorkflow(params),
       'workflows.plan': (params) => this.planWorkflow(params),
-      'workflows.update': ({ workflowId }) => this.workflowLibrary.update(workflowId),
+      'workflows.update': ({ workflowId, reviewed }) =>
+        this.workflowLibrary.update(workflowId, reviewed),
       'workflows.approve': ({ workflowId, hash }) => this.workflowLibrary.approve(workflowId, hash),
       'workflows.remove': ({ workflowId }) => this.workflowLibrary.remove(workflowId),
       'workflows.suggestions': ({ sessionId }) => this.workflowSuggestions.forSession(sessionId),
@@ -11488,7 +11525,23 @@ export class AgentHost {
         memoryCall(async () => {
           const was = memory.enabled
           await memory.setEnabled(enabled)
-          if (memory.enabled !== was) sessions.memorySwitched()
+          if (memory.enabled !== was) {
+            sessions.memorySwitched()
+            this.bots.markAllBotContextsDirty()
+            void this.artifactService.notifyMemoryConfigChanged()
+            void this.ownSkillsChanged()
+          }
+        }),
+      'memory.setBotEnabled': ({ enabled }) =>
+        memoryCall(async () => {
+          const was = memory.botEnabled
+          await memory.setBotEnabled(enabled)
+          if (memory.botEnabled !== was) {
+            sessions.memorySwitched()
+            this.bots.markAllBotContextsDirty()
+            void this.artifactService.notifyMemoryConfigChanged()
+            void this.ownSkillsChanged()
+          }
         }),
       'memory.setProviders': (providers) =>
         memoryCall(async () => {

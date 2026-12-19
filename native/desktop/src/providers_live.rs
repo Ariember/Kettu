@@ -3,7 +3,9 @@
 //! are accepted strictly through a one-way masked input on explicit confirmation and never
 //! persisted in UI state, logs, or responses.
 mod bridge;
+pub(crate) mod catalog;
 mod draft;
+mod preview;
 
 use std::collections::BTreeMap;
 
@@ -165,6 +167,8 @@ pub(crate) struct ProviderBalance {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProviderItem {
+    #[serde(default)]
+    pub(crate) icon: Option<String>,
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) kind: ProviderKind,
@@ -371,10 +375,16 @@ pub(crate) struct PartialWriteNotice {
     pub(crate) stage: PartialWriteStage,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
     pub(crate) revision: u64,
+    #[serde(default)]
+    catalog: Option<catalog::Catalog>,
+    #[serde(default)]
+    catalog_error: Option<String>,
+    #[serde(default)]
+    discovery_error: Option<String>,
     #[serde(default)]
     pub(crate) providers: Vec<ProviderItem>,
     #[serde(default)]
@@ -390,6 +400,36 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    // Balance and latency updates must not reset a checked draft. Only fields which can
+    // change its actual model choices, route, or default require a fresh host projection.
+    fn sources_changed(&self, next: &Self, agent_id: &str) -> bool {
+        let previous = self.agents.iter().find(|a| a.agent_id == agent_id);
+        let current = next.agents.iter().find(|a| a.agent_id == agent_id);
+        let (Some(before), Some(after)) = (previous, current) else {
+            return previous.is_some() != current.is_some();
+        };
+        if before.official_disabled != after.official_disabled
+            || before.default_selection != after.default_selection
+            || before.bindings != after.bindings
+        {
+            return true;
+        }
+        before.bindings.iter().any(|binding| {
+            let original = self.providers.iter().find(|p| p.id == binding.provider_id);
+            let updated = next.providers.iter().find(|p| p.id == binding.provider_id);
+            match (original, updated) {
+                (Some(a), Some(b)) => {
+                    a.models != b.models
+                        || a.name != b.name
+                        || a.protocols != b.protocols
+                        || a.protocol_hosts != b.protocol_hosts
+                        || a.host_label != b.host_label
+                }
+                _ => original.is_some() != updated.is_some(),
+            }
+        })
+    }
+
     pub(crate) fn provider_bound_agents(&self, provider_id: &str) -> Vec<&str> {
         let mut names = Vec::new();
         for agent in &self.agents {
@@ -453,6 +493,10 @@ pub(crate) enum Mutation {
     Unbind {
         agent_id: String,
         provider_id: String,
+    },
+    SetOfficialDisabled {
+        agent_id: String,
+        disabled: bool,
     },
     SetDefaultOfficial {
         agent_id: String,
@@ -553,6 +597,12 @@ impl Mutation {
                 "providerId": provider_id,
                 "confirmed": true,
             }),
+            Self::SetOfficialDisabled { agent_id, disabled } => json!({
+                "action": "setOfficialDisabled",
+                "agentId": agent_id,
+                "disabled": disabled,
+                "confirmed": true,
+            }),
             Self::SetDefaultOfficial { agent_id } => json!({
                 "action": "setDefault",
                 "agentId": agent_id,
@@ -613,7 +663,15 @@ impl Mutation {
                 let mut map = Map::new();
                 map.insert("action".to_owned(), json!("createProvider"));
                 map.insert("name".to_owned(), json!(create.name));
-                map.insert("endpoints".to_owned(), endpoints_to_wire(&create.endpoints));
+                if let Some((sequence, preset, route)) = &create.preset {
+                    map.insert("catalogSequence".into(), json!(sequence));
+                    map.insert("presetId".into(), json!(preset));
+                    if let Some(route) = route {
+                        map.insert("routeId".into(), json!(route));
+                    }
+                } else {
+                    map.insert("endpoints".to_owned(), endpoints_to_wire(&create.endpoints));
+                }
                 map.insert("authKind".to_owned(), json!(create.auth_kind));
                 if !create.models.is_empty() {
                     let models: Vec<Value> =
@@ -708,6 +766,7 @@ impl Mutation {
         match self {
             Self::Bind { agent_id, .. }
             | Self::Unbind { agent_id, .. }
+            | Self::SetOfficialDisabled { agent_id, .. }
             | Self::SetDefaultOfficial { agent_id }
             | Self::SetDefaultProvider { agent_id, .. }
             | Self::SetConvert { agent_id, .. } => Some(agent_id),
@@ -742,7 +801,8 @@ impl Mutation {
             Self::ApplyModelSync(apply) => Some(&apply.provider_id),
             Self::UpdateProvider(update) => Some(&update.provider_id),
             Self::UpsertModel(upsert) => Some(&upsert.provider_id),
-            Self::SetDefaultOfficial { .. }
+            Self::SetOfficialDisabled { .. }
+            | Self::SetDefaultOfficial { .. }
             | Self::ImportDiscovered { .. }
             | Self::CreateProvider(_) => None,
         }
@@ -890,6 +950,9 @@ impl Mutation {
                         snapshot.providers.iter().any(|p| p.id == *provider_id)
                             && agent.bindings.iter().any(|b| b.provider_id == *provider_id)
                     }
+                    Self::SetOfficialDisabled { disabled, .. } => {
+                        *disabled != agent.official_disabled
+                    }
                     Self::SetDefaultOfficial { .. } => !agent.official_disabled,
                     Self::SetDefaultProvider {
                         provider_id, model, ..
@@ -1007,6 +1070,7 @@ impl ProviderEditor {
 
 #[derive(Default)]
 pub(crate) struct ProviderInputs {
+    pub(crate) search: Option<Entity<InputState>>,
     pub(crate) name: Option<Entity<InputState>>,
     pub(crate) url_anthropic: Option<Entity<InputState>>,
     pub(crate) url_chat: Option<Entity<InputState>>,
@@ -1022,6 +1086,9 @@ pub(crate) struct ProviderInputs {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) catalog: Option<catalog::Catalog>,
+    pub(crate) preset: Option<catalog::SelectedPreset>,
+    pub(crate) browsing: bool,
     pub(crate) snapshot: Option<Snapshot>,
     pending: Option<Pending>,
     pub(crate) failed: bool,
@@ -1085,6 +1152,10 @@ impl State {
                 self.partial_write = None;
                 self.confirm = None;
                 self.editor = None;
+                self.preset = None;
+                self.catalog = None;
+                self.browsing = false;
+                self.inputs = Default::default();
                 self.sync_selection = None;
                 self.dismissed_sync_token = None;
                 return true;
@@ -1124,7 +1195,14 @@ impl State {
         }
     }
 
-    fn apply_snapshot(&mut self, snapshot: Snapshot, close_editor_on_success: bool) {
+    fn apply_snapshot(&mut self, mut snapshot: Snapshot, close_editor_on_success: bool) {
+        if let Some(catalog) = snapshot.catalog.take() {
+            self.catalog = Some(catalog);
+        }
+        let warning = snapshot
+            .catalog_error
+            .take()
+            .or_else(|| snapshot.discovery_error.take());
         let prev_ids: Vec<String> = self
             .snapshot
             .as_ref()
@@ -1144,6 +1222,8 @@ impl State {
         }
 
         if close_editor_on_success && snapshot.partial_write.is_none() {
+            self.preset = None;
+            self.browsing = false;
             if matches!(self.editor, Some(ProviderEditor::Create { .. }))
                 && let Some(added) = snapshot
                     .providers
@@ -1221,7 +1301,7 @@ impl State {
         self.snapshot = Some(snapshot);
         self.failed = false;
         if !is_partial_push {
-            self.last_error = None;
+            self.last_error = warning;
         }
     }
 }
@@ -1274,18 +1354,39 @@ pub(crate) fn safe_error_message(t: Theme, code: &str) -> &'static str {
 
 impl Workbench {
     pub(crate) fn load_live_providers(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() {
+            self.live_providers
+                .snapshot
+                .get_or_insert_with(Default::default);
+            self.live_providers
+                .catalog
+                .get_or_insert_with(catalog::Catalog::bundled);
+            return;
+        }
         if self.live_providers.needs_load() && self.services_ready() {
-            self.request_providers(json!({ "action": "list" }), PendingKind::Load, cx);
+            self.request_providers(
+                json!({ "action": "list", "catalog": true }),
+                PendingKind::Load,
+                cx,
+            );
         }
     }
 
     pub(crate) fn refresh_live_providers(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() {
+            self.dismiss_providers_error(cx);
+            return;
+        }
         if self.live_providers.is_busy() {
             return;
         }
         self.live_providers.confirm = None;
         self.live_providers.partial_write = None;
-        self.request_providers(json!({ "action": "refresh" }), PendingKind::Load, cx);
+        self.request_providers(
+            json!({ "action": "refresh", "catalog": true }),
+            PendingKind::Load,
+            cx,
+        );
     }
 
     pub(crate) fn discover_live_providers(&mut self, cx: &mut Context<Self>) {
@@ -1456,6 +1557,9 @@ impl Workbench {
             return;
         }
         self.ensure_provider_inputs(window, cx);
+        self.live_providers.browsing = false;
+        self.live_providers.preset = None;
+        self.settings.scroll_epoch += 1;
         self.live_providers.confirm = None;
         self.live_providers.last_error = None;
         for ent in [
@@ -1500,6 +1604,7 @@ impl Workbench {
             return;
         };
         self.ensure_provider_inputs(window, cx);
+        self.settings.scroll_epoch += 1;
         self.live_providers.confirm = None;
         self.live_providers.last_error = None;
         self.set_provider_input_value(
@@ -1551,6 +1656,7 @@ impl Workbench {
             return;
         }
         self.ensure_provider_inputs(window, cx);
+        self.settings.scroll_epoch += 1;
         self.live_providers.confirm = None;
         self.live_providers.last_error = None;
         self.clear_provider_secret_input(window, cx);
@@ -1590,6 +1696,7 @@ impl Workbench {
             return;
         }
         self.ensure_provider_inputs(window, cx);
+        self.settings.scroll_epoch += 1;
         self.live_providers.confirm = None;
         self.live_providers.last_error = None;
         self.clear_provider_secret_input(window, cx);
@@ -1644,6 +1751,10 @@ impl Workbench {
             return;
         }
         self.clear_provider_secret_input(window, cx);
+        self.live_providers.preset = None;
+        self.live_providers.browsing = false;
+        self.settings.scroll_epoch += 1;
+        self.settings.open_menu = None;
         self.live_providers.editor = None;
         if self
             .live_providers
@@ -1864,6 +1975,17 @@ impl Workbench {
                 protocols,
                 ..
             } => (|| {
+                if let Some(preset) = &self.live_providers.preset {
+                    let inputs = &self.live_providers.inputs;
+                    let create = preset.draft(
+                        &self.read_provider_input(&inputs.name, cx),
+                        &self.read_provider_input(&inputs.initial_models, cx),
+                        &self.read_provider_input(&inputs.secret_key, cx),
+                        auth_kind,
+                        self.live.is_some(),
+                    )?;
+                    return Ok(Mutation::CreateProvider(Box::new(create)));
+                }
                 let name = validate_provider_name(
                     &self.read_provider_input(&self.live_providers.inputs.name, cx),
                 )?;
@@ -1891,6 +2013,7 @@ impl Workbench {
                 )?
                 .is_some();
                 Ok(Mutation::CreateProvider(Box::new(CreateProviderMutation {
+                    preset: None,
                     name,
                     endpoints: validated.endpoints,
                     destinations: validated.destinations,
@@ -2059,6 +2182,9 @@ impl Workbench {
             .as_ref()
             .is_some_and(|snapshot| mutation.still_valid_for(snapshot))
         {
+            if mutation.agent_id().is_none() {
+                self.settings.scroll_epoch += 1;
+            }
             self.live_providers.confirm = Some(mutation);
             self.live_providers.last_error = None;
             cx.notify();
@@ -2098,6 +2224,14 @@ impl Workbench {
             cx.notify();
             return;
         }
+        if self.live.is_none() {
+            self.clear_provider_secret_input(window, cx);
+            if let Err(code) = self.live_providers.apply_preview(mutation) {
+                self.live_providers.record_error(code.to_owned());
+            }
+            cx.notify();
+            return;
+        }
         let payload = if mutation.needs_secret_input() {
             // Read the masked key strictly once at explicit confirmation time and clear it
             // from the UI widget immediately so secrets never linger in UI state.
@@ -2132,6 +2266,9 @@ impl Workbench {
     }
 
     pub(crate) fn select_live_provider(&mut self, provider_id: String, cx: &mut Context<Self>) {
+        self.settings.scroll_epoch += 1;
+        self.live_providers.model_filter = ModelFilter::default();
+        self.live_providers.browsing = false;
         if self.live_providers.selected_provider_id.as_deref() == Some(provider_id.as_str()) {
             self.live_providers.selected_provider_id = None;
         } else {
@@ -2266,7 +2403,40 @@ impl Workbench {
             .get(id)
             .filter(|_| id == self.active)
             .map(|s| s.project.as_str());
+        let before = self.live_providers.snapshot.clone();
         if self.live_providers.receive(id, token, project, result) {
+            if let (Some(before), Some(after)) =
+                (before.as_ref(), self.live_providers.snapshot.as_ref())
+            {
+                for session in &mut self.sessions {
+                    if !session.is_draft() {
+                        continue;
+                    }
+                    let slot = &mut session.live;
+                    if slot
+                        .preview
+                        .as_ref()
+                        .is_some_and(|p| before.sources_changed(after, &p.id))
+                    {
+                        slot.preview = None;
+                    }
+                    if before.sources_changed(after, &slot.agent_id) {
+                        slot.clear_options();
+                        slot.checked = None;
+                        slot.checking = None;
+                        slot.error = None;
+                    }
+                }
+                if self.live_settings.agents_overview.is_some()
+                    && after
+                        .agents
+                        .iter()
+                        .any(|a| before.sources_changed(after, &a.agent_id))
+                {
+                    self.refresh_live_agents_overview(cx);
+                }
+                self.check_initial_agent(cx);
+            }
             if self.live_providers.editor.is_none() {
                 self.clear_provider_secret_input(window, cx);
             }
@@ -2382,6 +2552,24 @@ mod tests {
     }
 
     #[test]
+    fn provider_status_refresh_preserves_drafts_but_source_changes_invalidate_them() {
+        let previous: Snapshot = serde_json::from_value(sample_snapshot_json(1)).unwrap();
+        let mut next = previous.clone();
+        next.providers[0].latency_ms = Some(234);
+        next.providers[0].balance = None;
+        next.providers[1].models.clear();
+        assert!(!previous.sources_changed(&next, "claude-code"));
+        next.providers[0].models[0].enabled = false;
+        assert!(previous.sources_changed(&next, "claude-code"));
+        next = previous.clone();
+        next.agents[0].official_disabled = true;
+        assert!(previous.sources_changed(&next, "claude-code"));
+        next = previous.clone();
+        next.agents[0].bindings.clear();
+        assert!(previous.sources_changed(&next, "claude-code"));
+    }
+
+    #[test]
     fn receive_validates_token_row_project_and_revision_order() {
         let mut state = State::default();
         assert!(state.needs_load());
@@ -2480,6 +2668,11 @@ mod tests {
             Mutation::Unbind {
                 agent_id: "claude-code".to_owned(),
                 provider_id: "anthropic-relay".to_owned(),
+            }
+            .payload(),
+            Mutation::SetOfficialDisabled {
+                agent_id: "codex".to_owned(),
+                disabled: true,
             }
             .payload(),
             Mutation::SetDefaultOfficial {
@@ -2685,6 +2878,7 @@ mod tests {
 
         // Staged Mutation never stores API key; payload() omits apiKey while payload_with_secret() injects once.
         let create = Mutation::CreateProvider(Box::new(CreateProviderMutation {
+            preset: None,
             name: "Manual".to_owned(),
             endpoints: vec![(Protocol::Chat, "https://api.example.test/v1".to_owned())],
             destinations: vec!["api.example.test".to_owned()],

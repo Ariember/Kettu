@@ -16,6 +16,7 @@ import { version } from '../../../package.json'
 import { ProjectRegistry } from '../../../src/terminal-host/projects'
 import type { PtySpawn, TerminalManager } from '../../../src/terminal-host/terminals'
 import type { ServiceContext } from './live-services'
+import { resolveTerminalSignIn } from './live-agent-signin'
 import {
   agentFailure,
   extractReplyBlockCommand,
@@ -119,7 +120,10 @@ export class TerminalService {
   protected maxSessionAgentTerminals = MAX_SESSION_AGENT_TERMINALS
   protected maxTotalAgentTerminals = MAX_TOTAL_AGENT_TERMINALS
 
-  constructor(private readonly ctx: TerminalServiceContext) {}
+  constructor(
+    private readonly ctx: TerminalServiceContext,
+    private readonly shellPath: () => string | null = () => null,
+  ) {}
 
   protected async loadPty(): Promise<PtySpawn> {
     const { loadNodePty } = await import('../../../src/terminal-host/pty-loader')
@@ -408,6 +412,7 @@ export class TerminalService {
         },
       },
     })
+    manager.setShellPath(this.shellPath())
     return {
       screen,
       manager,
@@ -418,12 +423,30 @@ export class TerminalService {
     }
   }
 
-  private async create(scope: Scope, dimensions: { cols: number; rows: number }): Promise<Tab> {
+  private async create(
+    scope: Scope,
+    dimensions: { cols: number; rows: number },
+    signIn?: unknown,
+  ): Promise<Tab> {
     const { screen, manager, bindTab } = await this.buildTabManager(scope, dimensions)
     try {
+      const command =
+        signIn === undefined ? null : await resolveTerminalSignIn(this.ctx.port, signIn)
+      if (command !== null) {
+        if (
+          this.closed ||
+          !this.opening.has(scope) ||
+          this.session(scope.id) !== scope.session ||
+          !this.matchesWorkspace(scope.id, scope.workspace) ||
+          redactTerminalText(command) !== command
+        )
+          throw new PreviewError('operation_restricted')
+        manager.setAuthCommands([command])
+      }
       const info = await manager.create(PORT, {
         projectPath: scope.workspace,
         ...dimensions,
+        ...(command !== null ? { command: { text: command, run: true } } : {}),
         ...(scope.session === null ? {} : { sessionId: scope.session }),
       })
       if (
@@ -974,7 +997,7 @@ export class TerminalService {
     try {
       const session = this.session(id)
       if (action === 'list' || action === 'create') {
-        fields(...(action === 'create' ? ['cols', 'rows'] : []))
+        fields(...(action === 'create' ? ['cols', 'rows', 'signIn'] : []))
         const workspace = this.ctx.workspace(id, raw.project)
         const header = { project: workspace, session, action }
         const dimensions = action === 'create' ? parseTerminalSize(raw.cols, raw.rows) : null
@@ -994,7 +1017,7 @@ export class TerminalService {
           )
             throw new PreviewError('session_closed')
           if (dimensions) {
-            const tab = await this.create(scope, dimensions)
+            const tab = await this.create(scope, dimensions, raw.signIn)
             return { ...header, tab: summary(tab) }
           }
         } finally {
@@ -1335,6 +1358,7 @@ export class TerminalService {
               throw new PreviewError('session_closed')
             let restarted: TerminalInfo
             try {
+              tab.manager.setShellPath(this.shellPath())
               restarted = await tab.manager.restart(terminalId)
             } catch {
               if (!this.opening.has(scope) || this.closed || this.tabs.get(terminalId) !== tab) {

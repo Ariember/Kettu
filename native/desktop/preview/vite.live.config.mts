@@ -21,6 +21,12 @@ export default defineConfig(({ mode }) => {
     root,
     envDir: false,
     logLevel: 'silent',
+    define: {
+      __KETTU_GPUI_PACKAGED__: JSON.stringify(packaged),
+      __KETTU_GPUI_WEB_DEV_ROOT__: JSON.stringify(
+        packaged ? null : resolve(root, 'out/desktop-web'),
+      ),
+    },
     resolve: { alias: { '@shared': resolve(root, 'src/shared') } },
     ssr: { noExternal: true },
     plugins: [

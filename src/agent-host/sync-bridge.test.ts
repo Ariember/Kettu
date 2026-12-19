@@ -520,6 +520,50 @@ async function createMemoryBridgeHarness(projects: Project[]) {
 }
 
 describe('AgentHostSyncBridge', () => {
+  it('reads only the local desktop scopes requested and redacts store failures from logs', async () => {
+    const h = await createTestHarness()
+    try {
+      const readPlugins = vi.fn(async () => {
+        throw new Error('sensitive-test-data')
+      })
+      const readSkills = vi.spyOn(h.marketSkills, 'exportCustomSkillsForSync')
+      const readRoutines = vi.spyOn(h.routines, 'listRawForSync')
+      const readBots = vi.spyOn(h.bots, 'exportPersonasForSync')
+      const readProviders = vi.spyOn(h.providers, 'list')
+      const listProjects = vi.fn(() => [])
+      const log = vi.fn()
+      const bridge = new AgentHostSyncBridge({
+        plugins: {
+          listForSync: readPlugins,
+          syncUpsert: async () => {
+            throw new Error('not expected')
+          },
+          syncRemove: async () => ({ removed: false }),
+        },
+        marketSkills: h.marketSkills,
+        bots: h.bots,
+        routines: h.routines,
+        providers: h.providers,
+        listProjects,
+        log,
+      }).forLocalDesktop()
+      await bridge.readSnapshot(new Set(['optional.routines']))
+      expect(readRoutines).toHaveBeenCalledOnce()
+      expect(readPlugins).not.toHaveBeenCalled()
+      expect(readSkills).not.toHaveBeenCalled()
+      expect(readBots).not.toHaveBeenCalled()
+      expect(readProviders).not.toHaveBeenCalled()
+      expect(listProjects).not.toHaveBeenCalled()
+      const failed = await bridge.readSnapshot(new Set(['plugins']))
+      expect(failed.unavailableScopes).toEqual(['plugins'])
+      expect(readPlugins).toHaveBeenCalledOnce()
+      expect(log).toHaveBeenCalledOnce()
+      expect(JSON.stringify(log.mock.calls)).not.toContain('sensitive-test-data')
+    } finally {
+      await h.dispose()
+    }
+  })
+
   it('plugins 域：安装新插件、更新已有插件保留本机密钥、阻断能力膨胀、保护本地开发插件', async () => {
     const pluginFiles: Record<string, string | Buffer> = {
       'plugin.json': JSON.stringify({

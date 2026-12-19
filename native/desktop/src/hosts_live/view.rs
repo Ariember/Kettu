@@ -2,6 +2,7 @@
 //! Renders pairing link input (masked, never echoed), SSH add with explicit deploy
 //! confirmation, pairing progress/cancel, online status, reconnect, two-step remove
 //! confirmation, and entry actions to remote sessions and remote desktop.
+pub(super) mod detail;
 use gpui::{
     AnyElement, BoxShadow, Context, Div, ElementId, Entity, FontWeight, Hsla, MouseButton, Role,
     SharedString, Stateful, Window, div, prelude::*, px,
@@ -10,13 +11,13 @@ use gpui_component::input::{Input, InputState};
 
 use super::{
     ActionNotice, AddMode, HostConnState, HostItem, IdentityStatus, PairingMode, PairingPhase,
-    PairingState, PendingRelayConfirm, PendingRemove, RelayCandidate, RelayDiscovery, RelayProblem,
-    RelayState, Snapshot, SshStep, StopReason, ValidatedSsh, format_confirm_code,
-    pairing_failure_message, platform_icon, platform_label, relay_reason_message,
-    safe_error_message, via_label,
+    PairingState, PendingRelayConfirm, PendingRemove, RelayCandidate, RelayProblem, RelayState,
+    Snapshot, SshStep, StopReason, ValidatedSsh, format_confirm_code, pairing_failure_message,
+    platform_icon, platform_label, relay_reason_message, safe_error_message, via_label,
 };
 use crate::{
     Workbench,
+    settings::controls,
     ui::{Theme, col, icon, row},
 };
 
@@ -35,14 +36,7 @@ pub(super) struct BannerTone {
     pub(super) glyph: &'static str,
 }
 
-#[derive(Clone, Copy)]
-struct RowCtx {
-    t: Theme,
-    narrow: bool,
-    busy: bool,
-}
-
-fn button(t: Theme, id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
+pub(super) fn button(t: Theme, id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
     row()
         .id(id)
         .role(Role::Button)
@@ -187,53 +181,6 @@ pub(super) fn card(t: Theme) -> Div {
         .overflow_hidden()
 }
 
-pub(super) fn section_head(
-    t: Theme,
-    label: &str,
-    count: Option<usize>,
-    right: Option<AnyElement>,
-    desc: Option<&str>,
-) -> Div {
-    col()
-        .mt(px(28.))
-        .gap(px(2.))
-        .child(
-            row()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    row()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(t.ui + 1.))
-                                .line_height(px(20.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("shell-strong"))
-                                .child(SharedString::from(label.to_owned())),
-                        )
-                        .when_some(count, |el, n| {
-                            el.child(
-                                div()
-                                    .text_size(px(t.ui))
-                                    .text_color(t.c("shell-faint"))
-                                    .child(format!("· {n}")),
-                            )
-                        }),
-                )
-                .when_some(right, |el, action| el.child(action)),
-        )
-        .when_some(desc, |el, text| {
-            el.child(
-                div()
-                    .text_size(px(t.ui))
-                    .line_height(px(20.))
-                    .text_color(t.c("shell-muted"))
-                    .child(SharedString::from(text.to_owned())),
-            )
-        })
-}
-
 pub(super) fn empty_card(
     t: Theme,
     glyph: &'static str,
@@ -338,6 +285,16 @@ pub(super) fn render_banner(
 }
 
 pub(super) fn styled_input(t: Theme, state: &Entity<InputState>, mono: bool, invalid: bool) -> Div {
+    input_with_state(t, state, mono, invalid, false)
+}
+
+pub(super) fn input_with_state(
+    t: Theme,
+    state: &Entity<InputState>,
+    mono: bool,
+    invalid: bool,
+    disabled: bool,
+) -> Div {
     row()
         .h(px(34.))
         .px(px(10.))
@@ -353,6 +310,7 @@ pub(super) fn styled_input(t: Theme, state: &Entity<InputState>, mono: bool, inv
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             Input::new(state)
+                .disabled(disabled)
                 .appearance(false)
                 .bordered(false)
                 .focus_bordered(false)
@@ -440,7 +398,7 @@ fn ssh_step_text(t: Theme, pairing: &PairingState) -> String {
 
 fn render_mode_tabs(t: Theme, current: AddMode, cx: &mut Context<Workbench>) -> Div {
     let options = [
-        (AddMode::Link, t.tr("Pairing link", "配对链接")),
+        (AddMode::Link, t.setting("hosts.add.tabs.link")),
         (AddMode::Ssh, "SSH"),
     ];
     let mut track = row()
@@ -831,7 +789,11 @@ fn render_pairing_banner(
                     "live-hosts-dismiss-added",
                     t.tr("Done", "完成"),
                     cx,
-                    |this, _, cx| this.dismiss_host_pairing(cx),
+                    |this, window, cx| {
+                        if !this.close_add_computer(window, cx) {
+                            this.dismiss_host_pairing(cx);
+                        }
+                    },
                 ))
             };
             render_banner(
@@ -1064,26 +1026,14 @@ fn render_remove_confirm_banner(
 fn render_add_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let narrow = this.settings.narrow_page;
-    let busy = this.live_hosts.is_busy();
+    let busy = this.live_hosts.is_busy() || this.live_hosts.snapshot.is_none();
     let mode = this.live_hosts.add_mode;
     let form_error = this.live_hosts.form_error;
 
-    let mut body = col().p(px(16.)).gap(px(12.)).child(
-        row()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(8.))
-            .child(
-                div()
-                    .text_size(px(t.ui))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("shell-strong"))
-                    .child(SharedString::from(
-                        t.tr("Add a remote computer", "添加远程电脑").to_owned(),
-                    )),
-            )
-            .child(render_mode_tabs(t, mode, cx)),
-    );
+    let update = this.live_hosts.update_name();
+    let mut body = col().gap(px(12.)).when(update.is_none(), |el| {
+        el.child(render_mode_tabs(t, mode, cx))
+    });
 
     match mode {
         AddMode::Link => {
@@ -1092,13 +1042,18 @@ fn render_add_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                     .text_size(px(t.ui - 1.))
                     .line_height(px(17.))
                     .text_color(t.c("shell-muted"))
-                    .child(SharedString::from(
-                        t.tr(
-                            "Paste a full Kettu pairing link from Settings › Remote access › Add device on the target computer (or `kettu pair` on Linux). The link is masked and cleared immediately on submit.",
-                            "从对方电脑的「设置 › 远程访问 › 添加设备」（或 Linux 上运行 `kettu pair`）复制完整配对链接并粘贴到下方。链接以密文输入，提交后立即清空且不回显。",
-                        )
-                        .to_owned(),
-                    )),
+                    .child(
+                        update
+                            .map_or_else(
+                                || t.setting("hosts.add.hint").to_owned(),
+                                |name| {
+                                    t.setting("hosts.page.updateRelay.hint")
+                                        .replace("{{name}}", name)
+                                },
+                            )
+                            .replace("<code>", "")
+                            .replace("</code>", ""),
+                    ),
             );
             if let Some(link_input) = &this.live_hosts.link_input {
                 let invalid = form_error == Some(super::FormError::InvalidLink);
@@ -1110,7 +1065,11 @@ fn render_add_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                     primary_btn(
                         t,
                         "live-hosts-submit-link",
-                        t.tr("Connect", "开始配对"),
+                        t.setting(if update.is_some() {
+                            "hosts.page.updateRelay.submit"
+                        } else {
+                            "hosts.add.add"
+                        }),
                         Some("Link01Icon"),
                         cx,
                         |this, window, cx| this.submit_host_pairing_link(window, cx),
@@ -1125,7 +1084,7 @@ fn render_add_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                         .child(field.flex_1().min_w_0())
                         .child(div().flex_shrink_0().child(submit))
                 };
-                body = body.child(field_block(t, t.tr("Pairing link", "配对链接"), bar));
+                body = body.child(field_block(t, t.setting("hosts.add.label"), bar));
             }
         }
         AddMode::Ssh => {
@@ -1208,206 +1167,14 @@ fn render_add_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     card(t).child(body)
 }
 
-fn render_host_row(
-    ctx: RowCtx,
-    idx: usize,
-    host: &HostItem,
-    confirm_remove: Option<&PendingRemove>,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let RowCtx { t, narrow, busy } = ctx;
-    let staged = confirm_remove.is_some_and(|c| c.host_id == host.id);
-    let (state_label, state_tone) = host_state_badge(t, host);
-
-    let mut meta_parts: Vec<String> = vec![platform_label(&host.platform).to_owned()];
-    if !host.version.is_empty() {
-        meta_parts.push(format!("Kettu {}", host.version));
-    }
-    if host.is_ssh
-        && let Some(target) = host.ssh_target.as_deref()
-    {
-        meta_parts.push(format!("SSH · {target}"));
-    }
-    if let Some(sys) = host.system_name.as_deref() {
-        if t.zh {
-            meta_parts.push(format!("主机名：{sys}"));
-        } else {
-            meta_parts.push(format!("Hostname: {sys}"));
-        }
-    }
-    if let Some(problem) = host.relay_problem {
-        meta_parts.push(relay_problem_text(t, problem).to_owned());
-    }
-    let meta = meta_parts.join(" · ");
-
-    let mut header = row()
-        .flex_wrap()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(px(t.ui))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("shell-strong"))
-                .child(SharedString::from(host.name.clone())),
-        )
-        .child(status_pill(t, state_tone, state_label));
-    if let Some(via) = host.via.as_deref() {
-        let via_text = via_label(t, via);
-        header = header.child(status_pill(t, PillTone::Neutral, &via_text));
-    }
-
-    let info = row()
-        .items_start()
-        .gap(px(10.))
-        .child(
-            row()
-                .w(px(32.))
-                .h(px(32.))
-                .flex_shrink_0()
-                .justify_center()
-                .rounded(px(8.))
-                .bg(t.c("bg-subtle"))
-                .child(icon(platform_icon(&host.platform), 16., t.c("shell-muted"))),
-        )
-        .child(
-            col().flex_1().min_w_0().gap(px(4.)).child(header).child(
-                div()
-                    .text_size(px(t.ui - 1.))
-                    .line_height(px(17.))
-                    .text_color(t.c("shell-muted"))
-                    .child(SharedString::from(meta)),
-            ),
-        );
-
-    let action = if staged {
-        status_pill(t, PillTone::Warning, t.tr("Pending confirm", "待确认")).into_any_element()
-    } else if busy {
-        status_pill(t, PillTone::Neutral, t.tr("Working…", "处理中…")).into_any_element()
-    } else {
-        let mut buttons = row().flex_wrap().gap(px(6.));
-        if host.online {
-            let sessions_id = host.id.clone();
-            let desktop_id = host.id.clone();
-            buttons = buttons
-                .child(secondary_btn(
-                    t,
-                    ("live-hosts-open-sessions", idx),
-                    t.tr("Sessions", "远程会话"),
-                    Some("BubbleChatIcon"),
-                    cx,
-                    move |this, window, cx| {
-                        this.open_live_host_sessions(sessions_id.clone(), window, cx);
-                    },
-                ))
-                .child(secondary_btn(
-                    t,
-                    ("live-hosts-open-rd", idx),
-                    t.tr("Remote desktop", "远程桌面"),
-                    Some("ComputerIcon"),
-                    cx,
-                    move |this, window, cx| {
-                        this.open_live_host_remote_desktop(desktop_id.clone(), window, cx);
-                    },
-                ));
-        } else if !host.is_removed() {
-            let reconnect_id = host.id.clone();
-            buttons = buttons.child(secondary_btn(
-                t,
-                ("live-hosts-reconnect", idx),
-                t.tr("Reconnect", "重连"),
-                Some("RefreshIcon"),
-                cx,
-                move |this, _, cx| {
-                    this.reconnect_live_host(reconnect_id.clone(), cx);
-                },
-            ));
-        }
-        let remove_id = host.id.clone();
-        buttons
-            .child(danger_btn(
-                t,
-                ("live-hosts-remove", idx),
-                t.tr("Remove", "移除"),
-                false,
-                cx,
-                move |this, _, cx| {
-                    this.stage_remove_live_host(remove_id.clone(), cx);
-                },
-            ))
-            .into_any_element()
-    };
-
-    let base = if narrow {
-        col()
-            .px(px(14.))
-            .py(px(12.))
-            .gap(px(10.))
-            .child(info.w_full())
-            .child(row().flex_wrap().gap(px(6.)).child(action))
-    } else {
-        row()
-            .px(px(16.))
-            .py(px(12.))
-            .gap(px(16.))
-            .justify_between()
-            .child(info.flex_1().min_w_0())
-            .child(div().flex_shrink_0().child(action))
-    };
-    base.when(idx > 0, |el| {
-        el.border_t_1().border_color(t.c("border-subtle"))
-    })
-}
-
-fn render_hosts_list(
-    t: Theme,
-    narrow: bool,
-    busy: bool,
-    snapshot: &Snapshot,
-    confirm_remove: Option<&PendingRemove>,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    if snapshot.hosts.is_empty() {
-        let action = (!snapshot.identity.key_failed).then(|| {
-            primary_btn(
-                t,
-                "live-hosts-empty-add",
-                t.tr("Add computer", "添加电脑"),
-                Some("Add01Icon"),
-                cx,
-                |this, _, cx| {
-                    this.live_hosts.add_open = true;
-                    cx.notify();
-                },
-            )
-            .into_any_element()
-        });
-        return empty_card(
-            t,
-            "ComputerPhoneSyncIcon",
-            t.tr("No remote computers added", "尚未添加远程电脑"),
-            t.tr(
-                "Add a computer with a pairing link or SSH for remote sessions and desktop.",
-                "用配对链接或 SSH 添加电脑，以打开远程会话或远程桌面。",
-            ),
-            action,
-        );
-    }
-
-    let row_ctx = RowCtx { t, narrow, busy };
-    let mut list = card(t);
-    for (idx, host) in snapshot.hosts.iter().enumerate() {
-        list = list.child(render_host_row(row_ctx, idx, host, confirm_remove, cx));
-    }
-    list
-}
-
-fn relay_phase_badge(t: Theme, relay: &RelayDiscovery) -> (&'static str, PillTone) {
-    match relay.state {
-        RelayState::Off => (t.tr("Off", "已关闭"), PillTone::Neutral),
-        RelayState::Loading => (t.tr("Searching…", "查找中…"), PillTone::Accent),
-        RelayState::Ready => (t.tr("Ready", "已就绪"), PillTone::Success),
-        RelayState::Failed => (t.tr("Unavailable", "不可用"), PillTone::Warning),
-    }
+fn group_note(t: Theme, text: &str) -> Div {
+    div()
+        .mt(px(10.))
+        .px(px(2.))
+        .text_size(px(t.ui - 0.5))
+        .line_height(px(18.))
+        .text_color(t.c("shell-muted"))
+        .child(text.replace("<link>", "").replace("</link>", ""))
 }
 
 fn render_relay_candidate_row(
@@ -1608,220 +1375,156 @@ fn render_relay_discovery_block(
         .as_ref()
         .filter(|c| c.still_valid_for(snapshot));
 
-    let collapsed = !relay.enabled
-        && relay.state == RelayState::Off
-        && relay.reason.is_none()
-        && confirm.is_none();
-
-    if collapsed {
-        let action: AnyElement = if key_failed {
-            status_pill(t, PillTone::Neutral, t.tr("Unavailable", "不可用")).into_any_element()
-        } else if busy {
-            status_pill(t, PillTone::Neutral, t.tr("Working…", "处理中…")).into_any_element()
-        } else {
-            secondary_btn(
-                t,
-                "live-hosts-relay-find",
-                t.tr("Search…", "查找…"),
-                Some("Search01Icon"),
-                cx,
-                |this, _, cx| this.stage_enable_relay_discovery(cx),
-            )
-            .into_any_element()
-        };
-        let label = row()
-            .gap(px(8.))
-            .min_w_0()
-            .child(icon("Search01Icon", 14., t.c("shell-muted")))
-            .child(
-                div()
-                    .text_size(px(t.ui - 0.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("shell-ink"))
-                    .truncate()
-                    .child(SharedString::from(
-                        t.tr("Find computers on your account", "查找账号下的电脑")
-                            .to_owned(),
-                    )),
-            );
-        let bar = if narrow {
-            row()
-                .flex_wrap()
-                .justify_between()
-                .gap(px(8.))
-                .px(px(14.))
-                .py(px(10.))
-                .child(label)
-                .child(action)
-        } else {
-            row()
-                .justify_between()
-                .gap(px(12.))
-                .px(px(14.))
-                .py(px(10.))
-                .child(label.flex_1().min_w_0())
-                .child(div().flex_shrink_0().child(action))
-        };
-        return Some(card(t).child(bar));
+    if !this.account_hosts_visible() {
+        return None;
     }
-
-    let (badge_label, badge_tone) = relay_phase_badge(t, relay);
-    let title = row()
-        .flex_wrap()
+    let rows = this.settings.row_state();
+    let searching = relay.state == RelayState::Loading;
+    let search_allowed = !busy
+        && !key_failed
+        && !searching
+        && confirm.is_none()
+        && relay.reason.as_deref() != Some("unsupported");
+    let refresh = |app: &mut Workbench, _: &mut Window, cx: &mut Context<Workbench>| {
+        if app.live.is_none() {
+            return app.hosting_needs_service(cx);
+        }
+        if app
+            .live_hosts
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.relay.as_ref())
+            .is_some_and(|r| r.enabled)
+        {
+            app.refresh_relay_discovery(cx)
+        } else {
+            app.stage_enable_relay_discovery(cx)
+        }
+    };
+    let actions = row()
         .gap(px(6.))
-        .min_w_0()
-        .child(icon("Search01Icon", 14., t.c("shell-muted")))
-        .child(
-            div()
-                .text_size(px(t.ui - 0.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("shell-strong"))
-                .child(SharedString::from(
-                    t.tr("Account computers", "同账号电脑").to_owned(),
-                )),
-        )
-        .child(status_pill(t, badge_tone, badge_label));
-
-    let mut actions = row().flex_wrap().gap(px(6.));
-    if relay.can_stop() {
-        if relay.enabled && !busy && relay.state != RelayState::Loading {
-            actions = actions.child(secondary_btn(
+        .flex_wrap()
+        .when(search_allowed, |el| {
+            el.child(controls::secondary_btn(
                 t,
                 "live-hosts-relay-refresh",
-                t.tr("Refresh", "刷新"),
+                t.setting("hosts.account.refresh"),
                 Some("RefreshIcon"),
                 cx,
-                |this, _, cx| this.refresh_relay_discovery(cx),
+                refresh,
+            ))
+        })
+        .when(searching, |el| {
+            el.child(status_pill(
+                t,
+                PillTone::Neutral,
+                t.setting("hosts.account.refreshing"),
+            ))
+        })
+        .when(relay.can_stop() && !busy, |el| {
+            el.child(controls::secondary_btn(
+                t,
+                "live-hosts-relay-stop",
+                t.tr("Stop", "停止"),
+                Some("StopCircleIcon"),
+                cx,
+                |app, _, cx| app.disable_relay_discovery(cx),
+            ))
+        });
+    let count = relay.candidates.len();
+    let head = controls::group_head(
+        t,
+        t.setting("hosts.account.group"),
+        (count > 0).then_some(count),
+        Some(actions.into_any_element()),
+        None,
+    );
+    let candidates = relay.state == RelayState::Ready && count > 0;
+    let head = if candidates {
+        rows.apply(
+            head.id("remote-account-hosts"),
+            "remote-account-hosts",
+            t,
+            true,
+            t.setting("hosts.account.group"),
+        )
+        .into_any_element()
+    } else {
+        head.into_any_element()
+    };
+    let mut list = controls::card(t, false);
+    if candidates {
+        for (idx, candidate) in relay.candidates.iter().enumerate() {
+            list = list.child(render_relay_candidate_row(
+                t,
+                narrow,
+                busy,
+                pairing_in_flight || key_failed,
+                idx,
+                candidate,
+                cx,
             ));
         }
-        actions = actions.child(secondary_btn(
-            t,
-            "live-hosts-relay-stop",
-            t.tr("Stop", "停止"),
-            Some("StopCircleIcon"),
-            cx,
-            |this, _, cx| this.disable_relay_discovery(cx),
-        ));
-    } else if confirm.is_none()
-        && !busy
-        && !key_failed
-        && relay.reason.as_deref() != Some("unsupported")
-    {
-        actions = actions.child(secondary_btn(
-            t,
-            "live-hosts-relay-retry",
-            t.tr("Search…", "重新查找…"),
-            Some("Search01Icon"),
-            cx,
-            |this, _, cx| this.stage_enable_relay_discovery(cx),
-        ));
-    }
-
-    let header = if narrow {
-        col()
-            .px(px(14.))
-            .py(px(10.))
-            .gap(px(8.))
-            .child(title)
-            .child(actions)
     } else {
-        row()
-            .px(px(14.))
-            .py(px(10.))
-            .gap(px(12.))
-            .justify_between()
-            .child(title.flex_1().min_w_0())
-            .child(actions.flex_shrink_0())
-    };
-
-    let mut box_card = card(t).child(header);
-
-    if let Some(reason) = relay.reason.as_deref().filter(|s| !s.is_empty()) {
-        let tone = if relay.state == RelayState::Failed {
-            t.c("settings-warn-ink")
+        let reason = relay.reason.as_deref().unwrap_or_default();
+        let (title, body) = if reason == "signed_out"
+            || (relay.state == RelayState::Off
+                && reason.is_empty()
+                && !this.live_account_signed_in())
+        {
+            (
+                t.setting("hosts.account.signedOut.title"),
+                t.setting("hosts.account.signedOut.body"),
+            )
+        } else if searching {
+            (
+                t.setting("hosts.account.refreshing"),
+                t.setting("hosts.account.description"),
+            )
+        } else if relay.state == RelayState::Failed || !reason.is_empty() {
+            (
+                t.setting("hosts.account.unavailable.title"),
+                if reason.is_empty() {
+                    t.setting("hosts.account.unavailable.body")
+                } else {
+                    relay_reason_message(t, reason)
+                },
+            )
+        } else if relay.enabled {
+            (
+                t.setting("hosts.account.empty.title"),
+                t.setting("hosts.account.empty.body"),
+            )
         } else {
-            t.c("shell-muted")
+            (
+                t.tr("Find computers on your account", "查找账号下的电脑"),
+                t.setting("hosts.account.description"),
+            )
         };
-        box_card = box_card.child(
-            div()
-                .px(px(14.))
-                .py(px(9.))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .text_size(px(t.ui - 1.))
-                .line_height(px(17.))
-                .text_color(tone)
-                .child(SharedString::from(
-                    relay_reason_message(t, reason).to_owned(),
-                )),
-        );
-    } else if relay.state == RelayState::Failed {
-        box_card = box_card.child(
-            div()
-                .px(px(14.))
-                .py(px(9.))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .text_size(px(t.ui - 1.))
-                .line_height(px(17.))
-                .text_color(t.c("settings-warn-ink"))
-                .child(SharedString::from(
-                    relay_reason_message(t, "failed").to_owned(),
-                )),
-        );
-    } else if relay.enabled && relay.state == RelayState::Loading {
-        box_card = box_card.child(
-            div()
-                .px(px(14.))
-                .py(px(9.))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .text_size(px(t.ui - 1.))
-                .line_height(px(17.))
-                .text_color(t.c("shell-muted"))
-                .child(SharedString::from(
-                    t.tr(
-                        "Searching online computers on your account…",
-                        "正在通过官方中继查找同账号在线电脑…",
-                    )
-                    .to_owned(),
-                )),
-        );
-    } else if relay.enabled && relay.state == RelayState::Ready {
-        if relay.candidates.is_empty() {
-            box_card = box_card.child(
-                div()
-                    .px(px(14.))
-                    .py(px(9.))
-                    .border_t_1()
-                    .border_color(t.c("border-subtle"))
-                    .text_size(px(t.ui - 1.))
-                    .line_height(px(17.))
-                    .text_color(t.c("shell-muted"))
-                    .child(SharedString::from(
-                        t.tr(
-                            "No other online computers found on your account. Click Refresh to check again.",
-                            "未发现同账号下的其他在线电脑，可点击刷新重试。",
-                        )
-                        .to_owned(),
-                    )),
-            );
-        } else {
-            for (idx, candidate) in relay.candidates.iter().enumerate() {
-                box_card = box_card.child(render_relay_candidate_row(
-                    t,
-                    narrow,
-                    busy,
-                    pairing_in_flight || key_failed,
-                    idx,
-                    candidate,
-                    cx,
-                ));
-            }
-        }
+        let retry = row().when(search_allowed && relay.state == RelayState::Failed, |el| {
+            el.child(controls::secondary_btn(
+                t,
+                "live-hosts-relay-retry",
+                t.tr("Retry", "重试"),
+                Some("RefreshIcon"),
+                cx,
+                refresh,
+            ))
+        });
+        list = list.child(controls::setting_row(
+            t,
+            "remote-account-hosts",
+            rows,
+            true,
+            title,
+            Some(body),
+            retry,
+        ));
     }
-
-    let mut wrapper = col().child(box_card);
+    let mut wrapper = col()
+        .child(head)
+        .child(list)
+        .child(group_note(t, t.setting("hosts.account.note")));
     if let Some(pending_confirm) = confirm {
         wrapper = wrapper.child(render_relay_confirm_banner(
             t,
@@ -1835,6 +1538,135 @@ fn render_relay_discovery_block(
 }
 
 impl Workbench {
+    pub(crate) fn account_hosts_visible(&self) -> bool {
+        let Some(snapshot) = &self.live_hosts.snapshot else {
+            return false;
+        };
+        let Some(relay) = &snapshot.relay else {
+            return false;
+        };
+        relay.enabled
+            || self
+                .live_hosts
+                .confirm_relay
+                .as_ref()
+                .is_some_and(|c| c.still_valid_for(snapshot))
+            || self.live_hosts.incoming.snapshot.as_ref().is_some_and(|s| {
+                s.cloud
+                    || s.relay
+                        .pools
+                        .iter()
+                        .any(|p| p.slot.starts_with("own:") && p.enabled)
+            })
+    }
+}
+
+impl Workbench {
+    pub(crate) fn add_computer_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if !self.live_hosts.add_open {
+            return None;
+        }
+        self.ensure_live_hosts_inputs(window, cx);
+        let t = self.theme;
+        let narrow = self.settings.narrow_page;
+        let busy = self.live_hosts.is_busy();
+        let state = &self.live_hosts;
+        let mut body = col().gap(px(10.));
+        if let Some(error) = state.last_error.as_deref() {
+            body = body.child(render_error_banner(t, narrow, error, busy, cx));
+        }
+        if let Some(snapshot) = &state.snapshot
+            && snapshot.identity.key_failed
+        {
+            body = body.child(
+                div()
+                    .text_color(t.c("danger"))
+                    .child(t.setting("hosts.keyFailed")),
+            );
+        } else if let Some(pairing) = state.snapshot.as_ref().and_then(|s| s.pairing.as_ref()) {
+            body = body.child(render_pairing_banner(t, narrow, busy, pairing, cx));
+        } else if let Some(confirm) = &state.confirm_ssh {
+            body = body.child(render_ssh_confirm_banner(t, narrow, busy, confirm, cx));
+        } else if self.live.is_none() {
+            body = body.child(div().p(px(16.)).child(t.tr(
+                "Connect to the local service to add a computer.",
+                "连接本机服务后即可添加电脑。",
+            )));
+        } else {
+            body = body.child(render_add_card(self, cx));
+        }
+        let close = button(t, "settings-host-add-close", t.tr("Close", "关闭"))
+            .size(px(26.))
+            .justify_center()
+            .rounded(px(7.))
+            .hover(|s| s.bg(t.c("shell-hover")))
+            .on_click(cx.listener(|app, _, window, cx| {
+                app.close_add_computer(window, cx);
+            }))
+            .child(icon("Cancel01Icon", 16., t.c("shell-muted")));
+        let title = state.update_name().map_or_else(
+            || t.setting("hosts.add.title").to_owned(),
+            |name| {
+                t.setting("hosts.page.updateRelay.title")
+                    .replace("{{name}}", name)
+            },
+        );
+        let panel = col()
+            .id("settings-host-add")
+            .role(Role::Dialog)
+            .aria_label(title.clone())
+            .track_focus(state.add_focus.as_ref()?)
+            .w_full()
+            .max_w(px(520.))
+            .max_h_full()
+            .overflow_y_scroll()
+            .rounded(px(16.))
+            .bg(t.c("popover"))
+            .shadow(crate::ui::dialog_shadow(t))
+            .p(px(16.))
+            .gap(px(8.))
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .min_w_0()
+                            .text_size(px(t.ui + 3.))
+                            .child(title),
+                    )
+                    .child(close),
+            )
+            .child(body);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .p(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(if t.dark { 0.44 } else { 0.22 }))
+                .child(
+                    div()
+                        .id("settings-host-add-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_any_mouse_down(cx.listener(|app, _, window, cx| {
+                            app.close_add_computer(window, cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })),
+                )
+                .child(panel.occlude()),
+        )
+    }
+
     pub(crate) fn render_live_hosts_section(
         &mut self,
         window: &mut Window,
@@ -1853,69 +1685,55 @@ impl Workbench {
         let failed = self.live_hosts.failed;
         let last_error = self.live_hosts.last_error.clone();
         let last_notice = self.live_hosts.last_notice.clone();
-        let confirm_ssh = self.live_hosts.confirm_ssh.clone();
         let confirm_remove = self.live_hosts.confirm_remove.clone();
         let add_open = self.live_hosts.add_open;
         let pairing_in_flight = self.live_hosts.pairing_in_flight();
 
         let key_failed = snapshot.as_ref().is_some_and(|s| s.identity.key_failed);
-        let count = snapshot.as_ref().map(|s| s.hosts.len());
-        let mut header_actions = row().flex_wrap().gap(px(6.));
-        if snapshot.is_some() && !pairing_in_flight && !key_failed {
-            header_actions = header_actions.child(if add_open {
-                secondary_btn(
-                    t,
-                    "live-hosts-toggle-add",
-                    t.tr("Hide form", "收起表单"),
-                    None,
-                    cx,
-                    |this, window, cx| this.toggle_live_hosts_add(window, cx),
-                )
-            } else {
-                primary_btn(
-                    t,
-                    "live-hosts-toggle-add",
-                    t.tr("Add computer", "添加电脑"),
-                    Some("Add01Icon"),
-                    cx,
-                    |this, window, cx| this.toggle_live_hosts_add(window, cx),
-                )
-            });
-        }
-        header_actions = header_actions.child(if busy {
-            status_pill(
+        let mut actions = row().gap(px(6.)).flex_wrap();
+        if !self.live_hosts.incoming.is_busy() && self.live_hosts.incoming.snapshot.is_some() {
+            actions = actions.child(controls::secondary_btn(
                 t,
-                PillTone::Neutral,
-                if mutating {
-                    t.tr("Updating…", "更新中…")
-                } else {
-                    t.tr("Refreshing…", "刷新中…")
-                },
-            )
-            .into_any_element()
-        } else {
-            secondary_btn(
-                t,
-                "live-hosts-refresh",
-                t.tr("Refresh", "刷新"),
-                Some("RefreshIcon"),
+                "live-hosts-connect-phone",
+                t.setting("hosts.connectPhone.button"),
+                Some("QrCodeIcon"),
                 cx,
-                |this, _, cx| this.refresh_live_hosts(cx),
+                |app, _, cx| app.connect_phone(cx),
+            ));
+        }
+        if snapshot.is_some() && !pairing_in_flight && !key_failed && !add_open && !mutating {
+            actions = actions.child(controls::primary_btn(
+                t,
+                "live-hosts-toggle-add",
+                t.setting("hosts.add.button"),
+                Some("Add01Icon"),
+                cx,
+                |this, window, cx| this.open_add_computer(window, cx),
+            ));
+        }
+        let heading = if narrow {
+            col()
+                .gap(px(8.))
+                .child(controls::group_head(
+                    t,
+                    t.setting("hosts.connectedGroup"),
+                    None,
+                    None,
+                    None,
+                ))
+                .child(actions)
+        } else {
+            controls::group_head(
+                t,
+                t.setting("hosts.connectedGroup"),
+                None,
+                Some(actions.into_any_element()),
+                None,
             )
-            .into_any_element()
-        });
-
-        let mut section = col().child(section_head(
-            t,
-            t.tr("Remote computers", "远程电脑"),
-            count,
-            Some(header_actions.into_any_element()),
-            Some(t.tr(
-                "Connect via a pairing link or SSH.",
-                "通过配对链接或 SSH 连接。",
-            )),
-        ));
-
+        };
+        let mut section = col()
+            .child(heading)
+            .children(self.phone_start_confirmation(cx));
         let Some(snapshot) = snapshot else {
             if failed {
                 let reason = last_error.as_deref().map_or_else(
@@ -1967,15 +1785,8 @@ impl Workbench {
             section = section.child(render_notice_banner(t, narrow, notice, cx));
         }
 
-        if let Some(pairing) = snapshot.pairing.as_ref() {
+        if !add_open && let Some(pairing) = snapshot.pairing.as_ref() {
             section = section.child(render_pairing_banner(t, narrow, busy, pairing, cx));
-        }
-
-        if add_open && !pairing_in_flight && !snapshot.identity.key_failed {
-            section = section.child(render_add_card(self, cx));
-            if let Some(validated) = confirm_ssh.as_ref() {
-                section = section.child(render_ssh_confirm_banner(t, narrow, busy, validated, cx));
-            }
         }
 
         if let Some(confirm) = confirm_remove.as_ref()
@@ -1984,16 +1795,70 @@ impl Workbench {
             section = section.child(render_remove_confirm_banner(t, narrow, busy, confirm, cx));
         }
 
-        section = section.child(render_hosts_list(
-            t,
-            narrow,
-            busy,
-            &snapshot,
-            confirm_remove.as_ref(),
-            cx,
-        ));
+        let mut list = controls::card(t, false).child(self.local_computer_row(cx));
+        let mut others = 0;
+        for (idx, host) in snapshot.hosts.iter().enumerate() {
+            if host.stop_reason == Some(StopReason::OtherAccount) {
+                others += 1;
+                continue;
+            }
+            list = list.child(self.computer_row(idx, host, cx));
+        }
+        if others > 0 {
+            list = list.child(detail::other_accounts(t, others));
+        }
+        section = section
+            .child(list)
+            .child(group_note(t, t.setting("hosts.note")));
         if let Some(relay_block) = render_relay_discovery_block(self, &snapshot, cx) {
             section = section.child(relay_block);
+        }
+        if let Some(summary) = self.client_relay_summary(&snapshot, cx) {
+            section = section.child(summary);
+        }
+        section = section
+            .child(controls::group_head(
+                t,
+                t.setting("hosts.naming.group"),
+                None,
+                None,
+                None,
+            ))
+            .child(controls::card(t, false).child(controls::setting_row(
+                t,
+                "remote-self-naming",
+                self.settings.row_state(),
+                true,
+                t.setting("hosts.naming.name"),
+                Some(t.setting("hosts.naming.description")),
+                self.computer_name_choice(cx),
+            )));
+        if let Some(enabled) = snapshot.auto_update_ssh_daemons {
+            let revision = snapshot.revision;
+            let label = t.setting("hosts.sshUpdates.autoUpdate.name");
+            let toggle=controls::switch_btn(t,"auto-update-ssh-daemons",enabled,busy,cx,move|app,_,cx|{
+                if !app.live_hosts.is_busy() && app.live_hosts.snapshot.as_ref().is_some_and(|s|s.revision==revision){
+                    app.request_hosts(serde_json::json!({"action":"sshAutoUpdate","enabled":!enabled,"expectedRevision":revision}),
+                        super::PendingKind::Mutation(None),cx);
+                }
+            }).aria_label(label);
+            section = section
+                .child(controls::group_head(
+                    t,
+                    t.setting("hosts.sshUpdates.group"),
+                    None,
+                    None,
+                    None,
+                ))
+                .child(controls::card(t, false).child(controls::setting_row(
+                    t,
+                    "remote-auto-update-ssh",
+                    self.settings.row_state(),
+                    true,
+                    label,
+                    Some(t.setting("hosts.sshUpdates.autoUpdate.description")),
+                    crate::ui::test_target(row(), "auto-update-ssh-daemons").child(toggle),
+                )));
         }
         section
     }

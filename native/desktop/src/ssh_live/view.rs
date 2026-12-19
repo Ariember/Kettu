@@ -5,18 +5,13 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 
 use super::{
-    AgentPreset, ConfirmAction, CredKind, CredentialDraft, ImportBatch, ServerDraft,
-    ServerFormMode, Snapshot, SshAgentProvider, SshAuthType, SshCredential, SshServer, SshSignIn,
-    SshTier, safe_error_text,
+    ConfirmAction, ImportBatch, ServerDraft, ServerFormMode, Snapshot, SshAgentProvider,
+    SshAuthType, SshCredential, SshServer, SshSignIn, SshTier, safe_error_text,
 };
 use crate::{
     Workbench,
-    settings::{
-        SectionId,
-        controls::{
-            PillTone, card, danger_btn, ghost_btn, group_head, primary_btn, secondary_btn,
-            segmented, setting_block_row, setting_row, status_pill, switch_btn,
-        },
+    settings::controls::{
+        PillTone, danger_btn, ghost_btn, primary_btn, secondary_btn, segmented, status_pill,
     },
     ui::{Theme, col, row},
 };
@@ -55,468 +50,23 @@ fn field_input(t: Theme, label: &str, state: &Entity<InputState>, mono: bool) ->
 }
 
 fn auth_label(cred: &SshCredential, t: Theme) -> &'static str {
-    match cred.auth_type {
-        SshAuthType::SshAgent => match cred.agent_provider {
-            Some(SshAgentProvider::OnePassword) => "1Password SSH Agent",
-            Some(SshAgentProvider::Custom) => t.tr("Custom SSH Agent", "自定义 SSH Agent"),
-            _ => t.tr("System SSH Agent", "系统 SSH Agent"),
-        },
-        SshAuthType::KeyFile => t.tr("Local key file", "本机密钥文件"),
-        SshAuthType::ManagedKey => t.tr("Managed key", "托管私钥"),
-        SshAuthType::ManagedPassword => t.tr("Password", "密码"),
-    }
+    t.setting(match cred.auth_type {
+        SshAuthType::SshAgent => "sshServers.credentials.types.ssh_agent",
+        SshAuthType::KeyFile => "sshServers.credentials.types.key_file",
+        SshAuthType::ManagedKey => "sshServers.credentials.types.managed_key",
+        SshAuthType::ManagedPassword => "sshServers.credentials.types.managed_password",
+    })
 }
 
-fn audit_action_label(action: &str, t: Theme) -> &'static str {
-    match action {
-        "grant" => t.tr("Grant", "授权"),
-        "revoke" => t.tr("Revoke", "撤销"),
-        "read_file" => t.tr("Read file", "读文件"),
-        "exec" => t.tr("Exec", "执行"),
-        "list_ports" => t.tr("List ports", "查端口"),
-        "port_forward" => t.tr("Port forward", "端口转发"),
-        "blocked" => t.tr("Blocked", "已拦截"),
-        _ => t.tr("SSH", "SSH"),
-    }
-}
-
-fn format_audit_time(ts_ms: i64) -> String {
-    let secs = (ts_ms / 1000).max(0);
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02} UTC")
-}
+mod batch;
+mod credentials;
+mod details;
+mod keys;
+mod sections;
+mod server_fields;
+mod status;
 
 impl Workbench {
-    pub(crate) fn render_live_ssh_section(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        self.ensure_ssh_loaded(cx);
-        let t = self.theme;
-        let state = self.settings.row_state();
-        let busy = self.live_ssh.busy();
-        let snap = self.live_ssh.snapshot.clone();
-        let load_error = self.live_ssh.load_error.clone();
-        let notice = self.live_ssh.notice.clone();
-        let confirm = self.live_ssh.confirm.clone();
-        let import_batch = self.live_ssh.import_batch.clone();
-        let server_draft = self.live_ssh.server_draft.clone();
-        let cred_draft = self.live_ssh.cred_draft.clone();
-        let form_error = self.live_ssh.form_error.clone();
-        let show_audit = self.live_ssh.show_audit;
-
-        let refresh_btn = secondary_btn(
-            t,
-            "btn-ssh-refresh",
-            t.tr("Refresh", "刷新"),
-            Some("RefreshIcon"),
-            cx,
-            |this, _, cx| this.load_live_ssh(cx),
-        );
-
-        let header = group_head(
-            t,
-            t.tr("Managed SSH servers", "托管 SSH 服务器"),
-            snap.as_ref().map(|s| s.servers.len()),
-            Some(refresh_btn.into_any_element()),
-            None,
-        );
-
-        let mut root = col().child(header);
-
-        if let Some((ok, code)) = notice {
-            let msg = if ok {
-                t.tr("SSH settings saved.", "SSH 设置已保存。")
-            } else {
-                safe_error_text(&code, t)
-            };
-            root = root.child(
-                row()
-                    .mt(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .justify_between()
-                    .bg(if ok {
-                        t.c("success-tint")
-                    } else {
-                        t.c("settings-warn-bg")
-                    })
-                    .child(
-                        div()
-                            .text_size(px(t.ui - 1.))
-                            .text_color(if ok {
-                                t.c("success")
-                            } else {
-                                t.c("settings-warn-ink")
-                            })
-                            .child(SharedString::from(msg)),
-                    )
-                    .child(ghost_btn(
-                        t,
-                        "btn-ssh-dismiss-notice",
-                        t.tr("Dismiss", "关闭"),
-                        cx,
-                        |this, _, cx| {
-                            this.live_ssh.notice = None;
-                            cx.notify();
-                        },
-                    )),
-            );
-        }
-
-        if let Some(code) = load_error {
-            return root.child(card(t, false).child(setting_row(
-                t,
-                "devtools-ssh-error",
-                state,
-                true,
-                t.tr("Managed SSH unavailable", "托管 SSH 不可用"),
-                Some(safe_error_text(&code, t)),
-                secondary_btn(
-                    t,
-                    "btn-ssh-retry",
-                    t.tr("Retry", "重试"),
-                    Some("RefreshIcon"),
-                    cx,
-                    |this, _, cx| this.load_live_ssh(cx),
-                ),
-            )));
-        }
-
-        let Some(snap) = snap else {
-            return root.child(card(t, false).child(setting_row(
-                t,
-                "devtools-ssh-loading",
-                state,
-                true,
-                t.tr("Managed SSH servers", "托管 SSH 服务器"),
-                Some(t.tr("Loading local SSH configuration…", "正在读取本机 SSH 配置…")),
-                status_pill(t, PillTone::Neutral, t.tr("Loading", "载入中")),
-            )));
-        };
-
-        // 1. Master enable toggle (explicit confirm) + leases/forwards jump row.
-        let toggle_ctrl = if let Some(ConfirmAction::ToggleEnabled(next_enabled)) = confirm {
-            row()
-                .gap(px(6.))
-                .child(ghost_btn(
-                    t,
-                    "btn-ssh-toggle-cancel",
-                    t.tr("Cancel", "取消"),
-                    cx,
-                    |this, _, cx| {
-                        this.live_ssh.confirm = None;
-                        cx.notify();
-                    },
-                ))
-                .child(primary_btn(
-                    t,
-                    "btn-ssh-toggle-confirm",
-                    if next_enabled {
-                        t.tr("Confirm enable", "确认启用")
-                    } else {
-                        t.tr("Confirm disable", "确认禁用")
-                    },
-                    None,
-                    cx,
-                    move |this, _, cx| this.confirm_toggle_ssh_enabled(next_enabled, cx),
-                ))
-                .into_any_element()
-        } else {
-            let next_enabled = !snap.enabled;
-            switch_btn(
-                t,
-                "sw-live-ssh-enabled",
-                snap.enabled,
-                busy,
-                cx,
-                move |this, _, cx| {
-                    this.live_ssh.confirm = Some(ConfirmAction::ToggleEnabled(next_enabled));
-                    cx.notify();
-                },
-            )
-            .into_any_element()
-        };
-
-        let lease_desc = match (snap.active_leases, snap.active_forwards) {
-            (Some(l), Some(f)) => Some(format!(
-                "{} {l} · {} {f}",
-                t.tr("Active leases:", "活跃租约："),
-                t.tr("Port forwards:", "端口转发："),
-            )),
-            _ => Some(
-                t.tr(
-                    "Review and revoke active SSH leases and port forwards.",
-                    "查看并撤销当前活跃的 SSH 租约与本地端口转发。",
-                )
-                .to_owned(),
-            ),
-        };
-
-        let mut main_card = card(t, false)
-            .child(setting_row(
-                t,
-                "devtools-ssh-enabled",
-                state,
-                true,
-                t.tr("Allow managed SSH tools", "启用托管 SSH 工具"),
-                Some(t.tr(
-                    "Keep server topology local to this profile. Disabling immediately closes active sessions.",
-                    "服务器清单仅保留在当前本机配置内；禁用会立即断开活跃会话。",
-                )),
-                toggle_ctrl,
-            ))
-            .child(setting_row(
-                t,
-                "devtools-ssh-leases",
-                state,
-                false,
-                t.tr("Active leases & port forwards", "活跃租约与端口转发"),
-                lease_desc.as_deref(),
-                secondary_btn(
-                    t,
-                    "btn-ssh-open-access",
-                    t.tr("Manage", "管理"),
-                    Some("ArrowUpRight01Icon"),
-                    cx,
-                    |this, _, cx| {
-                        this.settings.open_section(SectionId::Remote);
-                        cx.notify();
-                    },
-                ),
-            ));
-
-        // 2. Servers list + explicit scan ssh_config & Add server buttons.
-        let server_actions = row()
-            .flex_wrap()
-            .gap(px(6.))
-            .child(secondary_btn(
-                t,
-                "btn-ssh-scan-config",
-                t.tr("Scan ~/.ssh/config", "扫描 ~/.ssh/config"),
-                Some("Folder01Icon"),
-                cx,
-                |this, _, cx| this.discover_ssh_config(cx),
-            ))
-            .child(primary_btn(
-                t,
-                "btn-ssh-add-server",
-                t.tr("Add server", "添加服务器"),
-                Some("Add01Icon"),
-                cx,
-                |this, window, cx| this.open_ssh_server_form(None, window, cx),
-            ));
-
-        let mut servers_body = col().gap(px(8.));
-        if snap.servers.is_empty() {
-            servers_body = servers_body.child(
-                div()
-                    .text_size(px(t.ui - 1.))
-                    .text_color(t.c("shell-muted"))
-                    .child(t.tr(
-                        "No managed SSH servers yet. Scan ~/.ssh/config or add one manually.",
-                        "尚未添加托管 SSH 服务器。可显式扫描 ~/.ssh/config 或手动添加。",
-                    )),
-            );
-        } else {
-            for (idx, srv) in snap.servers.iter().enumerate() {
-                servers_body =
-                    servers_body.child(self.render_server_row(t, idx, srv, confirm.as_ref(), cx));
-            }
-        }
-        if let Some(batch) = import_batch.as_ref() {
-            servers_body = servers_body.child(self.render_import_panel(t, batch, cx));
-        }
-        if let Some(draft) = server_draft.as_ref() {
-            servers_body = servers_body.child(self.render_server_form(
-                t,
-                &snap,
-                draft,
-                form_error.as_deref(),
-                window,
-                cx,
-            ));
-        }
-        main_card = main_card.child(setting_block_row(
-            t,
-            ("devtools-ssh-servers", state, false),
-            (
-                t.tr("Servers", "服务器"),
-                Some(t.tr(
-                    "Imports require your review before saving and never auto-connect or trust host keys.",
-                    "导入候选需经勾选确认才会写入，且绝不自动发起连接或信任主机指纹。",
-                )),
-            ),
-            Some(server_actions.into_any_element()),
-            servers_body,
-        ));
-
-        // 3. Credentials metadata + add SSH Agent / encrypted password (no plaintext fallback).
-        let cred_desc = if snap.encrypted_secrets {
-            t.tr(
-                "Reuse SSH Agent or local key metadata, or store encrypted secrets.",
-                "可复用系统 SSH Agent 或已有本机密钥元数据，或使用系统加密存储保存密码。",
-            )
-        } else {
-            t.tr(
-                "System encryption unavailable: use SSH config or SSH Agent (plaintext secret storage is disabled).",
-                "当前无可用系统加密存储：仅保留安全的系统 SSH 配置与 SSH Agent 入口（禁用明文回退）。",
-            )
-        };
-        let add_cred_btn = secondary_btn(
-            t,
-            "btn-ssh-add-cred",
-            t.tr("Add credential", "添加凭据"),
-            Some("Add01Icon"),
-            cx,
-            |this, window, cx| this.open_ssh_cred_form(window, cx),
-        );
-        let mut creds_body = col().gap(px(8.));
-        if snap.credentials.is_empty() {
-            creds_body = creds_body.child(
-                div()
-                    .text_size(px(t.ui - 1.))
-                    .text_color(t.c("shell-muted"))
-                    .child(t.tr(
-                        "No credentials yet. Servers using ~/.ssh/config need no stored credential.",
-                        "暂无凭据。使用 ~/.ssh/config 的服务器无需额外存储凭据。",
-                    )),
-            );
-        } else {
-            for (idx, cred) in snap.credentials.iter().enumerate() {
-                creds_body =
-                    creds_body.child(self.render_cred_row(t, idx, cred, confirm.as_ref(), cx));
-            }
-        }
-        if let Some(draft) = cred_draft.as_ref() {
-            creds_body = creds_body.child(self.render_cred_form(
-                t,
-                snap.encrypted_secrets,
-                draft,
-                form_error.as_deref(),
-                cx,
-            ));
-        }
-        main_card = main_card.child(setting_block_row(
-            t,
-            ("devtools-ssh-creds", state, false),
-            (t.tr("Credentials", "凭据"), Some(cred_desc)),
-            Some(add_cred_btn.into_any_element()),
-            creds_body,
-        ));
-
-        // 4. Minimal audit log (timestamp, action, server aliases, ok ONLY).
-        let audit_toggle = ghost_btn(
-            t,
-            "btn-ssh-toggle-audit",
-            if show_audit {
-                t.tr("Hide", "收起")
-            } else {
-                t.tr("Show", "展开")
-            },
-            cx,
-            |this, _, cx| {
-                this.live_ssh.show_audit = !this.live_ssh.show_audit;
-                cx.notify();
-            },
-        );
-        let audit_body = if !show_audit {
-            div()
-                .text_size(px(t.ui - 1.))
-                .text_color(t.c("shell-muted"))
-                .child(format!(
-                    "{} {}",
-                    snap.audit.len(),
-                    t.tr("recent events recorded locally.", "条最近本机审计记录。")
-                ))
-        } else if snap.audit.is_empty() {
-            div()
-                .text_size(px(t.ui - 1.))
-                .text_color(t.c("shell-muted"))
-                .child(t.tr("No SSH audit records yet.", "暂无 SSH 审计记录。"))
-        } else {
-            let mut list = col().gap(px(6.));
-            for entry in snap.audit.iter().take(20) {
-                let aliases = if entry.servers.is_empty() {
-                    "-".to_owned()
-                } else {
-                    entry.servers.join(", ")
-                };
-                list = list.child(
-                    row()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .gap(px(8.))
-                        .rounded(px(7.))
-                        .bg(t.c("bg-surface"))
-                        .border_1()
-                        .border_color(t.c("border-subtle"))
-                        .justify_between()
-                        .child(
-                            row()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .font_family("JetBrains Mono")
-                                        .text_size(px(t.ui - 2.))
-                                        .text_color(t.c("shell-muted"))
-                                        .child(format_audit_time(entry.timestamp)),
-                                )
-                                .child(status_pill(
-                                    t,
-                                    PillTone::Neutral,
-                                    audit_action_label(&entry.action, t),
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(t.ui - 1.))
-                                        .text_color(t.c("shell-ink"))
-                                        .child(SharedString::from(aliases)),
-                                ),
-                        )
-                        .child(status_pill(
-                            t,
-                            if entry.ok {
-                                PillTone::Success
-                            } else {
-                                PillTone::Warning
-                            },
-                            if entry.ok {
-                                t.tr("OK", "成功")
-                            } else {
-                                t.tr("Failed", "失败")
-                            },
-                        )),
-                );
-            }
-            list
-        };
-        main_card = main_card.child(setting_block_row(
-            t,
-            ("devtools-ssh-audit", state, false),
-            (
-                t.tr("Audit log", "审计日志"),
-                Some(t.tr(
-                    "Shows time, action, server alias, and result only (no commands, paths, or output).",
-                    "仅展示时间、动作、服务器别名与结果（不含命令、路径或输出）。",
-                )),
-            ),
-            Some(audit_toggle.into_any_element()),
-            audit_body,
-        ));
-
-        root.child(main_card)
-    }
-
     fn render_server_row(
         &self,
         t: Theme,
@@ -527,27 +77,47 @@ impl Workbench {
     ) -> Div {
         let confirming = matches!(confirm, Some(ConfirmAction::DeleteServer(id)) if id == &srv.id);
         let tier_is_prod = srv.tier == Some(SshTier::Production);
-        let auth_tag = match srv.sign_in {
-            SshSignIn::SshConfig => "ssh_config".to_owned(),
-            SshSignIn::Credential => srv
-                .credential_name
-                .clone()
-                .unwrap_or_else(|| t.tr("No credential", "未绑定凭据").to_owned()),
+        let auth_tag = self
+            .live_ssh
+            .snapshot
+            .as_ref()
+            .and_then(|snap| details::auth_summary(t, srv, &snap.credentials));
+        let jump = srv
+            .jump_server_id
+            .as_ref()
+            .and_then(|id| {
+                self.live_ssh
+                    .snapshot
+                    .as_ref()?
+                    .servers
+                    .iter()
+                    .find(|entry| &entry.id == id)
+            })
+            .map(|entry| entry.alias.as_str())
+            .or(srv.proxy_jump.as_deref());
+        let mut addr = details::address(srv);
+        if let Some(jump) = jump.filter(|j| !j.is_empty()) {
+            addr.push_str(" · ");
+            addr.push_str(&t.setting("sshServers.row.via").replace("{{jump}}", jump));
+        }
+        let status_badge = match srv.effective_status() {
+            "ready" => (PillTone::Success, t.setting("sshServers.status.ready")),
+            "signin_failed" => (
+                PillTone::Warning,
+                t.setting("sshServers.status.signinFailed"),
+            ),
+            "new_host_key" => (PillTone::Warning, t.setting("sshServers.status.newHostKey")),
+            "host_key_changed" => (
+                PillTone::Warning,
+                t.setting("sshServers.status.hostKeyChanged"),
+            ),
+            "git_only" => (PillTone::Neutral, t.setting("sshServers.status.gitOnly")),
+            "unreachable" => (
+                PillTone::Warning,
+                t.setting("sshServers.status.unreachable"),
+            ),
+            _ => (PillTone::Neutral, t.setting("sshServers.status.unchecked")),
         };
-        let addr = match srv.proxy_jump.as_deref() {
-            Some(jump) if !jump.is_empty() => {
-                format!("{}@{}:{} · via {jump}", srv.username, srv.host, srv.port)
-            }
-            _ => format!("{}@{}:{}", srv.username, srv.host, srv.port),
-        };
-        let status_badge = srv.check_status.as_deref().map(|st| match st {
-            "ready" => (PillTone::Success, t.tr("Ready", "就绪")),
-            "signin_failed" => (PillTone::Warning, t.tr("Auth failed", "认证失败")),
-            "new_host_key" => (PillTone::Warning, t.tr("New key", "新指纹")),
-            "host_key_changed" => (PillTone::Warning, t.tr("Key changed", "指纹变更")),
-            "git_only" => (PillTone::Neutral, "Git"),
-            _ => (PillTone::Warning, t.tr("Unreachable", "不可达")),
-        });
         let srv_clone = srv.clone();
         let del_id = srv.id.clone();
 
@@ -620,30 +190,17 @@ impl Workbench {
                                     .text_color(t.c("shell-ink"))
                                     .child(SharedString::from(srv.alias.clone())),
                             )
-                            .child(status_pill(
-                                t,
-                                if tier_is_prod {
-                                    PillTone::Warning
-                                } else {
-                                    PillTone::Neutral
-                                },
-                                if tier_is_prod {
-                                    t.tr("Production", "生产")
-                                } else {
-                                    t.tr("Standard", "标准")
-                                },
-                            ))
-                            .child(status_pill(t, PillTone::Accent, &auth_tag))
-                            .when_some(status_badge, |el, (tone, lbl)| {
-                                el.child(status_pill(t, tone, lbl))
-                            })
-                            .when(srv.has_host_key && status_badge.is_none(), |el| {
+                            .when(tier_is_prod, |el| {
                                 el.child(status_pill(
                                     t,
-                                    PillTone::Success,
-                                    t.tr("Verified", "已验证"),
+                                    PillTone::Warning,
+                                    t.setting("sshServers.badges.production"),
                                 ))
-                            }),
+                            })
+                            .when_some(auth_tag.as_deref(), |el, label| {
+                                el.child(status_pill(t, PillTone::Accent, label))
+                            })
+                            .child(status_pill(t, status_badge.0, status_badge.1)),
                     )
                     .child(
                         div()
@@ -683,7 +240,7 @@ impl Workbench {
                         t.tr("Close", "关闭"),
                         cx,
                         |this, _, cx| {
-                            this.live_ssh.import_batch = None;
+                            this.live_ssh.close_add();
                             cx.notify();
                         },
                     )),
@@ -694,10 +251,7 @@ impl Workbench {
                 div()
                     .text_size(px(t.ui - 1.))
                     .text_color(t.c("shell-muted"))
-                    .child(t.tr(
-                        "No importable Host entries found.",
-                        "未找到可导入的 Host 配置项。",
-                    )),
+                    .child(t.setting("sshServers.dialog.discoverEmpty")),
             );
         }
 
@@ -774,6 +328,15 @@ impl Workbench {
             );
         }
 
+        box_el = box_el.child(self.server_group_field(cx));
+        if let Some(code) = self.live_ssh.form_error.as_deref() {
+            box_el = box_el.child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("danger"))
+                    .child(safe_error_text(code, t)),
+            );
+        }
         let tier_seg = segmented(
             t,
             "seg-ssh-import-tier",
@@ -841,10 +404,17 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let title = match draft.mode {
-            ServerFormMode::Add => t.tr("Add SSH server", "添加 SSH 服务器"),
-            ServerFormMode::Edit(_) => t.tr("Edit SSH server", "编辑 SSH 服务器"),
+        let saved = match &draft.mode {
+            ServerFormMode::Add => None,
+            ServerFormMode::Edit(id) => snap.servers.iter().find(|s| &s.id == id),
         };
+        let title = saved.map_or_else(
+            || t.setting("sshServers.add.tabs.manual").to_owned(),
+            |saved| {
+                t.setting("sshServers.edit.title")
+                    .replace("{{alias}}", &saved.alias)
+            },
+        );
         let mut form = col()
             .p(px(12.))
             .gap(px(8.))
@@ -858,35 +428,96 @@ impl Workbench {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.c("shell-ink"))
                     .child(title),
-            );
+            )
+            .when_some(saved, |el, server| {
+                el.child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .child(details::subtitle(t, server)),
+                )
+            });
 
-        if let (Some(alias), Some(host), Some(port), Some(user), Some(note)) = (
+        if draft.from_config {
+            if let Some(saved) = saved {
+                let id = saved.id.clone();
+                let revision = snap.revision;
+                form = form.child(
+                    col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(t.ui))
+                                .text_color(t.c("shell-ink"))
+                                .child(format!(
+                                    "{} · {}",
+                                    t.setting("sshServers.edit.address"),
+                                    details::address(saved)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.c("shell-muted"))
+                                .text_size(px(t.ui - 1.))
+                                .child(t.setting("sshServers.edit.addressConfigHint")),
+                        )
+                        .when(self.local_ssh_available(), |el| {
+                            el.child(row().child(secondary_btn(
+                                t,
+                                "ssh-open-config",
+                                t.setting("sshServers.edit.openConfig"),
+                                None,
+                                cx,
+                                move |this, _, cx| this.open_saved_ssh_config(&id, revision, cx),
+                            )))
+                        }),
+                );
+            }
+        } else if let (Some(alias), Some(host), Some(port), Some(user)) = (
             &self.live_ssh.alias_input,
             &self.live_ssh.host_input,
             &self.live_ssh.port_input,
             &self.live_ssh.user_input,
-            &self.live_ssh.note_input,
         ) {
             form = form
-                .child(field_input(t, t.tr("Alias", "别名"), alias, true))
-                .child(field_input(t, t.tr("Host", "主机"), host, true))
+                .child(field_input(
+                    t,
+                    t.setting("sshServers.fields.alias"),
+                    alias,
+                    true,
+                ))
+                .child(field_input(
+                    t,
+                    t.setting("sshServers.fields.host"),
+                    host,
+                    true,
+                ))
                 .child(
                     row()
                         .gap(px(8.))
-                        .child(div().flex_1().child(field_input(
+                        .child(div().flex_1().min_w_0().child(field_input(
                             t,
-                            t.tr("Username", "用户名"),
+                            t.setting("sshServers.fields.username"),
                             user,
                             true,
                         )))
                         .child(div().w(px(96.)).child(field_input(
                             t,
-                            t.tr("Port", "端口"),
+                            t.setting("sshServers.fields.port"),
                             port,
                             true,
                         ))),
                 )
-                .child(field_input(t, t.tr("Note", "备注"), note, false));
+                .child(self.server_jump_field(snap, draft, cx));
+        }
+        form = form.child(self.server_group_field(cx));
+        if let Some(note) = &self.live_ssh.note_input {
+            form = form.child(field_input(
+                t,
+                t.setting("sshServers.fields.note"),
+                note,
+                false,
+            ));
         }
 
         let tier_seg = segmented(
@@ -931,53 +562,24 @@ impl Workbench {
                 .child(signin_seg),
         );
 
-        if draft.sign_in == SshSignIn::Credential {
-            let mut cred_bar = row().flex_wrap().gap(px(6.));
-            if snap.credentials.is_empty() {
-                cred_bar = cred_bar.child(
-                    div()
-                        .text_size(px(t.ui - 1.5))
-                        .text_color(t.c("shell-muted"))
-                        .child(t.tr(
-                            "No saved credentials yet; add an SSH Agent credential below.",
-                            "暂无可选凭据，请先在下方添加 SSH Agent 凭据。",
-                        )),
-                );
-            } else {
-                for (idx, cred) in snap.credentials.iter().enumerate() {
-                    let selected = draft.credential_id.as_deref() == Some(cred.id.as_str());
-                    let id = cred.id.clone();
-                    let label = format!("{} ({})", cred.name, auth_label(cred, t));
-                    cred_bar = cred_bar.child(if selected {
-                        primary_btn(
-                            t,
-                            ("btn-ssh-pick-cred", idx),
-                            &label,
-                            None,
-                            cx,
-                            |_, _, _| {},
-                        )
-                    } else {
-                        secondary_btn(
-                            t,
-                            ("btn-ssh-pick-cred", idx),
-                            &label,
-                            None,
-                            cx,
-                            move |this, _, cx| {
-                                if let Some(d) = this.live_ssh.server_draft.as_mut() {
-                                    d.credential_id = Some(id.clone());
-                                    d.confirming = false;
-                                }
-                                cx.notify();
-                            },
-                        )
-                    });
-                }
-            }
-            form = form.child(cred_bar);
+        form = form.child(self.server_credential_field(snap, draft, cx));
+        if draft.tier == SshTier::Production {
+            form = form.child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("settings-warn-ink"))
+                    .child(t.setting("sshServers.edit.productionHint")),
+            );
         }
 
+        if let Some(server) = saved {
+            form = form.child(details::host_key(
+                t,
+                server,
+                self.settings.code_family(),
+                cx,
+            ));
+        }
         if let Some(code) = form_error {
             form = form.child(
                 div()
@@ -1027,6 +629,15 @@ impl Workbench {
     ) -> Div {
         let confirming =
             matches!(confirm, Some(ConfirmAction::DeleteCredential(id)) if id == &cred.id);
+        let (used, encrypted) = self.live_ssh.snapshot.as_ref().map_or((0, false), |snap| {
+            (
+                snap.servers
+                    .iter()
+                    .filter(|server| server.credential_id.as_ref() == Some(&cred.id))
+                    .count(),
+                snap.encrypted_secrets,
+            )
+        });
         let cred_id = cred.id.clone();
         let actions = if confirming {
             row()
@@ -1050,17 +661,30 @@ impl Workbench {
                     move |this, _, cx| this.confirm_delete_ssh_credential(&cred_id, cx),
                 ))
         } else {
-            row().child(danger_btn(
-                t,
-                ("btn-ssh-cdel", idx),
-                t.tr("Delete", "删除"),
-                false,
-                cx,
-                move |this, _, cx| {
-                    this.live_ssh.confirm = Some(ConfirmAction::DeleteCredential(cred_id.clone()));
-                    cx.notify();
-                },
-            ))
+            let editing = cred.clone();
+            row()
+                .gap(px(5.))
+                .child(ghost_btn(
+                    t,
+                    ("btn-ssh-cedit", idx),
+                    t.setting("sshServers.credentials.rotate"),
+                    cx,
+                    move |this, window, cx| {
+                        this.open_ssh_cred_form(Some(editing.clone()), window, cx)
+                    },
+                ))
+                .child(danger_btn(
+                    t,
+                    ("btn-ssh-cdel", idx),
+                    t.tr("Delete", "删除"),
+                    false,
+                    cx,
+                    move |this, _, cx| {
+                        this.live_ssh.confirm =
+                            Some(ConfirmAction::DeleteCredential(cred_id.clone()));
+                        cx.notify();
+                    },
+                ))
         };
 
         row()
@@ -1085,127 +709,33 @@ impl Workbench {
                             .text_color(t.c("shell-ink"))
                             .child(SharedString::from(cred.name.clone())),
                     )
-                    .child(status_pill(t, PillTone::Neutral, auth_label(cred, t)))
+                    .child(status_pill(
+                        t,
+                        PillTone::Neutral,
+                        details::credential_badge(t, cred, encrypted),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .child(if cred.auth_type == SshAuthType::ManagedPassword {
+                                t.setting("sshServers.credentials.passwordMasked")
+                            } else {
+                                auth_label(cred, t)
+                            }),
+                    )
                     .when_some(cred.key_algorithm.as_deref(), |el, algo| {
                         el.child(status_pill(t, PillTone::Accent, algo))
+                    })
+                    .when(used > 0, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(t.ui - 1.))
+                                .text_color(t.c("shell-muted"))
+                                .child(details::used_by(t, used)),
+                        )
                     }),
             )
             .child(actions)
-    }
-
-    fn render_cred_form(
-        &self,
-        t: Theme,
-        encrypted_secrets: bool,
-        draft: &CredentialDraft,
-        form_error: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut form = col()
-            .p(px(12.))
-            .gap(px(8.))
-            .rounded(px(9.))
-            .bg(t.c("bg-surface"))
-            .border_1()
-            .border_color(t.c("border-default"))
-            .child(
-                div()
-                    .text_size(px(t.ui - 0.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("shell-ink"))
-                    .child(t.tr("Add SSH credential", "添加 SSH 凭据")),
-            );
-
-        if let Some(name_in) = &self.live_ssh.cred_name_input {
-            form = form.child(field_input(t, t.tr("Name", "名称"), name_in, false));
-        }
-
-        if encrypted_secrets {
-            form = form.child(segmented(
-                t,
-                "seg-ssh-cred-kind",
-                draft.kind,
-                &[
-                    (CredKind::SshAgent, t.tr("SSH Agent", "SSH Agent")),
-                    (CredKind::ManagedPassword, t.tr("Password", "密码")),
-                ],
-                cx,
-                |this, kind, _, cx| {
-                    if let Some(d) = this.live_ssh.cred_draft.as_mut() {
-                        d.kind = kind;
-                        d.confirming = false;
-                    }
-                    cx.notify();
-                },
-            ));
-        }
-
-        match draft.kind {
-            CredKind::SshAgent => {
-                form = form.child(segmented(
-                    t,
-                    "seg-ssh-agent-preset",
-                    draft.agent_preset,
-                    &[
-                        (AgentPreset::System, t.tr("System agent", "系统 Agent")),
-                        (AgentPreset::OnePassword, "1Password"),
-                    ],
-                    cx,
-                    |this, preset, _, cx| {
-                        if let Some(d) = this.live_ssh.cred_draft.as_mut() {
-                            d.agent_preset = preset;
-                            d.confirming = false;
-                        }
-                        cx.notify();
-                    },
-                ));
-            }
-            CredKind::ManagedPassword => {
-                if let Some(secret_in) = &self.live_ssh.cred_secret_input {
-                    form = form.child(field_input(t, t.tr("Password", "密码"), secret_in, true));
-                }
-            }
-        }
-
-        if let Some(code) = form_error {
-            form = form.child(
-                div()
-                    .text_size(px(t.ui - 1.5))
-                    .text_color(t.c("danger"))
-                    .child(safe_error_text(code, t)),
-            );
-        }
-
-        form.child(
-            row()
-                .justify_end()
-                .gap(px(8.))
-                .child(ghost_btn(
-                    t,
-                    "btn-ssh-cred-cancel",
-                    t.tr("Cancel", "取消"),
-                    cx,
-                    |this, window, cx| {
-                        if let Some(ent) = &this.live_ssh.cred_secret_input {
-                            ent.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                        }
-                        this.live_ssh.cred_draft = None;
-                        this.live_ssh.form_error = None;
-                        cx.notify();
-                    },
-                ))
-                .child(primary_btn(
-                    t,
-                    "btn-ssh-cred-save",
-                    if draft.confirming {
-                        t.tr("Confirm save", "确认保存")
-                    } else {
-                        t.tr("Save credential", "保存凭据")
-                    },
-                    None,
-                    cx,
-                    |this, window, cx| this.submit_ssh_cred_form(window, cx),
-                )),
-        )
     }
 }

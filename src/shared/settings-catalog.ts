@@ -2794,6 +2794,15 @@ const ENTRIES = {
     part: 'host',
     kind: 'info',
   },
+  'memory.botEnabled': {
+    section: 'memory',
+    row: 'bot-enabled',
+    name: 'memory.botSwitch.name',
+    description: 'memory.botSwitch.on',
+    keywords: ['memory.keywords', 'memory.botSwitch.keywords'],
+    part: 'host',
+    kind: 'info',
+  },
   'memory.defaultBackend': {
     section: 'memory',
     row: 'providers',
@@ -3272,6 +3281,16 @@ const ENTRIES = {
     options: ON_OFF,
     get: (file) => file.remote.direct.enabled,
     patch: (value) => ({ remote: { direct: { enabled: value === true } } }),
+  },
+  'remote.direct-web': {
+    section: 'remote',
+    row: 'direct-web',
+    group: 'remote.direct.group',
+    name: 'remote.direct.web.name',
+    description: 'remote.direct.web.description',
+    keywords: 'remote.direct.web.keywords',
+    part: 'host',
+    kind: 'action',
   },
   'remote.direct-port': {
     section: 'remote',

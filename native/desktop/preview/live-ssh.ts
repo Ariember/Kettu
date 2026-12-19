@@ -11,6 +11,10 @@ import type { HostToMain } from '@shared/host-control'
 import { writeLog } from '@shared/log/process-log'
 import {
   isValidSshAlias,
+  isConfigSshServer,
+  normalizeSshGroups,
+  parseSshCsvBatch,
+  validateJumpChain,
   isValidSshHost,
   isValidSshPort,
   isValidSshUsername,
@@ -24,6 +28,7 @@ import {
   type SshAuditRecord,
   type SshAuthType,
   type SshCredentialMeta,
+  type SshCredentialSecret,
   type SshImportCandidate,
   type SshRemoteOsFamily,
   type SshSecretsPush,
@@ -41,14 +46,31 @@ import type { Logger } from '../../../src/host-services/log'
 import { SshAuditLog, sshAuditFile } from '../../../src/host-services/ssh-audit'
 import { defaultSshConfigFile, type Resolve } from '../../../src/host-services/ssh-config'
 import { sshKnownHostsFile } from '../../../src/host-services/ssh-known-hosts'
-import { SshSecretsStore, sshSecretsFile } from '../../../src/host-services/ssh-secrets'
+import {
+  deriveSshKeyFingerprint,
+  SshSecretsStore,
+  sshSecretsFile,
+} from '../../../src/host-services/ssh-secrets'
 import { SshVault, sshVaultFile } from '../../../src/host-services/ssh-vault'
 import type { IdentityCipher } from '../../../src/host-services/remote-identity'
 import { liveIdentityCipher } from './live-identity-cipher'
 import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
+import { credentialInput, inspectSelectedKey } from './live-ssh-credential'
+import { currentServerResult, keyReview, trustedKey, type KeyReview } from './live-ssh-trust'
+import { openVerifiedSshConfig, type ConfigActions } from './live-ssh-config'
 
 export type SshHostBridge = Pick<AgentHost, 'setSshVault' | 'setSshSecrets'>
+
+// Host-only sync cannot read credential values, run commands or trust keys.
+export type SyncedSshVault = Pick<
+  SshVault,
+  | 'snapshot'
+  | 'upsertServer'
+  | 'upsertSyncedCredential'
+  | 'deleteServers'
+  | 'deleteSyncedCredentials'
+>
 
 export interface LiveSshLoadOptions {
   cipher?: IdentityCipher
@@ -72,10 +94,13 @@ export interface WireSshServer {
   signIn: SshSignInMode
   source: SshServerSource
   proxyJump: string | null
+  jumpServerId: string | null
   credentialId: string | null
   credentialName: string | null
   hasHostKey: boolean
   hostKeyAlgorithm: string | null
+  trustedKey: ReturnType<typeof trustedKey>
+  keyReview: KeyReview | null
   checkStatus: SshServerCheckStatus | null
   checkedAt: number | null
   remoteOs: SshRemoteOsFamily | null
@@ -90,6 +115,7 @@ export interface WireSshCredential {
   hasPassphrase: boolean
   agentProvider: SshAgentProvider | null
   hasAgentKeyFilter: boolean
+  hasAgentSocket: boolean
   hasKeyFile: boolean
   updatedAt: number
 }
@@ -127,12 +153,10 @@ export interface WireSshSnapshot {
 }
 
 const LOG_SOURCE = 'ssh'
-const MAX_AUDIT_RETURN = 50
+const MAX_AUDIT_RETURN = 200
 const MAX_IMPORT_CACHE_MS = 10 * 60_000
 const MAX_ID_CHARS = 128
-const MAX_NAME_CHARS = 80
 const MAX_NOTE_CHARS = 240
-const MAX_PASSWORD_CHARS = 4096
 
 const AUDIT_ACTIONS: ReadonlySet<string> = new Set<SshAuditAction>([
   'grant',
@@ -184,15 +208,6 @@ function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>)
 function isSafeString(value: unknown, maxLen: number): value is string {
   return (
     typeof value === 'string' && value.length <= maxLen && !/[\p{Cc}\ud800-\udfff]/u.test(value)
-  )
-}
-
-function isSafePassword(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length > 0 &&
-    Buffer.byteLength(value, 'utf8') <= MAX_PASSWORD_CHARS &&
-    !/[\0\r\n\ud800-\udfff]/u.test(value)
   )
 }
 
@@ -303,6 +318,7 @@ function projectServer(
   credNames: ReadonlyMap<string, string>,
 ): WireSshServer {
   const credId = server.credentialId ?? null
+  const trusted = trustedKey(server)
   return {
     id: server.id,
     alias: server.alias,
@@ -315,10 +331,13 @@ function projectServer(
     signIn: serverSignInMode(server),
     source: server.source ?? (serverSignInMode(server) === 'ssh_config' ? 'ssh_config' : 'manual'),
     proxyJump: server.proxyJump ?? null,
+    jumpServerId: server.jumpServerId ?? null,
     credentialId: credId,
     credentialName: credId ? (credNames.get(credId) ?? null) : null,
     hasHostKey: server.hostKey !== undefined,
-    hostKeyAlgorithm: server.hostKey?.algorithm ?? null,
+    hostKeyAlgorithm: trusted?.algorithm ?? null,
+    trustedKey: trusted,
+    keyReview: keyReview(server),
     checkStatus: server.lastCheck?.status ?? null,
     checkedAt: server.lastCheck?.checkedAt ?? null,
     remoteOs: server.remoteOs ?? null,
@@ -335,6 +354,7 @@ function projectCredential(cred: SshCredentialMeta): WireSshCredential {
     hasPassphrase: cred.hasPassphrase === true,
     agentProvider: cred.agentProvider ?? null,
     hasAgentKeyFilter: Boolean(cred.agentPublicKey),
+    hasAgentSocket: Boolean(cred.agentSocketPath),
     hasKeyFile: Boolean(cred.keyFilePath),
     updatedAt: cred.updatedAt,
   }
@@ -356,6 +376,7 @@ function projectAuditEntry(rec: SshAuditRecord): WireSshAuditEntry {
 }
 
 interface CachedImportBatch {
+  source: 'config' | 'csv'
   token: string
   revision: number
   createdAt: number
@@ -484,8 +505,14 @@ export class LiveSsh {
       this.enqueueBackground(async () => {
         if (this.closed || this.unavailable || !this.vault) return
         await this.prepareWrite()
-        await this.vault.applyProbeResults(results)
+        const byId = new Map(this.vault.snapshot().servers.map((server) => [server.id, server]))
+        const current = results.filter((result) =>
+          currentServerResult(byId.get(result.serverId), result),
+        )
+        if (!current.length) return
+        await this.vault.applyProbeResults(current)
         this.revision += 1
+        this.importBatch = null
       })
       return true
     }
@@ -524,9 +551,192 @@ export class LiveSsh {
     })
   }
 
+  syncAvailable(): boolean {
+    return !this.closed && !this.unavailable
+  }
+
+  // Only host-side E2EE sync can request these. The public snapshot never contains credentials.
+  syncSecrets(
+    assertAlive: () => void,
+    change?: { id: string; secret: SshCredentialSecret | null },
+  ) {
+    return this.runSerialized(async () => {
+      assertAlive()
+      const { vault } = this.requireAvailable()
+      const secrets = this.secrets
+      if (!this.encryptedSecrets || !secrets || secrets.pushPayload().plainText)
+        throw new PreviewError('operation_restricted')
+      if (!change) return secrets.pushPayload().byId
+      const { id, secret } = change
+      if (secret) {
+        const meta = vault.snapshot().credentials.find((cred) => cred.id === id)
+        if (!meta) throw new PreviewError('conflict')
+        if (meta.authType === 'managed_key' && secret.privateKey && !secret.password) {
+          const key = deriveSshKeyFingerprint(secret.privateKey, secret.passphrase)
+          if (meta.keyFingerprint && key.fingerprint !== meta.keyFingerprint)
+            throw new PreviewError('conflict')
+        } else if (
+          meta.authType !== 'managed_password' ||
+          !secret.password ||
+          secret.privateKey ||
+          secret.passphrase
+        ) {
+          throw new PreviewError('conflict')
+        }
+      }
+      await this.prepareWrite()
+      assertAlive()
+      if (!this.syncAvailable()) throw new PreviewError('session_closed')
+      try {
+        if (secret) await secrets.set(id, secret)
+        else await secrets.delete(id)
+      } catch {
+        this.unavailable = true
+        this.pushVault(EMPTY_VAULT)
+        this.pushSecrets(EMPTY_SECRETS)
+        throw new PreviewError('request_failed')
+      }
+      this.revision += 1
+      this.importBatch = null
+      assertAlive()
+      return secrets.pushPayload().byId
+    })
+  }
+
+  syncSnapshot() {
+    return this.runSerialized(async () => {
+      const { vault } = this.requireAvailable()
+      const { servers, credentials } = vault.snapshot()
+      return { servers, credentials, revision: this.revision }
+    })
+  }
+
+  syncMutation(
+    expectedRevision: number,
+    work: (vault: SyncedSshVault, hasSecret: (id: string) => boolean) => Promise<void>,
+  ): Promise<void> {
+    return this.runMutation(expectedRevision, async (vault) => {
+      const secrets = this.secrets
+      if (!secrets || !this.syncAvailable()) throw new PreviewError('operation_restricted')
+      await work(vault, (id) => secrets.has(id))
+    })
+  }
+
+  async openConfig(serverId: string, expectedRevision: number, actions?: ConfigActions) {
+    return this.runSerialized(async () => {
+      const { vault } = this.requireAvailable()
+      if (this.revision !== expectedRevision) throw new PreviewError('conflict')
+      const server = vault.snapshot().servers.find((item) => item.id === serverId)
+      if (!server) throw new PreviewError('not_found')
+      if (!isConfigSshServer(server)) throw new PreviewError('operation_restricted')
+      let file: string
+      try {
+        file = await vault.configFileFor(serverId)
+      } catch {
+        throw new PreviewError('operation_restricted')
+      }
+      return openVerifiedSshConfig(
+        file,
+        () => !this.closed && !this.unavailable && this.revision === expectedRevision,
+        actions,
+      )
+    })
+  }
+
   async setEnabled(enabled: boolean, expectedRevision: number): Promise<void> {
     await this.runMutation(expectedRevision, async (vault) => {
       await vault.setEnabled(enabled)
+    })
+  }
+
+  async trustKey(serverId: string, review: KeyReview, expectedRevision: number) {
+    await this.runMutation(expectedRevision, async (vault) => {
+      const server = vault.snapshot().servers.find((s) => s.id === serverId)
+      if (!server) throw new PreviewError('not_found')
+      const observed = keyReview(server)
+      if (
+        !observed ||
+        observed.algorithm !== review.algorithm ||
+        observed.fingerprint !== review.fingerprint ||
+        observed.expected !== review.expected
+      )
+        throw new PreviewError('conflict')
+      // Never accept key material or a host pattern from the wire.
+      await vault.trustHostKeys([
+        {
+          serverId,
+          algorithm: observed.algorithm,
+          fingerprint: observed.fingerprint,
+          replace: observed.expected !== null,
+        },
+      ])
+    })
+  }
+
+  previewCsv(text: string) {
+    return this.runSerialized(async () => {
+      const { vault } = this.requireAvailable()
+      this.importBatch = null
+      const snap = vault.snapshot()
+      const aliases = new Set(snap.servers.map((server) => server.alias.toLowerCase()))
+      const parsed = parseSshCsvBatch(text, aliases)
+      const candidates = parsed.candidates.filter((item) => !item.alreadyAdded)
+      if (candidates.length + snap.servers.length > MAX_MANAGED_SSH_SERVERS)
+        throw new PreviewError('invalid_request')
+      const token = 'ssh_csv_' + randomUUID()
+      if (candidates.length > 0) {
+        this.importBatch = {
+          source: 'csv',
+          token,
+          revision: this.revision,
+          createdAt: Date.now(),
+          candidates,
+        }
+      }
+      // Parser explanations can contain pieces of pasted input. Project only
+      // typed validation codes, never endpoints, passwords or free-form reasons.
+      return {
+        importToken: candidates.length ? token : null,
+        revision: this.revision,
+        ready: candidates.length,
+        skipped: parsed.candidates.length - candidates.length,
+        errors: parsed.errors.slice(0, 4).map(({ line, reason, aliasError }) => ({
+          line,
+          code:
+            aliasError ??
+            (reason.startsWith('Invalid port')
+              ? 'port'
+              : reason.startsWith('Invalid username')
+                ? 'user'
+                : reason.startsWith('Invalid host')
+                  ? 'host'
+                  : reason.startsWith('Duplicate alias')
+                    ? 'duplicate'
+                    : 'endpoint'),
+        })),
+      }
+    })
+  }
+
+  async importCsv(importToken: string, credentialId: string | null, expectedRevision: number) {
+    return this.runMutation(expectedRevision, async (vault) => {
+      const batch = this.importBatch
+      if (
+        !batch ||
+        batch.source !== 'csv' ||
+        batch.token !== importToken ||
+        batch.revision !== expectedRevision ||
+        Date.now() - batch.createdAt > MAX_IMPORT_CACHE_MS
+      )
+        throw new PreviewError('conflict')
+      if (credentialId && !vault.snapshot().credentials.some((c) => c.id === credentialId))
+        throw new PreviewError('invalid_request')
+      this.importBatch = null
+      const result = await vault.importServers(batch.candidates, {
+        signIn: 'credential',
+        ...(credentialId ? { credentialId } : {}),
+      })
+      return { importedCount: result.imported.length, skippedCount: result.skipped.length }
     })
   }
 
@@ -554,6 +764,7 @@ export class LiveSsh {
       }
       const token = `ssh_imp_${randomUUID()}`
       this.importBatch = {
+        source: 'config',
         token,
         revision: this.revision,
         createdAt: Date.now(),
@@ -580,11 +791,13 @@ export class LiveSsh {
     aliases: readonly string[],
     tier: SshServerTier,
     expectedRevision: number,
+    group?: string,
   ): Promise<{ importedCount: number; skippedCount: number }> {
     return this.runMutation(expectedRevision, async (vault) => {
       const batch = this.importBatch
       if (
         !batch ||
+        batch.source !== 'config' ||
         batch.token !== importToken ||
         batch.revision !== expectedRevision ||
         Date.now() - batch.createdAt > MAX_IMPORT_CACHE_MS
@@ -593,9 +806,18 @@ export class LiveSsh {
       }
       const wanted = new Set(aliases)
       const selected = batch.candidates.filter((c) => wanted.has(c.alias))
-      if (selected.length === 0) throw new PreviewError('invalid_request')
+      if (
+        selected.length === 0 ||
+        selected.length !== aliases.length ||
+        selected.some((c) => c.alreadyAdded)
+      )
+        throw new PreviewError('invalid_request')
       this.importBatch = null
-      const result = await vault.importServers(selected, { tier, signIn: 'ssh_config' })
+      const result = await vault.importServers(selected, {
+        tier,
+        signIn: 'ssh_config',
+        ...(group ? { group } : {}),
+      })
       return { importedCount: result.imported.length, skippedCount: result.skipped.length }
     })
   }
@@ -611,14 +833,36 @@ export class LiveSsh {
       note: string
       signIn: SshSignInMode
       credentialId: string | null
+      group?: string
+      jumpServerId?: string | null
     },
     expectedRevision: number,
   ): Promise<void> {
     await this.runMutation(expectedRevision, async (vault) => {
       const snap = vault.snapshot()
-      if (input.id && !snap.servers.some((s) => s.id === input.id)) {
-        throw new PreviewError('not_found')
-      }
+      const existing = input.id ? snap.servers.find((s) => s.id === input.id) : undefined
+      if (input.id && !existing) throw new PreviewError('not_found')
+      // Imported connection details belong to the SSH config. Its addresses
+      // and jump chain cannot be silently replaced by a metadata edit.
+      if (
+        existing &&
+        isConfigSshServer(existing) &&
+        (input.alias !== existing.alias ||
+          input.host !== existing.host ||
+          input.port !== existing.port ||
+          input.username !== existing.username ||
+          (input.jumpServerId !== undefined &&
+            input.jumpServerId !== (existing.jumpServerId ?? null)))
+      )
+        throw new PreviewError('operation_restricted')
+      if (input.jumpServerId && validateJumpChain(snap.servers, input.id, input.jumpServerId))
+        throw new PreviewError('invalid_request')
+      const groups =
+        input.group === undefined
+          ? (existing?.groups ?? [])
+          : input.group
+            ? normalizeSshGroups([input.group, ...(existing?.groups.slice(1) ?? [])])
+            : []
       if (!input.id && snap.servers.length >= MAX_MANAGED_SSH_SERVERS) {
         throw new PreviewError('operation_restricted')
       }
@@ -643,6 +887,9 @@ export class LiveSsh {
         port: input.port,
         username: input.username,
         tier: input.tier,
+        groups,
+        source: existing && isConfigSshServer(existing) ? 'ssh_config' : 'manual',
+        ...(input.jumpServerId !== undefined ? { jumpServerId: input.jumpServerId } : {}),
         note: input.note,
         signIn: input.signIn,
         credentialId: input.signIn === 'credential' ? input.credentialId : null,
@@ -660,16 +907,15 @@ export class LiveSsh {
     })
   }
 
-  async upsertCredential(
-    input: {
-      id?: string
-      name: string
-      authType: 'ssh_agent' | 'managed_password'
-      agentProvider?: 'system' | '1password'
-      password?: string
-    },
-    expectedRevision: number,
-  ): Promise<void> {
+  async inspectKeyFile(file: unknown, expectedRevision: number) {
+    return this.runSerialized(async () => {
+      this.requireAvailable()
+      if (expectedRevision !== this.revision) throw new PreviewError('conflict')
+      return inspectSelectedKey(file)
+    })
+  }
+
+  async upsertCredential(input: Record<string, unknown>, expectedRevision: number): Promise<void> {
     await this.runMutation(expectedRevision, async (vault) => {
       const snap = vault.snapshot()
       const existing = input.id ? snap.credentials.find((c) => c.id === input.id) : undefined
@@ -677,26 +923,14 @@ export class LiveSsh {
       if (!existing && snap.credentials.length >= MAX_SSH_CREDENTIALS) {
         throw new PreviewError('operation_restricted')
       }
-      if (input.authType === 'managed_password') {
-        // Strictly require OS-backed encryption before persisting any secret; never fall back to plaintext.
-        if (!this.encryptedSecrets) throw new PreviewError('operation_restricted')
-        if (!input.password && existing?.authType !== 'managed_password') {
-          throw new PreviewError('invalid_request')
-        }
-        await vault.upsertCredential({
-          ...(input.id ? { id: input.id } : {}),
-          name: input.name,
-          authType: 'managed_password',
-          ...(input.password ? { password: input.password } : {}),
-        })
-        return
-      }
-      await vault.upsertCredential({
-        ...(input.id ? { id: input.id } : {}),
-        name: input.name,
-        authType: 'ssh_agent',
-        agentProvider: input.agentProvider ?? 'system',
-      })
+      const checked = await credentialInput(
+        input,
+        existing,
+        existing ? this.secrets?.get(existing.id) : undefined,
+        this.encryptedSecrets,
+      )
+      if (this.closed || this.unavailable) throw new PreviewError('operation_restricted')
+      await vault.upsertCredential(checked)
     })
   }
 
@@ -791,11 +1025,30 @@ export class LiveSsh {
 const READ_KEYS = new Set(['action'])
 const SET_ENABLED_KEYS = new Set(['action', 'enabled', 'confirmed', 'expectedRevision'])
 const DISCOVER_KEYS = new Set(['action'])
+const OPEN_CONFIG_KEYS = new Set(['action', 'serverId', 'confirmed', 'expectedRevision'])
+const TRUST_KEYS = new Set([
+  'action',
+  'serverId',
+  'algorithm',
+  'fingerprint',
+  'expected',
+  'confirmed',
+  'expectedRevision',
+])
+const PREVIEW_CSV_KEYS = new Set(['action', 'text'])
+const IMPORT_CSV_KEYS = new Set([
+  'action',
+  'importToken',
+  'credentialId',
+  'confirmed',
+  'expectedRevision',
+])
 const IMPORT_KEYS = new Set([
   'action',
   'importToken',
   'aliases',
   'tier',
+  'group',
   'confirmed',
   'expectedRevision',
 ])
@@ -807,6 +1060,8 @@ const UPSERT_SERVER_KEYS = new Set([
   'port',
   'username',
   'tier',
+  'group',
+  'jumpServerId',
   'note',
   'signIn',
   'credentialId',
@@ -814,17 +1069,16 @@ const UPSERT_SERVER_KEYS = new Set([
   'expectedRevision',
 ])
 const DELETE_SERVER_KEYS = new Set(['action', 'serverId', 'confirmed', 'expectedRevision'])
-const UPSERT_CRED_KEYS = new Set([
-  'action',
-  'id',
-  'name',
-  'authType',
-  'agentProvider',
-  'password',
-  'confirmed',
-  'expectedRevision',
-])
+const INSPECT_FILE_KEYS = new Set(['action', 'keyFilePath', 'confirmed', 'expectedRevision'])
 const DELETE_CRED_KEYS = new Set(['action', 'credentialId', 'confirmed', 'expectedRevision'])
+
+function primaryGroup(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined
+  if (!isSafeString(raw, 48)) throw new PreviewError('invalid_request')
+  const group = raw.trim()
+  if (group && normalizeSshGroups([group]).length !== 1) throw new PreviewError('invalid_request')
+  return group
+}
 
 function requireConfirmedRevision(raw: Record<string, unknown>): number {
   if (raw.confirmed !== true) throw new PreviewError('operation_restricted')
@@ -842,6 +1096,7 @@ export class SshService {
   constructor(
     private readonly ctx: ServiceContext,
     private readonly ssh: LiveSsh,
+    private readonly configActions?: ConfigActions,
   ) {}
 
   private async queryRuntimeCounts(): Promise<{
@@ -881,6 +1136,56 @@ export class SshService {
         await this.ssh.setEnabled(data.enabled, rev)
         return this.snapshot()
       }
+      case 'openConfig': {
+        if (!hasOnlyKeys(data, OPEN_CONFIG_KEYS)) throw new PreviewError('unexpected_field')
+        if (!isSafeString(data.serverId, MAX_ID_CHARS) || !data.serverId)
+          throw new PreviewError('invalid_request')
+        const revision = requireConfirmedRevision(data)
+        return this.ssh.openConfig(data.serverId, revision, this.configActions)
+      }
+      case 'trustKey': {
+        if (!hasOnlyKeys(data, TRUST_KEYS)) throw new PreviewError('unexpected_field')
+        const revision = requireConfirmedRevision(data)
+        if (
+          !isSafeString(data.serverId, MAX_ID_CHARS) ||
+          !data.serverId ||
+          !isSafeString(data.algorithm, 128) ||
+          !isSafeString(data.fingerprint, 64) ||
+          (data.expected !== null && !isSafeString(data.expected, 64))
+        )
+          throw new PreviewError('invalid_request')
+        await this.ssh.trustKey(
+          data.serverId,
+          { algorithm: data.algorithm, fingerprint: data.fingerprint, expected: data.expected },
+          revision,
+        )
+        return this.snapshot()
+      }
+      case 'previewCsv': {
+        if (!hasOnlyKeys(data, PREVIEW_CSV_KEYS)) throw new PreviewError('unexpected_field')
+        if (
+          typeof data.text !== 'string' ||
+          !data.text.trim() ||
+          Buffer.byteLength(data.text, 'utf8') > 65536 ||
+          data.text.includes('\0')
+        )
+          throw new PreviewError('invalid_request')
+        return this.ssh.previewCsv(data.text)
+      }
+      case 'importCsv': {
+        if (!hasOnlyKeys(data, IMPORT_CSV_KEYS)) throw new PreviewError('unexpected_field')
+        const rev = requireConfirmedRevision(data)
+        if (!isSafeString(data.importToken, 128) || !data.importToken.startsWith('ssh_csv_'))
+          throw new PreviewError('invalid_request')
+        const credentialId = data.credentialId ?? null
+        if (
+          credentialId !== null &&
+          (!isSafeString(credentialId, MAX_ID_CHARS) || !credentialId.trim())
+        )
+          throw new PreviewError('invalid_request')
+        const imported = await this.ssh.importCsv(data.importToken, credentialId, rev)
+        return { ...(await this.snapshot()), ...imported }
+      }
       case 'discoverConfig': {
         if (!hasOnlyKeys(data, DISCOVER_KEYS)) throw new PreviewError('unexpected_field')
         return this.ssh.discoverConfig()
@@ -907,7 +1212,13 @@ export class SshService {
               : (() => {
                   throw new PreviewError('invalid_request')
                 })()
-        const imported = await this.ssh.importConfig(data.importToken, data.aliases, tier, rev)
+        const imported = await this.ssh.importConfig(
+          data.importToken,
+          data.aliases,
+          tier,
+          rev,
+          primaryGroup(data.group),
+        )
         return { ...(await this.snapshot()), ...imported }
       }
       case 'upsertServer': {
@@ -947,6 +1258,13 @@ export class SshService {
         ) {
           throw new PreviewError('invalid_request')
         }
+        const jumpServerId = data.jumpServerId
+        if (
+          jumpServerId !== null &&
+          jumpServerId !== undefined &&
+          (!isSafeString(jumpServerId, MAX_ID_CHARS) || !jumpServerId.trim())
+        )
+          throw new PreviewError('invalid_request')
         await this.ssh.upsertServer(
           {
             ...(data.id ? { id: data.id } : {}),
@@ -955,6 +1273,8 @@ export class SshService {
             port,
             username: data.username.trim(),
             tier: data.tier,
+            group: primaryGroup(data.group),
+            jumpServerId,
             note: note.trim(),
             signIn: data.signIn,
             credentialId,
@@ -972,8 +1292,11 @@ export class SshService {
         await this.ssh.deleteServer(data.serverId, rev)
         return this.snapshot()
       }
+      case 'inspectKeyFile': {
+        if (!hasOnlyKeys(data, INSPECT_FILE_KEYS)) throw new PreviewError('unexpected_field')
+        return this.ssh.inspectKeyFile(data.keyFilePath, requireConfirmedRevision(data))
+      }
       case 'upsertCredential': {
-        if (!hasOnlyKeys(data, UPSERT_CRED_KEYS)) throw new PreviewError('unexpected_field')
         const rev = requireConfirmedRevision(data)
         if (
           data.id !== undefined &&
@@ -981,36 +1304,7 @@ export class SshService {
         ) {
           throw new PreviewError('invalid_request')
         }
-        if (!isSafeString(data.name, MAX_NAME_CHARS) || data.name.trim().length === 0) {
-          throw new PreviewError('invalid_request')
-        }
-        if (data.authType !== 'ssh_agent' && data.authType !== 'managed_password') {
-          throw new PreviewError('invalid_request')
-        }
-        let agentProvider: 'system' | '1password' | undefined
-        if (data.agentProvider !== undefined) {
-          if (data.authType !== 'ssh_agent') throw new PreviewError('unexpected_field')
-          if (data.agentProvider !== 'system' && data.agentProvider !== '1password') {
-            throw new PreviewError('invalid_request')
-          }
-          agentProvider = data.agentProvider
-        }
-        let password: string | undefined
-        if (data.password !== undefined) {
-          if (data.authType !== 'managed_password') throw new PreviewError('unexpected_field')
-          if (!isSafePassword(data.password)) throw new PreviewError('invalid_request')
-          password = data.password
-        }
-        await this.ssh.upsertCredential(
-          {
-            ...(data.id ? { id: data.id } : {}),
-            name: data.name.trim(),
-            authType: data.authType,
-            ...(agentProvider ? { agentProvider } : {}),
-            ...(password ? { password } : {}),
-          },
-          rev,
-        )
+        await this.ssh.upsertCredential(data, rev)
         return this.snapshot()
       }
       case 'deleteCredential': {

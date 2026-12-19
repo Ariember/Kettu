@@ -65,6 +65,8 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "visual-tests")]
         crate::visual_tests::clear_targets();
+        self.sync_desktop_indicators(window, cx);
+        self.sync_global_shortcuts(window, cx);
         self.maybe_refresh_expired_plan_ring(cx);
         if self.onboarding.is_none() && self.services_ready() {
             self.ensure_live_inbox_loaded(cx);
@@ -73,16 +75,19 @@ impl Render for Workbench {
         self.sync_turn_undo_dialog(window, cx);
         let viewport = window.viewport_size();
         let (w, h) = (viewport.width.as_f32(), viewport.height.as_f32());
+        let recovery = self.theme_recovery_banner(w, window, cx);
+        let h = (h - recovery.as_ref().map_or(0., |(_, height)| *height)).max(1.);
         let t = self.theme;
         let mut root = div()
             .id("workbench")
             .relative()
             .size_full()
             .overflow_hidden()
-            .font_family(self.settings.ui_family())
+            .font(self.settings.ui_font())
             .text_size(px(t.ui))
             .line_height(px(20.))
             .bg(t.c("bg-sidebar"))
+            .children(self.settings.theme_background("window", t, 0.))
             .text_color(t.c("shell-row"))
             .track_focus(&self.focus)
             .when(
@@ -97,7 +102,10 @@ impl Render for Workbench {
                 this.finish_bottom_terminal_mouse_up(cx);
             }))
             .capture_key_down(cx.listener(|this, event, window, cx| {
-                if this.turn_undo_key(event, window, cx) {
+                if this.recover_theme_shortcut(event, window, cx)
+                    || this.theme_package_key(event, window, cx)
+                    || this.turn_undo_key(event, window, cx)
+                {
                     return;
                 }
                 this.handle_key(event, window, cx);
@@ -296,24 +304,38 @@ impl Render for Workbench {
                             ),
                     );
             }
+            // Interactive notices stay behind dialogs and confirmation surfaces.
+            if let Some(notice) = self.render_foreground_notice(w, cx) {
+                root = root.child(notice);
+            }
             if let Some(overlay) = self.overlay {
                 root = root.child(self.render_overlay(overlay, w, h, window, cx));
+            }
+            if let Some(dialog) =
+                crate::settings::themes::secure_dialog(|| self.theme_package_dialog(w, h, cx))
+            {
+                root = root.child(dialog);
             }
             if let Some(dialog) = self.render_turn_undo_dialog(w, h, cx) {
                 root = root.child(dialog);
             }
-            if let Some(prompt) = self.link_dialog(cx) {
+            if let Some(prompt) = crate::settings::themes::protected(|| self.link_dialog(cx)) {
                 root = root.child(prompt);
             }
             if let Some(picker) = self.render_remote_folder_picker(w, h, cx) {
                 root = root.child(picker);
             }
-            if let Some(prompt) = self.render_hosting_prompt(w, h, window, cx) {
+            if let Some(prompt) =
+                crate::settings::themes::protected(|| self.render_hosting_prompt(w, h, window, cx))
+            {
                 root = root.child(prompt);
             }
         }
         if let Some(indicator) = self.render_live_sharing_indicator(w, cx) {
             root = root.child(indicator);
+        }
+        if let Some(hint) = self.render_quit_hint() {
+            root = root.child(hint);
         }
         if let Some(text) = self.toast.as_ref() {
             root = root.child(
@@ -340,7 +362,15 @@ impl Render for Workbench {
         if let Some(sample) = crate::visual_tests::paint_sample(self, cx) {
             root = root.child(sample);
         }
-        root
+        if let Some((banner, _)) = recovery {
+            col()
+                .size_full()
+                .child(banner)
+                .child(root.h(px(h)))
+                .into_any_element()
+        } else {
+            root.into_any_element()
+        }
     }
 }
 
@@ -508,6 +538,10 @@ impl Workbench {
             };
             if ok != 0 {
                 self.sidebar.window_pinned = pin;
+                if self.settings.always_on_top != pin {
+                    self.settings.always_on_top = pin;
+                    self.sync_live_settings(cx);
+                }
                 cx.notify();
                 return;
             }
@@ -918,6 +952,7 @@ impl Workbench {
                         }
                     }))
                 })
+                .children(self.settings.theme_background("thread", t, 0.))
                 .child(self.render_thread(index, column, window, cx));
             if focused && available > 480. {
                 thread = thread

@@ -47,6 +47,8 @@ export interface DirectListenerOptions {
   host?: string
   interfaces?: () => Interfaces
   limits?: HandshakeLimits
+  /** Only installed by a host that can serve its packaged, opt-in web client. */
+  web?: { take(socket: Socket, limits: HandshakeLimits): void; endAll(): void }
   firstBytesTimeoutMs?: number
   /** Backoff delays (ms) for retrying transient `EADDRINUSE` binds; defaults to `PORT_IN_USE_RETRY_DELAYS_MS`. */
   retryDelaysMs?: readonly number[]
@@ -214,6 +216,7 @@ export class DirectListener {
   /** Close sockets that have not sent their handshake yet. */
   private endUnclaimed(): void {
     for (const socket of this.unread) socket.destroy()
+    this.options.web?.endAll()
   }
 
   /** Waits for a connection's first bytes, which say whether it is a channel or a browser's. */
@@ -249,15 +252,17 @@ export class DirectListener {
     }
     const first = (chunk: Buffer): void => {
       read()
-      // A Noise handshake starts with a short big-endian length. Reject HTTP methods
-      // before allocating a handshake slot, including requests from older clients.
-      if (chunk[0]! >= 0x41 && chunk[0]! <= 0x5a) {
+      // A Noise handshake starts with a short big-endian length. HTTP methods
+      // can be dispatched before allocating a handshake slot.
+      const http = chunk[0]! >= 0x41 && chunk[0]! <= 0x5a
+      if (http && !this.options.web) {
         socket.destroy()
         return
       }
       socket.pause()
       socket.unshift(chunk)
-      this.channel(socket)
+      if (http) this.options.web?.take(socket, this.limits)
+      else this.channel(socket)
       socket.resume()
     }
     socket.on('data', first)

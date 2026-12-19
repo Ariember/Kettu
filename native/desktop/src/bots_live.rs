@@ -1,4 +1,5 @@
 //! Live Bots state, host service responses, and pure validation helpers for GPUI `--live`.
+mod channels;
 use std::collections::HashMap;
 
 use gpui::{App, Context, Entity, Subscription, Window};
@@ -310,6 +311,10 @@ pub(crate) struct LiveBot {
     pub(crate) memory_count: usize,
     #[serde(default)]
     pub(crate) limits: LiveBotLimits,
+    #[serde(default)]
+    last_activity_at: Option<u64>,
+    #[serde(default)]
+    created_at: u64,
 }
 
 impl LiveBot {
@@ -723,6 +728,7 @@ enum ApplyOutcome {
 
 #[derive(Default)]
 pub(crate) struct State {
+    channel_settings: channels::State,
     pub(crate) bots: Vec<LiveBot>,
     pub(crate) requests: Vec<LiveBotRequest>,
     pub(crate) selected_bot_id: Option<String>,
@@ -763,7 +769,27 @@ pub(crate) struct State {
     pub(crate) subscriptions: Vec<Subscription>,
 }
 
+fn priority(status: &str, activity: Option<u64>, created: u64) -> (u8, std::cmp::Reverse<u64>) {
+    let rank = match status {
+        "needs_you" => 0,
+        "running" => 1,
+        "paused" => 3,
+        _ => 2,
+    };
+    (rank, std::cmp::Reverse(activity.unwrap_or(created)))
+}
+
 impl State {
+    pub(crate) fn sorted_bots(&self) -> Vec<&LiveBot> {
+        let mut bots: Vec<_> = self.bots.iter().collect();
+        bots.sort_by_key(|b| priority(&b.status, b.last_activity_at, b.created_at));
+        bots
+    }
+
+    pub(crate) fn needs_sidebar_load(&self) -> bool {
+        self.list_pending.is_none() && (self.dirty || (!self.loaded && !self.load_failed))
+    }
+
     pub(crate) fn is_loaded_for(&self, _row: usize) -> bool {
         self.loaded
     }
@@ -1648,8 +1674,8 @@ pub(crate) fn request_error_kind_label(kind: &str, t: Theme) -> &'static str {
 impl Workbench {
     /// Idempotent initial/refresh load called from the live Bots page render path.
     /// Never runs mutations or sends prompts automatically.
-    pub(crate) fn ensure_live_bots_loaded(&mut self, cx: &mut Context<Self>) {
-        if self.live.is_none() || !self.services_ready() {
+    pub(crate) fn ensure_live_bots_list(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.sessions.is_empty() {
             if self.live_bots.has_state() {
                 self.live_bots.clear_for_disconnect();
             }
@@ -1665,9 +1691,18 @@ impl Workbench {
             self.live_bots.dirty = false;
             if let Some(token) = self.send_service("bots", id, json!({ "action": "list" }), cx) {
                 self.live_bots.list_pending = Some(PendingSlot { token, id });
+            } else {
+                self.live_bots.load_failed = true;
             }
         }
+    }
 
+    pub(crate) fn ensure_live_bots_loaded(&mut self, cx: &mut Context<Self>) {
+        self.ensure_live_bots_list(cx);
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let id = self.active;
         // Load transcript lazily for the currently viewed chat or inspected work session.
         if self.live_bots.is_loaded_for(id)
             && self.live_bots.mode == LiveBotMode::Browse
@@ -2488,6 +2523,9 @@ impl Workbench {
             }
             return;
         }
+        if self.receive_bot_channels(token, &result, cx) {
+            return;
+        }
         match self.live_bots.apply_response(id, token, result) {
             ApplyOutcome::Ignored => {}
             ApplyOutcome::Updated => {
@@ -2530,6 +2568,20 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_shortlist_uses_need_then_activity_for_equal_status() {
+        let items = [
+            ("paused", Some(100), 0),
+            ("idle", None, 91),
+            ("running", Some(12), 0),
+            ("needs_you", Some(1), 0),
+            ("running", None, 18),
+        ];
+        let mut ordered = items;
+        ordered.sort_by_key(|(status, time, created)| priority(status, *time, *created));
+        assert_eq!(ordered, [items[3], items[4], items[2], items[1], items[0]]);
+    }
 
     fn sample_bot_json(id: &str, name: &str, paused: bool) -> Value {
         json!({

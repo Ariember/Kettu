@@ -359,6 +359,9 @@ export interface RelayClient {
   openSocket(url: string, pin?: string): WebSocket
   /** The relay regions; without them, the relays of `GET /v1` in their order. */
   regions?: ClientRegions
+  /** Display and time entries already admitted by an explicit discovery session.
+   * These do not act as a signed region list or authorize any new origin. */
+  discovered?: Required<Pick<ClientRegions, 'officialNodes' | 'measureClientRelays'>>
   /** An official relay refused the active credential (4401); `token` is the credential refused. */
   unauthorized?(token: string): void
   /**
@@ -3913,7 +3916,8 @@ export class HostClient {
     const inRanked = ranked.find((region) => region.id === id)
     if (inRanked) return inRanked.url
     if (id === 'main') return main
-    const listed = this.options.relay?.regions?.officialNodes?.().find((node) => node.id === id)
+    const source = this.options.relay?.regions ?? this.options.relay?.discovered
+    const listed = source?.officialNodes?.().find((node) => node.id === id)
     return listed?.url ?? null
   }
 
@@ -4570,7 +4574,7 @@ export class HostClient {
       }
     }
     const client = this.options.relay
-    const listed = client?.regions?.officialNodes?.(activeUrls) ?? []
+    const listed = (client?.regions ?? client?.discovered)?.officialNodes?.(activeUrls) ?? []
     const official: ClientRelayOfficialNode[] = listed.map((node) => ({
       ...node,
       inUse: activeUrls.has(node.url),
@@ -4627,6 +4631,8 @@ export class HostClient {
     const ownRelays = this.knownOwnRelays()
     if (this.options.relay?.regions?.measureClientRelays) {
       await this.options.relay.regions.measureClientRelays(ownRelays)
+    } else if (!this.options.relay?.regions && this.options.relay?.discovered) {
+      await this.options.relay.discovered.measureClientRelays()
     } else if (ownRelays.length > 0) {
       await this.options.relay?.regions?.measureOwnRelays?.(ownRelays, true)
     }

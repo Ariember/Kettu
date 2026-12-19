@@ -31,23 +31,7 @@ impl Serialize for Bytes {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // The pipe writer runs off the UI thread. Keep one shared copy in
         // drafts, the pending request and cancellation history until then.
-        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut encoded = String::with_capacity(self.0.len().div_ceil(3) * 4);
-        for chunk in self.0.chunks(3) {
-            let a = chunk[0];
-            let b = chunk.get(1).copied().unwrap_or(0);
-            let c = chunk.get(2).copied().unwrap_or(0);
-            let digit = |n: u8| TABLE[usize::from(n & 63)] as char;
-            encoded.push(digit(a >> 2));
-            encoded.push(digit((a << 4) | (b >> 4)));
-            encoded.push(if chunk.len() >= 2 {
-                digit((b << 2) | (c >> 6))
-            } else {
-                '='
-            });
-            encoded.push(if chunk.len() == 3 { digit(c) } else { '=' });
-        }
-        serializer.serialize_str(&encoded)
+        serializer.serialize_str(&crate::base64::encode_base64(&self.0))
     }
 }
 

@@ -18,7 +18,9 @@ import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { build } from 'vite'
 import { copyDevices } from './preview/package-devices.mjs'
+import { copyCuaDriver } from './preview/package-cua-driver.mjs'
 import { copyPeers } from './preview/package-peers.mjs'
+import { copyInstalledWeb } from './preview/package-web.mjs'
 
 const desktop = import.meta.dirname
 const root = resolve(desktop, '../..')
@@ -145,8 +147,12 @@ async function assemble(dir) {
   await copyPty(runtime)
   await copyPeers(runtime, { root })
   await copyDevices(runtime, { root })
+  await copyCuaDriver(runtime, { root })
+  await copyInstalledWeb(runtime)
+  run(process.execPath, [join(root, 'native/browser-host/build.mjs'), runtime])
   for (const name of [
     'desktop.cjs',
+    'kettu-browser-host' + suffix,
     'thread-worker.cjs',
     'usage-worker.cjs',
     'session-router.cjs',

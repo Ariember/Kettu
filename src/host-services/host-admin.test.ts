@@ -352,6 +352,57 @@ describe('host-admin-computer', () => {
       expect(events[0]?.event.type).toBe('settings.changed')
     })
 
+    it('checks a conditional single-app removal against the current desktop grants', async () => {
+      const settings = await SettingsStore.load(dir)
+      const { admin, events } = createAdmin(settings, {
+        computerStatus: async () => ({
+          driver: true,
+          accessibility: 'granted',
+          screenRecording: 'granted',
+          sessionType: null,
+          desktop: null,
+        }),
+      })
+      const one = { id: 'one.exe', name: 'One' }
+      const two = { id: 'two.exe', name: 'Two' }
+      const three = { id: 'three.exe', name: 'Three' }
+      const expectedComputerApps = [one, two, three]
+      settings.update({ computerUse: { allowedApps: expectedComputerApps } })
+      settings.onChange((next) => admin.settingsChanged(next))
+      const remove = (patch: unknown, expected: unknown = expectedComputerApps) =>
+        admin.answer(DEVICE_ID, 'settings.update', { patch, expectedComputerApps: expected })
+      const correct = { computerUse: { allowedApps: [one, three] } }
+      for (const patch of [
+        { computerUse: { allowedApps: [] } },
+        { computerUse: { allowedApps: [one, { ...two, name: 'Renamed' }] } },
+        { computerUse: { allowedApps: [one, { ...two, id: 'new.exe' }] } },
+        { computerUse: { allowedApps: [three, one] } },
+        { computerUse: { ...correct.computerUse, enabled: true } },
+        { ...correct, git: { backgroundFetch: true } },
+      ]) {
+        expect(await remove(patch)).toMatchObject({ error: { code: 'invalid_params' } })
+      }
+      expect(await remove(correct, null)).toMatchObject({ error: { code: 'invalid_params' } })
+      expect(settings.get().computerUse.allowedApps).toEqual(expectedComputerApps)
+      expect(events).toHaveLength(0)
+      expect(await remove(correct)).toMatchObject({ result: correct })
+      expect(settings.get().computerUse.allowedApps).toEqual([one, three])
+      expect(events).toHaveLength(1)
+      // Another device removed Two before a stale client tried to remove Three.
+      expect(await remove({ computerUse: { allowedApps: [one, two] } })).toMatchObject({
+        error: { code: 'invalid_params' },
+      })
+      expect(settings.get().computerUse.allowedApps).toEqual([one, three])
+      expect(events).toHaveLength(1)
+      expect(await remove({ computerUse: { allowedApps: [one] } }, [one, three])).toMatchObject({
+        result: { computerUse: { allowedApps: [one] } },
+      })
+      expect(await remove({ computerUse: { allowedApps: [] } }, [one])).toMatchObject({
+        result: { computerUse: { allowedApps: [] } },
+      })
+      expect(events).toHaveLength(3)
+    })
+
     it('serves read-only computer.status on desktop host and rejects mutation RPCs', async () => {
       const settings = await SettingsStore.load(dir)
       let current: ComputerUseStatus = {

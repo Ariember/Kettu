@@ -70,6 +70,7 @@ const MAX_PROXY_URL_LENGTH = 2048
 const MAX_TRASH_ERROR_LENGTH = 240
 
 export interface LiveSettingsBridge {
+  themes?: { list(): Promise<ThemeCallAnswer> }
   snapshot(): SettingsFile
   trustedSnapshot?(): SettingsFile
   readTrustedSnapshot?(): Promise<SettingsFile>
@@ -1028,10 +1029,17 @@ export class LiveDesktopCalls {
       settle({ error: 'themes_unavailable' })
       return
     }
-    // GPUI desktop only ships the built-in Kettu theme and has no custom
-    // ThemeStore or appearance.colorTheme selector. Serve read-only list safely
-    // and refuse all installs, removals and local disk path lookups.
+    // A host can list installed themes without receiving local file paths.
+    // Choosing, installing and removing still require a native user action.
     if (isPlainObject(call) && call.kind === 'list' && Object.keys(call).length === 1) {
+      if (this.settings.themes) {
+        const task = this.settings.themes
+          .list()
+          .then(settle, () => settle({ error: 'themes_unavailable' }))
+        this.inFlight.add(task)
+        void task.finally(() => this.inFlight.delete(task))
+        return
+      }
       settle({
         result: {
           kind: 'list',

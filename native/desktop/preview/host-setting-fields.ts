@@ -1,0 +1,68 @@
+// One list controls navigation, display order and the remote projection.
+// Edits still require a separate write path and the host's current permission.
+import type { SettingId } from '@shared/settings-catalog'
+
+export const hostSettingFields: Record<string, readonly SettingId[]> = {
+  remote: [
+    'remote.remote',
+    'remote.host-name',
+    'remote.prevent-sleep',
+    'remote.discoverable',
+    'remote.relay',
+    'remote.direct',
+    'remote.user-forwards',
+    'remote.allow-lan-forwards',
+    'remote.inbox-confirm',
+    'remote.inbox-min-free',
+  ],
+  agents: [
+    'agents.agents',
+    'general.default-agent',
+    'general.session-titles',
+    'general.localize-upstream-titles',
+    'general.prompt-suggestions',
+    'agents.idle-release',
+    'agents.started-working',
+    'agents.started-reports',
+    'agents.started-unarchived',
+    'conversation.auto-archive-finished-sessions',
+    'general.continue-after-limit',
+    'conversation.auto-switch-account-on-limit',
+  ],
+  roles: ['agents.user-roles', 'roles.plugins'],
+  harnesses: ['harnesses.installed'],
+  providers: ['providers.list'],
+  memory: ['memory.enabled', 'memory.botEnabled', 'memory.defaultBackend'],
+  workflows: [
+    'agents.workflow-enabled',
+    'agents.workflow-suggest',
+    'agents.workflow-steps',
+    'agents.workflow-auto',
+  ],
+  bots: [
+    'agents.bots-manage',
+    'agents.bots-max-concurrent',
+    'agents.bots-allow-handoff',
+    'conversation.auto-archive-finished-bot-work',
+  ],
+  devtools: [
+    'git.git',
+    'git.gh',
+    'git.fetch',
+    'git.new-session-workspace',
+    'git.autofix-max-failures',
+    'terminal.shell',
+  ],
+  permissions: [
+    'general.strict-permissions',
+    'general.agent-passwords',
+    'computer-use.enabled',
+    'computer-use.allow-remote-agent-automation',
+    'computer-use.pause-on-use',
+    'computer-use.allowed-apps',
+  ],
+  artifacts: ['artifacts.document-project-files'],
+  usage: ['usage.from-computer', 'usage.logs'],
+  storage: ['storage.archived'],
+  advanced: ['advanced.detailed-records'],
+}

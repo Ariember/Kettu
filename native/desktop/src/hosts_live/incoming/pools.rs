@@ -15,12 +15,211 @@ use crate::{
     settings::{
         SectionId,
         controls::{
-            PillTone, card, danger_btn, ghost_btn, group_head, primary_btn, secondary_btn,
-            setting_row, status_pill, switch_btn,
+            PillTone, card, ghost_btn, group_head, secondary_btn, segmented_enabled,
+            setting_block_row, status_pill, switch_btn,
         },
     },
     ui::{Theme, col, icon, row},
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RoutingMode {
+    #[default]
+    Priority,
+    Auto,
+}
+
+fn ordered_pools(relay: &super::Relay) -> Vec<&RelayPool> {
+    let mut pools = relay.pools.iter().filter(|p| p.enabled).collect::<Vec<_>>();
+    if relay.mode == RoutingMode::Auto {
+        pools.sort_by_key(|pool| (pool.rtt.is_none(), pool.rtt));
+    }
+    pools
+}
+
+fn route_line(t: Theme, pools: &[&RelayPool], desktop: bool) -> Div {
+    let (title, first) = if desktop {
+        (
+            t.setting("remote.relay.combo.previewRd"),
+            t.setting("remote.relay.combo.directP2pFirst"),
+        )
+    } else {
+        (
+            t.setting("remote.relay.combo.previewNormal"),
+            t.setting("remote.relay.combo.lanDirect"),
+        )
+    };
+    let mut parts = vec![first];
+    let mut skipped = false;
+    for pool in pools {
+        parts.push(match pool.slot.as_str() {
+            "community" if desktop => {
+                skipped = true;
+                continue;
+            }
+            "community" => t.setting("remote.relay.combo.communityShort"),
+            "official" => t.setting("remote.relay.combo.officialShort"),
+            _ => pool
+                .name
+                .as_deref()
+                .unwrap_or_else(|| t.setting("remote.relay.combo.selfHostedBadge")),
+        });
+    }
+    row()
+        .min_w_0()
+        .gap(px(8.))
+        .items_start()
+        .child(
+            description(t, title)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("shell-strong")),
+        )
+        .child(
+            description(
+                t,
+                parts.join(" → ")
+                    + if skipped {
+                        t.setting("remote.relay.combo.rdSkipsCommunity")
+                    } else {
+                        ""
+                    },
+            )
+            .flex_1()
+            .min_w_0(),
+        )
+}
+
+struct PoolReview {
+    title: &'static str,
+    body: String,
+    confirm: &'static str,
+}
+
+fn pool_review(t: Theme, s: &Snapshot, pool: &RelayPool, remove: bool) -> Option<PoolReview> {
+    let last = !s
+        .relay
+        .pools
+        .iter()
+        .any(|p| p.enabled && p.slot != pool.slot);
+    let affected = s
+        .devices
+        .iter()
+        .filter(|d| last || !d.online)
+        .collect::<Vec<_>>();
+    let count = affected.len();
+    let warning = if !pool.enabled || affected.is_empty() {
+        None
+    } else if last {
+        Some(PoolReview {
+            title: t.setting("remote.relay.confirm.offTitle"),
+            body: t
+                .setting(if count == 1 {
+                    "remote.relay.confirm.offBody_one"
+                } else {
+                    "remote.relay.confirm.offBody_other"
+                })
+                .replace("{{count}}", &count.to_string()),
+            confirm: t.setting("remote.relay.confirm.offConfirm"),
+        })
+    } else {
+        let names = affected
+            .iter()
+            .take(2)
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = t
+            .setting(if count == 1 {
+                "remote.relay.confirm.offlineNamed_one"
+            } else {
+                "remote.relay.confirm.offlineNamed_other"
+            })
+            .replace("{{count}}", &count.to_string())
+            .replace("{{names}}", &names);
+        Some(PoolReview {
+            title: t.setting("remote.relay.combo.disableOneTitle"),
+            body: format!(
+                "{message} {}",
+                t.setting("remote.relay.combo.disableOneWarning")
+            ),
+            confirm: t.setting("remote.relay.combo.disableOneConfirm"),
+        })
+    };
+    if !remove {
+        return warning;
+    }
+    let mut body = t.setting("remote.relay.combo.removeBody").replace(
+        "{{name}}",
+        pool.name
+            .as_deref()
+            .unwrap_or_else(|| t.setting("remote.relay.combo.selfHostedBadge")),
+    );
+    if let Some(warning) = warning {
+        body.push(' ');
+        body.push_str(&warning.body);
+    }
+    Some(PoolReview {
+        title: t.setting("remote.relay.combo.removeTitle"),
+        body,
+        confirm: t.setting("remote.relay.combo.removeConfirm"),
+    })
+}
+
+impl Workbench {
+    fn review_pool_change(
+        &mut self,
+        slot: &str,
+        remove: bool,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = &self.live_hosts.incoming;
+        if state.is_busy() {
+            return;
+        }
+        let Some(s) = &state.snapshot else {
+            return;
+        };
+        let Some(pool) = s.relay.pools.iter().find(|p| p.slot == slot) else {
+            return;
+        };
+        if remove && !slot.starts_with("own:") {
+            return;
+        }
+        let Some(review) = pool_review(self.theme, s, pool, remove) else {
+            self.configure_hosting("pool", json!(false), Some(slot), cx);
+            return;
+        };
+        let revision = s.revision;
+        let slot = slot.to_owned();
+        self.settings.request_confirmation(
+            review.title,
+            review.body,
+            review.confirm,
+            window,
+            cx,
+            move |app, _, cx| {
+                let state = &mut app.live_hosts.incoming;
+                if state.is_busy()
+                    || state
+                        .snapshot
+                        .as_ref()
+                        .is_none_or(|s| s.revision != revision)
+                {
+                    state.record_error("conflict".into());
+                    cx.notify();
+                    return;
+                }
+                if remove {
+                    app.configure_hosting("removeRelay", json!(&slot[4..]), None, cx);
+                } else {
+                    app.configure_hosting("pool", json!(false), Some(&slot), cx);
+                }
+            },
+        );
+    }
+}
 
 fn connection(t: Theme, state: &str) -> &'static str {
     match state {
@@ -259,43 +458,40 @@ fn render_pool(app: &Workbench, s: &Snapshot, i: usize, cx: &mut Context<Workben
     let expanded = state.expanded_pool.as_ref() == Some(&pool.slot);
     let (label, tag, hint) = match pool.slot.as_str() {
         "community" => (
-            t.tr("Sponsored relay pool", "赞助中继池"),
-            t.tr("Free", "免费"),
-            t.tr(
-                "Free with sign-in. Best effort, without desktop video relaying.",
-                "登录账号免费使用，不保证连接品质，不承载远程桌面视频流。",
-            ),
+            t.setting("remote.relay.combo.communityName"),
+            t.setting("remote.relay.combo.freeUnlimitedBadge"),
+            t.setting("remote.relay.combo.communityDesc"),
         ),
         "official" => (
-            t.tr("Premium relay pool", "优质中继池"),
-            t.tr("Premium", "品质保障"),
-            t.tr(
-                "Supports desktop video when a direct connection is unavailable.",
-                "有品质保障，支持远程桌面视频转发。",
-            ),
+            t.setting("remote.relay.combo.officialName"),
+            t.setting("remote.relay.combo.proBadge"),
+            t.setting("remote.relay.combo.officialDesc"),
         ),
         _ => (
             pool.name
                 .as_deref()
                 .unwrap_or_else(|| t.tr("Private relay", "自建中继")),
-            t.tr("Self-hosted", "自建"),
-            t.tr(
-                "Private relay with its own access key and desktop video support.",
-                "独立密钥的私有中继，支持远程桌面视频转发。",
-            ),
+            t.setting(if pool.pinned {
+                "remote.relay.combo.selfHostedPinnedBadge"
+            } else {
+                "remote.relay.combo.selfHostedBadge"
+            }),
+            pool.url
+                .as_deref()
+                .unwrap_or_else(|| t.setting("remote.relay.combo.supportsRd")),
         ),
     };
     let order = s.relay.pools.iter().take(i).filter(|p| p.enabled).count() + 1;
-    let badge = if order == 1 {
-        t.tr("#1 Primary", "#1 主选").to_owned()
-    } else {
-        format!("#{order}")
+    let badge = match order {
+        1 => t.setting("remote.relay.combo.rankPrimary").to_owned(),
+        2 => t.setting("remote.relay.combo.rankBackup").to_owned(),
+        _ => format!("#{order}"),
     };
     let header = row()
         .min_w_0()
         .gap(px(7.))
         .flex_wrap()
-        .when(enabled, |el| {
+        .when(enabled && s.relay.mode == RoutingMode::Priority, |el| {
             el.child(status_pill(t, PillTone::Accent, &badge))
         })
         .child(
@@ -358,8 +554,12 @@ fn render_pool(app: &Workbench, s: &Snapshot, i: usize, cx: &mut Context<Workben
                 enabled,
                 state.is_busy(),
                 cx,
-                move |app, _, cx| {
-                    app.configure_hosting("pool", json!(!enabled), Some(&slot), cx);
+                move |app, window, cx| {
+                    if enabled {
+                        app.review_pool_change(&slot, false, window, cx);
+                    } else {
+                        app.configure_hosting("pool", json!(true), Some(&slot), cx);
+                    }
                 },
             )
             .aria_label(SharedString::new(label)),
@@ -384,97 +584,72 @@ fn render_pool(app: &Workbench, s: &Snapshot, i: usize, cx: &mut Context<Workben
     };
     let target = pool.slot.clone();
     let over = target.clone();
-    let mut block = item(t, i == 0)
-        .when(!state.is_busy(), |el| {
-            el.drag_over::<PoolDrag>(move |el, source, _, _| {
-                if source.0 == over {
-                    el
-                } else {
-                    el.bg(t.c("control-on-tint"))
-                }
-            })
-            .on_drop(cx.listener(move |app, source: &PoolDrag, _, cx| {
-                if source.0 != target {
-                    app.configure_hosting("move", json!(target), Some(&source.0), cx);
-                }
-            }))
+    let mut block = item(
+        t,
+        i == 0 && s.relay.pools.iter().filter(|p| p.enabled).count() < 2,
+    )
+    .when(!state.is_busy(), |el| {
+        el.drag_over::<PoolDrag>(move |el, source, _, _| {
+            if source.0 == over {
+                el
+            } else {
+                el.bg(t.c("control-on-tint"))
+            }
         })
-        .child(content);
+        .on_drop(cx.listener(move |app, source: &PoolDrag, _, cx| {
+            if source.0 != target {
+                app.configure_hosting("move", json!(target), Some(&source.0), cx);
+            }
+        }))
+    })
+    .child(content);
     if expanded && n > 0 {
         block = block.child(pool_nodes(t, pool))
     }
-    if let Some(id) = pool.slot.strip_prefix("own:") {
-        let id = id.to_owned();
-        if state.remove_pool.as_ref() == Some(&id) {
+    if pool.slot.starts_with("own:") {
+        if state
+            .relay_edit
+            .as_ref()
+            .is_some_and(|e| e.slot.as_deref() == Some(pool.slot.as_str()))
+        {
+            block = block.child(app.relay_editor(cx));
+        } else {
+            let edit = pool.slot.clone();
+            let replace = edit.clone();
+            let remove = edit.clone();
             block = block.child(
                 row()
                     .flex_wrap()
-                    .gap(px(8.))
+                    .gap(px(5.))
                     .justify_end()
-                    .child(description(
+                    .child(ghost_btn(
                         t,
-                        t.tr(
-                            "Disconnect and remove the stored key?",
-                            "断开连接并删除已保存的密钥？",
-                        ),
+                        ("hosting-edit", i),
+                        t.setting("remote.relay.combo.editOwn"),
+                        cx,
+                        move |app, window, cx| app.edit_relay(Some(&edit), false, window, cx),
                     ))
                     .child(ghost_btn(
                         t,
-                        ("hosting-remove-cancel", i),
-                        t.tr("Cancel", "取消"),
+                        ("hosting-replace", i),
+                        t.setting("remote.relay.combo.replaceKey"),
                         cx,
-                        |app, _, cx| {
-                            app.live_hosts.incoming.remove_pool = None;
-                            cx.notify();
-                        },
+                        move |app, window, cx| app.edit_relay(Some(&replace), true, window, cx),
                     ))
-                    .child(danger_btn(
+                    .child(ghost_btn(
                         t,
-                        ("hosting-remove-yes", i),
-                        t.tr("Remove", "确认移除"),
-                        true,
+                        ("hosting-remove", i),
+                        t.setting("remote.relay.combo.removeOwn"),
                         cx,
-                        move |app, _, cx| {
-                            app.live_hosts.incoming.remove_pool = None;
-                            app.configure_hosting("removeRelay", json!(id), None, cx);
-                        },
+                        move |app, window, cx| app.review_pool_change(&remove, true, window, cx),
                     )),
             );
-        } else {
-            block = block.child(row().justify_end().child(ghost_btn(
-                t,
-                ("hosting-remove", i),
-                t.tr("Remove relay", "移除中继"),
-                cx,
-                move |app, _, cx| {
-                    app.live_hosts.incoming.remove_pool = Some(id.clone());
-                    cx.notify();
-                },
-            )));
         }
     }
     block
 }
 
 impl Workbench {
-    fn import_hosting_relay(&mut self, cx: &mut Context<Self>) {
-        if !self.live_hosts.incoming.add_pool || self.live_hosts.incoming.is_busy() {
-            return;
-        }
-        let Some(raw) = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .filter(|raw| raw.len() <= 2048 && raw.contains("#key="))
-        else {
-            self.live_hosts
-                .incoming
-                .record_error("invalid_request".into());
-            cx.notify();
-            return;
-        };
-        self.configure_hosting("addRelay", json!(raw.trim()), None, cx);
-    }
-
     pub(super) fn render_hosting_pools(&self, s: &Snapshot, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let state = &self.live_hosts.incoming;
@@ -491,7 +666,7 @@ impl Workbench {
                 secondary_btn(
                     t,
                     "hosting-speed",
-                    t.tr("Test all", "全部测速"),
+                    t.setting("remote.relay.measureAll"),
                     Some("RefreshIcon"),
                     cx,
                     |app, _, cx| {
@@ -507,20 +682,77 @@ impl Workbench {
         } else {
             None
         };
-        let help = t.tr(
-            "Combine Kettu pools and private relays. Drag rows or use the arrows to set the failover order.",
-            "自由组合优质中继池、赞助中继池与多个自建中继，拖动或上下移动即可设定故障切换顺序。",
-        );
+        let help = t.setting("remote.relay.comboDescription");
         let head = group_head(
             t,
-            t.tr("Relay failover", "中继组合与故障切换"),
+            t.setting("remote.relay.comboGroup"),
             None,
             measure,
             Some(help),
         );
+        let rows = self.settings.row_state();
+        let head = rows.apply(
+            head.id("remote-relay"),
+            "remote-relay",
+            t,
+            true,
+            t.tr("Relays", "中继"),
+        );
         let mut list = card(t, false);
-        for i in 0..relay.pools.len() {
-            list = list.child(render_pool(self, s, i, cx));
+        let ordered = ordered_pools(relay);
+        if ordered.len() >= 2 {
+            let mode = relay.mode;
+            let control = segmented_enabled(
+                t,
+                "hosting-relay-mode",
+                mode,
+                &[
+                    (
+                        RoutingMode::Priority,
+                        t.setting("remote.relay.combo.modePriority"),
+                    ),
+                    (RoutingMode::Auto, t.setting("remote.relay.combo.modeAuto")),
+                ],
+                !state.is_busy(),
+                cx,
+                |app, next, _, cx| app.configure_hosting("relayMode", json!(next), None, cx),
+            );
+            let preview = col()
+                .gap(px(5.))
+                .rounded(px(9.))
+                .bg(t.c("bg-subtle"))
+                .px(px(12.))
+                .py(px(8.))
+                .child(route_line(t, &ordered, false))
+                .child(route_line(t, &ordered, true));
+            list = list.child(setting_block_row(
+                t,
+                ("remote-relay-strategy", rows, true),
+                (
+                    t.setting("remote.relay.combo.strategyName"),
+                    Some(t.setting(if mode == RoutingMode::Auto {
+                        "remote.relay.combo.strategyDescAuto"
+                    } else {
+                        "remote.relay.combo.strategyDescPriority"
+                    })),
+                ),
+                Some(control.into_any_element()),
+                preview,
+            ));
+        }
+        for (i, pool) in relay.pools.iter().enumerate() {
+            let block = render_pool(self, s, i, cx);
+            if pool.slot == "official" && s.has_setting_row("remote-relay-regions") {
+                list = list.child(rows.apply(
+                    block.id("remote-relay-regions"),
+                    "remote-relay-regions",
+                    t,
+                    true,
+                    t.setting("remote.relay.regions"),
+                ));
+            } else {
+                list = list.child(block);
+            }
         }
         let issue = relay
             .issue
@@ -583,105 +815,59 @@ impl Workbench {
             warning = warning.child(actions);
             list = list.child(warning);
         }
-        let add = if state.add_pool {
-            let hint = t.tr(
-                "Copy the link printed by your trusted kettu-relay. Kettu will read the clipboard once, check that relay, and store the key in secure storage.",
-                "请复制可信的 kettu-relay 输出的中继链接。点击后会读取一次剪贴板、验证该中继，并把访问密钥存入系统安全存储。",
-            );
-            let mut add = item(t, false).child(description(t, hint));
-            if let Some(code) = &state.last_error {
-                add = add.child(
-                    description(t, super::safe_error_message(t, code)).text_color(t.c("danger")),
-                );
-            }
-            if state.is_busy() {
-                add.child(description(t, t.tr("Checking relay…", "正在验证中继…")))
-            } else {
-                add.child(
-                    row()
-                        .gap(px(8.))
-                        .flex_wrap()
-                        .child(primary_btn(
-                            t,
-                            "hosting-import",
-                            t.tr("Paste and add", "粘贴并添加"),
-                            None,
-                            cx,
-                            |app, _, cx| app.import_hosting_relay(cx),
-                        ))
-                        .child(ghost_btn(
-                            t,
-                            "hosting-import-cancel",
-                            t.tr("Cancel", "取消"),
-                            cx,
-                            |app, _, cx| {
-                                app.live_hosts.incoming.add_pool = false;
-                                cx.notify();
-                            },
-                        )),
+        let own = relay
+            .pools
+            .iter()
+            .filter(|p| p.slot.starts_with("own:"))
+            .collect::<Vec<_>>();
+        let saved = own.len();
+        let quota = if own.is_empty() {
+            t.setting("remote.relay.combo.ownEmptyHint").to_owned()
+        } else {
+            t.setting("remote.relay.combo.ownQuota")
+                .replace("{{saved}}", &saved.to_string())
+                .replace("{{maxSaved}}", "8")
+                .replace("{{maxEnabled}}", "5")
+                .replace(
+                    "{{enabled}}",
+                    &own.iter().filter(|p| p.enabled).count().to_string(),
                 )
-            }
+        };
+        let add = if saved >= 8 {
+            item(t, false)
+                .child(description(
+                    t,
+                    t.setting("remote.relay.combo.limitReachedHint")
+                        .replace("{{max}}", "8"),
+                ))
+                .child(description(t, quota))
+        } else if state.relay_edit.as_ref().is_some_and(|e| e.slot.is_none()) {
+            item(t, false).child(self.relay_editor(cx))
         } else {
             item(t, false).child(
                 row()
                     .justify_between()
                     .gap(px(8.))
                     .flex_wrap()
-                    .child(secondary_btn(
-                        t,
-                        "hosting-add-relay",
-                        t.tr("Add private relay", "添加自建中继"),
-                        Some("Add01Icon"),
-                        cx,
-                        |app, _, cx| {
-                            app.live_hosts.incoming.add_pool = true;
-                            app.live_hosts.incoming.last_error = None;
-                            cx.notify();
-                        },
-                    ))
-                    .child(description(
-                        t,
-                        t.tr(
-                            "Deploy kettu-relay to add a private backup.",
-                            "部署 kettu-relay，添加私有备用中继。",
-                        ),
-                    )),
+                    .child(
+                        crate::ui::test_target(row(), "add-private-relay").child(secondary_btn(
+                            t,
+                            "hosting-add-relay",
+                            t.setting("remote.relay.combo.addOwn"),
+                            Some("Add01Icon"),
+                            cx,
+                            |app, window, cx| app.edit_relay(None, false, window, cx),
+                        )),
+                    )
+                    .child(description(t, quota)),
             )
         };
-        list = list.child(add);
-        let discoverable = relay.discoverable;
-        let detail = if relay.listed {
-            t.tr(
-                "Visible to devices signed in to your Kettu account. Both devices must confirm the pairing.",
-                "已向登录同一 Kettu 账号的设备显示本机。配对仍需两端确认。",
-            )
-        } else {
-            t.tr(
-                "Allow devices on your Kettu account to find this computer when connected to a Kettu relay.",
-                "连接官方中继时，允许同一 Kettu 账号的设备发现这台电脑。",
-            )
-        };
-        list = list.child(setting_row(
+        list = list.child(rows.apply(
+            add.id("remote-own-relay"),
+            "remote-own-relay",
             t,
-            "remote-discoverable",
-            crate::settings::controls::RowState {
-                narrow: false,
-                ..self.settings.row_state()
-            },
-            false,
-            t.tr("Account discovery", "同账号设备发现"),
-            Some(detail),
-            switch_btn(
-                t,
-                "hosting-discovery",
-                discoverable,
-                state.is_busy(),
-                cx,
-                move |app, _, cx| {
-                    app.configure_hosting("discoverable", json!(!discoverable), None, cx)
-                },
-            )
-            .aria_label(t.tr("Account discovery", "同账号设备发现")),
+            true,
+            t.tr("Private relay", "自建中继"),
         ));
         let note = t.tr(
             "Devices on the same LAN prefer direct connections when available. Online devices receive relay changes automatically.",
@@ -691,5 +877,64 @@ impl Workbench {
             .child(head)
             .child(list)
             .child(description(t, note).mt(px(10.)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Snapshot {
+        serde_json::from_value(json!({
+            "state":"off","revision":2,
+            "relay":{"mode":"priority","discoverable":false,"listed":false,"measuring":false,"pools":[
+                {"slot":"official","enabled":true,"connected":0,"state":"off","nodes":[]},
+                {"slot":"community","enabled":true,"rtt":43,"connected":0,"state":"off","nodes":[]},
+                {"slot":"own:one","name":"Home","enabled":true,"rtt":43,"connected":0,"state":"off","nodes":[]},
+                {"slot":"own:two","name":"Office","enabled":false,"rtt":1,"connected":0,"state":"off","nodes":[]}
+            ]},
+            "devices":[{"name":"Tablet","platform":"linux","id":"1","online":true},{"name":"Phone","platform":"ios","id":"2"}]
+        })).unwrap()
+    }
+    #[test]
+    fn automatic_routing_preserves_ties_and_keeps_unknown_latency_last() {
+        let mut s = fixture();
+        assert_eq!(ordered_pools(&s.relay)[0].slot, "official");
+        s.relay.mode = RoutingMode::Auto;
+        let slots = ordered_pools(&s.relay)
+            .iter()
+            .map(|p| p.slot.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(slots, ["community", "own:one", "official"]);
+        assert_eq!(json!(s.relay.mode), "auto");
+        s.relay.pools[2].rtt = Some(26);
+        assert_eq!(ordered_pools(&s.relay)[0].slot, "own:one");
+    }
+    #[test]
+    fn disabling_the_last_relay_affects_online_devices_too_and_removal_always_confirms() {
+        let t = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let mut s = fixture();
+        let first = &s.relay.pools[0];
+        let review = pool_review(t, &s, first, false).unwrap();
+        assert_eq!(
+            review.title,
+            t.setting("remote.relay.combo.disableOneTitle")
+        );
+        assert!(review.body.contains("Phone") && !review.body.contains("Tablet"));
+        let remove = pool_review(t, &s, &s.relay.pools[3], true).unwrap();
+        assert!(remove.body.contains("Office") && !remove.body.contains("Phone"));
+        s.devices[1].online = true;
+        assert!(pool_review(t, &s, first, false).is_none());
+        s.relay.pools[1].enabled = false;
+        s.relay.pools[2].enabled = false;
+        let review = pool_review(t, &s, &s.relay.pools[0], false).unwrap();
+        assert_eq!(review.title, t.setting("remote.relay.confirm.offTitle"));
+        assert!(review.body.contains('2') && !review.body.contains("{{"));
     }
 }

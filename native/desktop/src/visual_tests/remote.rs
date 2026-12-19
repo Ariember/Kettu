@@ -1,13 +1,16 @@
 //! Render remote hosts settings, remote desktop hub states and model provider
 //! editing with fixed, purely in-memory fixture responses. No subprocess,
 //! network socket, real host or credential store is touched.
+mod files;
+mod scope;
+
 use super::{frame, host::wait_for};
 use crate::{
     Page, Workbench,
     host::{Host, Request},
     settings::SectionId,
 };
-use gpui::{AsyncWindowContext, Entity, Result};
+use gpui::{AsyncWindowContext, Entity, EntityInputHandler, Result};
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -25,6 +28,8 @@ pub(super) async fn exercise(
     cx: &mut AsyncWindowContext,
 ) -> Result<()> {
     let (host, commands) = Host::fixture();
+    let selected = scope::Fixture::default();
+    let scope = selected.clone();
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
             assert!(app.host.is_none() && app.live.is_none() && !app.demo);
@@ -63,9 +68,17 @@ pub(super) async fn exercise(
                         };
                         let action = data["action"].as_str().unwrap_or("");
                         match (service, action) {
+                            ("settings", "themeState" | "themeAssets") => {
+                                let reply = crate::settings::themes::visual::response(&data);
+                                app.receive_settings(id, token, Ok(reply), window, cx);
+                            }
                             ("settings", "get" | "patch") => {
                                 let saved = crate::settings_live::capture(&app.settings);
                                 app.receive_settings(id, token, Ok(saved), window, cx);
+                            }
+                            ("settings", "siteVisits") => {
+                                assert_eq!(data, json!({"action": "siteVisits", "op": "load"}));
+                                app.receive_settings(id, token, Ok(json!({"visits": []})), window, cx);
                             }
                             ("settings", "today") => app.receive_settings(
                                 id,
@@ -215,16 +228,77 @@ pub(super) async fn exercise(
                                     cx,
                                 );
                             }
+                            ("bots", "list") => {
+                                assert_eq!(data, json!({"action": "list"}));
+                                app.receive_bots(
+                                    id,
+                                    token,
+                                    Ok(json!({"action": "list", "bots": [], "requests": []})),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            ("hosts", "hostSettings") => {
+                                app.receive_hosts(id, token, Ok(scope.respond(&data)), window,cx);
+                            }
+                            ("hosts", "hostFiles") => {
+                                let reply = files::respond(&data);
+                                app.receive_hosts(id, token, Ok(reply), window, cx);
+                            }
+                            ("hosts","hostAddresses")=>{
+                                assert_eq!(data["hostId"],"00000000000000000000000000000001");
+                                assert_eq!(data["selection"],json!(["studio-mac.local:44123"]));
+                                assert_eq!(data["expectedRevision"],1);
+                                let mut reply=hosts_snapshot();
+                                reply["revision"]=json!(2);
+                                reply["hosts"][0]["directAddresses"]=data["selection"].clone();
+                                app.receive_hosts(id,token,Ok(reply),window,cx);
+                            }
                             ("hosts", "list") => {
                                 app.receive_hosts(id, token, Ok(hosts_snapshot()), window, cx);
+                            }
+                            ("hosts", "updateRelay" | "cancelPairing" | "dismissPairing") => {
+                                let mut reply=hosts_snapshot();
+                                reply["hosts"][0]["directAddresses"]=json!(["studio-mac.local:44123"]);
+                                let revision=match action {
+                                    "updateRelay" => {
+                                        assert_eq!(data["hostId"],"00000000000000000000000000000001");
+                                        assert_eq!(data["expectedRevision"],2);
+                                        assert!(data["link"]=="K7M9-P4X2");
+                                        // Close between submission and the host issuing the pair ID.
+                                        assert!(app.close_add_computer(window,cx));
+                                        reply["pairing"]=json!({"pairId":45,"mode":"link","phase":"connecting"});
+                                        3
+                                    }
+                                    "cancelPairing" => {
+                                        assert_eq!(data["pairId"],45);
+                                        reply["pairing"]=json!({"pairId":45,"mode":"link","phase":"cancelled"});
+                                        4
+                                    }
+                                    _ => {
+                                        assert_eq!(app.live_hosts.snapshot.as_ref().unwrap().revision,4);
+                                        5
+                                    }
+                                };
+                                reply["revision"]=json!(revision);
+                                app.receive_hosts(id,token,Ok(reply),window,cx);
                             }
                             ("hosting", "status") => {
                                 app.receive_hosting(id, token, Ok(hosting_snapshot()), window, cx);
                             }
+                            ("hosting", "deviceActivity") => {
+                                assert_eq!(data["deviceId"],"phone");
+                                let now = crate::hosts_live::incoming::now_unix_ms();
+                                app.receive_hosting(id,token,Ok(json!({"deviceId":"phone","events":[
+                                    {"at":now-120000,"kind":"connected"},
+                                    {"at":now-3600000,"kind":"renamed","from":"Phone","to":"Orbit Phone","by":"device"},
+                                    {"at":now-4000000,"kind":"paired","via":"link"}
+                                ]})),window,cx);
+                            }
                             ("hosting", "invite") => {
                                 let mut data = active_hosting(5);
                                 data["pairing"] = json!({
-                                    "codeId": 8, "state": "waiting",
+                                    "codeId": 8, "state": "waiting","linkRevision":1,
                                     "expiresAt": crate::hosts_live::incoming::now_unix_ms() + 300_000
                                 });
                                 app.receive_hosting(id, token, Ok(data), window, cx);
@@ -233,9 +307,20 @@ pub(super) async fn exercise(
                                 assert_eq!(data["codeId"], 8);
                                 let expires = app.live_hosts.incoming.snapshot.as_ref().unwrap()
                                     .pairing.as_ref().unwrap().expires_at;
-                                let link = format!("https://kettu.sh/pair#{}", "testFixture1234_".repeat(44));
+                                let browser=data.get("browserIndex").and_then(Value::as_u64);
+                                if let Some(index)=browser{
+                                    assert_eq!(index,0);
+                                    assert_eq!(data["linkRevision"],1);
+                                }
+                                let address=if browser.is_some(){"https://app.kettu.sh"}else{"https://kettu.sh"};
+                                let link = format!("{address}/pair#{}", "testFixture1234_".repeat(44));
                                 app.receive_hosting(id, token, Ok(json!({
-                                    "codeId": 8, "expiresAt": expires, "link": link
+                                    "codeId": 8, "expiresAt": expires, "link": link,"linkRevision":1,
+                                    "browserIndex":browser,
+                                    "browsers":[
+                                        {"kind":"hosted","origin":"https://app.kettu.sh","label":"app.kettu.sh"},
+                                        {"kind":"direct","origin":"http://192.0.2.1:5400","label":"192.0.2.1:5400"}
+                                    ]
                                 })), window, cx);
                             }
                             ("hosting", "cancel") => {
@@ -270,6 +355,15 @@ pub(super) async fn exercise(
                             ("rd", "list") => {
                                 app.receive_rd(id, token, Ok(rd_hosts_list()), window, cx);
                                 rd_loaded_flag.store(true, Ordering::SeqCst);
+                            }
+                            ("settings", "desktopPermissions") => {
+                                app.receive_settings(id, token, Ok(super::services::desktop_permissions()), window, cx);
+                            }
+                            ("admin", "projectConsents") => {
+                                app.receive_admin(id, token, Ok(super::services::project_consents()), window, cx);
+                            }
+                            ("roles", "list") => {
+                                app.receive_roles(id, token, Ok(super::services::roles_list()), window, cx);
                             }
                             ("providers", "list") => {
                                 app.receive_providers(
@@ -351,12 +445,150 @@ pub(super) async fn exercise(
         assert!(!sharing.show_global_indicator());
     })?;
     frame(path, "remote-settings", cx).await?;
+    scope::exercise(path, view, cx, &selected).await?;
+    super::controls::settings_query("studio mac", view, cx).await?;
+    frame(path, "remote-search-computer", cx).await?;
+    super::controls::hit("setting-result-remote-this-computer", cx).await?;
+    super::input::check(
+        view,
+        cx,
+        "Settings search opens the named computer",
+        |app, _| {
+            app.settings.search_query().is_empty()
+                && matches!(&app.settings.subpage,Some(crate::settings::SubPage::HostDetail(id)) if id.ends_with("001"))
+        },
+    )?;
+    super::input::key("escape", cx).await?;
+    cx.update(|_, cx| view.update(cx, |app, cx| app.flash_setting("remote-this-computer", cx)))?;
+    frame(path, "remote-computers", cx).await?;
+    super::controls::hit("computer-row-0", cx).await?;
+    super::input::check(
+        view,
+        cx,
+        "open the connected computer detail",
+        |app, _| matches!(&app.settings.subpage,Some(crate::settings::SubPage::HostDetail(id)) if id.ends_with("001")),
+    )?;
+    frame(path, "remote-computer-detail", cx).await?;
+    cx.update(|_, cx| view.update(cx, |app, cx| app.flash_setting("host-target", cx)))?;
+    frame(path, "remote-computer-route", cx).await?;
+    super::controls::hit("edit-host-addresses", cx).await?;
+    super::input::check(view, cx, "address dialog owns focus", |app, _| {
+        app.host_route_focus().is_some()
+    })?;
+    frame(path, "remote-addresses", cx).await?;
+    super::controls::hit("delete-address-1", cx).await?;
+    super::controls::hit("save-addresses", cx).await?;
+    wait_for("address update acknowledgement", view, cx, |app| {
+        app.host_route_focus().is_none()
+            && app.live_hosts.snapshot.as_ref().is_some_and(|s| {
+                s.revision == 2 && s.hosts[0].direct_addresses == ["studio-mac.local:44123"]
+            })
+    })
+    .await?;
+    cx.update(|_, cx| view.update(cx, |app, cx| app.flash_setting("host-target", cx)))?;
+    frame(path, "remote-addresses-saved", cx).await?;
+    super::controls::hit("edit-host-addresses", cx).await?;
+    super::input::key("escape", cx).await?;
+    super::input::check(
+        view,
+        cx,
+        "close addresses returns to the same computer",
+        |app, _| {
+            app.host_route_focus().is_none()
+                && matches!(
+                    app.settings.subpage,
+                    Some(crate::settings::SubPage::HostDetail(_))
+                )
+        },
+    )?;
+    cx.update(|_, cx| view.update(cx, |app, cx| app.flash_setting("host-relays", cx)))?;
+    frame(path, "remote-computer-relays", cx).await?;
+    super::controls::hit("host-update-relay", cx).await?;
+    super::input::check(
+        view,
+        cx,
+        "relay update opens a link-only dialog",
+        |app, _| {
+            app.live_hosts.add_open && app.live_hosts.add_mode == crate::hosts_live::AddMode::Link
+        },
+    )?;
+    frame(path, "remote-computer-update", cx).await?;
+    cx.update(|window, cx| {
+        let field = view.read(cx).live_hosts.link_input.clone().unwrap();
+        field.update(cx, |input, cx| {
+            EntityInputHandler::replace_text_in_range(input, None, "k7m9 p4x2", window, cx)
+        });
+    })?;
+    super::input::key("enter", cx).await?;
+    wait_for("dismiss the cancelled relay update", view, cx, |app| {
+        !app.live_hosts.add_open
+            && !app.live_hosts.is_busy()
+            && app
+                .live_hosts
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.revision == 5 && s.pairing.is_none())
+    })
+    .await?;
+    files::exercise(path, view, cx).await?;
+    super::input::key("escape", cx).await?;
+    super::input::check(
+        view,
+        cx,
+        "back from a computer returns to Remote",
+        |app, _| app.settings.subpage.is_none() && app.settings.section == SectionId::Remote,
+    )?;
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
             app.receive_hosting(0, 0, Ok(active_hosting(2)), window, cx);
+            app.flash_setting("remote-devices", cx);
         })
     })?;
     frame(path, "remote-devices", cx).await?;
+    super::controls::hit("paired-device-0", cx).await?;
+    wait_for("paired device history",view,cx,|app|{
+        matches!(&app.settings.subpage,Some(crate::settings::SubPage::DeviceDetail(id)) if id=="phone") &&
+        !app.live_hosts.incoming.is_busy()
+    }).await?;
+    frame(path, "remote-device-detail", cx).await?;
+    super::controls::hit("edit-device-name", cx).await?;
+    super::input::key("escape", cx).await?;
+    super::input::check(
+        view,
+        cx,
+        "cancel editing a device without leaving its detail",
+        |app, _| matches!(&app.settings.subpage,Some(crate::settings::SubPage::DeviceDetail(id)) if id=="phone"),
+    )?;
+    cx.update(|_, cx| view.update(cx, |app, cx| app.flash_setting("device-remove-row", cx)))?;
+    frame(path, "remote-device-actions", cx).await?;
+    super::controls::hit("device-remove", cx).await?;
+    frame(path, "remote-device-revoke", cx).await?;
+    super::input::key("escape", cx).await?;
+    super::input::check(
+        view,
+        cx,
+        "cancel removing the phone without revoking it",
+        |app, _| {
+            matches!(&app.settings.subpage,Some(crate::settings::SubPage::DeviceDetail(id)) if id=="phone")
+                && !app.live_hosts.incoming.is_busy()
+        },
+    )?;
+    super::input::key("escape", cx).await?;
+    super::input::check(
+        view,
+        cx,
+        "back from a device returns to Remote",
+        |app, _| app.settings.subpage.is_none() && app.settings.section == SectionId::Remote,
+    )?;
+    super::controls::settings_query("orbit phone", view, cx).await?;
+    frame(path, "remote-search-device", cx).await?;
+    super::controls::hit("setting-result-remote-devices", cx).await?;
+    wait_for("Settings search opens the paired phone and loads its history", view, cx, |app| {
+        app.settings.search_query().is_empty() &&
+        matches!(&app.settings.subpage,Some(crate::settings::SubPage::DeviceDetail(id)) if id=="phone")
+        && !app.live_hosts.incoming.is_busy()
+    }).await?;
+    super::input::key("escape", cx).await?;
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
             let mut offline = hosting_snapshot();
@@ -380,6 +612,20 @@ pub(super) async fn exercise(
     })?;
     wait_for("render pairing QR", view, cx, Workbench::hosting_qr_ready).await?;
     frame(path, "remote-pair", cx).await?;
+    super::controls::hit("segment-pair-target-1", cx).await?;
+    wait_for(
+        "render browser QR",
+        view,
+        cx,
+        Workbench::hosting_browser_qr_ready,
+    )
+    .await?;
+    frame(path, "remote-pair-browser", cx).await?;
+    super::controls::hit("segment-pair-target-0", cx).await?;
+    wait_for("return to app pairing link", view, cx, |app| {
+        app.hosting_qr_ready() && !app.hosting_browser_qr_ready()
+    })
+    .await?;
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
             let mut snap = active_hosting(6);
@@ -451,6 +697,45 @@ pub(super) async fn exercise(
     })
     .await?;
 
+    cx.update(|_, cx| view.update(cx, |app, cx| app.flash_setting("remote-own-relay", cx)))?;
+    frame(path, "remote-private-relays", cx).await?;
+    super::controls::hit("add-private-relay", cx).await?;
+    super::input::check(view, cx, "open private relay editor", |app, _| {
+        app.relay_address_field().is_some()
+    })?;
+    cx.update(|window, cx| {
+        let field = view.read(cx).relay_address_field().unwrap().clone();
+        field.update(cx, |input, cx| {
+            EntityInputHandler::replace_text_in_range(
+                input,
+                None,
+                "https://relay.example.org/#key=example-only-test-value",
+                window,
+                cx,
+            )
+        });
+    })?;
+    super::input::check(
+        view,
+        cx,
+        "strip the key from the visible address",
+        |app, cx| {
+            app.relay_address_field()
+                .is_some_and(|field| field.read(cx).value().as_str() == "https://relay.example.org")
+        },
+    )?;
+    frame(path, "remote-private-relay-editor", cx).await?;
+    super::input::key("escape", cx).await?;
+    super::input::check(
+        view,
+        cx,
+        "discard the draft and stay in remote settings",
+        |app, _| {
+            app.relay_address_field().is_none()
+                && app.overlay == Some(crate::actions::Overlay::Settings)
+                && app.settings.section == SectionId::Remote
+        },
+    )?;
     // Frame 2: Remote Desktop hub host picker with online, P2P-only and offline hosts.
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
@@ -528,11 +813,20 @@ fn agents() -> Value {
 fn hosts_snapshot() -> Value {
     json!({
         "revision": 1,
+        "autoUpdateSshDaemons":false,
         "hosts": [
             {
                 "id": "00000000000000000000000000000001",
                 "name": "Studio Mac",
                 "systemName": "studio-mac.local",
+                "deviceName": "Orbit Desktop",
+                "directAddresses": ["studio-mac.local:44123","192.0.2.14:44123"],
+                "routes":{"kind":"lan","failover":false,"mode":"follow","chain":[
+                    {"kind":"official","preferred":false,"active":false,"rank":1,"rtt":35,"desktop":true,"pinned":false},
+                    {"kind":"community","preferred":false,"active":false,"rank":2,"rtt":63,"desktop":false,"pinned":false}
+                ]},
+                "generation": 4,
+                "addedAt": 1766006300000_i64,
                 "platform": "darwin",
                 "online": true,
                 "state": "online",
@@ -551,6 +845,7 @@ fn hosts_snapshot() -> Value {
                 "version": "0.9.3",
                 "via": "ssh",
                 "isSsh": true,
+                "sshPort": 2222,
                 "sshTarget": "dev@build-box",
                 "lastOnlineAt": 1766006700000_i64
             }
@@ -569,7 +864,7 @@ fn hosts_snapshot() -> Value {
     })
 }
 
-fn hosting_snapshot() -> Value {
+pub(super) fn hosting_snapshot() -> Value {
     json!({
         "revision": 1,
         "state": "off",
@@ -618,7 +913,7 @@ fn active_hosting(revision: u64) -> Value {
     data
 }
 
-fn access_snapshot() -> Value {
+pub(super) fn access_snapshot() -> Value {
     json!({
         "revision": 1,
         "activeSessionBound": false,
@@ -681,7 +976,7 @@ fn rd_empty_hosts_event() -> Value {
     })
 }
 
-fn providers_snapshot() -> Value {
+pub(super) fn providers_snapshot() -> Value {
     json!({
         "revision": 1,
         "providers": [

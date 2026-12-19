@@ -28,6 +28,7 @@ import { verifyLiveSessions } from './live-sessions.test.mjs'
 import { verifyLiveSettings } from './live-settings.test.mjs'
 import { verifyLiveTerminal } from './live-terminal.test.mjs'
 import { verifyLiveUsage } from './live-usage.test.mjs'
+import { verifySettingsSuites } from './verify-settings.mjs'
 
 const previewDir = fileURLToPath(new URL('.', import.meta.url))
 const repoRoot = path.resolve(previewDir, '../../..')
@@ -2697,7 +2698,8 @@ try {
   await verifyLiveAccount(services.AccountService)
   await verifyLiveFiles(services.FilesService)
   await verifyLiveGit(services.GitService)
-  await verifyLiveTerminal(services.TerminalService)
+  await verifyLiveTerminal(services.TerminalService, services.signInMethods)
+  await verifySettingsSuites()
   await verifyWorkingDiffProtocol()
   await verifyWorkingDiffFiles()
   await verifySideProtocol()

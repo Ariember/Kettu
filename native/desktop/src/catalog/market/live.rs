@@ -261,6 +261,7 @@ impl Workbench {
         let refresh_btn = market_button("live-mkt-refresh", refresh_lbl, Some("RefreshIcon"), t)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.request_live_market_overview(cx);
+                this.refresh_native_themes(cx);
                 this.request_live_market_discover(RemoteSource::All, true, cx);
                 cx.notify();
             }));
@@ -581,7 +582,10 @@ impl Workbench {
 
         let space_view = match self.live_market.current_space() {
             MarketSpace::Discover => self.render_live_market_discover(&overview, query, cols, cx),
-            MarketSpace::Installed => self.render_live_market_installed(&overview, query, cx),
+            MarketSpace::Installed => {
+                self.ensure_extension_status(cx);
+                self.render_live_market_installed(&overview, query, cx)
+            }
             MarketSpace::You => self.render_live_market_account_space(&overview, cx),
         };
         stack.child(space_view)
@@ -1697,20 +1701,27 @@ impl Workbench {
         let needle = query.trim().to_lowercase();
 
         let plugins_count = overview.plugins.installed.len() + overview.plugins.own.len();
-        let skills_count = overview.skills.builtin.len() + overview.skills.own.len();
+        let skills_count = overview.skills.builtin.len()
+            + overview.skills.own.len()
+            + self.installed_skill_count();
         let mcp_count = overview.mcp.servers.len() + usize::from(overview.mcp.builtin.is_some());
-        let workflows_count: usize = overview
+        let plugin_workflows: usize = overview
             .plugins
             .installed
             .iter()
             .map(|p| p.workflows_count)
             .sum();
-        let themes_count: usize = overview
-            .plugins
-            .installed
-            .iter()
-            .map(|p| p.themes_count)
-            .sum();
+        let workflows_count = self.installed_workflow_count().unwrap_or(plugin_workflows);
+        let themes_count = if self.is_remote_workspace() {
+            overview
+                .plugins
+                .installed
+                .iter()
+                .map(|p| p.themes_count)
+                .sum()
+        } else {
+            self.installed_theme_count()
+        };
 
         let count_for = |f: InstalledFilter| -> usize {
             match f {
@@ -1761,6 +1772,9 @@ impl Workbench {
                             this.close_live_manual_mcp(cx);
                         }
                         this.live_market.installed_filter = Some(f);
+                        if f == InstalledFilter::Themes {
+                            this.show_theme_library(cx);
+                        }
                         cx.notify();
                     }))
                     .child(lbl)
@@ -1770,10 +1784,20 @@ impl Workbench {
                             .opacity(0.75)
                             .child(cnt.to_string()),
                     )
+                    .when(!self.is_remote_workspace(), |el| {
+                        el.children(self.live_settings.system.extensions.indicator(f, t))
+                    })
             }));
 
         let mut body = col().w_full().gap(px(18.)).child(chips_row);
+        if !self.is_remote_workspace() && filter == InstalledFilter::All && needle.is_empty() {
+            body = body.child(self.render_extension_summary(false, cx));
+        }
         let mut rendered_any = false;
+
+        if filter == InstalledFilter::Themes && !self.is_remote_workspace() {
+            return body.child(self.render_installed_themes(&needle, false, cx));
+        }
 
         // 1. Installed Kettu Plugins (with real enable/disable toggle)
         if filter == InstalledFilter::All || filter == InstalledFilter::Plugins {
@@ -1869,6 +1893,10 @@ impl Workbench {
 
         // 2. Skills (built-in Kettu skills from immediate local snapshot + agent-owned skills async)
         if filter == InstalledFilter::All || filter == InstalledFilter::Skills {
+            if let Some(managed) = self.managed_skill_rows(&needle, cx) {
+                rendered_any = true;
+                body = body.child(managed);
+            }
             let matching_builtin: Vec<&LiveBuiltinSkill> = overview
                 .skills
                 .builtin
@@ -1983,10 +2011,11 @@ impl Workbench {
             rendered_any = true;
             body = body.child(render_workflows_entry_slot(
                 "live-mkt-open-workflows-installed",
-                workflows_count,
+                plugin_workflows,
                 t,
                 cx,
             ));
+            body = body.children(self.managed_workflow_rows(&needle, cx));
         }
 
         // 5. Built into Kettu MCP server (upstream places Built into Kettu at the bottom of Installed)
@@ -2109,6 +2138,11 @@ impl Workbench {
             );
         }
 
+        if filter == InstalledFilter::All && !self.is_remote_workspace() && themes_count > 0 {
+            rendered_any = true;
+            body = body.child(self.render_installed_themes(&needle, true, cx));
+        }
+
         if !rendered_any {
             let empty_title = if filter == InstalledFilter::Themes {
                 t.tr("No plugin themes installed", "尚未通过插件安装主题")
@@ -2171,6 +2205,7 @@ impl Workbench {
         let plugin_id_open = plugin.id.clone();
         let plugin_id_toggle = plugin.id.clone();
         let toggling = self.live_market.is_plugin_toggling(&plugin.id);
+        let reviewing = self.live_settings.system.plugin_updates.blocks(&plugin.id);
         let enabled = plugin.enabled;
         let (st_lbl, st_tone) = plugin_state_pill(&plugin.state, t);
 
@@ -2287,16 +2322,23 @@ impl Workbench {
                                 .child(t.tr("Updating…", "更新中…")),
                         )
                     })
+                    .children(self.plugin_update_actions(plugin, false, cx))
                     .child(
                         toggle_switch(
                             SharedString::from(format!("live-plug-sw-{}", plugin.id)),
                             enabled,
                             t,
                         )
-                        .when(toggling, |el| el.opacity(0.5))
+                        .when(toggling || reviewing, |el| el.opacity(0.5))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.toggle_live_plugin_enabled(plugin_id_toggle.clone(), !enabled, cx);
+                            if !reviewing {
+                                this.toggle_live_plugin_enabled(
+                                    plugin_id_toggle.clone(),
+                                    !enabled,
+                                    cx,
+                                );
+                            }
                         })),
                     )
                     .child(icon("ArrowRight01Icon", 15., t.c("shell-faint"))),
@@ -2370,6 +2412,7 @@ impl Workbench {
                             .child(skill.description.clone()),
                     ),
             )
+            .children(self.builtin_skill_switch(skill, cx))
             .child(icon("ArrowRight01Icon", 15., t.c("shell-faint")))
     }
 

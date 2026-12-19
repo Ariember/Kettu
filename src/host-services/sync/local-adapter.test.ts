@@ -2174,7 +2174,7 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
       on: true,
       projects: {
         mode: 'only',
-        paths: ['/Users/alice/private-project'],
+        paths: [path.join(dir, 'private-project')],
       },
       importedFrom: [importedSource],
       importedWith: importedSource,
@@ -2221,7 +2221,7 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
     expect(updated?.toolsOff).toEqual(['dangerous_tool'])
     expect(updated?.projects).toEqual({
       mode: 'only',
-      paths: ['/Users/alice/private-project'],
+      paths: [path.join(dir, 'private-project')],
     })
     expect(updated?.importedFrom).toEqual([importedSource])
     expect(updated?.importedWith).toEqual(importedSource)
@@ -3224,7 +3224,10 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
         name: 'Local Agent',
         authType: 'ssh_agent',
         agentProvider: 'custom',
-        agentSocketPath: '/tmp/alice-local-ssh-agent.sock',
+        agentSocketPath:
+          os.platform() === 'win32'
+            ? '\\\\.\\pipe\\alice-local-ssh-agent.sock'
+            : path.join(root, 'alice-local-ssh-agent.sock'),
       })
 
       const srvManagedKey = await devA.sshVault.upsertServer({

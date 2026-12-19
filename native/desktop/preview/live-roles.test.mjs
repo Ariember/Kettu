@@ -1,6 +1,8 @@
 // Run alone with `node native/desktop/preview/live-roles.test.mjs` or pass the bundled class.
 import assert from 'node:assert/strict'
 import console from 'node:console'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 const SECRET = 'secret-role-canary-9182'
@@ -119,6 +121,40 @@ export async function verifyLiveRoles(RolesService, PortRequestError) {
   }
 
   const service = new RolesService(ctx)
+  const profile = await mkdtemp(path.join(tmpdir(), 'kettu-role-view-'))
+  try {
+    const rolesDir = path.join(profile, 'marketplace', 'roles')
+    const revealed = []
+    const viewer = new RolesService(
+      {
+        ...ctx,
+        profile,
+        port: {
+          async request() {
+            return { rolesDir, roles: allRoles() }
+          },
+        },
+      },
+      async (target, directory) => {
+        revealed.push([target, directory])
+        return true
+      },
+    )
+    const show = (data) => viewer.handle(0, 1, { action: 'show', ...data })
+    await assert.rejects(show({ slug: '../escape' }), { code: 'invalid_request' })
+    await assert.rejects(show({ path: PLUGIN_FILE }), { code: 'unexpected_field' })
+    await assert.rejects(show({ slug: 'security-auditor' }), { code: 'not_found' })
+    assert.deepEqual(await show({}), { shown: true })
+    const file = path.join(rolesDir, 'code-reviewer.md')
+    await writeFile(file, 'test')
+    assert.deepEqual(await show({ slug: 'code-reviewer' }), { shown: true })
+    assert.deepEqual(revealed, [
+      [await realpath(rolesDir), true],
+      [await realpath(file), false],
+    ])
+  } finally {
+    await rm(profile, { recursive: true, force: true })
+  }
   const assertNoLeak = (value) => {
     const serialized = JSON.stringify(value)
     assert.equal(serialized.includes(SECRET), false, 'secret leaked into wire payload')

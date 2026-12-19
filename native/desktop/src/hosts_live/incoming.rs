@@ -1,8 +1,14 @@
 //! Session-scoped hosting and mobile pairing. The full invitation only crosses
 //! the private channel for QR rendering or an explicit clipboard copy.
+mod data;
+mod device;
+mod direct;
+pub(super) use direct::direct_address;
 mod pair;
 mod pools;
 mod power;
+mod preview;
+mod relay_edit;
 mod view;
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -104,6 +110,10 @@ pub(crate) struct RelayNode {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) struct RelayPool {
     pub slot: String,
+    pub url: Option<String>,
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
     pub name: Option<String>,
     pub enabled: bool,
     pub state: String,
@@ -114,6 +124,8 @@ pub(crate) struct RelayPool {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub(crate) struct Relay {
+    #[serde(default)]
+    pub mode: pools::RoutingMode,
     pub pools: Vec<RelayPool>,
     pub issue: Option<String>,
     pub discoverable: bool,
@@ -129,9 +141,28 @@ pub(crate) struct Snapshot {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub named: bool,
+    #[serde(default)]
     pub cloud: bool,
     #[serde(default)]
     pub direct_enabled: bool,
+    #[serde(default)]
+    pub web_enabled: bool,
+    #[serde(default)]
+    pub web_available: bool,
+    #[serde(default)]
+    pub web_error: bool,
+    #[serde(default)]
+    pub allow_user_forwards: bool,
+    #[serde(default)]
+    pub allow_lan_forwards: bool,
+    #[serde(default)]
+    pub inbox_confirm: bool,
+    #[serde(default)]
+    pub inbox_min_free: u64,
+    #[serde(default)]
+    pub inbox_custom_dir: bool,
+    pub(super) data: Option<data::TransferStatus>,
     pub configured_port: Option<u16>,
     #[serde(default)]
     pub prevent_sleep: String,
@@ -149,12 +180,41 @@ pub(crate) struct Snapshot {
     #[serde(default)]
     pub(crate) addresses: Vec<String>,
     #[serde(default)]
+    pub(crate) own_addresses: Vec<String>,
+    #[serde(default)]
     pub(crate) devices: Vec<PairedDevice>,
     #[serde(default)]
     pub(crate) pairing: Option<IncomingPairing>,
 }
 
 impl Snapshot {
+    pub(crate) fn has_setting_row(&self, id: &str) -> bool {
+        match id {
+            "remote-devices" => self.enabled || !self.devices.is_empty(),
+            _ if !self.enabled => false,
+            "remote-inbox-recent" => self
+                .data
+                .as_ref()
+                .is_some_and(data::TransferStatus::has_recent),
+            "remote-lan-forwards" | "remote-forwards-active" | "remote-forwards-discovery" => {
+                self.allow_user_forwards && self.data.is_some()
+            }
+            "remote-user-forwards"
+            | "remote-inbox-dir"
+            | "remote-inbox-confirm"
+            | "remote-inbox-min-free" => self.data.is_some(),
+            "remote-relay-regions" => {
+                self.cloud
+                    && self
+                        .relay
+                        .pools
+                        .iter()
+                        .any(|p| p.slot == "official" && p.enabled)
+            }
+            _ => true,
+        }
+    }
+
     fn relayed(&self) -> bool {
         self.relay
             .pools
@@ -195,6 +255,9 @@ struct CopyLinkReply {
     code_id: u64,
     link: String,
     expires_at: i64,
+    browser_index: Option<usize>,
+    #[serde(default)]
+    browsers: Vec<pair::BrowserTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,7 +269,10 @@ pub(crate) struct PendingRevoke {
 
 impl PendingRevoke {
     pub(crate) fn still_valid_for(&self, snapshot: &Snapshot) -> bool {
-        snapshot.revision == self.revision && snapshot.device(&self.device_id).is_some()
+        snapshot.revision == self.revision
+            && snapshot
+                .device(&self.device_id)
+                .is_some_and(|d| d.name == self.device_name)
     }
 
     pub(crate) fn payload(&self) -> Value {
@@ -231,6 +297,10 @@ enum PendingKind {
     Mutation(Option<ActionNotice>),
     SaveName(String),
     SavePort(String),
+    SaveRelay,
+    AddAddress(String),
+    Activity(String),
+    RenameDevice(String),
     Invite,
     Display { code_id: u64 },
     Copy { code_id: u64 },
@@ -259,15 +329,16 @@ pub(crate) struct State {
     pub(crate) confirm_start: bool,
     invite_after_start: bool,
     pub(crate) port_error: bool,
-    pub(crate) confirm_revoke: Option<PendingRevoke>,
+    ports_requested: bool,
+    address_input: Option<Entity<InputState>>,
+    address_error: Option<&'static str>,
     pub(crate) port_input: Option<Entity<InputState>>,
     name_input: Option<Entity<InputState>>,
     name_error: bool,
-    expanded_device: Option<String>,
-    expanded_pool: Option<String>,
-    remove_pool: Option<String>,
-    add_pool: bool,
-    show_sharing: bool,
+    renaming_self: bool,
+    detail: Option<device::Detail>,
+    pub(crate) expanded_pool: Option<String>,
+    relay_edit: Option<relay_edit::Editor>,
     device_page: usize,
     copied_address: Option<String>,
     power: power::Inhibitor,
@@ -280,12 +351,6 @@ pub(crate) struct State {
 impl State {
     pub(crate) fn is_busy(&self) -> bool {
         self.pending.is_some()
-    }
-
-    pub(crate) fn is_mutating(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|p| !matches!(p.kind, PendingKind::Load))
     }
 
     pub(crate) fn needs_load(&self) -> bool {
@@ -311,6 +376,10 @@ impl State {
             Some(pending.kind)
         };
 
+        if let Some(PendingKind::Activity(id)) = pending_kind {
+            self.accept_activity(&id, result);
+            return ReceiveOutcome::Updated;
+        }
         if let Some(PendingKind::Display { code_id } | PendingKind::Copy { code_id }) = pending_kind
         {
             let display = matches!(pending_kind, Some(PendingKind::Display { .. }));
@@ -326,7 +395,7 @@ impl State {
                             })
                         {
                             ReceiveOutcome::Updated
-                        } else if validate_pairing_link(&reply.link).is_err() {
+                        } else if !self.pair.accepts(&reply) {
                             self.record_error("request_failed".to_owned());
                             ReceiveOutcome::Updated
                         } else if display {
@@ -388,12 +457,6 @@ impl State {
     }
 
     fn record_error(&mut self, code: String) {
-        if matches!(
-            code.as_str(),
-            "conflict" | "not_found" | "operation_restricted"
-        ) {
-            self.confirm_revoke = None;
-        }
         self.last_notice = None;
         self.last_error = Some(code);
         if self.snapshot.is_none() {
@@ -402,6 +465,15 @@ impl State {
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, notice: Option<ActionNotice>) {
+        if !snapshot.enabled
+            || !snapshot.allow_user_forwards
+            || self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.configured_port != snapshot.configured_port)
+        {
+            self.ports_requested = false;
+        }
         if let Some(old) = &self.snapshot {
             if old.pairing.as_ref().map(|p| p.link_revision)
                 != snapshot.pairing.as_ref().map(|p| p.link_revision)
@@ -411,9 +483,6 @@ impl State {
                     self.last_notice = None;
                 }
             }
-            if snapshot.relay.pools.len() > old.relay.pools.len() {
-                self.add_pool = false;
-            }
             if snapshot.addresses != old.addresses {
                 self.copied_address = None;
             }
@@ -421,11 +490,6 @@ impl State {
         self.pair.sync(&snapshot);
         if snapshot.enabled || snapshot.state == HostState::Listening {
             self.confirm_start = false;
-        }
-        if let Some(confirm) = &self.confirm_revoke
-            && !confirm.still_valid_for(&snapshot)
-        {
-            self.confirm_revoke = None;
         }
         self.snapshot = Some(snapshot);
         self.failed = false;
@@ -450,7 +514,7 @@ pub(crate) fn parse_optional_port(raw: &str) -> Result<Option<u16>, ()> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+    if trimmed.len() > 5 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return Err(());
     }
     match trimmed.parse::<u16>() {
@@ -622,7 +686,6 @@ impl Workbench {
         if self.live_hosts.incoming.is_busy() {
             return;
         }
-        self.live_hosts.incoming.confirm_revoke = None;
         self.live_hosts.incoming.last_notice = None;
         self.request_hosting(json!({ "action": "status" }), PendingKind::Load, cx);
     }
@@ -637,9 +700,14 @@ impl Workbench {
         let state = &mut self.live_hosts.incoming;
         let Some(s) = &state.snapshot else { return };
         let t = self.theme;
-        let placeholder = t.tr("Automatic", "自动选择");
+        let placeholder = t.setting("remote.direct.port.unset");
         if state.inputs_locale_zh != Some(t.zh) {
             state.inputs_locale_zh = Some(t.zh);
+            if let Some(input) = &state.address_input {
+                input.update(cx, |v, cx| {
+                    v.set_placeholder(t.setting("remote.direct.own.placeholder"), window, cx)
+                });
+            }
             if let Some(input) = &state.port_input {
                 input.update(cx, |v, cx| v.set_placeholder(placeholder, window, cx));
             }
@@ -662,18 +730,22 @@ impl Workbench {
             let ent = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(placeholder)
+                    .validate(|v, _| v.chars().count() <= 5)
                     .default_value(port)
             });
             state.subscriptions.push(cx.subscribe_in(
                 &ent,
                 window,
-                |app, input, ev: &InputEvent, _, cx| match ev {
+                |app, input, ev: &InputEvent, window, cx| match ev {
                     InputEvent::Change => {
-                        app.live_hosts.incoming.port_error = false;
+                        app.live_hosts.incoming.port_error =
+                            parse_optional_port(&input.read(cx).value()).is_err();
                         cx.notify();
                     }
-                    InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => {
-                        app.save_hosting_port(cx)
+                    InputEvent::Blur | InputEvent::PressEnter { .. }
+                        if !input.read(cx).is_composing() =>
+                    {
+                        app.save_hosting_port(window, cx)
                     }
                     _ => {}
                 },
@@ -681,6 +753,7 @@ impl Workbench {
             state.port_input = Some(ent);
         }
         let name = s.name.clone();
+        state.sync_address_input(t, window, cx, &saved);
         if let Some(ent) = &state.name_input {
             let input = ent.read(cx);
             let restore = match &saved {
@@ -720,39 +793,35 @@ impl Workbench {
         slot: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        if self.live.is_none() {
+            return self.preview_hosting_change(field, &value, slot, cx);
+        }
         let state = &mut self.live_hosts.incoming;
         if state.is_busy() || state.snapshot.is_none() {
             return;
         }
         state.last_notice = None;
-        state.confirm_revoke = None;
         let mut data = json!({"action":"configure","field":field,"value":value,"confirmed":true});
+        if matches!(
+            field,
+            "pool" | "move" | "relayMode" | "removeRelay" | "updateRelay" | "addRelay"
+        ) && let Some(snapshot) = &state.snapshot
+        {
+            data["revision"] = json!(snapshot.revision);
+        }
         if let Some(slot) = slot {
             data["slot"] = json!(slot);
         }
         let pending = match (field, &state.name_input, &state.port_input) {
+            ("addRelay" | "updateRelay", _, _) => PendingKind::SaveRelay,
             ("name", Some(input), _) => PendingKind::SaveName(input.read(cx).value().to_string()),
+            ("addAddress", _, _) if let Some(input) = &state.address_input => {
+                PendingKind::AddAddress(input.read(cx).value().to_string())
+            }
             ("port", _, Some(input)) => PendingKind::SavePort(input.read(cx).value().to_string()),
             _ => PendingKind::Mutation(None),
         };
         self.request_hosting(data, pending, cx);
-    }
-
-    fn save_hosting_port(&mut self, cx: &mut Context<Self>) {
-        let state = &mut self.live_hosts.incoming;
-        let Some(input) = &state.port_input else {
-            return;
-        };
-        if input.read(cx).is_composing() || state.is_busy() {
-            return;
-        }
-        let Ok(Some(port)) = parse_optional_port(&input.read(cx).value()) else {
-            state.port_error = true;
-            cx.notify();
-            return;
-        };
-        state.port_error = false;
-        self.configure_hosting("port", json!(port), None, cx);
     }
 
     fn save_hosting_name(&mut self, cx: &mut Context<Self>) {
@@ -770,7 +839,28 @@ impl Workbench {
             return;
         }
         state.name_error = false;
+        if state.snapshot.as_ref().is_some_and(|s| s.name == name) {
+            state.renaming_self = false;
+            cx.notify();
+            return;
+        }
         self.configure_hosting("name", json!((!name.is_empty()).then_some(name)), None, cx);
+    }
+
+    pub(crate) fn connect_phone(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() {
+            return self.hosting_needs_service(cx);
+        }
+        let state = &self.live_hosts.incoming;
+        if state.is_busy() {
+            return;
+        }
+        if state.snapshot.as_ref().is_some_and(|s| s.enabled) {
+            self.create_live_hosting_invite(cx);
+        } else {
+            self.open_start_live_hosting_confirm(cx);
+            self.live_hosts.incoming.invite_after_start = true;
+        }
     }
 
     pub(crate) fn open_start_live_hosting_confirm(&mut self, cx: &mut Context<Self>) {
@@ -779,7 +869,6 @@ impl Workbench {
         }
         self.live_hosts.incoming.confirm_start = true;
         self.live_hosts.incoming.invite_after_start = false;
-        self.live_hosts.incoming.confirm_revoke = None;
         self.live_hosts.incoming.port_error = false;
         self.live_hosts.incoming.last_error = None;
         cx.notify();
@@ -828,7 +917,6 @@ impl Workbench {
         }
         self.live_hosts.incoming.confirm_start = false;
         self.live_hosts.incoming.invite_after_start = false;
-        self.live_hosts.incoming.confirm_revoke = None;
         self.request_hosting(json!({ "action": "stop" }), PendingKind::Mutation(None), cx);
     }
 
@@ -840,7 +928,6 @@ impl Workbench {
         let Some(snapshot) = state.snapshot.as_ref().filter(|s| s.enabled) else {
             return;
         };
-        state.confirm_revoke = None;
         state.pair.begin();
         state.last_notice = None;
         if !snapshot.can_invite() {
@@ -865,11 +952,10 @@ impl Workbench {
         if !active {
             return;
         }
-        self.request_hosting(
-            json!({ "action": "copy", "codeId": code_id }),
-            PendingKind::Copy { code_id },
-            cx,
-        );
+        let Some(request) = self.hosting_link_request("copy", code_id) else {
+            return;
+        };
+        self.request_hosting(request, PendingKind::Copy { code_id }, cx);
     }
 
     pub(crate) fn cancel_live_hosting_invite(&mut self, code_id: u64, cx: &mut Context<Self>) {
@@ -932,6 +1018,7 @@ impl Workbench {
     pub(crate) fn stage_revoke_hosting_device(
         &mut self,
         device_id: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.live_hosts.incoming.is_busy() {
@@ -943,36 +1030,34 @@ impl Workbench {
         let Some(device) = snapshot.device(&device_id) else {
             return;
         };
-        self.live_hosts.incoming.confirm_revoke = Some(PendingRevoke {
+        let confirm = PendingRevoke {
             device_id: device.id.clone(),
             device_name: device.name.clone(),
             revision: snapshot.revision,
-        });
+        };
+        let t = self.theme;
+        self.settings.request_confirmation(
+            t.setting("remote.device.remove.title")
+                .replace("{{name}}", &device.name),
+            t.setting("remote.device.remove.body"),
+            t.setting("remote.device.remove.confirm"),
+            window,
+            cx,
+            move |this, _, cx| this.confirm_revoke_hosting_device(confirm, cx),
+        );
         self.live_hosts.incoming.confirm_start = false;
         self.live_hosts.incoming.last_error = None;
         self.live_hosts.incoming.last_notice = None;
         cx.notify();
     }
 
-    pub(crate) fn cancel_revoke_hosting_device(&mut self, cx: &mut Context<Self>) {
-        if self.live_hosts.incoming.confirm_revoke.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn confirm_revoke_hosting_device(&mut self, cx: &mut Context<Self>) {
-        if self.live_hosts.incoming.is_busy() {
-            return;
-        }
-        let Some(confirm) = self.live_hosts.incoming.confirm_revoke.take() else {
-            return;
-        };
+    fn confirm_revoke_hosting_device(&mut self, confirm: PendingRevoke, cx: &mut Context<Self>) {
         let Some(snapshot) = self.live_hosts.incoming.snapshot.as_ref() else {
             self.live_hosts.incoming.last_error = Some("conflict".to_owned());
             cx.notify();
             return;
         };
-        if !confirm.still_valid_for(snapshot) {
+        if self.live_hosts.incoming.is_busy() || !confirm.still_valid_for(snapshot) {
             self.live_hosts.incoming.last_error = Some("conflict".to_owned());
             cx.notify();
             return;
@@ -994,6 +1079,9 @@ impl Workbench {
     }
 
     fn request_hosting(&mut self, data: Value, kind: PendingKind, cx: &mut Context<Self>) {
+        if self.live.is_none() {
+            return self.hosting_needs_service(cx);
+        }
         if self.live_hosts.incoming.is_busy() {
             return;
         }
@@ -1018,6 +1106,14 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if id == 0
+            && token == 0
+            && let Ok(event) = &result
+            && event.get("event").and_then(Value::as_str) == Some("deviceJoined")
+        {
+            self.notify_joined_device(event, window, cx);
+            return;
+        }
         if self.receive_hosting_short(id, token, &result, cx) {
             return;
         }
@@ -1050,9 +1146,26 @@ impl Workbench {
                 cx.notify();
             }
         }
+        if let Some(PendingKind::SaveName(ref raw)) = saved
+            && self
+                .live_hosts
+                .incoming
+                .name_input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).value().as_str() == raw)
+        {
+            self.live_hosts.incoming.renaming_self = false;
+        }
+        if matches!(saved, Some(PendingKind::SaveRelay))
+            && self.live_hosts.incoming.last_error.is_none()
+        {
+            self.clear_relay_editor(window, cx);
+        }
+        self.sync_device_detail(&saved, cx);
         self.sync_hosting_inputs(window, cx, previous, saved);
         self.sync_hosting_power(cx);
         self.sync_hosting_panel(window, cx);
+        self.notify_hosting_changes(window, cx);
     }
 }
 
@@ -1095,6 +1208,7 @@ mod tests {
         assert_eq!(parse_optional_port("1023"), Err(()));
         assert_eq!(parse_optional_port("1024"), Ok(Some(1024)));
         assert_eq!(parse_optional_port("70000"), Err(()));
+        assert_eq!(parse_optional_port("010024"), Err(()));
 
         let snap: Snapshot = serde_json::from_value(sample_snapshot(2, "listening")).unwrap();
         let confirm = PendingRevoke {
@@ -1249,15 +1363,15 @@ mod tests {
         assert_eq!(state.last_error.as_deref(), Some("request_failed"));
 
         // Newer push invalidates stale revoke confirmation.
-        state.confirm_revoke = Some(PendingRevoke {
+        let pending = PendingRevoke {
             device_id: "dev-1".to_owned(),
             device_name: "Alice MacBook".to_owned(),
             revision: 2,
-        });
+        };
         assert!(matches!(
             state.receive(0, 0, 1_000, Ok(sample_snapshot(3, "off"))),
             ReceiveOutcome::Updated
         ));
-        assert!(state.confirm_revoke.is_none());
+        assert!(!pending.still_valid_for(state.snapshot.as_ref().unwrap()));
     }
 }

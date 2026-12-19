@@ -67,6 +67,7 @@ export interface ReplicaManagerOptions {
   projectPath: string | null
   live?: boolean
   openAuthorization?: (url: string) => Promise<boolean>
+  computerGeneration?: (sessionId: string) => number | undefined
   working?: WorkingProject
   emit: (response: AdapterResponse) => void
   batchWindowMs?: number
@@ -197,7 +198,12 @@ export class ReplicaManager {
       this.live && typeof options.openAuthorization === 'function'
         ? options.openAuthorization
         : undefined
-    this.mapper = new MessageMapper(options.projectPath, this.live, !!this.openAuthorization)
+    this.mapper = new MessageMapper(
+      options.projectPath,
+      this.live,
+      !!this.openAuthorization,
+      options.computerGeneration,
+    )
     this.working = options.working?.project === options.projectPath ? options.working : undefined
     this.emit = options.emit
     this.batchWindowMs = options.batchWindowMs ?? DEFAULT_BATCH_WINDOW_MS
@@ -1476,11 +1482,13 @@ export class ReplicaManager {
     if (slot.suppressEmit || !slot.state) return
     if (slot.snapshotInFlight && slot.snapshotInFlight.gen === slot.gen) return
 
+    const plan = this.plans.get(slot.state.session.agentId)
     const nextSnapshot: SentThreadSnapshot = {
       messages: this.mapper.mapThread(slot.state),
       info: displayInfo(
         slot.state.session,
-        this.plans.get(slot.state.session.agentId)?.forSession(slot.state.session),
+        plan?.forSession(slot.state.session),
+        plan?.accountKind,
       ),
       running: isRunningStatus(slot.state.session.status),
       more: slot.older !== null,

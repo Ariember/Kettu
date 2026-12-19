@@ -195,6 +195,7 @@ import type {
   McpOAuth,
   SkillFilesResult,
   SkillSource,
+  SkillUpdateReview,
   SkillUpdatesResult,
 } from './marketplace'
 import type {
@@ -356,6 +357,8 @@ import type {
   WorkflowSaveParams,
   WorkflowSaveResult,
   WireWorkflowEntry,
+  WorkflowListingReview,
+  GithubWorkflowReview,
   AutoModelCandidate,
   WorkflowSettings,
   WorkflowSettingsChange,
@@ -2191,7 +2194,10 @@ export interface HostContract {
     result: MarketSkillRepository
   }
   // Copies a skill's files onto the host; the caller then adds the entry to settings.marketplace.skills.
-  'market.addSkill': { params: { source: SkillSource }; result: MarketSkill }
+  'market.addSkill': {
+    params: { source: SkillSource; reviewed?: SkillUpdateReview }
+    result: MarketSkill
+  }
   // 读取已安装、内置或本地技能的 SKILL.md 正文与文件树（限大小并防路径穿越）。
   'market.skillFiles': {
     params: { id: string; kind?: 'installed' | 'builtin' | 'local'; path?: string }
@@ -2274,7 +2280,7 @@ export interface HostContract {
   // Downloads a workflow listing's current version, checks every file and the workflow, and writes
   // it into the workflow library; when `approve` is true, approves it in one step.
   'market.addCommunityWorkflow': {
-    params: { id: string; approve?: boolean }
+    params: { id: string; approve?: boolean; reviewed?: WorkflowListingReview }
     result: WireWorkflowEntry
   }
   'market.reportCommunity': { params: { id: string; message: string }; result: void }
@@ -2834,10 +2840,19 @@ export interface HostContract {
     result: { plugins: InstalledKettuPlugin[] }
   }
   // The user's answer to an update that waits: install it, or stay on the version in place.
-  'plugins.applyUpdate': { params: { pluginId: string }; result: InstalledKettuPlugin }
-  'plugins.declineUpdate': { params: { pluginId: string }; result: InstalledKettuPlugin }
+  'plugins.applyUpdate': {
+    params: { pluginId: string; expectedUpdate?: string }
+    result: InstalledKettuPlugin
+  }
+  'plugins.declineUpdate': {
+    params: { pluginId: string; expectedUpdate?: string }
+    result: InstalledKettuPlugin
+  }
   // Goes back to the version before the last update.
-  'plugins.rollBack': { params: { pluginId: string }; result: InstalledKettuPlugin }
+  'plugins.rollBack': {
+    params: { pluginId: string; expectedUpdate?: string }
+    result: InstalledKettuPlugin
+  }
   // A view of a plugin that is on, as its script gives it now. A script that fails, hangs or
   // answers badly gives `ok: false` with why, never an error, so one view alone shows it.
   'plugins.viewData': {
@@ -2919,7 +2934,7 @@ export interface HostContract {
   'workflows.plan': { params: WorkflowPlanParams; result: WorkflowPlanResult }
   // Reads a GitHub workflow again; a changed file waits for approval again.
   'workflows.update': {
-    params: { workflowId: string }
+    params: { workflowId: string; reviewed?: GithubWorkflowReview }
     result: { entry: WireWorkflowEntry; changed: boolean }
   }
   'workflows.approve': { params: { workflowId: string; hash: string }; result: WireWorkflowEntry }
@@ -4273,6 +4288,7 @@ export interface HostContract {
   'memory.moveToGlobal': { params: { project: string; id: string }; result: MemoryEntry }
   // Off: no index and no memory tools, and each harness keeps its own memory as it had it.
   'memory.setEnabled': { params: { enabled: boolean }; result: void }
+  'memory.setBotEnabled': { params: { enabled: boolean }; result: void }
   // Updates per-layer memory backend routing (`defaultBackend` + optional `layerOverrides`).
   'memory.setProviders': { params: MemoryProvidersConfig; result: MemoryProvidersConfig }
   // Probes live health, counts, and quota for `'builtin'` or an installed memory backend plugin.
@@ -5093,6 +5109,7 @@ export const HOST_METHODS = [
   'memory.remove',
   'memory.moveToGlobal',
   'memory.setEnabled',
+  'memory.setBotEnabled',
   'memory.setProviders',
   'memory.backendStatus',
   'memory.importScan',

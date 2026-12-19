@@ -30,9 +30,9 @@ struct Metrics {
 }
 
 impl Metrics {
-    fn new(font: f32, window: &Window) -> Self {
+    fn new(font: f32, family: gpui::SharedString, window: &Window) -> Self {
         let mut run = window.text_style().to_run(1);
-        run.font.family = MONO_FONT.into();
+        run.font.family = family;
         let cell = window
             .text_system()
             .shape_line("M".into(), px(font), &[run], None)
@@ -134,7 +134,78 @@ fn unavailable(this: &Workbench) -> Option<Unavailable> {
 }
 
 impl Workbench {
+    pub(crate) fn open_agent_login_terminal(
+        &mut self,
+        agent_id: &str,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || self.is_remote_workspace() || !self.services_ready() {
+            self.notice(
+                self.theme.tr("Sign in on this computer.", "请在本机登录。"),
+                cx,
+            );
+            return;
+        }
+        let current = self.sessions.get(self.active).map(|s| s.project.as_str());
+        let folder = self.live.as_ref().and_then(|live| {
+            live.projects
+                .iter()
+                .filter(|p| !p.missing && !p.path.is_empty())
+                .min_by_key(|p| Some(p.path.as_str()) != current)
+                .map(|p| p.path.clone())
+        });
+        let Some(folder) = folder else {
+            self.run_live_agent_action_for(
+                "copySignIn",
+                Some(agent_id.to_owned()),
+                json!({"action":"agentCopySignIn","agentId":agent_id,"key":key,"confirmed":true}),
+                cx,
+            );
+            return;
+        };
+        let new_session = self.page != crate::Page::Chat || Some(folder.as_str()) != current;
+        self.close_settings(window, cx);
+        if new_session {
+            self.new_session(Some(folder), window, cx);
+        }
+        if let Some(error) = unavailable(self) {
+            self.notice(error.message, cx);
+            return;
+        }
+        self.show_pane(Some(crate::Pane::Terminal), cx);
+        self.load_terminals(cx);
+        if let Some(panel) = self.live_terminal.panels.get_mut(&self.active)
+            && !panel.remote
+            && !panel.restricted
+            && !panel.creating()
+            && panel.error != Some(Action::List)
+            && panel.sign_in.is_none()
+        {
+            panel.new_requested = false;
+            panel.sign_in = Some((agent_id.to_owned(), key.to_owned()));
+            panel.focus_requested = true;
+            cx.notify();
+        } else {
+            self.notice(
+                self.theme
+                    .tr("Could not open a sign-in terminal.", "无法打开登录终端。"),
+                cx,
+            );
+        }
+    }
+
     pub(super) fn create_live_terminal(&mut self, split: bool, cx: &mut Context<Self>) {
+        self.create_terminal_for(split, None, cx);
+    }
+
+    fn create_terminal_for(
+        &mut self,
+        split: bool,
+        sign_in: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
         if unavailable(self).is_some() {
             return;
         }
@@ -145,20 +216,26 @@ impl Workbench {
         if panel.restricted || panel.creating() || panel.error == Some(Action::List) {
             return;
         }
-        // A keyboard shortcut can precede the pane's first layout and list.
+        // Explicitly opening a blank terminal supersedes a queued sign-in. Never
+        // attach a login command to an unrelated shortcut or a split action.
+        panel.sign_in = None;
+        panel.new_requested = false;
         if !panel.loaded || panel.size.is_none() {
-            panel.new_requested = true;
+            panel.new_requested = sign_in.is_none();
+            panel.sign_in = sign_in;
             cx.notify();
             return;
         }
         let (cols, rows) = panel.size.unwrap();
         panel.error = None;
-        self.terminal_request(
-            Action::Create { split },
-            None,
-            json!({"cols": cols, "rows": rows}),
-            cx,
-        );
+        let mut request = json!({"cols": cols, "rows": rows});
+        if let Some((id, key)) = sign_in {
+            if panel.remote || panel.restricted {
+                return;
+            }
+            request["signIn"] = json!({"agentId":id, "key":key, "confirmed":true});
+        }
+        self.terminal_request(Action::Create { split }, None, request, cx);
         cx.notify();
     }
 
@@ -1336,7 +1413,7 @@ fn viewport(
         .h_full()
         .overflow_hidden()
         .p(px(PADDING))
-        .font_family(MONO_FONT)
+        .font_family(this.settings.terminal_family())
         .text_size(px(metrics.font))
         .line_height(px(metrics.line))
         .text_color(t.c("text-primary"));
@@ -1794,6 +1871,7 @@ fn error_strip(action: Action, t: Theme, cx: &mut Context<Workbench>) -> Div {
                 if let Some(panel) = this.live_terminal.panels.get_mut(&this.active) {
                     panel.error = None;
                     panel.new_requested = false;
+                    panel.sign_in = None;
                 }
                 if retry_search && let Some(tab) = search_tab {
                     this.send_live_terminal_search(tab, "current", cx);
@@ -1920,7 +1998,11 @@ pub(super) fn render(
     this.load_terminals(cx);
     this.sync_terminal_selection(window, cx);
     let id = this.active;
-    let metrics = Metrics::new(f32::from(this.settings.terminal_font_size), window);
+    let metrics = Metrics::new(
+        f32::from(this.settings.terminal_font_size),
+        this.settings.terminal_family(),
+        window,
+    );
     let Some(panel) = this.live_terminal.panels.get_mut(&id) else {
         return pane.into_any_element();
     };
@@ -1971,7 +2053,9 @@ pub(super) fn render(
     };
     let (cols, rows) = metrics.size(side_width, height);
     panel.size = Some((cols, rows));
-    if std::mem::take(&mut panel.new_requested) {
+    if let Some(login) = panel.sign_in.take() {
+        this.create_terminal_for(false, Some(login), cx);
+    } else if std::mem::take(&mut panel.new_requested) {
         this.create_live_terminal(false, cx);
     }
     let panel = &this.live_terminal.panels[&id];

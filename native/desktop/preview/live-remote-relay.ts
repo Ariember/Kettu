@@ -6,6 +6,8 @@ import { Buffer } from 'node:buffer'
 import { randomBytes } from 'node:crypto'
 import { clearTimeout, setTimeout } from 'node:timers'
 import { AccountServiceError } from '@shared/account-api'
+import { RegionTimes } from '@shared/remote/region-source'
+import { isRegionId } from '@shared/remote/relay-regions'
 import type { DiscoveredHost, DiscoveredHosts } from '@shared/remote/discovery'
 import { PAIRING_URL } from '@shared/remote/pairing'
 import { isAccountId } from '@shared/remote/protocol'
@@ -295,6 +297,8 @@ export class LiveRemoteRelay {
   private lastFetchUnauthorized = false
 
   private authorizedOrigins = new Set<string>([OFFICIAL_MAIN_ORIGIN])
+  private regions: RelayRegion[] = []
+  private times: RegionTimes | undefined
   private wireCandidates: WireRelayCandidate[] = []
   private candidatesByOpaqueId = new Map<string, StoredCandidate>()
   private readonly openSockets = new Set<WebSocket>()
@@ -321,6 +325,13 @@ export class LiveRemoteRelay {
 
     this.relayClient = {
       main: OFFICIAL_MAIN_ORIGIN,
+      discovered: {
+        officialNodes: () =>
+          this.activeToken()
+            ? this.regions.map((region) => ({ ...region, rtt: this.times?.rtt(region) ?? null }))
+            : [],
+        measureClientRelays: () => this.measureRegions(),
+      },
       token: () => this.activeToken(),
       openSocket: (url, pin) => this.guardedOpenSocket(url, pin),
       fetchJson: (url, token, pin) => this.guardedFetchJson(url, token, pin),
@@ -579,7 +590,7 @@ export class LiveRemoteRelay {
       expiresAt: rawGrant.expiresAt,
     }
     this.loadingAccountId = rawGrant.account
-    this.authorizedOrigins = new Set([OFFICIAL_MAIN_ORIGIN])
+    this.resetRegions()
     this.armExpiryTimer(rawGrant.expiresAt)
     if (previousAccount !== rawGrant.account) {
       this.callClientAccountChanged()
@@ -871,6 +882,42 @@ export class LiveRemoteRelay {
     return true
   }
 
+  private resetRegions(): void {
+    this.authorizedOrigins = new Set([OFFICIAL_MAIN_ORIGIN])
+    this.regions = []
+    this.times = undefined
+  }
+
+  // Timing is initiated by Settings. Only the public ping resource of a
+  // currently admitted official endpoint is used, with no account header.
+  private async measureRegions(): Promise<void> {
+    const active = this.authorizedOrigins
+    if (!this.activeToken() || !this.regions.length) throw new PreviewError('operation_restricted')
+    const current = () => this.authorizedOrigins === active && !!this.activeToken()
+    const times = new RegionTimes({
+      now: this.now,
+      changed: () => {},
+      ping: async (region, url) => {
+        if (!current() || !active.has(region.url) || !isTrustedOfficialHttpsOrigin(region.url))
+          throw new PreviewError('operation_restricted')
+        const response = await this.relayRequestFn(url, {
+          method: 'GET',
+          headers: {},
+          timeoutMs: 5000,
+        })
+        if (response.status < 200 || response.status >= 300 || isRedirectResponse(response))
+          throw new PreviewError('request_failed')
+      },
+    })
+    await times.measure(this.regions, true)
+    if (!current()) throw new PreviewError('conflict')
+    this.times = times
+    if (!this.regions.some((item) => times.rtt(item) !== null)) {
+      this.notifyChanged()
+      throw new PreviewError('request_failed')
+    }
+  }
+
   private isDiscoveryFetchPermitted(): boolean {
     if (this.explicitDiscoveryDepth > 0) return true
     return this.activePairIds.size > 0 && this.now() < this.pairDiscoveryUntil
@@ -947,6 +994,13 @@ export class LiveRemoteRelay {
         safeRegions.push({ id: region.id, url: region.url })
       }
       this.authorizedOrigins = nextAuthorized
+      const ids = new Set(['main'])
+      this.regions = [{ id: 'main', url: OFFICIAL_MAIN_ORIGIN }]
+      for (const item of safeRegions) {
+        if (ids.has(item.id) || !isRegionId(item.id)) continue
+        ids.add(item.id)
+        this.regions.push(item)
+      }
       return {
         status: 200,
         body: {
@@ -1129,7 +1183,7 @@ export class LiveRemoteRelay {
       this.state = 'failed'
       this.reason = reason
       this.clearCandidates()
-      this.authorizedOrigins = new Set([OFFICIAL_MAIN_ORIGIN])
+      this.resetRegions()
       this.detachAccountSubscription()
       this.closeTrackedPairings()
       this.closeTrackedSockets()
@@ -1170,7 +1224,7 @@ export class LiveRemoteRelay {
       this.state = 'off'
       this.reason = undefined
       this.clearCandidates()
-      this.authorizedOrigins = new Set([OFFICIAL_MAIN_ORIGIN])
+      this.resetRegions()
       this.closeTrackedPairings()
       this.closeTrackedSockets()
       if (hadGrantOrActivity || options.forceClientCleanup) {

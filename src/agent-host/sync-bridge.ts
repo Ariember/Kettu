@@ -103,49 +103,72 @@ function errorMessage(error: unknown): string {
 export class AgentHostSyncBridge {
   constructor(private readonly deps: AgentHostSyncBridgeDeps) {}
 
-  /** 读取全部 5 个域的当前真实快照；单模块出错仅标记该子域为不可用，不影响其余域同步。 */
-  async readSnapshot(): Promise<HostSyncSnapshot> {
+  /** Direct local desktop access. Never register these methods on a remote port. */
+  forLocalDesktop(): Pick<AgentHostSyncBridge, 'readSnapshot' | 'applyChanges'> {
+    return new AgentHostSyncBridge({
+      ...this.deps,
+      log: (level) => this.deps.log?.(level, 'Configuration sync store operation failed'),
+    })
+  }
+
+  /** Unselected stores are not read. The host IPC caller retains the full snapshot by default. */
+  async readSnapshot(
+    scopes?: ReadonlySet<SyncUnavailableScope | 'workflows'>,
+  ): Promise<HostSyncSnapshot> {
+    const enabled = (scope: SyncUnavailableScope | 'workflows'): boolean =>
+      !scopes || scopes.has(scope)
     const unavailableScopes: SyncUnavailableScope[] = []
     const warnings: string[] = []
 
     const [plugins, customSkills, botPersonas, routines, modelProviders] = await Promise.all([
-      this.deps.plugins.listForSync().catch((error: unknown) => {
-        unavailableScopes.push('plugins')
-        const msg = `Failed to read plugins for sync: ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-        return []
-      }),
-      this.deps.marketSkills.exportCustomSkillsForSync().catch((error: unknown) => {
-        unavailableScopes.push('skills.custom')
-        const msg = `Failed to read custom skills for sync: ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-        return []
-      }),
-      this.deps.bots.exportPersonasForSync().catch((error: unknown) => {
-        unavailableScopes.push('optional.botPersonas')
-        const msg = `Failed to read Bot personas for sync: ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-        return []
-      }),
-      this.deps.routines.listRawForSync().catch((error: unknown) => {
-        unavailableScopes.push('optional.routines')
-        const msg = `Failed to read routines for sync: ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-        return []
-      }),
-      Promise.resolve()
-        .then(() => this.deps.providers.list())
-        .catch((error: unknown) => {
-          unavailableScopes.push('optional.modelProviders')
-          const msg = `Failed to read model providers for sync: ${errorMessage(error)}`
-          warnings.push(msg)
-          this.deps.log?.('warn', msg)
-          return []
-        }),
+      !enabled('plugins')
+        ? []
+        : this.deps.plugins.listForSync().catch((error: unknown) => {
+            unavailableScopes.push('plugins')
+            const msg = `Failed to read plugins for sync: ${errorMessage(error)}`
+            warnings.push(msg)
+            this.deps.log?.('warn', msg)
+            return []
+          }),
+      !enabled('skills.custom')
+        ? []
+        : this.deps.marketSkills.exportCustomSkillsForSync().catch((error: unknown) => {
+            unavailableScopes.push('skills.custom')
+            const msg = `Failed to read custom skills for sync: ${errorMessage(error)}`
+            warnings.push(msg)
+            this.deps.log?.('warn', msg)
+            return []
+          }),
+      !enabled('optional.botPersonas') && !enabled('memory')
+        ? []
+        : this.deps.bots.exportPersonasForSync().catch((error: unknown) => {
+            if (enabled('optional.botPersonas')) unavailableScopes.push('optional.botPersonas')
+            if (scopes && enabled('memory')) unavailableScopes.push('memory')
+            const msg = `Failed to read Bot personas for sync: ${errorMessage(error)}`
+            warnings.push(msg)
+            this.deps.log?.('warn', msg)
+            return []
+          }),
+      !enabled('optional.routines')
+        ? []
+        : this.deps.routines.listRawForSync().catch((error: unknown) => {
+            unavailableScopes.push('optional.routines')
+            const msg = `Failed to read routines for sync: ${errorMessage(error)}`
+            warnings.push(msg)
+            this.deps.log?.('warn', msg)
+            return []
+          }),
+      !enabled('optional.modelProviders')
+        ? []
+        : Promise.resolve()
+            .then(() => this.deps.providers.list())
+            .catch((error: unknown) => {
+              unavailableScopes.push('optional.modelProviders')
+              const msg = `Failed to read model providers for sync: ${errorMessage(error)}`
+              warnings.push(msg)
+              this.deps.log?.('warn', msg)
+              return []
+            }),
     ])
 
     let projectIdentities: ProjectIdentity[] | null = null
@@ -160,8 +183,9 @@ export class AgentHostSyncBridge {
     const memories: HostSyncMemoryEntry[] = []
     const isBuiltinMemoryLayer = (layer: MemoryLayer): boolean =>
       this.deps.memory?.isBuiltinLayer ? this.deps.memory.isBuiltinLayer(layer) : true
-    const memoryProviders = this.deps.memory?.providersConfig?.()
-    if (this.deps.memory) {
+    const memoryProviders = scopes ? undefined : this.deps.memory?.providersConfig?.()
+    if (scopes && enabled('memory') && !this.deps.memory) unavailableScopes.push('memory')
+    if (enabled('memory') && this.deps.memory) {
       try {
         if (isBuiltinMemoryLayer('global')) {
           const globalEntries = await this.deps.memory.list({ layer: 'global' })
@@ -236,54 +260,56 @@ export class AgentHostSyncBridge {
 
     // 7. 读取跨机可移植项目元数据（图标、脚本、置顶顺序、分组名称，不含本机绝对路径）
     const projectMetas: HostSyncProjectMetaItem[] = []
-    try {
-      const seenKeys = new Set<string>()
-      const groupNameById = new Map<string, string>()
-      for (const group of this.deps.listProjectGroups?.() ?? []) {
-        groupNameById.set(group.id, group.name)
+    if (enabled('tasksBoard'))
+      try {
+        const seenKeys = new Set<string>()
+        const groupNameById = new Map<string, string>()
+        for (const group of this.deps.listProjectGroups?.() ?? []) {
+          groupNameById.set(group.id, group.name)
+        }
+        const identities = await getProjectIdentities()
+        for (const identity of identities) {
+          const { project } = identity
+          const key = identity.activeKey
+          if (!key || seenKeys.has(key)) continue
+          seenKeys.add(key)
+          const syncIcon =
+            project.icon?.kind === 'image' && !project.icon.dataUrl ? undefined : project.icon
+          // Emit explicit `null` when ungrouped so removals propagate; omit only when groupId cannot be resolved.
+          const resolvedGroupName = project.groupId
+            ? this.deps.listProjectGroups
+              ? (groupNameById.get(project.groupId) ?? null)
+              : undefined
+            : null
+          const scripts = project.scripts ? project.scripts.map((script) => ({ ...script })) : []
+          projectMetas.push({
+            kind: 'project_meta',
+            key,
+            name: project.name,
+            ...(identity.rawFolder ? { folderName: identity.rawFolder } : {}),
+            ...(identity.repoId ? { repoId: identity.repoId } : {}),
+            ...(syncIcon !== undefined ? { icon: syncIcon } : {}),
+            scripts,
+            ...(project.pinnedAt !== undefined ? { pinnedAt: project.pinnedAt } : {}),
+            ...(resolvedGroupName !== undefined ? { groupName: resolvedGroupName } : {}),
+          })
+        }
+      } catch (error: unknown) {
+        unavailableScopes.push('tasksBoard')
+        const msg = `Failed to read project metadata for sync: ${errorMessage(error)}`
+        warnings.push(msg)
+        this.deps.log?.('warn', msg)
       }
-      const identities = await getProjectIdentities()
-      for (const identity of identities) {
-        const { project } = identity
-        const key = identity.activeKey
-        if (!key || seenKeys.has(key)) continue
-        seenKeys.add(key)
-        const syncIcon =
-          project.icon?.kind === 'image' && !project.icon.dataUrl ? undefined : project.icon
-        // Emit explicit `null` when ungrouped so removals propagate; omit only when groupId cannot be resolved.
-        const resolvedGroupName = project.groupId
-          ? this.deps.listProjectGroups
-            ? (groupNameById.get(project.groupId) ?? null)
-            : undefined
-          : null
-        const scripts = project.scripts ? project.scripts.map((script) => ({ ...script })) : []
-        projectMetas.push({
-          kind: 'project_meta',
-          key,
-          name: project.name,
-          ...(identity.rawFolder ? { folderName: identity.rawFolder } : {}),
-          ...(identity.repoId ? { repoId: identity.repoId } : {}),
-          ...(syncIcon !== undefined ? { icon: syncIcon } : {}),
-          scripts,
-          ...(project.pinnedAt !== undefined ? { pinnedAt: project.pinnedAt } : {}),
-          ...(resolvedGroupName !== undefined ? { groupName: resolvedGroupName } : {}),
-        })
-      }
-    } catch (error: unknown) {
-      unavailableScopes.push('tasksBoard')
-      const msg = `Failed to read project metadata for sync: ${errorMessage(error)}`
-      warnings.push(msg)
-      this.deps.log?.('warn', msg)
-    }
 
-    const pluginWorkflowIds = this.deps.workflows
-      ? this.deps.workflows.pluginWorkflowIds()
-      : undefined
+    const pluginWorkflowIds =
+      enabled('workflows') && this.deps.workflows
+        ? this.deps.workflows.pluginWorkflowIds()
+        : undefined
 
     return {
       plugins,
       customSkills,
-      botPersonas,
+      botPersonas: enabled('optional.botPersonas') ? botPersonas : [],
       routines,
       modelProviders,
       memories,

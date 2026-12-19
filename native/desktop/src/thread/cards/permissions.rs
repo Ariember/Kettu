@@ -326,11 +326,20 @@ fn hint(q: &Question, t: Theme) -> String {
         return if q.secret {
             t.tr("Private answer · hidden in review", "私密回答 · 核对时隐藏")
         } else if q.options.is_empty() {
-            t.tr("Write an answer or skip", "填写回答或跳过")
+            t.tr("Type your answer", "写下你的回答")
         } else if q.multi_select {
-            t.tr("Select one or more", "可多选")
+            if q.allows_text {
+                t.tr(
+                    "Pick any that apply, or type your own",
+                    "选择所有适用的，或写下你自己的回答",
+                )
+            } else {
+                t.tr("Pick any that apply", "选择所有适用的")
+            }
+        } else if q.allows_text {
+            t.tr("Pick one, or type your own", "选一项，或写下你自己的回答")
         } else {
-            t.tr("Select one", "单选")
+            t.tr("Pick one", "选一项")
         }
         .to_owned();
     };
@@ -390,14 +399,15 @@ pub(super) fn form(
         ..
     } = context;
     let review = card.review;
-    let step = card.step();
-    let count = review.questions.len();
+    let steps = card.steps(context.settings.guided_questions);
+    let step = steps.step;
+    let count = steps.count;
     let controls = Controls {
         target: FormTarget {
             session: session_ix,
             index: msg_ix,
             review: review.clone(),
-            step,
+            steps,
         },
         focused,
         t,
@@ -437,6 +447,66 @@ pub(super) fn form(
             )
         }));
     }
+    if !steps.form && count > 1 {
+        if focused && let Some(handle) = card.question_focus() {
+            body = body.track_focus(&handle);
+        }
+        if steps.reviewing() && focused {
+            let target = controls.target.clone();
+            body = body.on_key_down(cx.listener(
+                move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    let stroke = &event.keystroke;
+                    if event.is_held
+                        || crate::keys::is_ime_preedit(stroke)
+                        || stroke.modifiers != gpui::Modifiers::default()
+                    {
+                        return;
+                    }
+                    if let Ok(digit @ 1..=9) = stroke.key.parse::<usize>()
+                        && digit <= target.steps.count
+                    {
+                        cx.stop_propagation();
+                        this.edit_review_form(&target, FormAction::Go(digit - 1), window, cx);
+                    }
+                },
+            ));
+        }
+        let mut tabs = row()
+            .id(("question-tabs", msg_ix))
+            .w_full()
+            .gap(px(4.))
+            .overflow_x_scroll();
+        for (i, question) in review.questions.iter().enumerate() {
+            let label = if question.header.is_empty() {
+                if t.zh {
+                    format!("第 {} 个问题", i + 1)
+                } else {
+                    format!("Question {}", i + 1)
+                }
+            } else {
+                question.header.clone()
+            };
+            tabs = tabs.child(
+                controls
+                    .button(("question-tab", i), label, FormAction::Go(i), step == i, cx)
+                    .flex_shrink_0(),
+            );
+        }
+        if steps.guided {
+            tabs = tabs.child(
+                controls
+                    .button(
+                        ("question-tab", count),
+                        t.tr("Review", "汇总确认").into(),
+                        FormAction::Go(count),
+                        steps.reviewing(),
+                        cx,
+                    )
+                    .flex_shrink_0(),
+            );
+        }
+        body = body.child(tabs);
+    }
     let mut actions = row()
         .w_full()
         .flex_wrap()
@@ -452,14 +522,25 @@ pub(super) fn form(
             cx,
         ));
     }
-    if step > 0 {
-        actions = actions.child(controls.button(
-            ("review-back", step),
-            t.tr("Back", "上一步").into(),
-            FormAction::Go(step - 1),
-            false,
-            cx,
-        ));
+    if (steps.form && step > 0) || steps.reviewing() {
+        actions = actions.child(
+            controls.button(
+                ("review-back", step),
+                if steps.form {
+                    t.tr("Back", "上一步")
+                } else {
+                    t.tr("Back", "返回")
+                }
+                .into(),
+                FormAction::Go(if steps.form {
+                    step.saturating_sub(1)
+                } else {
+                    steps.resume
+                }),
+                false,
+                cx,
+            ),
+        );
     }
     if let Some(q) = review.questions.get(step) {
         let draft = card.draft(step);
@@ -505,16 +586,23 @@ pub(super) fn form(
                 };
                 body = body.child(editor(input, label.clone(), focused, t));
             } else {
-                actions = actions.child(controls.button(
-                    ("review-write", step),
-                    t.tr("Write an answer", "自行填写").into(),
-                    FormAction::Write,
-                    false,
-                    cx,
-                ));
+                actions = actions.child(
+                    controls.button(
+                        ("review-write", step),
+                        if steps.form {
+                            t.tr("Write an answer", "自行填写")
+                        } else {
+                            t.tr("Your own answer", "你自己的回答")
+                        }
+                        .into(),
+                        FormAction::Write,
+                        false,
+                        cx,
+                    ),
+                );
             }
         }
-        if draft.is_some() {
+        if steps.form && draft.is_some() {
             actions = actions.child(controls.button(
                 ("review-clear", step),
                 t.tr("Clear", "清空").into(),
@@ -523,22 +611,69 @@ pub(super) fn form(
                 cx,
             ));
         }
-        let next = if step + 1 == count {
-            t.tr("Review answers", "核对回答")
-        } else {
-            t.tr("Next", "下一步")
-        };
-        actions = actions.child(controls.button(
-            ("review-next", step),
-            next.into(),
-            FormAction::Go(step + 1),
-            false,
-            cx,
-        ));
+        let answered = draft.is_some_and(|draft| draft.given(cx));
+        if steps.can_skip(answered) {
+            actions = actions.child(controls.button(
+                ("review-skip", step),
+                t.tr("Skip", "跳过").into(),
+                FormAction::Skip,
+                false,
+                cx,
+            ));
+        }
+        if steps.can_submit(answered) {
+            let any_answer = (0..count).any(|i| card.draft(i).is_some_and(|d| d.given(cx)));
+            let submit = if any_answer || count == 1 {
+                t.tr("Submit", "提交")
+            } else {
+                t.tr("Skip all", "全部跳过")
+            };
+            actions = actions.child(controls.button(
+                ("review-submit", step),
+                submit.into(),
+                FormAction::Submit,
+                false,
+                cx,
+            ));
+        } else if !steps.finishes() && (steps.form || answered) {
+            let next = if step + 1 == count {
+                if steps.form {
+                    t.tr("Review answers", "核对回答")
+                } else {
+                    t.tr("Review", "汇总确认")
+                }
+            } else if steps.form {
+                t.tr("Next", "下一步")
+            } else {
+                t.tr("Next", "下一题")
+            };
+            actions = actions.child(controls.button(
+                ("review-next", step),
+                next.into(),
+                FormAction::Go(step + 1),
+                false,
+                cx,
+            ));
+        }
     } else {
         let mut answered = 0;
         let mut required_missing = false;
-        body = body.child(t.tr("Review before sending", "请核对后再提交"));
+        if steps.form {
+            body = body.child(t.tr("Review before sending", "请核对后再提交"));
+        } else {
+            body = body
+                .child(if t.zh {
+                    format!("把这些回答发给 {agent}？")
+                } else {
+                    format!("Send these answers to {agent}?")
+                })
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("thread-muted"))
+                        .child(t.tr("Click a question to change it", "点击任意问题可返回修改")),
+                );
+        }
         for (i, q) in review.questions.iter().enumerate() {
             let label = if q.header.is_empty() {
                 &q.question
@@ -548,7 +683,7 @@ pub(super) fn form(
             let answer = if let Some(draft) = card.draft(i).filter(|d| d.given(cx)) {
                 answered += 1;
                 if q.secret {
-                    t.tr("Private answer", "私密回答").to_owned()
+                    t.tr("Hidden", "已隐藏").to_owned()
                 } else {
                     let mut values: Vec<_> =
                         draft.choices.iter().map(|&j| variant(q, j, t)).collect();
@@ -583,9 +718,9 @@ pub(super) fn form(
             let submit = if review.form.is_some() {
                 t.tr("Submit form", "提交表单")
             } else if answered > 0 {
-                t.tr("Submit answers", "提交回答")
+                t.tr("Submit", "提交")
             } else {
-                t.tr("Skip all questions", "跳过全部问题")
+                t.tr("Skip all", "全部跳过")
             };
             actions = actions.child(controls.button(
                 ("review-submit", step),
@@ -752,7 +887,7 @@ pub(super) fn authorization(
                             .w_full()
                             .min_w_0()
                             .whitespace_normal()
-                            .font_family(settings.code_family())
+                            .font(settings.code_font())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(settings.code_px().max(t.ui)))
                             .line_height(px(19.))

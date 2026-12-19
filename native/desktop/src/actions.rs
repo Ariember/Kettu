@@ -84,7 +84,7 @@ fn should_leave_market(
 }
 
 impl Workbench {
-    fn page_available(&self, page: Page) -> bool {
+    pub(crate) fn page_available(&self, page: Page) -> bool {
         page_available(page, self.live.is_some(), self.is_remote_workspace())
     }
 
@@ -235,6 +235,8 @@ impl Workbench {
             self.flush_live_tasks_for_history(cx);
         }
         if self.overlay == Some(Overlay::Settings) {
+            self.settings.cancel_recording();
+            self.leave_settings_host(window, cx);
             self.dismiss_hosting_pair(cx);
             self.cancel_live_sync(Some(window), cx);
         }
@@ -248,6 +250,9 @@ impl Workbench {
         self.layout.tabs_menu = false;
         self.layout.maximized = false;
         let detail = normalize_detail(page, subpage, place.detail, live);
+        if self.page == Page::Bots && (page != Page::Bots || settings_section.is_some()) {
+            self.close_bot_channels(cx);
+        }
         self.page = page;
         self.live_workflows.visible = subpage == SubPage::Workflows;
         self.live_tasks.visible = subpage == SubPage::Tasks;
@@ -263,6 +268,13 @@ impl Workbench {
             self.with_suppressed_draft_change(|this| {
                 this.composer.set_value(draft, window, cx);
             });
+            if page == Page::Chat
+                && settings_section.is_none()
+                && self.settings.sidebar_auto_follow
+                && !self.sidebar.activity_view
+            {
+                self.locate_active_session(cx);
+            }
         }
         self.pane = self.sessions[self.active].panel.current;
         self.tab_strip.dismiss();
@@ -302,6 +314,9 @@ impl Workbench {
             return;
         }
         if page == Page::Settings {
+            if self.page == Page::Bots {
+                self.close_bot_channels(cx);
+            }
             let from_subpage = self.current_subpage();
             if should_leave_rd(
                 self.page,
@@ -425,7 +440,32 @@ impl Workbench {
 
     pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let closing_settings = self.overlay == Some(Overlay::Settings);
+        if closing_settings && self.dismiss_report_dialog(window, cx) {
+            return;
+        }
+        if closing_settings && self.close_browser_update(window, cx) {
+            return;
+        }
+        if closing_settings && self.close_installed_notes(window, cx) {
+            return;
+        }
+        if closing_settings && self.close_computer_files(window, cx) {
+            return;
+        }
+        if closing_settings && self.close_sync_dialog(window, cx) {
+            return;
+        }
+        if closing_settings && self.close_route_dialog(window, cx) {
+            return;
+        }
         if closing_settings {
+            self.settings.cancel_recording();
+            self.leave_settings_host(window, cx);
+            self.settings.close_confirmation(window, cx);
+            self.close_catalog_editors(None, window, cx);
+            self.live_ssh.close_page();
+            self.leave_settings_archives(cx);
+            self.clear_report_editor(cx);
             self.dismiss_hosting_pair(cx);
             self.commit_live_settings_inputs(window, cx);
             self.cancel_live_sync(Some(window), cx);
@@ -748,6 +788,7 @@ impl Workbench {
     }
 
     pub(crate) fn notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.clear_foreground_notice();
         self.toast = Some(text.into());
         self.toast_timer = Some(cx.spawn(async move |view, cx| {
             cx.background_executor().timer(Duration::from_secs(4)).await;

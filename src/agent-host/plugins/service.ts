@@ -95,6 +95,7 @@ import {
   type PluginRecord,
   type PluginsFile,
 } from './store'
+import { pluginUpdateReview } from './update-review'
 
 const TAR_LIMITS: TarLimits = {
   downloadBytes: 64 * 1024 * 1024,
@@ -1320,13 +1321,23 @@ export class PluginsService {
     })
   }
 
+  // Check inside the plugin queue. A background check can change the offer
+  // between a UI reviewing it and the mutating operation acquiring its turn.
+  private async reviewed(id: string, expected?: string): Promise<PluginRecord> {
+    const record = await this.record(id)
+    if (expected !== undefined && pluginUpdateReview(record) !== expected) {
+      throw new HostError('conflict', t('plugins.updateChanged'))
+    }
+    return record
+  }
+
   /** Installs the update that waits (either permission-held or manual-available), once confirmed. */
-  applyUpdate(id: string): Promise<InstalledKettuPlugin> {
+  applyUpdate(id: string, expectedUpdate?: string): Promise<InstalledKettuPlugin> {
     return this.queued(async () => {
-      const record = await this.record(id)
+      const record = await this.reviewed(id, expectedUpdate)
       if (!record.held && !record.availableUpdate)
         throw new HostError('conflict', t('plugins.noUpdate'))
-      await this.update(record, true)
+      await this.update(record, true, expectedUpdate !== undefined)
       record.updateError = null
       this.save()
       return this.installed(record)
@@ -1334,9 +1345,9 @@ export class PluginsService {
   }
 
   /** Stays on the version in place; the declined one is not offered again. */
-  declineUpdate(id: string): Promise<InstalledKettuPlugin> {
+  declineUpdate(id: string, expectedUpdate?: string): Promise<InstalledKettuPlugin> {
     return this.queued(async () => {
-      const record = await this.record(id)
+      const record = await this.reviewed(id, expectedUpdate)
       const pending = record.held ?? record.availableUpdate
       if (!pending) throw new HostError('conflict', t('plugins.noUpdate'))
       record.declined = pending.revision
@@ -1348,13 +1359,29 @@ export class PluginsService {
   }
 
   /** Goes back to the version before the last update, which no check then installs again. */
-  rollBack(id: string): Promise<InstalledKettuPlugin> {
+  rollBack(id: string, expectedUpdate?: string): Promise<InstalledKettuPlugin> {
     return this.queued(async () => {
-      const record = await this.record(id)
+      const record = await this.reviewed(id, expectedUpdate)
       const { previous } = record
       if (!previous) throw new HostError('conflict', t('plugins.noPrevious'))
       const dir = this.packageDir({ id, dir: previous.dir })
       const pkg = readPackage(await readPackageFolder(dir), this.deps.appVersion)
+      if (expectedUpdate !== undefined) {
+        // The rollback preview has no access grant for new capabilities.
+        const access = addedAccess(record.contents, pkg.contents, {
+          before: await this.baselineAccessDigests(record),
+          after: computePackageAccessDigests(pkg),
+        })
+        if (
+          previous.version !== pkg.contents.version ||
+          access.script ||
+          access.native ||
+          access.permissions.length > 0 ||
+          access.servers.length > 0
+        ) {
+          throw new HostError('conflict', t('plugins.updateChanged'))
+        }
+      }
       const left = { dir: record.dir, revision: record.revision }
       await this.apply(record, pkg, previous.dir)
       record.revision = previous.revision
@@ -1387,9 +1414,18 @@ export class PluginsService {
    * Fetches the source's current version and installs it over `record` when it is newer; with
    * `agreed`, the user answered the update that waited, which is installed unless it grew since.
    */
-  private async update(record: PluginRecord, agreed: boolean): Promise<void> {
+  private async update(record: PluginRecord, agreed: boolean, reviewed = false): Promise<void> {
     if (!agreed && !(await this.moved(record))) return
+    const pending = record.held ?? record.availableUpdate
     const fetched = await this.fetch(record.source)
+    if (
+      reviewed &&
+      (!pending ||
+        pending.revision !== fetched.revision ||
+        pending.version !== fetched.pkg.contents.version)
+    ) {
+      throw new HostError('conflict', t('plugins.updateChanged'))
+    }
     if (fetched.revision === record.revision) {
       record.held = null
       record.availableUpdate = null

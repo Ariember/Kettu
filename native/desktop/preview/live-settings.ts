@@ -1,17 +1,16 @@
 // Keep GPUI's preferences inside the locked profile. The Node host is the only
 // writer. Use the same field validators, merge rules and atomic writer as main.
-import { lstat, mkdir } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { lstat, readdir } from 'node:fs/promises'
+import { platform } from 'node:os'
 import { join } from 'node:path'
+import { writeLog } from '@shared/log/process-log'
 import { MAX_PINNED_MODELS, type HostEvent } from '@shared/agent-host'
 import {
-  addedAgentId,
   HARNESS_IDS,
   harnessOf,
   isAgentId,
   isHarnessId,
   isStartMode,
-  MULTI_AGENT_HARNESSES,
   takesStartMode,
   type AgentId,
   type HarnessId,
@@ -20,6 +19,7 @@ import { compactSpec, inCompactRange, takesAutoCompact } from '@shared/auto-comp
 import { resolveLocale, type Locale } from '@shared/locale'
 import type { MarketServer } from '@shared/marketplace'
 import { pluginItem } from '@shared/plugins'
+import { validateGlobalShortcut } from '@shared/shortcuts'
 import {
   DEFAULT_SETTINGS,
   isAgentColor,
@@ -44,9 +44,53 @@ import {
   withoutAgent,
 } from '../../../src/host-services/settings-schema'
 import { isManualMcpServer } from './live-manual-mcp'
+import { nodeSystemNameForRun } from '../../../src/host-services/system-name'
+import {
+  AgentProxyProfiles,
+  ProxyProfile,
+  publicProxy,
+  setNetworkProxy,
+  withAgentProxy,
+} from './live-network-preferences'
+import type { ReportAccess } from './live-account'
+import type { LiveDiagnostics } from './live-diagnostics'
+import { RepositoryStar } from './live-github-star'
+import { isArtifactSharingAction, type LiveArtifactSharing } from './live-artifact-sharing'
+import {
+  desktopDefaults,
+  DesktopPreferences,
+  restoreDesktopPreferences,
+  type LocalComputer,
+} from './live-desktop-preferences'
+import { GPUI_PROFILE_LOCK_FILE } from './live-admin-storage'
+import { handleHarnessAction } from './live-harnesses'
+import { handleUserCommands } from './live-settings-commands'
+import {
+  agentSourceOptions,
+  changeAgentKey,
+  configureAddedAgent,
+  prepareAgentSetup,
+} from './live-agent-setup'
+import { AgentSignIn, resolveTerminalSignIn } from './live-agent-signin'
+import { GoogleAgentLogin } from './live-agent-google'
+import { LiveThemes, isThemeAction } from './live-themes'
+import { ExtensionUpdates } from './live-extension-updates'
+import { PluginUpdates } from './live-plugin-updates'
+import { InstalledReleaseNotes } from './live-release-notes'
+import { managedSkillsForDisk, restoreManagedSkills } from './live-kept-skills'
+import { LiveAgentFolders } from './live-agent-folders'
+import { workflowModels, workflowSettings } from './live-workflow-settings'
+import { DesktopNotifications } from './live-notifications'
+import {
+  developerPaths,
+  loadDeveloperPaths,
+  pickDeveloperPath,
+  projectGitTools,
+} from './live-developer-tools'
 import {
   buildAgentsOverview,
-  findActiveAgentStatus,
+  lightModelChoices,
+  findHarnessTaskStatus,
   isSafeInstallRouteId,
   isUnsupportedPortError,
   mapAgentHostError,
@@ -58,6 +102,8 @@ import {
   verifyUpdatePostStatus,
 } from './live-settings-agents'
 import { PreviewError } from './protocol'
+import { BrowserConnections } from './live-browser'
+import { siteVisits } from './live-site-visits'
 import type { ServiceContext } from './live-services'
 
 // Never project the rest of SettingsFile (proxies, identifiers, MCP headers,
@@ -69,6 +115,9 @@ const fields = {
     'sendKey',
     'runningSend',
     'restoreLastSession',
+    'openAtLogin',
+    'background',
+    'trayIcon',
     'newSessionList',
     'confirmQuitWhileRunning',
     'sessionTitles',
@@ -80,13 +129,24 @@ const fields = {
     'continueAfterLimit',
     'autoSwitchAccountOnLimit',
     'autoArchiveFinishedSessions',
+    'autoArchiveFinishedBotWork',
     'autoResumeAfterUpdate',
     'strictPermissions',
   ],
   idleSessions: ['release', 'outOfView', 'inView', 'limit'],
   startedSessions: ['working', 'reports', 'unarchived'],
+  browser: ['defaultEngine', 'isolateTabs', 'idleDetach'],
+  bots: ['maxConcurrent', 'allowAgentHandoff'],
+  workflow: ['enabled', 'maxWorkingSteps', 'defaultStepAgent', 'customModels', 'customModelTiers'],
   appearance: [
     'theme',
+    'colorTheme',
+    'themeMix',
+    'thisComputerName',
+    'appIcon',
+    'trayIconStyle',
+    'trayIconColor',
+    'alwaysOnTop',
     'textSize',
     'codeSize',
     'conversationWidth',
@@ -96,7 +156,12 @@ const fields = {
     'sidebarHover',
     'sidebarAutoFollow',
     'closeSidePanelWithLastTab',
+    'sidebarPins',
+    'sidebarOrder',
     'sidebarHidden',
+    'toolbarLeft',
+    'toolbarRight',
+    'toolbarHidden',
     'fonts',
     'effortGlow',
     'effortStyle',
@@ -114,6 +179,8 @@ const fields = {
     'promptCacheDropNotice',
     'autoHideFloatingBoard',
     'confirmLinks',
+    'openLinksIn',
+    'alwaysOpenIn',
     'thoughtExpand',
     'webLinkPreviews',
   ],
@@ -130,9 +197,10 @@ const fields = {
     'sounds',
     'badge',
   ],
-  shortcuts: ['overrides'],
-  git: ['backgroundFetch', 'newSessionWorkspace'],
-  terminal: ['fontSize', 'ctrlCopyPaste'],
+  shortcuts: ['overrides', 'toggleWindow'],
+  git: ['backgroundFetch', 'newSessionWorkspace', 'autoFixMaxFailures'],
+  terminal: ['fontSize', 'ctrlCopyPaste', 'fontFamily'],
+  updates: ['autoUpdateSafeExtensions', 'automatic', 'channel', 'source'],
   usage: ['fromComputer', 'sidebar', 'limits', 'tokenUnit', 'indicators'],
   cloud: ['enabled'],
   onboarding: ['done', 'step'],
@@ -350,7 +418,19 @@ function checked(patch: unknown) {
       throw new PreviewError('unexpected_field')
   }
   try {
-    return validateSettingsPatch(patch)
+    const checked = validateSettingsPatch(patch)
+    const toggle = checked.shortcuts?.toggleWindow
+    if (toggle) {
+      const shortcut = validateGlobalShortcut(toggle, platform())
+      if (!shortcut.ok) throw new PreviewError('invalid_request')
+      // Mod and Ctrl both resolve to the same physical modifier on Windows and Linux.
+      if (platform() !== 'darwin' && shortcut.parsed.ctrl) {
+        const physical = shortcut.normalized.replace(/^Ctrl\+/, 'Mod+')
+        if (shortcut.parsed.mod || !validateGlobalShortcut(physical, platform()).ok)
+          throw new PreviewError('invalid_request')
+      }
+    }
+    return checked
   } catch {
     throw new PreviewError('invalid_request')
   }
@@ -360,26 +440,40 @@ function checked(patch: unknown) {
 // from a general settings patch or persist the running listener or discovery requests.
 function hostingPreferences({ remote }: SettingsFile) {
   const {
+    autoUpdateSshDaemons,
+    relayPreference,
     name,
     direct,
     communityRelay,
     officialRelay,
+    relayRegions,
+    webhookRelayId,
     relayOrder,
     relayMode,
     ownRelays,
     discoverable,
     preventSleep,
+    allowUserForwards,
+    allowLanForwards,
+    inbox,
   } = remote
   return {
+    autoUpdateSshDaemons,
+    relayPreference,
     name,
     direct,
     communityRelay,
     officialRelay,
+    relayRegions,
+    webhookRelayId,
     relayOrder,
     relayMode,
     ownRelays,
     discoverable,
     preventSleep,
+    allowUserForwards,
+    allowLanForwards,
+    inbox,
   }
 }
 
@@ -605,6 +699,8 @@ export function parseSavedTerminalDock(raw: unknown): SavedTerminalDock | null {
 
 export interface ExternalSettingsUpdate {
   revision: number
+  languageSelected?: true
+  marketplaceChanged?: true
   settings: Record<string, unknown>
 }
 
@@ -612,7 +708,40 @@ export interface ExternalChangeSource {
   onExternalChange?(listener: (update: ExternalSettingsUpdate) => void): () => void
 }
 
+function freshProfileSettings() {
+  return {
+    // Omitting onboarding marks a file as a pre-onboarding profile.
+    onboarding: DEFAULT_SETTINGS.onboarding,
+    updates: { autoUpdateSafeExtensions: DEFAULT_SETTINGS.updates.autoUpdateSafeExtensions },
+  }
+}
+
+// The live service takes the SQLite lock before loading preferences and before
+// starting the agent host. Missing settings in a used profile must never opt
+// existing extensions into automatic updates.
+async function emptyLockedProfile(profile: string): Promise<boolean> {
+  const entries = await readdir(profile, { withFileTypes: true }).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return []
+    },
+  )
+  // BEGIN EXCLUSIVE can create the initial rollback journal beside the lock.
+  if (!entries.some((entry) => entry.name === GPUI_PROFILE_LOCK_FILE)) return false
+  for (const entry of entries) {
+    if (
+      !entry.isFile() ||
+      (entry.name !== GPUI_PROFILE_LOCK_FILE && entry.name !== GPUI_PROFILE_LOCK_FILE + '-journal')
+    )
+      return false
+    await checkFile(join(profile, entry.name))
+  }
+  return true
+}
+
 export class LiveSettings {
+  readonly themes: LiveThemes
+  readonly notifications = new DesktopNotifications()
   private readonly profile: string
   private readonly file: string
   private current: SettingsFile
@@ -621,6 +750,9 @@ export class LiveSettings {
   private lastSplit: SavedSplitLayout | null = null
   private boardView: SavedBoardView | null = null
   private terminalDock: SavedTerminalDock | null = null
+  private readonly network = new ProxyProfile()
+  private readonly browserNetwork = new ProxyProfile()
+  private readonly agentNetwork = new AgentProxyProfiles()
   private apply?: (settings: HostSettings) => Promise<void>
   private loaded = false
   private unavailable = false
@@ -632,14 +764,19 @@ export class LiveSettings {
   private readonly externalListeners = new Set<(update: ExternalSettingsUpdate) => void>()
   private readonly restoreDisableHandlers = new Set<() => Promise<void>>()
   private readonly cloudListeners = new Set<(enabled: boolean) => void>()
+  private readonly sshAutoUpdateListeners = new Set<(enabled: boolean) => void>()
 
   constructor(
     profile: string,
     private readonly systemLocale: Locale,
+    private launchLocale?: Locale,
   ) {
     this.profile = profile
+    this.themes = new LiveThemes(profile, this)
     this.file = join(profile, 'settings.json')
     this.current = structuredClone(DEFAULT_SETTINGS)
+    // Existing profiles without this preference used to have automatic updates off.
+    this.current.updates.autoUpdateSafeExtensions = false
     // A fresh GPUI profile must not run background agent tasks or import logs.
     Object.assign(this.current.general, {
       autoResumeAfterUpdate: false,
@@ -654,7 +791,13 @@ export class LiveSettings {
   async load(): Promise<void> {
     this.loaded = false
     await checkFile(this.file)
-    const saved = await readJsonFile(this.file)
+    let saved = await readJsonFile(this.file)
+    if (saved.kind === 'missing' && (await emptyLockedProfile(this.profile))) {
+      const value = { version: 1, ...freshProfileSettings() }
+      await checkFile(`${this.file}.tmp`)
+      await writeFileAtomic(this.file, JSON.stringify(value) + '\n', 0o600)
+      saved = { kind: 'ok', value }
+    }
     if (saved.kind === 'missing') {
       this.loaded = true
       return
@@ -665,6 +808,27 @@ export class LiveSettings {
     const patch = { ...saved.value }
     delete patch.version
     let next = structuredClone(this.current)
+    next.updates.autoUpdateSafeExtensions = false
+    if (Object.hasOwn(patch, 'developerPaths')) {
+      next = loadDeveloperPaths(next, patch.developerPaths)
+      delete patch.developerPaths
+    }
+    if (Object.hasOwn(patch, 'networkProxy')) {
+      next = await this.network.load(next, patch.networkProxy)
+      delete patch.networkProxy
+    }
+    if (Object.hasOwn(patch, 'browserProxy')) {
+      next = await this.browserNetwork.load(next, patch.browserProxy, 'browser')
+      delete patch.browserProxy
+    }
+    if (Object.hasOwn(patch, 'agentNetworks')) {
+      next = await this.agentNetwork.load(next, patch.agentNetworks)
+      delete patch.agentNetworks
+    }
+    if (Object.hasOwn(patch, 'desktopPreferences')) {
+      next = restoreDesktopPreferences(next, patch.desktopPreferences)
+      delete patch.desktopPreferences
+    }
     const hosting = patch.hosting
     delete patch.hosting
     if (hosting !== undefined) {
@@ -710,6 +874,8 @@ export class LiveSettings {
     delete patch.addedAgents
     const pluginMarketplace = patch.pluginMarketplace
     delete patch.pluginMarketplace
+    const managedSkills = patch.managedSkills
+    delete patch.managedSkills
     const manualMcp = patch.manualMcp
     delete patch.manualMcp
     const lastProject = patch.lastProject
@@ -814,6 +980,9 @@ export class LiveSettings {
         throw new PreviewError('host_start_failed')
       }
     }
+    if (managedSkills !== undefined) {
+      next = restoreManagedSkills(next, managedSkills, this.profile)
+    }
     if (manualMcp !== undefined) {
       if (!Array.isArray(manualMcp) || manualMcp.length > MAX_MARKET_SERVERS) {
         throw new PreviewError('host_start_failed')
@@ -850,7 +1019,7 @@ export class LiveSettings {
   }
 
   locale(): Locale {
-    return resolveLocale(this.current.general.language, this.systemLocale)
+    return this.launchLocale ?? resolveLocale(this.current.general.language, this.systemLocale)
   }
 
   cloud(): boolean {
@@ -886,6 +1055,11 @@ export class LiveSettings {
     return () => {
       this.restoreDisableHandlers.delete(handler)
     }
+  }
+
+  onSshAutoUpdateChange(listener: (enabled: boolean) => void): () => void {
+    this.sshAutoUpdateListeners.add(listener)
+    return () => this.sshAutoUpdateListeners.delete(listener)
   }
 
   onCloudDisable(listener: () => void): () => void {
@@ -926,12 +1100,19 @@ export class LiveSettings {
     }
   }
 
-  private emitExternalChange(settings: SettingsFile): void {
+  private emitExternalChange(
+    settings: SettingsFile,
+    languageSelected = false,
+    marketplaceChanged = false,
+  ): void {
     if (this.externalListeners.size === 0) return
     const update: ExternalSettingsUpdate = {
       revision: this.revision,
+      ...(languageSelected && { languageSelected: true as const }),
+      ...(marketplaceChanged && { marketplaceChanged: true as const }),
       settings: {
         ...project(settings),
+        customHostName: settings.remote.name,
         lastSession: this.lastSession,
         lastProject: this.lastProject,
         lastSplit: this.lastSplit,
@@ -991,10 +1172,10 @@ export class LiveSettings {
     return !this.unavailable && (this.loaded || this.apply !== undefined)
   }
 
-  host(settings = this.current): HostSettings {
+  host(settings = this.current, applyLaunchLanguage = true): HostSettings {
     const next = hostSettings(settings, this.systemLocale)
+    if (applyLaunchLanguage && this.launchLocale) next.locale = this.launchLocale
     next.downloadService = false
-    next.autoUpdateSafeExtensions = false
     return next
   }
 
@@ -1054,6 +1235,19 @@ export class LiveSettings {
     await checkFile(this.file)
     await checkFile(`${this.file}.tmp`)
     const extra: Record<string, unknown> = {}
+    if (settings.terminal.shellPath || settings.git.worktreeRoot) {
+      extra.developerPaths = developerPaths(settings)
+    }
+    const globalProxy = await this.network.stored(settings.proxy)
+    const browserProxy = await this.browserNetwork.stored(settings.browser.proxy)
+    if (globalProxy) extra.networkProxy = globalProxy
+    if (browserProxy) extra.browserProxy = browserProxy
+    const agentNetworks = await this.agentNetwork.stored(settings.agentProxies)
+    if (agentNetworks) extra.agentNetworks = agentNetworks
+    const desktop = desktopDefaults(settings)
+    if (JSON.stringify(desktop) !== JSON.stringify(desktopDefaults(DEFAULT_SETTINGS))) {
+      extra.desktopPreferences = desktop
+    }
     const hosting = hostingPreferences(settings)
     if (JSON.stringify(hosting) !== JSON.stringify(hostingPreferences(DEFAULT_SETTINGS))) {
       extra.hosting = hosting
@@ -1065,6 +1259,8 @@ export class LiveSettings {
       extra.agentOverrides = settings.agents
       if (settings.addedAgents.length > 0) extra.addedAgents = settings.addedAgents
     }
+    const managedSkills = managedSkillsForDisk(settings, this.profile)
+    if (managedSkills) extra.managedSkills = managedSkills
     const pluginSkills = settings.marketplace.skills.filter(
       (item) => checkPluginSkillEntry(item) === 'ok',
     )
@@ -1102,6 +1298,7 @@ export class LiveSettings {
     markAgentEdits = false,
   ): Promise<void> {
     if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
+    const previousSshUpdates = this.current.remote.autoUpdateSshDaemons
     let next: SettingsFile
     try {
       next = transform(this.current)
@@ -1109,6 +1306,11 @@ export class LiveSettings {
       throw error instanceof PreviewError ? error : new PreviewError('invalid_request')
     }
     partitionMarketplaceMcp(next.marketplace.mcp, this.profile)
+    if (next.marketplace !== this.current.marketplace) managedSkillsForDisk(next, this.profile)
+    // Refuse an unprotectable proxy before applying its credentials to the host.
+    if (next.proxy !== this.current.proxy) await this.network.stored(next.proxy)
+    if (next.agentProxies !== this.current.agentProxies)
+      await this.agentNetwork.stored(next.agentProxies)
     const prevRestore = this.current.general.restoreLastSession
     const prevCloud = this.current.cloud.enabled
     if (!prevRestore && next.general.restoreLastSession) {
@@ -1145,6 +1347,15 @@ export class LiveSettings {
     if (prevCloud !== next.cloud.enabled) {
       this.emitCloudChange()
     }
+    if (previousSshUpdates !== next.remote.autoUpdateSshDaemons) {
+      for (const listener of [...this.sshAutoUpdateListeners]) {
+        try {
+          listener(next.remote.autoUpdateSshDaemons)
+        } catch {
+          writeLog('warn', 'fleet-updates', 'ssh_auto_update_notification_failed')
+        }
+      }
+    }
     if (prevRestore && !next.general.restoreLastSession) {
       await this.runRestoreLastSessionDisableHandlers()
     }
@@ -1155,6 +1366,65 @@ export class LiveSettings {
     markAgentEdits = false,
   ): Promise<void> {
     return this.serializeWrite(() => this.mutateLocked(transform, markAgentEdits))
+  }
+
+  // Keep an installed skill's version and per-agent availability stable from
+  // the final review check until the host has committed the new package.
+  changeInstalledSkill(update: (current: SettingsFile) => Promise<SettingsFile>): Promise<void> {
+    return this.serializeWrite(async () => {
+      const next = await update(this.trustedSnapshot())
+      await this.mutateLocked(() => next)
+    })
+  }
+
+  // Resolve account folder ownership and write the resulting profile in one
+  // serialized edit. Link changes are undone by the caller if saving fails.
+  async changeAgentFolders(
+    update: (current: SettingsFile, save: (next: SettingsFile) => Promise<void>) => Promise<void>,
+  ): Promise<void> {
+    return this.serializeWrite(async () => {
+      if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
+      await update(this.current, (next) => this.mutateLocked(() => next, true))
+    })
+  }
+
+  // The local sync adapter already projected the approved Skills/MCP changes.
+  // Revalidate before writing, and refuse to overwrite a concurrent local edit.
+  async applySyncedMarketplace(
+    reviewed: SettingsFile,
+    patch: unknown,
+    check: () => void,
+  ): Promise<SettingsFile> {
+    return this.serializeWrite(async () => {
+      check()
+      if (
+        !isPlainObject(patch) ||
+        Object.keys(patch).some((key) => key !== 'marketplace' && key !== 'mcp')
+      ) {
+        throw new PreviewError('unexpected_field')
+      }
+      if (patch.mcp !== undefined) {
+        if (
+          !isPlainObject(patch.mcp) ||
+          !isPlainObject(patch.mcp.kettu) ||
+          Object.keys(patch.mcp.kettu).some(
+            (key) => !['off', 'disabledTools', 'disabledGroups'].includes(key),
+          )
+        ) {
+          throw new PreviewError('unexpected_field')
+        }
+      }
+      const validated = validateSettingsPatch(patch)
+      await this.mutateLocked((current) => {
+        check()
+        if (current.marketplace !== reviewed.marketplace || current.mcp !== reviewed.mcp)
+          throw new PreviewError('conflict')
+        return mergeSettings(current, validated)
+      })
+      // Only a committed sync may invalidate the local permissions and catalog views.
+      this.emitExternalChange(this.current, false, true)
+      return this.current
+    })
   }
 
   // Narrow internal entry point for AgentHost PluginsService marketplace edits.
@@ -1273,8 +1543,12 @@ export class LiveSettings {
     if (validated.general && Object.hasOwn(validated.general, 'defaultAgent')) {
       this.defaultAgentCustomized = true
     }
+    const languageSelected =
+      this.launchLocale !== undefined &&
+      !!validated.general &&
+      Object.hasOwn(validated.general, 'language')
     const previous = this.host()
-    const candidate = this.host(next)
+    const candidate = this.host(next, !languageSelected)
     const hostChanged = JSON.stringify(previous) !== JSON.stringify(candidate)
     try {
       if (hostChanged) await this.apply(candidate)
@@ -1301,12 +1575,14 @@ export class LiveSettings {
     if (prevCloud !== next.cloud.enabled) {
       this.emitCloudChange()
     }
-    if (notifyExternal) this.emitExternalChange(next)
+    if (languageSelected) this.launchLocale = undefined
+    if (notifyExternal) this.emitExternalChange(next, languageSelected)
     if (prevRestore && !next.general.restoreLastSession) {
       await this.runRestoreLastSessionDisableHandlers()
     }
     return {
       ...project(next),
+      customHostName: next.remote.name,
       lastSession: this.lastSession,
       lastProject: this.lastProject,
       lastSplit: this.lastSplit,
@@ -1324,11 +1600,20 @@ export class LiveSettings {
 
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
     if (!object(data)) throw new PreviewError('invalid_request')
+    if (data.action === 'siteVisits') {
+      return this.serializeWrite(() => {
+        if (!this.loaded || this.unavailable) throw new PreviewError('operation_restricted')
+        return siteVisits(this.profile, data)
+      })
+    }
     if (data.action === 'get' && Object.keys(data).length === 1) {
       await this.writeQueue
       if (this.unavailable) throw new PreviewError('request_failed')
       return {
         ...project(this.current),
+        customHostName: this.current.remote.name,
+        notificationBadge: this.notifications.badge,
+        computerStopShortcut: this.current.computerUse.stopShortcut,
         lastSession: this.lastSession,
         lastProject: this.lastProject,
         lastSplit: this.lastSplit,
@@ -1346,7 +1631,25 @@ export class LiveSettings {
 // The settings page and the sidebar share today's totals. Never pass paths from
 // UsageStatus.logs or import errors verbatim to the client.
 export class SettingsService {
+  syncCloudflare(...args: Parameters<LiveArtifactSharing['syncCloudflare']>) {
+    if (!this.publishing) throw new PreviewError('operation_restricted')
+    return this.publishing.syncCloudflare(...args)
+  }
+
+  private readonly agentSignIn: AgentSignIn
+  private readonly googleLogin: GoogleAgentLogin
+  private readonly agentFolders: LiveAgentFolders
+  private readonly star: RepositoryStar
+  private readonly extensionUpdates: ExtensionUpdates
+  private readonly pluginUpdates: PluginUpdates
+  private readonly releaseNotes: InstalledReleaseNotes
+  private readonly unsubscribeDiagnostics?: () => void
+  private readonly unsubscribeComputer?: () => void
+  private readonly desktop: DesktopPreferences
+  private readonly browserConnections?: BrowserConnections
   private readonly unsubscribeExternal?: () => void
+  private readonly unsubscribeThemes?: () => void
+  private readonly unsubscribeNotifications?: () => void
   private activeTask: {
     agentId: AgentId
     kind: 'install' | 'update'
@@ -1358,24 +1661,77 @@ export class SettingsService {
     private readonly ctx: ServiceContext,
     private readonly settings: LiveSettings,
     private readonly agentsReady: () => Promise<void>,
+    private readonly diagnostics?: LiveDiagnostics,
+    private readonly computer?: LocalComputer,
+    private readonly publishing?: LiveArtifactSharing,
+    private readonly reportAccess?: () => Promise<ReportAccess | null>,
+    browserHost?: string,
   ) {
+    if (browserHost)
+      this.browserConnections = new BrowserConnections({
+        profile: ctx.profile,
+        binary: browserHost,
+        releases: { settings, locale: () => ctx.locale() },
+        changed: () => ctx.emit(0, { event: 'browserConnection' }),
+      })
+    this.star = new RepositoryStar(ctx)
+    this.extensionUpdates = new ExtensionUpdates(ctx, settings)
+    this.pluginUpdates = new PluginUpdates(ctx)
+    this.releaseNotes = new InstalledReleaseNotes(ctx.profile, settings)
+    this.agentSignIn = new AgentSignIn(ctx.port)
+    this.googleLogin = new GoogleAgentLogin(ctx.port)
+    this.agentFolders = new LiveAgentFolders(ctx.port, settings)
+    void publishing?.resume()
+    this.desktop = new DesktopPreferences(ctx, settings, computer)
+    this.unsubscribeComputer = computer?.listen((event) => this.ctx.emit(0, event))
+    this.unsubscribeDiagnostics = diagnostics?.listen((autoReport) => {
+      this.ctx.emit(0, { event: 'diagnostics', autoReport })
+    })
     const source: ExternalChangeSource = this.settings
+    this.unsubscribeNotifications = this.settings.notifications?.listen((event) => {
+      this.ctx.emit(0, event)
+    })
+    this.unsubscribeThemes = this.settings.themes?.listen(() =>
+      this.ctx.emit(0, { event: 'themes' }),
+    )
     this.unsubscribeExternal = source.onExternalChange?.((update) => {
       this.ctx.emit(0, {
         event: 'updated',
         revision: update.revision,
+        ...(update.languageSelected && { languageSelected: true }),
+        ...(update.marketplaceChanged && { marketplaceChanged: true }),
         settings: update.settings,
       })
     })
   }
 
+  async stopAgentSignIn(): Promise<void> {
+    await Promise.all([this.agentSignIn.close(), this.googleLogin.close()])
+  }
+
   async close(): Promise<void> {
+    this.star.close()
+    this.pluginUpdates.close()
+    this.extensionUpdates.installed.close()
+    this.releaseNotes.close()
+    await this.browserConnections?.close()
+    await this.stopAgentSignIn()
+    await this.publishing?.close()
+    this.unsubscribeDiagnostics?.()
+    this.unsubscribeComputer?.()
+    this.unsubscribeNotifications?.()
     this.unsubscribeExternal?.()
+    this.unsubscribeThemes?.()
   }
 
   receive(event: HostEvent): void {
+    this.agentSignIn.receive(event)
+    this.publishing?.receive(event)
+    if (event.type === 'star.changed') this.star.changed(event.state)
     if (event.type === 'usage.changed' || event.type === 'usage.status') {
       this.ctx.emit(0, { event: 'usage' })
+    } else if (event.type === 'git.tools') {
+      this.ctx.emit(0, { event: 'gitTools', ...projectGitTools(event.tools) })
     } else if (
       event.type === 'agent.status' ||
       event.type === 'agent.removed' ||
@@ -1387,9 +1743,18 @@ export class SettingsService {
   }
 
   private async handleAgentAction(action: string, data: Record<string, unknown>): Promise<unknown> {
+    if (action === 'agentCommands' || action === 'agentShowCommand') {
+      return handleUserCommands(this.ctx, data)
+    }
     if (action === 'agentsOverview') {
       if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
       return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+    }
+    if (action === 'agentLightModels') {
+      if (typeof data.read !== 'boolean' || Object.keys(data).length !== 2) {
+        throw new PreviewError('invalid_request')
+      }
+      return lightModelChoices(this.ctx.port, data.read)
     }
     if (action === 'agentCheck') {
       const keys = Object.keys(data)
@@ -1433,6 +1798,15 @@ export class SettingsService {
       }
       return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
     }
+    if (action === 'agentAddSources') {
+      if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
+      return agentSourceOptions(this.ctx.port)
+    }
+    if (action === 'agentPickFolder') return this.agentFolders.pick(data)
+    if (action === 'agentSetSharedConfig') {
+      await this.agentFolders.share(data)
+      return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+    }
     if (action === 'agentAdd') {
       const harness = data.harnessId
       const mode = data.mode
@@ -1443,45 +1817,34 @@ export class SettingsService {
       ) {
         throw new PreviewError('invalid_request')
       }
+      const { setup: input, ...registration } = data
+      const setup = await prepareAgentSetup(this.ctx.port, harness, mode === 'new', input)
+      let result
       if (mode === 'default') {
+        if (
+          Object.keys(registration).some(
+            (key) => !['action', 'harnessId', 'mode', 'proxy'].includes(key),
+          )
+        ) {
+          throw new PreviewError('invalid_request')
+        }
         await this.settings.mutate(
           (current) =>
             mergeSettings(
-              current,
+              data.proxy === undefined ? current : withAgentProxy(current, harness, data.proxy),
               validateSettingsPatch({ agents: { [harness]: { enabled: true, hidden: false } } }),
             ),
           true,
         )
-        return {
-          agentId: harness,
-          overview: await buildAgentsOverview(this.ctx.port, this.settings.snapshot()),
-        }
+        result = { agentId: harness, login: false }
+      } else {
+        result = await this.agentFolders.add(registration)
       }
-      if (!MULTI_AGENT_HARNESSES.includes(harness)) throw new PreviewError('invalid_request')
-      let shown: string
-      try {
-        shown = agentName(data.name)
-      } catch {
-        throw new PreviewError('invalid_request')
-      }
-      const color = data.color
-      if (color !== undefined && !isAgentColor(color)) throw new PreviewError('invalid_request')
-      const taken = this.settings.snapshot().addedAgents.map((a) => a.id)
-      const id = addedAgentId(harness, shown, taken)
-      const configDir = join(homedir(), '.kettu', 'agents', id)
-      await mkdir(configDir, { recursive: true, mode: 0o700 })
-      if (harness === 'antigravity') {
-        await mkdir(join(configDir, '.gemini', 'antigravity-cli'), { recursive: true, mode: 0o700 })
-      }
-      await this.settings.mutate((current) => {
-        let next = withAddedAgent(current, { id, name: shown, configDir, created: true })
-        if (color) next = withAgentColor(next, id, color)
-        return next
-      }, true)
-      return {
-        agentId: id,
-        overview: await buildAgentsOverview(this.ctx.port, this.settings.snapshot()),
-      }
+      const issue = await configureAddedAgent(this.ctx.port, result.agentId, setup)
+      const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot()).catch(
+        () => null,
+      )
+      return { ...result, issue: issue ?? (overview ? null : 'overview'), overview }
     }
 
     const agentId = data.agentId
@@ -1489,6 +1852,27 @@ export class SettingsService {
       throw new PreviewError('invalid_request')
     }
     switch (action) {
+      case 'agentGoogleLogin':
+        return this.googleLogin.handle(data)
+      case 'agentApiKey':
+        await changeAgentKey(this.ctx.port, agentId, data)
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      case 'agentSetProxy': {
+        if (Object.keys(data).length !== 3 || !Object.hasOwn(data, 'proxy'))
+          throw new PreviewError('invalid_request')
+        const status = (await this.ctx.port.request('agents.list', undefined)).find(
+          (a) => a.id === agentId,
+        )
+        if (!status || status.uninstalled || status.hidden || status.registered === false)
+          throw new PreviewError('agent_unavailable')
+        await this.settings.mutate((current) => withAgentProxy(current, agentId, data.proxy))
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      case 'harnessAutoUpdate':
+      case 'harnessReinstall':
+      case 'harnessUpdateCli':
+      case 'harnessUninstall':
+        return handleHarnessAction(this.ctx.port, this.settings, data)
       case 'agentDetails': {
         if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
         const details = await this.ctx.port.request('agents.details', { agentId })
@@ -1509,8 +1893,48 @@ export class SettingsService {
         await this.ctx.port.request('agents.retry', { agentId })
         return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
       }
-      case 'agentLogout': {
+      case 'agentAuthenticate': {
+        if (Object.keys(data).length !== 4 || data.confirmed !== true) {
+          throw new PreviewError('invalid_request')
+        }
+        await this.agentSignIn.start(agentId, data.key)
+        return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
+      }
+      case 'agentCancelSignIn': {
         if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
+        await this.agentSignIn.cancel(agentId)
+        return null
+      }
+      case 'agentCopySignIn': {
+        if (Object.keys(data).length !== 4 || data.confirmed !== true) {
+          throw new PreviewError('invalid_request')
+        }
+        const command = await resolveTerminalSignIn(this.ctx.port, {
+          agentId,
+          key: data.key,
+          confirmed: true,
+        })
+        const { copyTerminalLoginToClipboard } = await import('./live-account-sync')
+        await copyTerminalLoginToClipboard(command, AbortSignal.timeout(10_000))
+        return null
+      }
+      case 'agentLogout': {
+        if (Object.keys(data).length !== 3 || typeof data.confirmed !== 'boolean') {
+          throw new PreviewError('invalid_request')
+        }
+        const statuses = await this.ctx.port.request('agents.list', undefined)
+        const current = statuses.find((item) => item.id === agentId)
+        if (
+          !current?.canLogout ||
+          current.disabled ||
+          current.uninstalled ||
+          current.hidden ||
+          current.registered === false ||
+          current.signIn !== 'signed-in' ||
+          (current.sharesSignIn && !data.confirmed)
+        ) {
+          throw new PreviewError('operation_restricted')
+        }
         await this.ctx.port.request('agents.logout', { agentId })
         return buildAgentsOverview(this.ctx.port, this.settings.snapshot())
       }
@@ -1648,7 +2072,7 @@ export class SettingsService {
         if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
         try {
           const statuses = await this.ctx.port.request('agents.list', undefined)
-          const status = findActiveAgentStatus(statuses, agentId)
+          const status = findHarnessTaskStatus(statuses, agentId)
           if (!status) throw new PreviewError('not_found')
           const offer = await this.ctx.port.request('agents.installOffer', { agentId })
           const disabled =
@@ -1680,7 +2104,7 @@ export class SettingsService {
         try {
           // Re-read real host status and install offer immediately before executing.
           const statuses = await this.ctx.port.request('agents.list', undefined)
-          const status = findActiveAgentStatus(statuses, agentId)
+          const status = findHarnessTaskStatus(statuses, agentId)
           if (!status) throw new PreviewError('not_found')
           if (status.task?.state === 'running') throw new PreviewError('session_busy')
           const disabled =
@@ -1713,9 +2137,32 @@ export class SettingsService {
           const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
             statuses: postStatuses,
           })
-          const postStatus = findActiveAgentStatus(postStatuses, agentId)
-          const updated = overview.agents.find((item) => item.id === agentId)
+          const postStatus = findHarnessTaskStatus(postStatuses, agentId)
+          const updated =
+            overview.agents.find((item) => item.id === agentId) ??
+            overview.harnesses.find((item) => item.id === agentId)
           const outcome = verifyInstallPostStatus(postStatus, updated, route, task.cancelRequested)
+          if (
+            outcome === 'succeeded' &&
+            isHarnessId(agentId) &&
+            (status.registered === false || status.uninstalled)
+          ) {
+            await this.settings.mutate(
+              (current) =>
+                mergeSettings(
+                  current,
+                  validateSettingsPatch({
+                    agents: { [agentId]: { enabled: true, hidden: false, uninstalled: false } },
+                  }),
+                ),
+              true,
+            )
+            return {
+              agentId,
+              outcome,
+              overview: await buildAgentsOverview(this.ctx.port, this.settings.snapshot()),
+            }
+          }
           return { agentId, outcome, overview }
         } catch (error) {
           throw mapAgentHostError(error, 'request_failed')
@@ -1727,7 +2174,7 @@ export class SettingsService {
         if (Object.keys(data).length !== 2) throw new PreviewError('unexpected_field')
         try {
           const statuses = await this.ctx.port.request('agents.list', undefined)
-          const status = findActiveAgentStatus(statuses, agentId)
+          const status = findHarnessTaskStatus(statuses, agentId)
           if (!status) throw new PreviewError('not_found')
           const disabled =
             status.disabled === true || this.settings.snapshot().disabledAgents.includes(agentId)
@@ -1756,7 +2203,7 @@ export class SettingsService {
         try {
           // Re-read real host status immediately before updating to reject busy or version drift.
           const statuses = await this.ctx.port.request('agents.list', undefined)
-          const status = findActiveAgentStatus(statuses, agentId)
+          const status = findHarnessTaskStatus(statuses, agentId)
           if (!status) throw new PreviewError('not_found')
           if (status.task?.state === 'running') throw new PreviewError('session_busy')
           const disabled =
@@ -1779,8 +2226,10 @@ export class SettingsService {
           const overview = await buildAgentsOverview(this.ctx.port, this.settings.snapshot(), {
             statuses: postStatuses,
           })
-          const postStatus = findActiveAgentStatus(postStatuses, agentId)
-          const updated = overview.agents.find((item) => item.id === agentId)
+          const postStatus = findHarnessTaskStatus(postStatuses, agentId)
+          const updated =
+            overview.agents.find((item) => item.id === agentId) ??
+            overview.harnesses.find((item) => item.id === agentId)
           const outcome = verifyUpdatePostStatus(postStatus, updated, plan, task.cancelRequested)
           return { agentId, outcome, overview }
         } catch (error) {
@@ -1802,7 +2251,7 @@ export class SettingsService {
         try {
           // Re-verify real host task state and kind before cancelling to avoid hitting a next task.
           const statuses = await this.ctx.port.request('agents.list', undefined)
-          const status = findActiveAgentStatus(statuses, agentId)
+          const status = findHarnessTaskStatus(statuses, agentId)
           if (!status) throw new PreviewError('not_found')
           const hostTask = status.task
           if (expectedState === 'running') {
@@ -1879,7 +2328,7 @@ export class SettingsService {
         }
         try {
           const statuses = await this.ctx.port.request('agents.list', undefined)
-          const status = findActiveAgentStatus(statuses, agentId)
+          const status = findHarnessTaskStatus(statuses, agentId)
           if (!status) throw new PreviewError('not_found')
           const disabled =
             status.disabled === true || this.settings.snapshot().disabledAgents.includes(agentId)
@@ -1915,17 +2364,37 @@ export class SettingsService {
   async handle(id: number, token: number, data: unknown): Promise<unknown> {
     if (!object(data)) throw new PreviewError('invalid_request')
     const { action } = data
+    if (isThemeAction(action)) {
+      if (action !== 'themeState' && action !== 'themeAssets') await this.agentsReady()
+      return this.settings.themes.handle(data, this.ctx)
+    }
     const isAgentAction =
       typeof action === 'string' &&
       (action === 'agentsOverview' ||
+        action === 'agentLightModels' ||
+        action === 'agentCommands' ||
+        action === 'agentShowCommand' ||
         action === 'agentCheck' ||
         action === 'agentReloadEnvironment' ||
         action === 'agentCheckUpdates' ||
         action === 'agentAdd' ||
+        action === 'agentAddSources' ||
+        action === 'agentApiKey' ||
+        action === 'agentPickFolder' ||
+        action === 'agentSetSharedConfig' ||
         action === 'agentDetails' ||
+        action === 'harnessAutoUpdate' ||
+        action === 'harnessReinstall' ||
+        action === 'harnessUpdateCli' ||
+        action === 'harnessUninstall' ||
         action === 'agentRefreshLimits' ||
         action === 'agentRefreshAccount' ||
         action === 'agentRetry' ||
+        action === 'agentAuthenticate' ||
+        action === 'agentGoogleLogin' ||
+        action === 'agentSetProxy' ||
+        action === 'agentCancelSignIn' ||
+        action === 'agentCopySignIn' ||
         action === 'agentLogout' ||
         action === 'agentToggle' ||
         action === 'agentStartMode' ||
@@ -1947,6 +2416,92 @@ export class SettingsService {
     // agent actions still wait for registration.
     if (action === 'patch' || isAgentAction) await this.agentsReady()
     if (isAgentAction) return this.handleAgentAction(action, data)
+    if (isArtifactSharingAction(action)) {
+      if (!this.publishing) throw new PreviewError('operation_restricted')
+      return this.publishing.handle(data)
+    }
+    if (action === 'stopComputer') {
+      if (!this.computer || Object.keys(data).length !== 1)
+        throw new PreviewError('operation_restricted')
+      return this.computer.stop()
+    }
+    if (action === 'browserConnection') {
+      if (!this.browserConnections) throw new PreviewError('operation_restricted')
+      return this.browserConnections.handle(data)
+    }
+    if (
+      action === 'desktopPermissions' ||
+      action === 'setDesktopPermission' ||
+      action === 'browserSites' ||
+      action === 'removeBrowserSite' ||
+      action === 'forgetComputerApp' ||
+      action === 'desktopFolders' ||
+      action === 'setScratchRoot' ||
+      action === 'reviewRemoveSessions' ||
+      action === 'confirmRemoveSessions'
+    ) {
+      await this.agentsReady()
+      return this.desktop.handle(data)
+    }
+    if (action === 'diagnostics') {
+      if (!this.diagnostics) throw new PreviewError('operation_restricted')
+      if (data.command === 'submit' && (!this.ctx.cloud() || !this.reportAccess)) {
+        throw new PreviewError('operation_restricted')
+      }
+      return this.diagnostics.handle(data, this.ctx.cloud() ? this.reportAccess : undefined)
+    }
+    if (action === 'networkProxy' || action === 'browserProxy') {
+      if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
+      const current = await this.settings.readTrustedSnapshot()
+      return publicProxy(action === 'browserProxy' ? current.browser.proxy : current.proxy)
+    }
+    if (action === 'setNetworkProxy' || action === 'setBrowserProxy') {
+      await this.agentsReady()
+      return setNetworkProxy(this.settings, data)
+    }
+    if (action === 'releaseNotes') return this.releaseNotes.handle(data, this.ctx.locale())
+    if (action === 'repositoryStar') {
+      await this.agentsReady()
+      return this.star.handle(data)
+    }
+    if (action === 'systemName') {
+      if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
+      return { system: await nodeSystemNameForRun() }
+    }
+    if (action === 'installedItem') {
+      await this.agentsReady()
+      return this.extensionUpdates.installed.handle(data)
+    }
+    if (action === 'pluginUpdate') {
+      await this.agentsReady()
+      return this.pluginUpdates.handle(id, data)
+    }
+    if (action === 'extensionStatus' || action === 'checkExtensionUpdates') {
+      if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
+      await this.agentsReady()
+      return this.extensionUpdates.summary(action === 'checkExtensionUpdates')
+    }
+    if (action === 'workflowModels') {
+      if (Object.keys(data).some((key) => key !== 'action' && key !== 'prepare'))
+        throw new PreviewError('unexpected_field')
+      await this.agentsReady()
+      return workflowModels(this.ctx.port, data.prepare)
+    }
+    if (action === 'workflowSettings') {
+      await this.agentsReady()
+      return workflowSettings(this.ctx.port, data)
+    }
+    if (action === 'gitTools' || action === 'developerPaths') {
+      if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')
+      await this.agentsReady()
+      return action === 'gitTools'
+        ? projectGitTools(await this.ctx.port.request('git.tools', undefined))
+        : developerPaths(await this.settings.readTrustedSnapshot())
+    }
+    if (action === 'pickDeveloperPath') {
+      await this.agentsReady()
+      return pickDeveloperPath(this.settings, data)
+    }
     if (action === 'remember') {
       const session = data.session
       if (
@@ -1995,6 +2550,24 @@ export class SettingsService {
       if (!clean) throw new PreviewError('invalid_request')
       return this.settings.rememberTerminalDock(clean)
     }
+    if (action === 'reimport') {
+      if (
+        Object.keys(data).length !== 3 ||
+        data.confirm !== true ||
+        typeof data.agentId !== 'string' ||
+        !isAgentId(data.agentId)
+      )
+        throw new PreviewError('invalid_request')
+      // A scan may have started, or an instance become a follower of another
+      // log source, while the confirmation dialog was visible.
+      const status = await this.ctx.port.request('usage.status', undefined)
+      if (status.unavailable) throw new PreviewError('request_failed')
+      const log = status.logs.find((item) => item.agentId === data.agentId)
+      if (!status.fromComputer || status.scanning || !log?.found || log.sharedWith)
+        throw new PreviewError('invalid_request')
+      await this.ctx.port.request('usage.reimport', { agentId: data.agentId })
+      return { reimported: true }
+    }
     if (action !== 'today' && action !== 'sync' && action !== 'clearRecord')
       return this.settings.handle(id, token, data)
     if (action === 'clearRecord') {
@@ -2021,8 +2594,19 @@ export class SettingsService {
       cost: totals.cost,
       unpriced: totals.unpricedTokens,
       scanning: status.scanning !== null,
+      ...(status.scanning && status.scanning.bytes > 0
+        ? { progress: { bytes: status.scanning.bytes, done: status.scanning.doneBytes } }
+        : {}),
       recorded: status.recordSince !== null,
-      logs: status.logs.map(({ agentId, rows, error }) => ({ agentId, rows, failed: !!error })),
+      logs: status.logs.map(({ agentId, rows, error, found, first, syncedAt, sharedWith }) => ({
+        agentId,
+        rows,
+        failed: !!error,
+        found,
+        first,
+        syncedAt,
+        ...(sharedWith ? { sharedWith } : {}),
+      })),
     }
   }
 }

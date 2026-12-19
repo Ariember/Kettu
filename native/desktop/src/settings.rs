@@ -1,14 +1,27 @@
 mod access;
 mod agents_page;
+mod appearance;
+mod bots;
 mod catalog;
 mod client_pages;
+mod confirm;
 pub(crate) mod controls;
+pub(crate) mod harnesses;
 mod host_pages;
+mod host_picker;
+mod host_scope;
 mod local;
 mod memory;
+mod messages;
 mod providers;
+mod results;
 mod roles;
+mod select;
 mod shortcuts_page;
+pub(crate) mod sounds;
+pub(crate) mod update_preferences;
+mod usage;
+pub(crate) mod workflows;
 
 use gpui::{
     AnyElement, BoxShadow, Context, Div, Entity, FocusHandle, Focusable, FontWeight, ScrollHandle,
@@ -21,16 +34,23 @@ use crate::{
     ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar},
 };
 
+pub(crate) use appearance::themes;
+pub(crate) use appearance::{
+    AppIcon, EffortOptions, SidebarPage, Toolbar, ToolbarItem, TrayStyle, effort_control,
+    effort_glow, font_picker,
+};
+pub(crate) use bots::BotPolicy;
 use catalog::{
     ALL_SECTIONS, APP_SECTIONS, CLIENT_SECTIONS, HOST_SECTIONS, SearchResults, search_catalog,
 };
 pub(crate) use catalog::{SectionId, SubPage};
-use controls::{RowState, card, empty_state_card, ghost_btn, page_header};
+use controls::RowState;
+pub(crate) use host_picker::ComputerName;
 pub(crate) use shortcuts_page::{SHORTCUT_DEFS, combo_to_caps};
 use shortcuts_page::{ShortcutsState, render_shortcuts_page};
 
 pub(crate) fn live_shortcut(action: &str) -> bool {
-    action != "toggleWindow"
+    action == "toggleWindow" || SHORTCUT_DEFS.iter().any(|def| def.row_id == action)
 }
 
 pub(crate) const fn host_os_mark() -> &'static str {
@@ -314,11 +334,16 @@ pub(crate) struct Settings {
     pub(crate) section: SectionId,
     pub(crate) subpage: Option<SubPage>,
     pub(crate) open_menu: Option<&'static str>,
+    select_anchor: select::AnchorState,
     pub(crate) host_picker_open: bool,
+    pub(crate) host_scope: Option<host_scope::Scope>,
     flashed_row: Option<&'static str>,
-    reveal_scroll: Option<ScrollHandle>,
+    flashed_item: Option<String>,
+    reveal_scroll: std::cell::RefCell<Option<ScrollHandle>>,
     flash_timer: Option<gpui::Task<()>>,
     pub(crate) narrow_page: bool,
+    pub(crate) body_width: f32,
+    row_scale: f32,
     nav_scroll: ScrollHandle,
     pub(crate) scroll_epoch: usize,
 
@@ -338,18 +363,21 @@ pub(crate) struct Settings {
     pub(crate) started_invalid: [bool; 3],
     pub(crate) agent_name_input: Option<Entity<InputState>>,
     pub(crate) add_agent_open: bool,
-    pub(crate) add_agent_harness_idx: usize,
-    pub(crate) add_agent_use_default: bool,
+    pub(crate) agent_dialog: Option<agents_page::AddDialog>,
+    pub(crate) agent_key: Option<agents_page::KeyDialog>,
+    pub(crate) agent_proxy: Option<agents_page::AgentProxyEditor>,
     pub(crate) add_agent_color: &'static str,
     pub(crate) add_agent_error: Option<String>,
     pub(crate) rename_agent_open: bool,
     pub(crate) confirm_remove_agent: bool,
-    proxy_url_input: Option<Entity<InputState>>,
-    proxy_bypass_input: Option<Entity<InputState>>,
+    pub(crate) publishing_token: Option<crate::settings_live::publishing::TokenField>,
+    pub(crate) proxy_editors: [crate::settings_live::system::network::Editor; 2],
     inputs_locale_zh: Option<bool>,
 
     pub(crate) language: LanguagePref,
     pub(crate) color_mode: ColorMode,
+    pub(crate) color_theme: String,
+    pub(crate) theme_mix: serde_json::Value,
     pub(crate) last_theme_dark: Option<bool>,
     pub(crate) last_theme_zh: Option<bool>,
     pub(crate) always_reduce_motion: bool,
@@ -362,18 +390,20 @@ pub(crate) struct Settings {
     pub(crate) effort_style: EffortStyle,
     pub(crate) effort_preview: EffortLevel,
     pub(crate) effort_ambient_glow: bool,
-    pub(crate) app_icon_style: usize,
+    pub(crate) app_icon_style: AppIcon,
     pub(crate) tray_icon_visible: bool,
-    pub(crate) tray_icon_style: usize,
+    pub(crate) tray_icon_style: Option<TrayStyle>,
+    pub(crate) tray_icon_color: String,
+    pub(crate) always_on_top: bool,
     pub(crate) zoom_pct: u16,
     pub(crate) text_scale: FontScale,
     pub(crate) code_scale: FontScale,
-    pub(crate) ui_font_idx: usize,
-    pub(crate) prose_font_idx: usize,
-    pub(crate) code_font_idx: usize,
-    pub(crate) toolbar_items: [bool; 8],
+    pub(crate) fonts: std::collections::BTreeMap<String, String>,
+    pub(crate) toolbar: Toolbar,
+    pub(crate) sidebar_order: [SidebarPage; 6],
+    appearance: appearance::State,
     pub(crate) hover_open_sidebar: bool,
-    pub(crate) auto_follow_turns: bool,
+    pub(crate) sidebar_auto_follow: bool,
     pub(crate) collapse_empty_panel: bool,
     pub(crate) sidebar_pins_global: bool,
     pub(crate) sidebar_pages: [bool; 7],
@@ -400,7 +430,8 @@ pub(crate) struct Settings {
     pub(crate) auto_hide_floating_board: bool,
     pub(crate) new_session_board: usize,
 
-    pub(crate) test_notifications_sent: usize,
+    pub(crate) test_notification: Option<sounds::TestNotification>,
+    pub(crate) sound_preview: Option<sounds::Preview>,
     pub(crate) notify_turn_done: bool,
     pub(crate) notify_permission: bool,
     pub(crate) notify_routines: bool,
@@ -410,34 +441,20 @@ pub(crate) struct Settings {
     pub(crate) notify_plan_limits: bool,
     pub(crate) notify_sound: bool,
     pub(crate) notify_sound_always: bool,
-    pub(crate) notify_sound_preset: usize,
+    pub(crate) notify_sounds: sounds::Sounds,
     pub(crate) dock_badge: bool,
 
     pub(crate) shortcuts: ShortcutsState,
 
     pub(crate) use_kettu_cloud: bool,
-    pub(crate) sync_core_domains: [bool; 12],
-    pub(crate) sync_optional_domains: [bool; 4],
-    pub(crate) sync_auto_trust_handoff: bool,
-    pub(crate) sync_executable_gate: bool,
-    pub(crate) browser_builtin: bool,
-    pub(crate) browser_engine_mode: usize,
-    pub(crate) browser_isolate_projects: bool,
-    pub(crate) browser_idle_idx: usize,
-    pub(crate) browser_open_links_in: usize,
+    pub(crate) browser: crate::links::BrowserPrefs,
+    pub(crate) browser_open_links_in: crate::links::OpenLinksIn,
+    pub(crate) browser_sites: crate::links::RememberedSites,
     pub(crate) browser_confirm_links: bool,
-    pub(crate) confirm_clear_browser: bool,
 
     pub(crate) remote_access: bool,
-    pub(crate) remote_prevent_sleep: usize,
-    pub(crate) remote_direct: bool,
-    pub(crate) remote_direct_web: bool,
-    pub(crate) remote_allow_forwards: bool,
-    pub(crate) remote_allow_lan_forwards: bool,
-    pub(crate) remote_inbox_confirm: bool,
-    pub(crate) remote_discoverable: bool,
-    pub(crate) remote_relay_push: bool,
-    pub(crate) remote_this_computer_name_mode: usize,
+    pub(crate) this_computer_name: ComputerName,
+    pub(crate) custom_host_name: Option<String>,
     pub(crate) default_agent_id: Option<String>,
     pub(crate) preview_agents: Vec<PreviewAgentProfile>,
     pub(crate) auto_session_titles: bool,
@@ -456,23 +473,19 @@ pub(crate) struct Settings {
     pub(crate) started_working: Option<u16>,
     pub(crate) started_reports: Option<u16>,
     pub(crate) started_unarchived: Option<u16>,
-    pub(crate) custom_roles: Vec<(String, String, String, String)>,
-    pub(crate) harness_enabled: [bool; 6],
-    pub(crate) memory_enabled: bool,
-    pub(crate) bot_memory_enabled: bool,
-    pub(crate) workflows_enabled: bool,
-    pub(crate) workflows_suggest: bool,
-    pub(crate) workflows_max_steps: u8,
-    pub(crate) workflows_default_step_agent: usize,
-    pub(crate) workflows_auto_agents: [bool; 3],
-    pub(crate) bot_concurrency: u8,
-    pub(crate) bot_handoff_blocked: bool,
+    pub(crate) harness: harnesses::State,
+    pub(crate) workflow: workflows::Policy,
+    workflow_editor: workflows::Editor,
+    pub(crate) bot_policy: BotPolicy,
+    bot_limit: bots::LimitInput,
     pub(crate) bot_auto_archive: bool,
     pub(crate) git_background_fetch: bool,
     pub(crate) new_session_workspace: usize,
     pub(crate) autofix_max_failures: u8,
-    pub(crate) terminal_shell_idx: usize,
-    pub(crate) terminal_font_idx: usize,
+    autofix_input: Option<Entity<InputState>>,
+    _autofix_subscription: Option<Subscription>,
+    autofix_invalid: bool,
+    pub(crate) terminal_font_family: Option<String>,
     pub(crate) terminal_font_size: u8,
     pub(crate) terminal_ctrl_c_copy: bool,
     pub(crate) ssh_enabled: bool,
@@ -480,29 +493,20 @@ pub(crate) struct Settings {
     pub(crate) computer_use_enabled: bool,
     pub(crate) computer_use_remote_agent: bool,
     pub(crate) computer_use_pause_on_use: bool,
+    pub(crate) computer_stop_shortcut: String,
+    pub(crate) computer_stop_recording: bool,
     pub(crate) agent_passwords: bool,
     pub(crate) artifacts_builtin_mcp: bool,
     pub(crate) artifacts_mirror_workspace: bool,
-    pub(crate) artifacts_auto_publish: bool,
     pub(crate) usage_local_scan: bool,
     pub(crate) usage_sidebar_mode: usize,
     pub(crate) usage_show_left: bool,
     pub(crate) usage_composer_pills: [bool; 5],
     pub(crate) usage_token_unit: TokenUnit,
-    pub(crate) usage_record_cleared: bool,
-    pub(crate) confirm_clear_usage: bool,
-    pub(crate) usage_sync_count: usize,
-    pub(crate) scratch_cleared: bool,
-    pub(crate) proxy_mode: ProxyMode,
-    pub(crate) browser_proxy_mode: usize,
-    pub(crate) record_steps_active: bool,
-    pub(crate) detailed_diagnostics: bool,
-    pub(crate) debug_mode: bool,
-    pub(crate) beta_channel: bool,
-    pub(crate) auto_download_updates: bool,
-    pub(crate) update_mirror: bool,
+    preview_cleared_logs: std::collections::HashSet<String>,
+    confirmation: Option<confirm::Confirmation>,
+    pub(crate) release: update_preferences::Release,
     pub(crate) auto_update_extensions: bool,
-    pub(crate) update_checks_run: usize,
 }
 
 impl Default for Settings {
@@ -511,11 +515,16 @@ impl Default for Settings {
             section: SectionId::General,
             subpage: None,
             open_menu: None,
+            select_anchor: Default::default(),
             host_picker_open: false,
+            host_scope: None,
             flashed_row: None,
-            reveal_scroll: None,
+            flashed_item: None,
+            reveal_scroll: std::cell::RefCell::new(None),
             flash_timer: None,
             narrow_page: false,
+            body_width: 576.,
+            row_scale: 1.,
             nav_scroll: ScrollHandle::new(),
             scroll_epoch: 0,
 
@@ -535,18 +544,21 @@ impl Default for Settings {
             started_invalid: [false; 3],
             agent_name_input: None,
             add_agent_open: false,
-            add_agent_harness_idx: 0,
-            add_agent_use_default: false,
+            agent_dialog: None,
+            agent_key: None,
+            agent_proxy: None,
             add_agent_color: "teal",
             add_agent_error: None,
             rename_agent_open: false,
             confirm_remove_agent: false,
-            proxy_url_input: None,
-            proxy_bypass_input: None,
+            publishing_token: None,
+            proxy_editors: Default::default(),
             inputs_locale_zh: None,
 
             language: LanguagePref::System,
             color_mode: ColorMode::System,
+            color_theme: "kettu".to_owned(),
+            theme_mix: serde_json::json!({}),
             last_theme_dark: None,
             last_theme_zh: None,
             always_reduce_motion: false,
@@ -557,20 +569,22 @@ impl Default for Settings {
             confirm_quit: true,
 
             effort_style: EffortStyle::Dial,
-            effort_preview: EffortLevel::High,
+            effort_preview: EffortLevel::Max,
             effort_ambient_glow: false,
-            app_icon_style: 0,
+            app_icon_style: AppIcon::Kettu,
             tray_icon_visible: true,
-            tray_icon_style: 0,
+            tray_icon_style: None,
+            tray_icon_color: TrayStyle::DEFAULT_COLOR.into(),
+            always_on_top: false,
             zoom_pct: 100,
             text_scale: FontScale::Default,
             code_scale: FontScale::Default,
-            ui_font_idx: 0,
-            prose_font_idx: 0,
-            code_font_idx: 0,
-            toolbar_items: [true; 8],
+            fonts: Default::default(),
+            toolbar: Toolbar::default(),
+            sidebar_order: SidebarPage::ALL,
+            appearance: Default::default(),
             hover_open_sidebar: true,
-            auto_follow_turns: true,
+            sidebar_auto_follow: true,
             collapse_empty_panel: false,
             sidebar_pins_global: false,
             sidebar_pages: [true; 7],
@@ -584,7 +598,7 @@ impl Default for Settings {
             thinking_mode: 2,
             auto_expand_tools: false,
             auto_expand_tools_mode: 0,
-            auto_expand_depth: 0,
+            auto_expand_depth: 1,
             collapse_after_turn: false,
             outline_summaries: true,
             web_link_previews: true,
@@ -597,7 +611,8 @@ impl Default for Settings {
             auto_hide_floating_board: true,
             new_session_board: 0,
 
-            test_notifications_sent: 0,
+            test_notification: None,
+            sound_preview: None,
             notify_turn_done: true,
             notify_permission: true,
             notify_routines: true,
@@ -607,34 +622,20 @@ impl Default for Settings {
             notify_plan_limits: true,
             notify_sound: false,
             notify_sound_always: false,
-            notify_sound_preset: 0,
+            notify_sounds: sounds::Sounds::default(),
             dock_badge: true,
 
             shortcuts: ShortcutsState::default(),
 
             use_kettu_cloud: true,
-            sync_core_domains: [true; 12],
-            sync_optional_domains: [false; 4],
-            sync_auto_trust_handoff: true,
-            sync_executable_gate: false,
-            browser_builtin: true,
-            browser_engine_mode: 0,
-            browser_isolate_projects: true,
-            browser_idle_idx: 1,
-            browser_open_links_in: 0,
+            browser: Default::default(),
+            browser_open_links_in: Default::default(),
+            browser_sites: Default::default(),
             browser_confirm_links: true,
-            confirm_clear_browser: false,
 
             remote_access: false,
-            remote_prevent_sleep: 1,
-            remote_direct: true,
-            remote_direct_web: false,
-            remote_allow_forwards: true,
-            remote_allow_lan_forwards: false,
-            remote_inbox_confirm: true,
-            remote_discoverable: true,
-            remote_relay_push: true,
-            remote_this_computer_name_mode: 0,
+            this_computer_name: ComputerName::default(),
+            custom_host_name: None,
             default_agent_id: Some("codex".into()),
             preview_agents: vec![
                 PreviewAgentProfile {
@@ -711,53 +712,40 @@ impl Default for Settings {
             started_working: None,
             started_reports: None,
             started_unarchived: None,
-            custom_roles: Vec::new(),
-            harness_enabled: [true, true, true, true, true, true],
-            memory_enabled: true,
-            bot_memory_enabled: true,
-            workflows_enabled: true,
-            workflows_suggest: true,
-            workflows_max_steps: 3,
-            workflows_default_step_agent: 0,
-            workflows_auto_agents: [true, true, false],
-            bot_concurrency: 2,
-            bot_handoff_blocked: true,
+            harness: Default::default(),
+            workflow: Default::default(),
+            workflow_editor: Default::default(),
+            bot_policy: Default::default(),
+            bot_limit: Default::default(),
             bot_auto_archive: false,
             git_background_fetch: false,
             new_session_workspace: 0,
             autofix_max_failures: 3,
-            terminal_shell_idx: 0,
-            terminal_font_idx: 0,
+            autofix_input: None,
+            _autofix_subscription: None,
+            autofix_invalid: false,
+            terminal_font_family: None,
             terminal_font_size: 13,
             terminal_ctrl_c_copy: false,
             ssh_enabled: false,
-            strict_command_guard: true,
+            strict_command_guard: false,
             computer_use_enabled: false,
             computer_use_remote_agent: false,
             computer_use_pause_on_use: true,
+            computer_stop_shortcut: String::new(),
+            computer_stop_recording: false,
             agent_passwords: false,
             artifacts_builtin_mcp: true,
             artifacts_mirror_workspace: false,
-            artifacts_auto_publish: false,
             usage_local_scan: true,
             usage_sidebar_mode: 0,
             usage_show_left: false,
             usage_composer_pills: [true, true, false, false, false],
             usage_token_unit: TokenUnit::Compact,
-            usage_record_cleared: false,
-            confirm_clear_usage: false,
-            usage_sync_count: 0,
-            scratch_cleared: false,
-            proxy_mode: ProxyMode::System,
-            browser_proxy_mode: 0,
-            record_steps_active: false,
-            detailed_diagnostics: false,
-            debug_mode: false,
-            beta_channel: false,
-            auto_download_updates: true,
-            update_mirror: false,
+            preview_cleared_logs: std::collections::HashSet::new(),
+            confirmation: None,
+            release: Default::default(),
             auto_update_extensions: true,
-            update_checks_run: 0,
         }
     }
 }
@@ -780,11 +768,26 @@ impl Settings {
             &self.started_reports_input,
             &self.started_unarchived_input,
             &self.agent_name_input,
-            &self.proxy_url_input,
-            &self.proxy_bypass_input,
+            &self.proxy_editors[0].url,
+            &self.proxy_editors[0].bypass,
+            &self.proxy_editors[1].url,
+            &self.proxy_editors[1].bypass,
+            &self.autofix_input,
+            &self.bot_limit.input,
+            &self.workflow_editor.model,
+            &self.workflow_editor.pin_model,
+            &self.workflow_editor.effort,
         ]
         .into_iter()
         .flatten()
+        .chain(self.publishing_token.iter().map(|field| &field.input))
+        .chain(self.agent_dialog.iter().map(|form| form.key_input()))
+        .chain(self.agent_key.iter().map(|dialog| &dialog.field.input))
+        .chain(
+            self.agent_proxy
+                .iter()
+                .flat_map(|editor| editor.fields_for_ime()),
+        )
         .any(|input| {
             let state = input.read(cx);
             state.focus_handle(cx).is_focused(window) && state.is_composing()
@@ -792,16 +795,59 @@ impl Settings {
     }
 
     #[cfg(feature = "visual-tests")]
+    pub(crate) fn search_field(&self) -> Entity<InputState> {
+        self.search_input
+            .as_ref()
+            .expect("settings search is mounted")
+            .clone()
+    }
+
     pub(crate) fn search_query(&self) -> &str {
         &self.search_text
     }
 
+    pub(crate) fn focus_active_nav(&self, window: &mut Window, cx: &mut gpui::App) {
+        if let Some(focus) = &self.active_nav_focus {
+            focus.focus(window, cx);
+        }
+    }
+
+    pub(crate) fn has_settings_overlay_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.confirmation.is_some()
+            || self.host_picker_open
+            || self.open_menu.is_some()
+            || !self.search_text.is_empty()
+            || self
+                .search_input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     pub(crate) fn consume_escape(&mut self, window: &mut Window, cx: &mut gpui::App) -> bool {
+        if self.close_confirmation(window, cx) {
+            return true;
+        }
+        if self.cancel_bot_limit(window, cx) {
+            return true;
+        }
+        if let Some(input) = &self.autofix_input
+            && input.read(cx).focus_handle(cx).is_focused(window)
+        {
+            let saved = self.autofix_max_failures.to_string();
+            self.autofix_invalid = false;
+            input.update(cx, |state, cx| state.set_value(saved, window, cx));
+            window.blur(cx);
+            return true;
+        }
         let focused = self
             .search_input
             .as_ref()
             .is_some_and(|search| search.read(cx).focus_handle(cx).is_focused(window));
+        let close_select = self.open_menu.is_some() && !self.host_picker_open;
         match self.escape_action(focused) {
+            SettingsEscape::Consumed if close_select => {
+                self.select_anchor.restore_focus(window, cx)
+            }
             SettingsEscape::Consumed => {}
             SettingsEscape::ClearSearch => {
                 if let Some(input) = &self.search_input {
@@ -814,9 +860,7 @@ impl Settings {
                 }
             }
             SettingsEscape::FocusSection => {
-                if let Some(focus) = &self.active_nav_focus {
-                    focus.focus(window, cx);
-                }
+                self.focus_active_nav(window, cx);
             }
             SettingsEscape::Dismiss => return false,
         }
@@ -824,8 +868,8 @@ impl Settings {
     }
 
     fn escape_action(&mut self, search_focused: bool) -> SettingsEscape {
-        if self.shortcuts.recording.is_some() {
-            self.shortcuts.cancel_recording();
+        if self.recording_shortcut() {
+            self.cancel_recording();
             return SettingsEscape::Consumed;
         }
         if self.host_picker_open {
@@ -836,16 +880,14 @@ impl Settings {
         if self.open_menu.take().is_some() {
             return SettingsEscape::Consumed;
         }
+        if self.harness.cancel() {
+            return SettingsEscape::Consumed;
+        }
         if self.add_agent_open || self.rename_agent_open || self.confirm_remove_agent {
             self.add_agent_open = false;
             self.add_agent_error = None;
             self.rename_agent_open = false;
             self.confirm_remove_agent = false;
-            return SettingsEscape::Consumed;
-        }
-        if self.confirm_clear_usage || self.confirm_clear_browser {
-            self.confirm_clear_usage = false;
-            self.confirm_clear_browser = false;
             return SettingsEscape::Consumed;
         }
         if !self.search_text.is_empty() {
@@ -866,7 +908,23 @@ impl Settings {
         SettingsEscape::Dismiss
     }
 
+    pub(crate) fn cancel_recording(&mut self) {
+        self.computer_stop_recording = false;
+        self.shortcuts.cancel_recording();
+    }
+
+    pub(crate) fn recording_shortcut(&self) -> bool {
+        self.computer_stop_recording || self.shortcuts.recording.is_some()
+    }
+
     pub(crate) fn open_section(&mut self, section: SectionId) {
+        self.confirmation = None;
+        if section != SectionId::Advanced {
+            self.clear_network_inputs();
+        }
+        if section != SectionId::Artifacts {
+            self.publishing_token = None;
+        }
         // Explicit navigation (including history and global search) leaves the results page.
         // The input owns the query and any IME preedit, so start with a fresh field.
         if !self.search_text.is_empty() {
@@ -874,6 +932,7 @@ impl Settings {
             self._search_sub = None;
             self.search_input = None;
         }
+        self.harness.clear_detail();
         self.section = section;
         self.nav_scroll.scroll_to_item(nav_index(section));
         self.subpage = None;
@@ -884,57 +943,63 @@ impl Settings {
         self.rename_agent_open = false;
         self.confirm_remove_agent = false;
         self.flashed_row = None;
-        self.shortcuts.cancel_recording();
+        self.flashed_item = None;
+        self.cancel_recording();
         self.scroll_epoch += 1;
     }
 
     pub(crate) fn sync_typography_to_theme(&self, theme: &mut Theme) {
-        let (base_ui, base_prose) = match self.text_scale {
-            FontScale::Small => (12.0f32, 13.0f32),
-            FontScale::Default => (13.0f32, 14.0f32),
-            FontScale::Large => (14.0f32, 15.0f32),
+        let base_prose = match self.text_scale {
+            FontScale::Small => 13.,
+            FontScale::Default => 14.,
+            FontScale::Large => 15.,
         };
         let factor = f32::from(self.zoom_pct) / 100.0;
-        theme.ui = (base_ui * factor * 2.0).round() / 2.0;
-        theme.prose = (base_prose * factor * 2.0).round() / 2.0;
+        let (ui, prose) = self.theme_text_sizes(theme.dark, base_prose);
+        theme.ui = (ui * factor * 2.0).round() / 2.0;
+        theme.prose = (prose * factor * 2.0).round() / 2.0;
     }
 
     pub(crate) fn follow_mode(&self) -> gpui::FollowMode {
-        if self.auto_follow_turns {
-            gpui::FollowMode::Tail
-        } else {
-            gpui::FollowMode::Normal
-        }
+        gpui::FollowMode::Tail
     }
 
     pub(crate) fn ui_family(&self) -> &'static str {
-        ["Inter", "Manrope"][self.ui_font_idx]
+        self.font_family("ui", "Inter")
     }
 
     pub(crate) fn prose_family(&self) -> &'static str {
-        ["Inter", "Source Serif 4", "Manrope"][self.prose_font_idx]
+        self.font_family("prose", "Inter")
     }
 
     pub(crate) fn code_family(&self) -> &'static str {
-        ["JetBrains Mono", "Consolas"][self.code_font_idx]
+        self.font_family("code", "JetBrains Mono")
+    }
+
+    pub(crate) fn terminal_family(&self) -> gpui::SharedString {
+        self.terminal_font_family
+            .clone()
+            .map_or_else(|| self.code_family().into(), gpui::SharedString::from)
     }
 
     pub(crate) fn code_px(&self) -> f32 {
         let base = match self.code_scale {
             FontScale::Small => 11.0f32,
             FontScale::Default => 12.0f32,
-            FontScale::Large => 13.5f32,
+            FontScale::Large => 13.0f32,
         };
         let factor = f32::from(self.zoom_pct) / 100.0;
-        (base * factor * 2.0).round() / 2.0
+        (self.theme_code_size(base) * factor * 2.0).round() / 2.0
     }
 
     pub(crate) fn row_state(&self) -> RowState<'_> {
         RowState {
             flashed: self.flashed_row,
+            flashed_item: self.flashed_item.as_deref(),
             focused: None,
-            reveal_scroll: self.reveal_scroll.as_ref(),
+            reveal_scroll: &self.reveal_scroll,
             narrow: self.narrow_page,
+            scale: self.row_scale,
         }
     }
 
@@ -1003,6 +1068,15 @@ impl SettingsLayout {
             compact,
         }
     }
+
+    // The wider installed-program and archive lists share the other pages'
+    // starting position. Only the space after that margin is available.
+    fn body_bounds(&self, max_width: f32) -> (f32, f32, f32) {
+        let left = ((self.content_width - 640.) / 2.).max(0.);
+        let width = (self.content_width - left).min(max_width);
+        let padding = if self.content_width <= 600. { 16. } else { 32. };
+        (left, width, padding)
+    }
 }
 
 fn nav_index(section: SectionId) -> usize {
@@ -1034,14 +1108,21 @@ struct SidebarSearch<'a> {
 
 impl Workbench {
     pub(crate) fn focus_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.shortcuts.recording.is_some()
+        if self.settings.confirmation.is_some()
+            || self.live_settings.agents_extra.google.is_some()
+            || self.settings.agent_key.is_some()
+            || self.settings.agent_dialog.is_some()
+            || self.live_hosts.add_open
+            || self.host_route_focus().is_some()
+            || self.sync_dialog_focus().is_some()
+            || self.settings.recording_shortcut()
             || self.settings.open_menu.is_some()
             || self.settings.host_picker_open
             || self.settings.is_composing(window, cx)
         {
             return;
         }
-        let (search_input, _, _, _) = self.ensure_settings_inputs(window, cx);
+        let (search_input, _) = self.ensure_settings_inputs(window, cx);
         search_input.update(cx, |state, cx| {
             state.focus(window, cx);
             if !state.is_composing() {
@@ -1059,11 +1140,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.settings.sync_external_theme(self.theme);
+        self.discard_stale_notes();
+        self.discard_stale_browser_update();
+        self.close_catalog_editors(Some(self.settings.section), window, cx);
         if self.live.is_some() {
             self.sync_live_settings(cx);
         }
-        let (search_input, title_input, proxy_url, proxy_bypass) =
-            self.ensure_settings_inputs(window, cx);
+        let (search_input, title_input) = self.ensure_settings_inputs(window, cx);
+        if self.settings.subpage != Some(SubPage::ProblemReport) {
+            self.clear_report_editor(cx);
+        }
 
         let t = self.theme;
         let layout = SettingsLayout::new(width, height, crate::layout::BAND);
@@ -1072,18 +1158,34 @@ impl Workbench {
         self.settings.narrow_page = narrow_page;
         let page_scroll =
             window.use_keyed_state(("settings-page", self.settings.scroll_epoch), cx, |_, _| {
-                let scroll = ScrollHandle::new();
-                self.settings.reveal_scroll = self.settings.flashed_row.map(|_| scroll.clone());
-                scroll
+                ScrollHandle::new()
             });
         let page_scroll = page_scroll.read(cx).clone();
+        if self.settings.flashed_row.is_some() && self.settings.flash_timer.is_none() {
+            self.settings
+                .reveal_scroll
+                .replace(Some(page_scroll.clone()));
+        }
 
         let query_str = search_input.read(cx).value().to_string();
         self.settings.search_text.clone_from(&query_str);
         let searching = !query_str.trim().is_empty();
-        let results = search_catalog(&query_str, self.live.is_some());
+        let mut results = search_catalog(&query_str, self.live.is_some());
+        if searching {
+            self.search_installed_settings(&query_str, &mut results, cx);
+        }
 
         let current = self.settings.section;
+        let max_width = if searching {
+            640.
+        } else if self.settings.subpage == Some(SubPage::ArchivedSessions) {
+            800.
+        } else {
+            current.max_width()
+        };
+        let (body_left, body_width, pad_x) = layout.body_bounds(max_width);
+        self.settings.body_width = (body_width - 2. * pad_x).max(0.);
+        self.settings.row_scale = window.scale_factor();
         let focus = window.use_state(cx, |_, cx| {
             // Keep the host selector in the same order as the scroll container's children.
             let nav: Vec<_> = (0..=ALL_SECTIONS.len())
@@ -1096,6 +1198,11 @@ impl Workbench {
         self.settings.host_picker_focus = Some(nav_focus[HOST_PICKER_INDEX].clone());
         let active_view = if searching {
             "settings-results"
+        } else if matches!(
+            self.settings.subpage,
+            Some(SubPage::HostDetail(_) | SubPage::DeviceDetail(_))
+        ) {
+            "settings-computer-detail"
         } else {
             "settings-active"
         };
@@ -1130,38 +1237,51 @@ impl Workbench {
         {
             local::connection(self, cx)
         } else if searching {
-            self.render_search_results_page(&query_str, &results, &search_input, cx)
+            self.render_search_results_page(&query_str, &results, cx)
+        } else if themes::custom()
+            && matches!(
+                current,
+                SectionId::Account
+                    | SectionId::Remote
+                    | SectionId::Providers
+                    | SectionId::Permissions
+                    | SectionId::Updates
+            )
+        {
+            themes::protected(|| {
+                let page = if self.settings.host_scope.is_some() && HOST_SECTIONS.contains(&current)
+                {
+                    self.render_scoped_settings(window, cx)
+                } else {
+                    self.render_active_section_page(&title_input, window, cx)
+                };
+                page.bg(t.c("bg-app"))
+                    .text_color(t.c("shell-ink"))
+                    .font_family("Inter")
+            })
+        } else if self.settings.host_scope.is_some() && HOST_SECTIONS.contains(&current) {
+            self.render_scoped_settings(window, cx)
         } else {
-            self.render_active_section_page(&title_input, &proxy_url, &proxy_bypass, window, cx)
+            self.render_active_section_page(&title_input, window, cx)
         };
 
-        // Reveal a search match or focused row only once, preserving later user scrolling.
-        self.settings.reveal_scroll = None;
+        // Async sections may render a loading card before the target exists.
+        // Begin timing the flash only when the row consumed the scroll request.
+        if self.settings.flashed_row.is_some()
+            && self.settings.flash_timer.is_none()
+            && self.settings.reveal_scroll.borrow().is_none()
+        {
+            self.time_setting_flash(cx);
+        }
+        self.settings.reveal_scroll.take();
 
-        let content_max_w = if searching {
-            640.
-        } else {
-            self.settings.section.max_width()
-        };
-        let (pt_y, pad_x, pb_y) = if narrow_page {
-            (36., 16., 40.)
-        } else {
-            (40., 32., 48.)
-        };
-        let wide_harnesses =
-            !searching && self.settings.section == SectionId::Harnesses && right_w > 640.;
-
-        let mut body_col = col()
-            .w_full()
-            .max_w(px(content_max_w))
+        let (pt_y, pb_y) = if narrow_page { (36., 40.) } else { (40., 48.) };
+        let body_col = col()
+            .w(px(body_width))
+            .ml(px(body_left))
             .pt(px(pt_y))
             .pb(px(pb_y))
             .px(px(pad_x));
-        if wide_harnesses {
-            body_col = body_col.ml(px((right_w - 640.) * 0.5));
-        } else {
-            body_col = body_col.mx_auto();
-        }
 
         let right_pane = col()
             .relative()
@@ -1198,7 +1318,6 @@ impl Workbench {
                             .rounded(px(8.))
                             .hover(|s| s.bg(t.c("shell-hover")))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings.shortcuts.cancel_recording();
                                 this.settings.open_menu = None;
                                 this.settings.host_picker_open = false;
                                 this.close_settings(window, cx);
@@ -1219,10 +1338,44 @@ impl Workbench {
                         || key.modifiers.control
                         || key.modifiers.alt
                         || key.modifiers.platform
-                        || this.settings.shortcuts.recording.is_some()
+                        || this.settings.recording_shortcut()
                         || crate::keys::is_ime_preedit(key)
                         || this.settings.is_composing(window, cx)
+                        || this.sync_dialog_composing(cx)
                     {
+                        return;
+                    }
+                    if this.cycle_report_dialog(key.modifiers.shift, window, cx)
+                        || this.cycle_installed_notes(key.modifiers.shift, window, cx)
+                        || this.settings.cycle_confirmation(window, cx)
+                        || this.cycle_google_login(key.modifiers.shift, window, cx)
+                        || this.cycle_agent_key(key.modifiers.shift, window, cx)
+                        || this.cycle_agent_dialog(key.modifiers.shift, window, cx)
+                        || this.cycle_memory_dialog(key.modifiers.shift, window, cx)
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if let Some(scope) = this
+                        .computer_files_focus()
+                        .or(this.host_route_focus())
+                        .or(this.sync_dialog_focus())
+                        .or(this.browser_update_focus())
+                        .or(this.live_hosts.add_focus.as_ref())
+                    {
+                        if key.modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        if !scope.contains_focused(window, cx) {
+                            scope.focus(window, cx);
+                            window.focus_next(cx);
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
                         return;
                     }
                     if key.modifiers.shift {
@@ -1241,7 +1394,9 @@ impl Workbench {
                         this.settings.nav_scroll.scroll_to_item(index);
                     } else if !searching && current == SectionId::Shortcuts {
                         this.settings.flashed_row = None;
-                        this.settings.reveal_scroll = Some(page_scroll.clone());
+                        this.settings
+                            .reveal_scroll
+                            .replace(Some(page_scroll.clone()));
                     }
                     window.prevent_default();
                     cx.stop_propagation();
@@ -1256,7 +1411,7 @@ impl Workbench {
             .h(px(layout.height))
             .items_stretch()
             .font_family(self.settings.ui_family())
-            .rounded(px(16.))
+            .rounded(px(themes::radius("radius-modal", 12.) * 4. / 3.))
             .bg(t.c("bg-app"))
             .shadow(crate::ui::dialog_shadow(t))
             .overflow_hidden()
@@ -1268,10 +1423,40 @@ impl Workbench {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(px(16.))
+                    .rounded(px(themes::radius("radius-modal", 12.) * 4. / 3.))
                     .border(px(0.5))
                     .border_color(t.c("shell-line-strong")),
             )
+            .children(themes::secure_dialog(|| self.settings_alert(cx)))
+            .children(themes::secure_dialog(|| self.sync_dialog(cx)))
+            .children(self.add_computer_dialog(window, cx))
+            .children(self.host_route_dialog(cx))
+            .children(self.computer_files_dialog(window, cx))
+            .when(
+                !searching
+                    && self.settings.host_scope.is_none()
+                    && self.settings.section == SectionId::Memory
+                    && self.live_memory.dialog_open(),
+                |el| el.child(self.memory_dialog_overlay(layout.width, layout.height, cx)),
+            )
+            .children(themes::secure_dialog(|| {
+                self.add_agent_dialog(layout.width, layout.height, cx)
+            }))
+            .children(themes::secure_dialog(|| {
+                self.agent_key_dialog(layout.width, layout.height, cx)
+            }))
+            .children(themes::secure_dialog(|| {
+                self.google_login_dialog(layout.width, layout.height, cx)
+            }))
+            .children(themes::secure_dialog(|| {
+                self.installed_notes_dialog(layout.width, layout.height, cx)
+            }))
+            .children(themes::secure_dialog(|| {
+                self.browser_update_dialog(layout.width, layout.height, cx)
+            }))
+            .children(themes::secure_dialog(|| {
+                self.report_dialog(layout.width, layout.height, cx)
+            }))
             .into_any_element()
     }
 
@@ -1279,14 +1464,9 @@ impl Workbench {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (
-        Entity<InputState>,
-        Entity<InputState>,
-        Entity<InputState>,
-        Entity<InputState>,
-    ) {
+    ) -> (Entity<InputState>, Entity<InputState>) {
         let t = self.theme;
-        let search_ph = t.tr("Search settings", "搜索设置");
+        let search_ph = t.setting("page.search");
         let title_ph = t.tr(
             "Always use English, max 6 words, keep technical terms",
             "始终使用简体中文，12 字以内，保留英文技术词",
@@ -1394,26 +1574,10 @@ impl Workbench {
             window,
             cx,
         );
-        let name_ph = t.tr("Such as Work or Backup", "如：工作号、备用号");
+        let name_ph = t.setting("agents.add.namePlaceholder");
         if self.settings.agent_name_input.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(name_ph));
             self.settings.agent_name_input = Some(input);
-        }
-        if self.settings.proxy_url_input.is_none() {
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("http://127.0.0.1:7890")
-                    .default_value("http://127.0.0.1:7890")
-            });
-            self.settings.proxy_url_input = Some(input);
-        }
-        if self.settings.proxy_bypass_input.is_none() {
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("localhost, 127.0.0.1, *.local")
-                    .default_value("localhost, 127.0.0.1, *.local")
-            });
-            self.settings.proxy_bypass_input = Some(input);
         }
 
         if self.settings.inputs_locale_zh != Some(t.zh) {
@@ -1444,8 +1608,6 @@ impl Workbench {
         (
             self.settings.search_input.as_ref().unwrap().clone(),
             self.settings.title_rule_input.as_ref().unwrap().clone(),
-            self.settings.proxy_url_input.as_ref().unwrap().clone(),
-            self.settings.proxy_bypass_input.as_ref().unwrap().clone(),
         )
     }
 
@@ -1520,6 +1682,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> InputCommit {
         let mut total = InputCommit::default();
+        self.settings.publishing_token = None;
+        self.commit_network_inputs(cx);
         if let Some(inp) = self.settings.title_rule_input.clone() {
             total.merge(self.commit_title_rule_input(&inp, false, window, cx));
         }
@@ -1610,7 +1774,7 @@ impl Workbench {
                     row()
                         .id("btn-clear-settings-search")
                         .role(gpui::Role::Button)
-                        .aria_label(t.tr("Clear search", "清除搜索"))
+                        .aria_label(t.setting("page.clearSearch"))
                         .focusable()
                         .tab_stop(true)
                         .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
@@ -1633,142 +1797,7 @@ impl Workbench {
                 )
             });
 
-        let picker_open = self.settings.host_picker_open;
-        let picker_focus = search.focus[HOST_PICKER_INDEX].clone();
-        let host_mark = host_os_mark();
-        let host_name = self.sidebar.host_name.clone();
-
-        let host_picker = col()
-            .flex_shrink_0()
-            .mt(px(6.))
-            .border_t(px(0.5))
-            .border_color(t.c("border-subtle"))
-            .pt(px(19.5))
-            .pb(px(6.))
-            .gap(px(6.))
-            .child(
-                div()
-                    .px(px(6.))
-                    .text_size(px(t.ui - 1.))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.c("shell-faint"))
-                    .child(t.tr("Settings for", "设置对象")),
-            )
-            .child(
-                controls::select_button(
-                    t,
-                    "btn-settings-host-picker",
-                    t.tr("Settings for this computer", "设置对象，本机"),
-                    picker_open,
-                )
-                .track_focus(&picker_focus)
-                .min_w(px(160.))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings.open_menu = None;
-                    this.settings.host_picker_open = !this.settings.host_picker_open;
-                    this.settings.nav_scroll.scroll_to_item(HOST_PICKER_INDEX);
-                    cx.notify();
-                }))
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(8.))
-                        .child(row().size(px(16.)).justify_center().child(icon(
-                            host_mark,
-                            14.,
-                            t.c("shell-faint"),
-                        )))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(t.ui))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(t.c("shell-ink"))
-                                .child(t.tr("This computer", "本机")),
-                        ),
-                )
-                .child(icon("ArrowDown01Icon", 14., t.c("shell-faint"))),
-            )
-            .when(picker_open, |el| {
-                el.child(
-                    col()
-                        .p(px(4.))
-                        .gap(px(2.))
-                        .rounded(px(8.))
-                        .bg(t.c("bg-app"))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .child(
-                            row()
-                                .id("host-opt-local")
-                                .role(gpui::Role::Button)
-                                .aria_label(t.tr("This computer", "本机"))
-                                .aria_selected(true)
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(|s| {
-                                    s.border_1().border_color(t.c("focus-ring-color"))
-                                })
-                                .cursor_pointer()
-                                .h(px(30.))
-                                .px(px(8.))
-                                .justify_between()
-                                .rounded(px(6.))
-                                .bg(t.c("shell-select"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.settings.host_picker_open = false;
-                                    picker_focus.focus(window, cx);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    row()
-                                        .min_w_0()
-                                        .gap(px(6.))
-                                        .child(icon(host_mark, 13., t.c("shell-ink")))
-                                        .child(
-                                            div()
-                                                .text_size(px(t.ui - 0.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.c("shell-ink"))
-                                                .truncate()
-                                                .child(format!(
-                                                    "{} ({host_name})",
-                                                    t.tr("This computer", "本机")
-                                                )),
-                                        ),
-                                )
-                                .child(icon("Tick02Icon", 13., t.c("control-on"))),
-                        )
-                        .child(
-                            row()
-                                .id("host-opt-add-remote")
-                                .role(gpui::Role::Button)
-                                .aria_label(t.tr("Add computer…", "添加电脑…"))
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                                .cursor_pointer()
-                                .h(px(28.))
-                                .px(px(8.))
-                                .gap(px(6.))
-                                .rounded(px(6.))
-                                .hover(|s| s.bg(t.c("bg-hover")))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.open_section(SectionId::Remote);
-                                    cx.notify();
-                                }))
-                                .child(icon("Add01Icon", 13., t.c("shell-muted")))
-                                .child(
-                                    div()
-                                        .text_size(px(t.ui - 0.5))
-                                        .text_color(t.c("shell-muted"))
-                                        .child(t.tr("Add computer…", "添加电脑…")),
-                                ),
-                        ),
-                )
-            });
+        let host_picker = self.settings_host_picker(&search.focus[HOST_PICKER_INDEX], cx);
 
         let mut nav_list = col()
             .id("settings-nav-scroll")
@@ -1810,7 +1839,7 @@ impl Workbench {
                     .line_height(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.c("shell-ink"))
-                    .child(t.tr("Settings", "设置")),
+                    .child(t.setting("page.title")),
             )
             .child(
                 div()
@@ -1889,6 +1918,8 @@ impl Workbench {
             .when(!active, |s| s.hover(|h| h.bg(t.c("shell-hover"))))
             .when(dimmed, |s| s.opacity(0.42))
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.live_ssh.close_page();
+                this.leave_settings_archives(cx);
                 this.settings.open_section(sec);
                 cx.notify();
             }))
@@ -1926,200 +1957,19 @@ impl Workbench {
             )
             .when(searching && hit_count > 0, |el| {
                 el.child(
-                    row()
-                        .min_w(px(18.))
-                        .h(px(18.))
-                        .px(px(5.))
-                        .mr(px(2.))
-                        .justify_center()
-                        .rounded(px(99.))
-                        .bg(t.c("shell-accent-soft"))
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("shell-accent"))
+                    div()
+                        .flex_shrink_0()
+                        .mr(px(4.))
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-faint"))
                         .child(hit_count.to_string()),
                 )
             })
     }
 
-    fn render_search_results_page(
-        &mut self,
-        query_str: &str,
-        results: &SearchResults,
-        search_input: &Entity<InputState>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let trimmed = query_str.trim();
-        let subtitle = if t.zh {
-            format!(
-                "“{trimmed}”匹配 {} 项设置。按 Esc 清除搜索。",
-                results.total
-            )
-        } else {
-            format!(
-                "{} settings match “{}”. Esc clears the search.",
-                results.total, trimmed
-            )
-        };
-
-        let clear_for_btn = search_input.clone();
-        let mut root = col().child(
-            row()
-                .justify_between()
-                .items_start()
-                .gap(px(12.))
-                .child(page_header(
-                    t,
-                    t.tr("Search results", "搜索结果"),
-                    &subtitle,
-                ))
-                .child(ghost_btn(
-                    t,
-                    "btn-exit-search",
-                    t.tr("Clear search", "清除搜索"),
-                    cx,
-                    move |this, window, cx| {
-                        this.settings.flashed_row = None;
-                        clear_for_btn.update(cx, |state, cx| state.clean(window, cx));
-                        cx.notify();
-                    },
-                )),
-        );
-
-        if results.total == 0 {
-            let no_match = if t.zh {
-                format!("没有与“{trimmed}”相符的设置")
-            } else {
-                format!("No settings match “{trimmed}”")
-            };
-            return root.child(empty_state_card(
-                t,
-                "Search01Icon",
-                &no_match,
-                t.tr(
-                    "Try another word, such as theme, proxy or shell.",
-                    "试试其他关键词，例如“主题”“代理”或 Shell。",
-                ),
-                None,
-            ));
-        }
-
-        for sec in ALL_SECTIONS.iter().copied() {
-            if results.per_section[sec.index()] == 0 {
-                continue;
-            }
-            let sec_hits: Vec<_> = results
-                .hits
-                .iter()
-                .copied()
-                .filter(|e| e.section == sec)
-                .collect();
-
-            let mut sec_card = card(t, false);
-            for (pos, entry) in sec_hits.into_iter().enumerate() {
-                let target_sec = entry.section;
-                let target_row = entry.row_id;
-
-                sec_card = sec_card.child(
-                    row()
-                        .id(("search-hit", (target_sec.index() * 100) + pos))
-                        .role(gpui::Role::Button)
-                        .aria_label(t.tr(entry.en_title, entry.zh_title))
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                        .cursor_pointer()
-                        .min_h(px(58.))
-                        .py(px(10.))
-                        .pl(px(16.))
-                        .pr(px(12.))
-                        .gap(px(12.))
-                        .justify_between()
-                        .when(pos > 0, |el| {
-                            el.border_t_1().border_color(t.c("border-subtle"))
-                        })
-                        .hover(|s| s.bg(t.c("shell-hover")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.open_section(target_sec);
-                            this.settings.flashed_row = Some(target_row);
-                            this.settings.flash_timer = Some(cx.spawn(async move |view, cx| {
-                                cx.background_executor()
-                                    .timer(std::time::Duration::from_millis(1200))
-                                    .await;
-                                if let Some(view) = view.upgrade() {
-                                    view.update(cx, |this, cx| {
-                                        this.settings.flashed_row = None;
-                                        cx.notify();
-                                    });
-                                }
-                            }));
-                            cx.notify();
-                        }))
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    row()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(t.c("tone-amber-halo"))
-                                                .text_size(px(t.ui - 2.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.c("shell-ink"))
-                                                .child(t.tr(entry.en_group, entry.zh_group)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(t.ui))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.c("shell-strong"))
-                                                .child(t.tr(entry.en_title, entry.zh_title)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(t.ui - 1.))
-                                        .line_height(px(17.))
-                                        .text_color(t.c("shell-muted"))
-                                        .child(t.tr(entry.en_desc, entry.zh_desc)),
-                                ),
-                        )
-                        .child(icon("ArrowRight01Icon", 15., t.c("shell-faint"))),
-                );
-            }
-
-            root = root
-                .child(
-                    row()
-                        .mt(px(22.))
-                        .gap(px(7.))
-                        .child(icon(sec.icon(), 15., t.c("shell-muted")))
-                        .child(
-                            div()
-                                .text_size(px(t.ui + 0.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.c("shell-strong"))
-                                .child(sec.title(t)),
-                        ),
-                )
-                .child(sec_card);
-        }
-
-        root
-    }
-
     fn render_active_section_page(
         &mut self,
         title_input: &Entity<InputState>,
-        proxy_url: &Entity<InputState>,
-        proxy_bypass: &Entity<InputState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -2130,32 +1980,33 @@ impl Workbench {
         }
         match self.settings.section {
             SectionId::General => client_pages::render_general_page(self, cx),
-            SectionId::Appearance => client_pages::render_appearance_page(self, cx),
+            SectionId::Appearance => client_pages::render_appearance_page(self, window, cx),
             SectionId::Conversation => client_pages::render_conversation_page(self, cx),
             SectionId::Notifications => client_pages::render_notifications_page(self, cx),
             SectionId::Shortcuts => render_shortcuts_page(self, window, cx),
-            SectionId::Account => client_pages::render_account_page(self, cx),
-            SectionId::Browser => client_pages::render_browser_page(self, cx),
-            SectionId::Remote => host_pages::render_remote_page(self, cx),
+            SectionId::Account if self.settings.subpage == Some(SubPage::CloudSync) => {
+                self.render_live_cloud_sync(cx)
+            }
+            SectionId::Account => self.render_live_account(cx),
+            SectionId::Browser => local::browser(self, cx),
+            SectionId::Remote => self.render_live_access_settings(window, cx),
             SectionId::Agents => {
                 agents_page::render_preview_agents_page(self, title_input, window, cx)
             }
-            SectionId::Roles => host_pages::render_roles_page(self, cx),
-            SectionId::Harnesses => host_pages::render_harnesses_page(self, cx),
-            SectionId::Providers => host_pages::render_providers_page(self, cx),
-            SectionId::Memory => host_pages::render_memory_page(self, cx),
-            SectionId::Workflows => host_pages::render_workflows_page(self, cx),
-            SectionId::Bots => host_pages::render_bots_page(self, cx),
-            SectionId::Devtools => host_pages::render_devtools_page(self, cx),
+            SectionId::Roles => self.render_live_roles_settings(window, cx),
+            SectionId::Harnesses => harnesses::render(self, &[], cx),
+            SectionId::Providers => self.render_live_providers_settings(window, cx),
+            SectionId::Memory => self.render_live_memory_settings(window, cx),
+            SectionId::Workflows => workflows::render(self, window, cx),
+            SectionId::Bots => bots::render(self, window, cx),
+            SectionId::Devtools => local::devtools::render(self, window, cx),
             SectionId::Permissions => host_pages::render_permissions_page(self, cx),
             SectionId::Artifacts => host_pages::render_artifacts_page(self, cx),
-            SectionId::Usage => host_pages::render_usage_page(self, cx),
+            SectionId::Usage => usage::render(self, cx),
             SectionId::Storage => host_pages::render_storage_page(self, cx),
-            SectionId::Advanced => {
-                host_pages::render_advanced_page(self, proxy_url, proxy_bypass, cx)
-            }
-            SectionId::Updates => host_pages::render_updates_page(self, cx),
-            SectionId::About => host_pages::render_about_page(self, cx),
+            SectionId::Advanced => local::system::advanced(self, window, cx),
+            SectionId::Updates => local::system::updates(self, cx),
+            SectionId::About => local::system::about(self, cx),
         }
     }
 }
@@ -2180,18 +2031,22 @@ mod tests {
         assert_eq!((wide.left, wide.width), (110., 1060.));
         assert_eq!((wide.top, wide.height), (56., 708.));
         assert_eq!((wide.nav_width, wide.content_width), (236., 814.));
+        assert_eq!(wide.body_bounds(640.), (87., 640., 32.));
+        assert_eq!(wide.body_bounds(800.), (87., 727., 32.));
+        assert_eq!(compact.body_bounds(800.), (0., 422., 16.));
     }
 
     #[test]
-    fn live_search_keeps_all_sections_and_excludes_unsupported_shortcuts() {
-        assert!(!live_shortcut("toggleWindow"));
+    fn live_search_keeps_all_sections_and_supports_the_global_shortcut() {
+        assert!(live_shortcut("toggleWindow"));
+        assert!(!live_shortcut("unknown-action"));
         assert!(live_shortcut("toggleSwarm"));
         assert!(!search_catalog("global hotkey", false).hits.is_empty());
         assert!(
             search_catalog("global hotkey", true)
                 .hits
                 .iter()
-                .all(|hit| hit.row_id != "shortcut-global-toggle")
+                .any(|hit| hit.row_id == "shortcut-global-toggle")
         );
         assert!(
             search_catalog("toggleSwarm", true)

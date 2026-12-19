@@ -1,11 +1,11 @@
 // Live admin settings service for GPUI --live mode (`Harnesses`, `Permissions`,
 // `Storage`, and `Artifacts` settings sections).
 // Connects strictly to `agents.detectedPrograms`, `projectConfig.consents`,
-// `projectConfig.reset`, `artifacts.consents`, `artifacts.revokeConsent`,
+// `projectConfig.allow`, `projectConfig.reset`, `artifacts.consents`, `artifacts.revokeConsent`,
 // `sessions.archivedStats`, and controlled `storage-cleanup` (regenerable caches
 // inside the locked GPUI profile only) with isolated per-branch requests, opaque
 // folder handles, whitelist field projection, two-step confirmation + host
-// re-verification before revocation/reset/cache cleanup, and zero consent grants.
+// re-verification before grant/revocation/reset/cache cleanup.
 import { createHash } from 'node:crypto'
 import type { ArchivedSessionsStats, HostEvent, ProjectConfigConsentRow } from '@shared/agent-host'
 import { isHarnessId } from '@shared/agents'
@@ -17,7 +17,6 @@ import {
 import { ARTIFACT_ID } from '@shared/artifacts'
 import {
   AdminStorageController,
-  parseGpuiCleanCategories,
   type AdminStorageFactory,
   type AdminStorageOptions,
   type GpuiCleanableStorageCategoryId,
@@ -45,7 +44,10 @@ export type {
   WireStorageScan,
 }
 
-export type AdminServiceOptions = AdminStorageOptions
+export interface AdminServiceOptions extends AdminStorageOptions {
+  /** Granted by the local desktop runtime only, never by request data. */
+  localProjectApproval?: boolean
+}
 
 const MAX_HARNESSES = 100
 const MAX_CONSENTS = 200
@@ -110,7 +112,11 @@ export interface WireArchivedStats {
 export type WireAdminResponse =
   | { action: 'harnesses'; programs: string[] }
   | { action: 'projectConsents'; revision: number; items: WireProjectConsent[] }
-  | { action: 'resetProjectConsent'; revision: number; items: WireProjectConsent[] }
+  | {
+      action: 'resetProjectConsent' | 'allowProjectConsent'
+      revision: number
+      items: WireProjectConsent[]
+    }
   | { action: 'artifactConsents'; revision: number; items: WireArtifactConsent[] }
   | { action: 'revokeArtifactConsent'; revision: number; items: WireArtifactConsent[] }
   | { action: 'storageStats'; stats: WireArchivedStats }
@@ -125,7 +131,7 @@ export type WireAdminResponse =
 type ParsedRequest =
   | { action: 'harnesses' }
   | { action: 'projectConsents' }
-  | { action: 'resetProjectConsent'; id: string; expectedRevision: number }
+  | { action: 'resetProjectConsent' | 'allowProjectConsent'; id: string; expectedRevision: number }
   | { action: 'artifactConsents' }
   | { action: 'revokeArtifactConsent'; id: string; expectedRevision: number }
   | { action: 'storageStats' }
@@ -210,7 +216,7 @@ function parseArtifactIdParam(value: unknown): string {
   return value
 }
 
-function parseRequest(data: unknown): ParsedRequest {
+function parseRequest(data: unknown, storage: AdminStorageController): ParsedRequest {
   if (!isRecord(data) || !Object.hasOwn(data, 'action') || typeof data.action !== 'string') {
     throw new PreviewError('invalid_request')
   }
@@ -227,16 +233,17 @@ function parseRequest(data: unknown): ParsedRequest {
       requireConfirmed(data)
       return {
         action: 'storageClean',
-        categories: parseGpuiCleanCategories(data.categories),
+        categories: storage.parseCategories(data.categories),
         expectedRevision: parseExpectedRevision(data),
         expectedBytes: parseExpectedNonNegInt(data, 'expectedBytes'),
         expectedFileCount: parseExpectedNonNegInt(data, 'expectedFileCount'),
       }
+    case 'allowProjectConsent':
     case 'resetProjectConsent':
       checkAllowedKeys(data, MUTATION_KEYS)
       requireConfirmed(data)
       return {
-        action: 'resetProjectConsent',
+        action: data.action,
         id: parseProjectHandleParam(data.id),
         expectedRevision: parseExpectedRevision(data),
       }
@@ -464,6 +471,7 @@ function projectArchivedStats(raw: unknown): WireArchivedStats {
 
 export class AdminService {
   private closed = false
+  private readonly localProjectApproval: boolean
   private projectRevision = 0
   private projectByHandle = new Map<string, BoundProjectConsent>()
   private artifactRevision = 0
@@ -474,12 +482,13 @@ export class AdminService {
     private readonly ctx: ServiceContext,
     options?: AdminServiceOptions,
   ) {
+    this.localProjectApproval = options?.localProjectApproval === true
     this.storage = new AdminStorageController(options)
   }
 
   async handle(_id: number, _token: number, data: unknown): Promise<WireAdminResponse> {
     if (this.closed) throw new PreviewError('operation_restricted')
-    const req = parseRequest(data)
+    const req = parseRequest(data, this.storage)
     switch (req.action) {
       case 'harnesses': {
         const raw = await this.ctx.port.request('agents.detectedPrograms', undefined)
@@ -487,8 +496,9 @@ export class AdminService {
       }
       case 'projectConsents':
         return this.loadProjectConsents('projectConsents')
+      case 'allowProjectConsent':
       case 'resetProjectConsent':
-        return this.resetProjectConsent(req.id, req.expectedRevision)
+        return this.changeProjectConsent(req.action, req.id, req.expectedRevision)
       case 'artifactConsents':
         return this.loadArtifactConsents('artifactConsents')
       case 'revokeArtifactConsent':
@@ -519,8 +529,10 @@ export class AdminService {
   receive(event: HostEvent): void {
     if (this.closed) return
     if (event.type === 'projectConfig.consentsChanged' && this.projectRevision > 0) {
+      this.projectRevision += 1
       this.ctx.emit(0, { action: 'changed', branch: 'projectConsents' })
     } else if (event.type === 'artifacts.consentsChanged' && this.artifactRevision > 0) {
+      this.artifactRevision += 1
       this.ctx.emit(0, { action: 'changed', branch: 'artifactConsents' })
     }
   }
@@ -532,9 +544,9 @@ export class AdminService {
     this.storage.close()
   }
 
-  private async loadProjectConsents<T extends 'projectConsents' | 'resetProjectConsent'>(
-    action: T,
-  ): Promise<{ action: T; revision: number; items: WireProjectConsent[] }> {
+  private async loadProjectConsents<
+    T extends 'projectConsents' | 'resetProjectConsent' | 'allowProjectConsent',
+  >(action: T): Promise<{ action: T; revision: number; items: WireProjectConsent[] }> {
     const raw = await this.ctx.port.request('projectConfig.consents', undefined)
     const bound = projectProjectConsents(raw)
     if (this.closed) throw new PreviewError('operation_restricted')
@@ -550,15 +562,19 @@ export class AdminService {
     }
   }
 
-  private async resetProjectConsent(
+  private async changeProjectConsent(
+    action: 'resetProjectConsent' | 'allowProjectConsent',
     handle: string,
     expectedRevision: number,
-  ): Promise<{ action: 'resetProjectConsent'; revision: number; items: WireProjectConsent[] }> {
+  ) {
+    const grant = action === 'allowProjectConsent'
+    if (grant && !this.localProjectApproval) throw new PreviewError('operation_restricted')
     if (this.projectRevision === 0 || expectedRevision !== this.projectRevision) {
       throw new PreviewError('conflict')
     }
     const known = this.projectByHandle.get(handle)
     if (!known) throw new PreviewError('not_found')
+    if (grant && known.item.status === 'allowed') throw new PreviewError('conflict')
 
     // Re-read from host and verify the exact same folder consent still exists before mutating.
     const liveRaw = await this.ctx.port.request('projectConfig.consents', undefined)
@@ -574,8 +590,21 @@ export class AdminService {
       throw new PreviewError('not_found')
     }
 
-    await this.ctx.port.request('projectConfig.reset', { folder: liveMatch.folder })
-    return this.loadProjectConsents('resetProjectConsent')
+    if (
+      expectedRevision !== this.projectRevision ||
+      this.projectByHandle.get(handle) !== known ||
+      JSON.stringify(liveMatch.item) !== JSON.stringify(known.item)
+    ) {
+      throw new PreviewError('conflict')
+    }
+    // Consume the reviewed snapshot before dispatch so concurrent requests cannot reuse it.
+    this.projectByHandle.clear()
+    if (grant) {
+      await this.ctx.port.request('projectConfig.allow', { folder: liveMatch.folder })
+    } else {
+      await this.ctx.port.request('projectConfig.reset', { folder: liveMatch.folder })
+    }
+    return this.loadProjectConsents(action)
   }
 
   private async loadArtifactConsents<T extends 'artifactConsents' | 'revokeArtifactConsent'>(
@@ -618,6 +647,16 @@ export class AdminService {
       throw new PreviewError('not_found')
     }
 
+    // The same artifact can be granted additional capabilities while the
+    // confirmation is open. Only revoke the single snapshot that was shown.
+    if (
+      this.artifactRevision !== expectedRevision ||
+      this.artifactById.get(artifactId) !== known ||
+      JSON.stringify(liveMatch) !== JSON.stringify(known)
+    ) {
+      throw new PreviewError('conflict')
+    }
+    this.artifactById.clear()
     await this.ctx.port.request('artifacts.revokeConsent', { id: liveMatch.id })
     return this.loadArtifactConsents('revokeArtifactConsent')
   }

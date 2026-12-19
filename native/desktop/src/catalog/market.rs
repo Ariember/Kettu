@@ -265,6 +265,8 @@ impl Workbench {
         ));
         let scroll = window.use_keyed_state(key, cx, |_, _| gpui::ScrollHandle::new());
         let scroll = scroll.read(cx).clone();
+        #[cfg(feature = "visual-tests")]
+        self.track_fixture_themes(&scroll);
         let page_head = self.render_market_page_head(cx);
         let publish_callout = self
             .catalog
@@ -1318,6 +1320,19 @@ impl Workbench {
         let filter = self.catalog.installed_filter;
 
         let count_installed = |f: InstalledFilter| -> usize {
+            #[cfg(feature = "visual-tests")]
+            if f.matches(MarketKind::Theme) && self.show_fixture_themes() {
+                return self.installed_theme_count()
+                    + usize::from(f == InstalledFilter::All)
+                    + self
+                        .catalog
+                        .market_items
+                        .iter()
+                        .filter(|it| {
+                            it.installed && it.kind != MarketKind::Theme && f.matches(it.kind)
+                        })
+                        .count();
+            }
             self.catalog
                 .market_items
                 .iter()
@@ -1371,6 +1386,14 @@ impl Workbench {
             }));
 
         let mut body = col().w_full().gap(px(18.)).child(chips_row);
+        #[cfg(feature = "visual-tests")]
+        if filter == InstalledFilter::Themes && self.show_fixture_themes() {
+            return body.child(self.render_installed_themes(
+                &query.trim().to_lowercase(),
+                false,
+                cx,
+            ));
+        }
         let mut rendered_any = false;
 
         if (filter == InstalledFilter::All || filter == InstalledFilter::Mcp)
@@ -1486,6 +1509,16 @@ impl Workbench {
 
         for kind in kinds {
             if !filter.matches(kind) {
+                continue;
+            }
+            #[cfg(feature = "visual-tests")]
+            if kind == MarketKind::Theme && self.show_fixture_themes() {
+                rendered_any = true;
+                body = body.child(self.render_installed_themes(
+                    &query.trim().to_lowercase(),
+                    true,
+                    cx,
+                ));
                 continue;
             }
             let group_items: Vec<MarketItem> = self

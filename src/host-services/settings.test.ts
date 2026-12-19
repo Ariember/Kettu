@@ -518,6 +518,27 @@ describe('autoArchiveFinishedSessions setting', () => {
   })
 })
 
+describe('Bot preferences on paired computers', () => {
+  it('keeps the host policy separate from the client and fills in older hosts from defaults', () => {
+    const patch = validateSettingsPatch({
+      bots: { maxConcurrent: 4, allowAgentHandoff: false },
+      general: { autoArchiveFinishedBotWork: true },
+    })
+    expect(splitSettingsPatch(patch)).toEqual({ host: patch, client: null })
+    const changed = mergeSettings(DEFAULT_SETTINGS, patch)
+    const host = hostSettingsPart(changed)
+    expect(host.bots).toEqual(patch.bots)
+    expect(withHostSettings(DEFAULT_SETTINGS, host).bots).toEqual(patch.bots)
+    expect(withHostSettings(DEFAULT_SETTINGS, host).general.autoArchiveFinishedBotWork).toBe(true)
+
+    delete host.bots
+    delete host.general.autoArchiveFinishedBotWork
+    const older = withHostSettings(changed, host)
+    expect(older.bots).toEqual(DEFAULT_SETTINGS.bots)
+    expect(older.general.autoArchiveFinishedBotWork).toBe(false)
+  })
+})
+
 describe('autoResumeAfterUpdate setting (#3710)', () => {
   it('defaults to true, validates/persists false, exposes host settings and catalog entry', async () => {
     expect(DEFAULT_SETTINGS.general.autoResumeAfterUpdate).toBe(true)

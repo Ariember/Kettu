@@ -293,6 +293,20 @@ export interface StepPick {
   permissionMode?: WorkflowPermissionMode | null
 }
 
+/** Bind a user-confirmed update to the installed file and the listing revision shown. */
+export interface WorkflowListingReview {
+  workflowId: string
+  hash: string
+  fromVersion: string
+  toVersion: string
+}
+
+/** A GitHub update re-reads the stored URL. Neither URL nor hash is needed by the UI. */
+export interface GithubWorkflowReview {
+  hash: string
+  sourceHash: string
+}
+
 export interface WorkflowEntry {
   id: string
   source: WorkflowSource

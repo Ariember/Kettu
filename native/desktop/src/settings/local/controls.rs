@@ -4,26 +4,45 @@ use gpui::{
 
 use crate::{
     Workbench,
-    settings::controls::{PillTone, card, secondary_btn, setting_row, status_pill},
+    settings::controls::{card, secondary_btn},
     ui::{Theme, col, row},
 };
 
 pub(super) const KETTU_APP_VERSION: &str = env!("KETTU_APP_VERSION");
 pub(super) const CONTACT_EMAIL: &str = "hello@kettu.sh";
 pub(super) const SOURCE_URL: &str = "https://github.com/KettuAI/Kettu";
+pub(super) const GITHUB_CLI_URL: &str = "https://cli.github.com";
 pub(super) const RELEASES_URL: &str = "https://github.com/KettuAI/Kettu/releases";
 pub(super) const NEW_ISSUE_URL: &str = "https://github.com/KettuAI/Kettu/issues/new/choose";
 pub(super) const X_URL: &str = "https://x.com/KettuAI";
 pub(super) const WECHAT_URL: &str = "https://www.kettu.sh/community/";
 pub(super) const WECHAT_URL_ZH: &str = "https://www.kettu.sh/zh-CN/community/";
+// Keep these four public web destinations aligned with src/shared/browser.ts.
+const EXTENSION_DOCS: &str = "https://www.kettu.sh/docs/workbench/browser-extension/";
+const EXTENSION_DOCS_ZH: &str = "https://www.kettu.sh/zh-CN/docs/workbench/browser-extension/";
+const EXTENSION_DOWNLOAD: &str = "https://www.kettu.sh/download/#extension";
+const EXTENSION_DOWNLOAD_ZH: &str = "https://www.kettu.sh/zh-CN/download/#extension";
+
+pub(super) fn browser_extension_links(zh: bool) -> (&'static str, &'static str) {
+    if zh {
+        (EXTENSION_DOCS_ZH, EXTENSION_DOWNLOAD_ZH)
+    } else {
+        (EXTENSION_DOCS, EXTENSION_DOWNLOAD)
+    }
+}
 
 const ALLOWED_PUBLIC_URLS: &[&str] = &[
     SOURCE_URL,
+    GITHUB_CLI_URL,
     RELEASES_URL,
     NEW_ISSUE_URL,
     X_URL,
     WECHAT_URL,
     WECHAT_URL_ZH,
+    EXTENSION_DOCS,
+    EXTENSION_DOCS_ZH,
+    EXTENSION_DOWNLOAD,
+    EXTENSION_DOWNLOAD_ZH,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,44 +164,16 @@ pub(super) fn retry_service_btn(
     )
 }
 
-pub(super) fn status_row(
-    this: &Workbench,
-    row_id: &'static str,
-    first: bool,
-    title: &str,
-    desc: &str,
-    tone: PillTone,
-    badge: &str,
-) -> gpui::Stateful<Div> {
+pub(super) fn app_hero_card(this: &Workbench, subtitle: String, actions: Vec<AnyElement>) -> Div {
     let t = this.theme;
-    setting_row(
-        t,
-        row_id,
-        this.settings.row_state(),
-        first,
-        title,
-        Some(desc),
-        status_pill(t, tone, badge),
-    )
-}
-
-pub(super) fn app_hero_card(
-    t: Theme,
-    narrow: bool,
-    title: String,
-    badge: Option<(PillTone, &str)>,
-    subtitle: String,
-    actions: Vec<AnyElement>,
-) -> Div {
     let identity = row()
         .flex_1()
         .min_w_0()
-        .gap(px(12.))
+        .gap(px(14.))
         .child(
-            img("kettu-apple-touch-icon.png")
-                .w(px(44.))
-                .h(px(44.))
-                .rounded(px(11.)),
+            img(this.settings.app_icon_style.image())
+                .size(px(48.))
+                .flex_shrink_0(),
         )
         .child(
             col()
@@ -190,33 +181,43 @@ pub(super) fn app_hero_card(
                 .min_w_0()
                 .gap(px(2.))
                 .child(
-                    row()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .font_family("Manrope")
-                                .text_size(px(17.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.c("shell-strong"))
-                                .child(SharedString::from(title)),
-                        )
-                        .when_some(badge, |el, (tone, label)| {
-                            el.child(status_pill(t, tone, label))
-                        }),
+                    div()
+                        .text_size(px(t.ui))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("shell-strong"))
+                        .child("Kettu"),
                 )
                 .child(
                     div()
-                        .text_size(px(t.ui - 0.5))
+                        .text_size(px(t.ui - 1.))
+                        .line_height(px(16.))
+                        .text_color(t.c("shell-muted"))
+                        .child(t.setting("about.version.description")),
+                )
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.))
+                        .line_height(px(16.))
                         .text_color(t.c("shell-muted"))
                         .child(SharedString::from(subtitle)),
                 ),
         );
 
-    let action_bar = row().flex_wrap().gap(px(8.)).children(actions);
-    let inner = if narrow {
+    let action_bar = this.settings.row_state().apply(
+        row()
+            .id("about-github")
+            .flex_wrap()
+            .gap(px(8.))
+            .children(actions),
+        "about-github",
+        t,
+        true,
+        t.setting("about.github.name"),
+    );
+    let inner = if this.settings.body_width < 360. * (t.ui / 13.).max(1.) {
         col()
-            .p(px(14.))
+            .p(px(16.))
             .gap(px(12.))
             .child(identity)
             .child(action_bar)
@@ -261,9 +262,10 @@ mod tests {
     }
 
     #[test]
-    fn public_url_allowlist_only_accepts_fixed_kettu_https_urls() {
+    fn public_url_allowlist_only_accepts_fixed_https_urls() {
         for url in [
             SOURCE_URL,
+            GITHUB_CLI_URL,
             RELEASES_URL,
             NEW_ISSUE_URL,
             X_URL,
@@ -272,6 +274,18 @@ mod tests {
         ] {
             assert!(url.starts_with("https://"));
             assert!(is_allowed_public_url(url));
+        }
+        for (zh, prefix) in [
+            (true, "https://www.kettu.sh/zh-CN/"),
+            (false, "https://www.kettu.sh/"),
+        ] {
+            let (guide, download) = browser_extension_links(zh);
+            assert_eq!(guide, format!("{prefix}docs/workbench/browser-extension/"));
+            assert_eq!(download, format!("{prefix}download/#extension"));
+            for url in [guide, download] {
+                assert!(is_allowed_public_url(url));
+                assert!(!is_allowed_public_url(&format!("{url}?redirect=elsewhere")));
+            }
         }
         assert_eq!(community_url(true), WECHAT_URL_ZH);
         assert_eq!(community_url(false), WECHAT_URL);

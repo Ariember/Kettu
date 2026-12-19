@@ -46,16 +46,24 @@ export async function startLiveHost(): Promise<void> {
 
   try {
     const locale = process.argv[2]
-    if (locale !== undefined && locale !== 'zh-CN' && locale !== 'en') {
+    const launchLocale = process.argv[3]
+    if (
+      (locale !== undefined && locale !== 'zh-CN' && locale !== 'en') ||
+      (launchLocale !== undefined && launchLocale !== 'zh-CN' && launchLocale !== 'en')
+    ) {
       throw new Error('Unsupported desktop locale')
     }
     // The catalog must precede agent updates, even on a fast local PATH.
     const early = new Map<string, AgentStatus>()
-    service = await startLiveService((event) => {
-      if (client) client.receive(event)
-      else if (event.type === 'agent.status') early.set(event.status.id, event.status)
-      else if (event.type === 'agent.removed') early.delete(event.agentId)
-    }, locale)
+    service = await startLiveService(
+      (event) => {
+        if (client) client.receive(event)
+        else if (event.type === 'agent.status') early.set(event.status.id, event.status)
+        else if (event.type === 'agent.removed') early.delete(event.agentId)
+      },
+      locale,
+      launchLocale,
+    )
     if (stopped) return
     client = new LiveClient(service.port, write, service.runtime)
     for (const status of early.values()) client.receive({ type: 'agent.status', status })

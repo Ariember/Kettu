@@ -3,6 +3,7 @@
 
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import type { ComputerUseStatus } from '@shared/computer-use'
 import type { AdminAnswer, HostToMain } from '@shared/host-control'
 import type { RunningWork } from '@shared/ipc'
@@ -204,6 +205,37 @@ function fields(params: unknown): Record<string, unknown> {
     throw invalid('params must be an object')
   }
   return params as Record<string, unknown>
+}
+
+// A stale list replacement could restore a grant removed on the host. A client
+// asking for a conditional removal must preserve every other entry exactly.
+function checkAppRemoval(
+  current: SettingsFile['computerUse']['allowedApps'],
+  expected: unknown,
+  patch: Record<string, unknown>,
+): void {
+  if (!isDeepStrictEqual(expected, current)) {
+    throw invalid('The allowed apps have changed. Refresh and try again.')
+  }
+  const computerUse = fields(patch.computerUse)
+  const next = computerUse.allowedApps
+  if (
+    Object.keys(patch).length !== 1 ||
+    Object.keys(computerUse).length !== 1 ||
+    !Array.isArray(next) ||
+    next.length !== current.length - 1
+  ) {
+    throw invalid('An app removal must only remove one app')
+  }
+  const removed = current.findIndex((app, i) => !isDeepStrictEqual(app, next[i]))
+  if (
+    !isDeepStrictEqual(
+      next,
+      current.filter((_, i) => i !== removed),
+    )
+  ) {
+    throw invalid('An app removal cannot change other apps')
+  }
 }
 
 /** Remote access as the parent runs it, as Settings > Remote access uses it. */
@@ -704,7 +736,8 @@ export class HostAdmin {
       case 'settings.get':
         return this.hostPart()
       case 'settings.update': {
-        const { patch } = fields(params)
+        const update = fields(params)
+        const { patch } = update
         const record = fields(patch)
         const readOnly = readOnlyHostKeys(record)
         if (readOnly.length > 0) {
@@ -738,6 +771,14 @@ export class HostAdmin {
         ) {
           await assertSafeScratchRootOnDisk(
             (generalPatch as Record<string, unknown>).scratchRoot as string,
+          )
+        }
+        // Keep the comparison adjacent to the synchronous write, after any path checks.
+        if (Object.hasOwn(update, 'expectedComputerApps')) {
+          checkAppRemoval(
+            settings.get().computerUse.allowedApps,
+            update.expectedComputerApps,
+            record,
           )
         }
         settings.update(record)

@@ -1,13 +1,16 @@
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import process from 'node:process'
+import { promisify } from 'node:util'
 import { fileURLToPath, pathToFileURL, URL } from 'node:url'
 
 const preview = fileURLToPath(new URL('.', import.meta.url))
 const output = join(preview, '../../../out/desktop-live')
 const root = join(preview, '../../..')
+const browserHost = join(root, 'native/browser-host')
 const cache = join(output, 'dev-bundle')
 
 // Development builds bundle the services and lazy workers together. Invalidate
@@ -17,8 +20,10 @@ async function fingerprint() {
   const files = ['package.json', 'pnpm-lock.yaml', 'tsconfig.json', 'node_modules'].map((file) =>
     join(root, file),
   )
+  files.push(...['build.mjs', 'Cargo.toml', 'Cargo.lock'].map((name) => join(browserHost, name)))
   for (const dir of [
     preview,
+    join(browserHost, 'src'),
     join(root, 'src'),
     join(root, 'tools/build'),
     join(root, 'patches'),
@@ -94,6 +99,11 @@ export async function buildLiveBundle(check = false) {
     logLevel: 'silent',
     build: { outDir: bundle },
   })
+  if (!check) {
+    await promisify(execFile)(process.execPath, [join(browserHost, 'build.mjs'), bundle], {
+      windowsHide: true,
+    })
+  }
   if (key && key === (await fingerprint())) {
     const next = join(outDir, 'next')
     await cp(bundle, join(next, 'bundle'), { recursive: true })

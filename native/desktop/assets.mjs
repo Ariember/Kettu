@@ -2,12 +2,26 @@
 // No JavaScript or file reads are needed in the rendering path.
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { Buffer } from 'node:buffer'
+import { badgeLabel, renderBadge } from './badge-image.mjs'
 import process from 'node:process'
 import { parseRgba, parseTokens } from '../../tools/lint/contrast.mjs'
 import { CUSTOMIZABLE_SHORTCUTS, builtinReservedShortcuts } from '../../src/shared/shortcuts.ts'
+import {
+  PLAYABLE_NOTIFICATION_SOUND_PRESETS,
+  synthesizeNotificationSoundWav,
+} from '../../src/shared/notification-sounds.ts'
+import { compileSettings } from './settings-assets.mjs'
 import Folder01Icon from '@hugeicons/core-free-icons/Folder01Icon'
 
 const output = process.argv[2]
+if (process.env.CARGO_CFG_TARGET_OS === 'windows') {
+  const badges = Array.from({ length: 10 }, (_, i) => renderBadge(badgeLabel(i + 1), 32))
+  writeFileSync(join(output, 'taskbar.rgba'), Buffer.concat(badges))
+}
+for (const preset of PLAYABLE_NOTIFICATION_SOUND_PRESETS) {
+  writeFileSync(join(output, preset + '.wav'), synthesizeNotificationSoundWav(preset))
+}
 const shortcutLabels = (lang) =>
   JSON.parse(readFileSync('../../src/shared/locales/' + lang + '/settings.json', 'utf8')).shortcuts
     .items
@@ -92,6 +106,7 @@ const sources = readdirSync('src', { recursive: true })
   .sort()
   .map((p) => readFileSync(join('src', p), 'utf8'))
   .join('\n')
+await compileSettings(output, sources, platform ?? process.platform)
 const names = new Set(Array.from(sources.matchAll(/"([A-Z][A-Za-z0-9]+Icon)"/g), (m) => m[1]))
 const entries = []
 function add(name, viewBox, body) {
@@ -250,3 +265,45 @@ writeFileSync(
   join(output, 'colors.rs'),
   'match name {\n' + arms.join('\n') + '\n_ => panic!("Unknown color --{name}"),\n}\n',
 )
+
+// Preserve alias and mix dependencies as data. Custom palettes then update
+// derived surfaces, text and hover states with no CSS parser in the client.
+function themeColorRecipe(value, palette) {
+  const alias = value.match(/^var\((--[\w-]+)\)$/)
+  if (alias) return alias[1].slice(2)
+  if (value.startsWith('light-dark(')) {
+    const args = value.slice(11, -1)
+    let level = 0
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '(') level++
+      if (args[i] === ')') level--
+      if (level === 0 && args[i] === ',') {
+        return themeColorRecipe(
+          (palette === dark ? args.slice(i + 1) : args.slice(0, i)).trim(),
+          palette,
+        )
+      }
+    }
+  }
+  const mix = value.match(/^color-mix\(in srgb, ([^,]+?)(?: ([\d.]+)%)?, (.+?)(?: ([\d.]+)%)?\)$/)
+  if (mix) {
+    const weight = mix[2] ? Number(mix[2]) / 100 : 1 - Number(mix[4] ?? 50) / 100
+    return [themeColorRecipe(mix[1], palette), themeColorRecipe(mix[3], palette), weight]
+  }
+  return Number(hex(resolve(value, palette)))
+}
+const recipes = {}
+for (const name of colors.keys()) {
+  const key = '--' + name
+  recipes[name] = [
+    themeColorRecipe(light.get(key), light),
+    themeColorRecipe(dark.get(key) ?? light.get(key), dark),
+  ]
+}
+writeFileSync(join(output, 'theme-colors.json'), JSON.stringify(recipes))
+const themeIcons = [...names].sort()
+writeFileSync(join(output, 'theme-icon-names.rs'), '&' + JSON.stringify(themeIcons))
+if (process.env.CARGO_FEATURE_VISUAL_TESTS) {
+  const { visualThemes } = await import('./preview/themes-fixture.mjs')
+  await visualThemes(output, themeIcons)
+}

@@ -2,17 +2,18 @@
 //! Displays only credential-free metadata from the local host and gates every
 //! provider, credential, model, and routing mutation behind explicit confirmation.
 mod bridge;
+mod catalog;
+pub(super) use catalog::mark as provider_mark;
 mod forms;
 
 use gpui::{BoxShadow, Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
 
 use super::controls::{
-    PillTone, card, danger_btn, empty_state_card, first_group_head, ghost_btn, group_head,
-    page_header, primary_btn, secondary_btn, segmented, status_pill, switch_btn,
+    PillTone, card, danger_btn, empty_state_card, ghost_btn, group_head, page_header, primary_btn,
+    secondary_btn, segmented, status_pill, subpage_header, switch_btn,
 };
 use crate::{
     Workbench,
-    host::live::mark,
     providers_live::{
         AgentBinding, ApplySyncMutation, AuthKind, ConnectionState, DefaultSelection,
         EndpointKeyPolicy, ErrorKind, ModelFilter, ModelSource, ModelSyncPreview, Mutation,
@@ -20,6 +21,7 @@ use crate::{
         ProviderModel, ProviderRoute, RouteUnavailableReason, Snapshot, SyncSelection,
         partial_write_message, safe_error_message,
     },
+    settings::agents_page::agent_mark,
     ui::{Theme, col, icon, row},
 };
 
@@ -31,11 +33,11 @@ struct ViewCtx {
     t: Theme,
     narrow: bool,
     busy: bool,
+    preview: bool,
 }
 
 #[derive(Clone, Copy)]
 struct LibraryUi<'a> {
-    selected_id: Option<&'a str>,
     filter: ModelFilter,
     sync_selection: Option<&'a SyncSelection>,
     dismissed_sync_token: Option<&'a str>,
@@ -78,17 +80,16 @@ fn format_balance(t: Theme, balance: &ProviderBalance) -> String {
 
 fn provider_status_badge(t: Theme, provider: &ProviderItem) -> Div {
     let (tone, label) = match provider.status {
-        ConnectionState::Connected => (PillTone::Success, t.tr("Connected", "已连接")),
-        ConnectionState::Unreachable if provider.is_local => (
-            PillTone::Warning,
-            t.tr("Local proxy down", "本地反代未启动"),
-        ),
-        ConnectionState::Unreachable => (PillTone::Warning, t.tr("Unreachable", "无法连接")),
-        ConnectionState::AuthError => (PillTone::Warning, t.tr("Auth error", "鉴权失败")),
-        ConnectionState::Error => (PillTone::Warning, t.tr("Error", "异常")),
-        ConnectionState::Unknown => (PillTone::Neutral, t.tr("Untested", "未测试")),
+        ConnectionState::Connected => (PillTone::Success, "providers.list.statusConnected"),
+        ConnectionState::Unreachable if provider.is_local => {
+            (PillTone::Warning, "providers.list.statusLocalDown")
+        }
+        ConnectionState::Unreachable => (PillTone::Warning, "providers.list.statusUnreachable"),
+        ConnectionState::AuthError => (PillTone::Warning, "providers.list.statusAuthError"),
+        ConnectionState::Error => (PillTone::Warning, "providers.list.statusError"),
+        ConnectionState::Unknown => (PillTone::Neutral, "providers.list.statusUntested"),
     };
-    status_pill(t, tone, label)
+    status_pill(t, tone, t.setting(label))
 }
 
 fn provider_kind_label(t: Theme, kind: ProviderKind) -> &'static str {
@@ -423,6 +424,37 @@ fn render_confirmation_card(
                     .to_owned()
             };
             (heading, summary, warning, true)
+        }
+        Mutation::SetOfficialDisabled { disabled, .. } => {
+            let agent = agent?;
+            let native = matches!(agent.harness_id.as_str(), "opencode" | "pi");
+            let label = if native {
+                t.setting("agents.modelProviders.officialRow.nativeTitle")
+            } else {
+                t.setting("agents.modelProviders.officialRow.officialTitle")
+            };
+            let summary = if *disabled {
+                if native {
+                    t.setting("agents.modelProviders.officialRow.disabledNativeSubtitle")
+                } else {
+                    t.setting("agents.modelProviders.officialRow.disabledSubtitle")
+                }
+            } else if native {
+                t.setting("agents.modelProviders.officialRow.nativeActiveSubtitle")
+            } else {
+                t.tr("Show official models", "展示官方原生模型")
+            };
+            let warning = if native {
+                t.setting("agents.modelProviders.officialRow.nativeExplain")
+            } else {
+                t.setting("agents.modelProviders.officialRow.officialExplain")
+            };
+            (
+                format!("{} · {label}", agent.name),
+                summary.to_owned(),
+                warning.to_owned(),
+                false,
+            )
         }
         Mutation::SetDefaultOfficial { .. } => {
             let agent = agent?;
@@ -1761,38 +1793,43 @@ fn render_provider_detail(
                     this.open_edit_provider_editor(edit_id.clone(), window, cx);
                 },
             ));
-            let key_id = provider.id.clone();
-            btns = btns.child(secondary_btn(
-                t,
-                ("live-provider-key", provider_idx),
-                if provider.key_configured {
-                    t.tr("Replace key", "替换密钥")
-                } else {
-                    t.tr("Set key", "设置密钥")
-                },
-                Some("SquareLock02Icon"),
-                cx,
-                move |this, window, cx| {
-                    this.open_key_editor(key_id.clone(), window, cx);
-                },
-            ));
-            if provider.key_configured {
-                let clear_id = provider.id.clone();
-                btns = btns.child(ghost_btn(
+            if !view.preview {
+                let key_id = provider.id.clone();
+                btns = btns.child(secondary_btn(
                     t,
-                    ("live-provider-clear-key", provider_idx),
-                    t.tr("Clear key", "清除密钥"),
+                    ("live-provider-key", provider_idx),
+                    if provider.key_configured {
+                        t.tr("Replace key", "替换密钥")
+                    } else {
+                        t.tr("Set key", "设置密钥")
+                    },
+                    Some("SquareLock02Icon"),
                     cx,
-                    move |this, _, cx| {
-                        this.stage_provider_mutation(
-                            Mutation::ClearKey {
-                                provider_id: clear_id.clone(),
-                            },
-                            cx,
-                        );
+                    move |this, window, cx| {
+                        this.open_key_editor(key_id.clone(), window, cx);
                     },
                 ));
+                if provider.key_configured {
+                    let clear_id = provider.id.clone();
+                    btns = btns.child(ghost_btn(
+                        t,
+                        ("live-provider-clear-key", provider_idx),
+                        t.tr("Clear key", "清除密钥"),
+                        cx,
+                        move |this, _, cx| {
+                            this.stage_provider_mutation(
+                                Mutation::ClearKey {
+                                    provider_id: clear_id.clone(),
+                                },
+                                cx,
+                            );
+                        },
+                    ));
+                }
             }
+        }
+        if view.preview {
+            return btns;
         }
         if !provider.protocols.is_empty() {
             let sync_id = provider.id.clone();
@@ -2094,169 +2131,152 @@ fn render_provider_detail(
 fn render_providers_library(
     view: ViewCtx,
     snapshot: &Snapshot,
-    ui: LibraryUi<'_>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = view.t;
-    let narrow = view.narrow;
-    let mut list_card = card(t, false);
+    let status_width = if view.narrow { 78. } else { 112. };
+    let model_width = if view.narrow { 54. } else { 72. };
+    let columns = |element: Div| {
+        element
+            .pl(px(12.))
+            .pr(px(10.))
+            .gap(px(if view.narrow { 6. } else { 12. }))
+    };
+    let head = columns(row().min_h(px(30.)))
+        .text_size(px(t.ui - 1.5))
+        .text_color(t.c("shell-muted"))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(t.setting("providers.list.colProvider")),
+        )
+        .child(
+            div()
+                .w(px(status_width))
+                .child(t.setting("providers.list.colStatus")),
+        )
+        .child(
+            div()
+                .w(px(model_width))
+                .child(t.setting("providers.list.colModels")),
+        )
+        .when(!view.narrow, |el| {
+            el.child(
+                div()
+                    .w(px(100.))
+                    .child(t.setting("providers.list.colBalance")),
+            )
+        })
+        .child(div().w(px(14.)));
+    let mut table = card(t, false).child(head);
     for (idx, provider) in snapshot.providers.iter().enumerate() {
-        let expanded = ui.selected_id == Some(provider.id.as_str());
-        let provider_id = provider.id.clone();
-        let host = destination_label(t, provider);
-        let protocols = format_protocols_line(&provider.protocols);
-        let subtitle = if protocols.is_empty() {
-            host
-        } else {
-            format!("{host} · {protocols}")
-        };
-        let models_count = if provider.total_model_count > 0 {
-            format!(
-                "{} / {} {}",
-                provider.enabled_model_count,
-                provider.total_model_count,
-                t.tr("models", "模型")
-            )
-        } else {
-            t.tr("0 models", "0 模型").to_owned()
-        };
-
-        let left = row()
-            .flex_1()
-            .min_w_0()
-            .gap(px(10.))
-            .child(
-                row()
-                    .size(px(30.))
-                    .flex_shrink_0()
-                    .justify_center()
-                    .rounded(px(8.))
-                    .bg(t.c("bg-subtle"))
-                    .child(icon(
-                        if provider.is_local {
-                            "ServerStack02Icon"
-                        } else {
-                            "Globe02Icon"
-                        },
-                        15.,
-                        t.c("shell-ink"),
-                    )),
-            )
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(t.ui))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.c("shell-strong"))
-                                    .truncate()
-                                    .child(SharedString::from(provider.name.clone())),
-                            )
-                            .when(provider.is_local, |el| {
-                                el.child(status_pill(t, PillTone::Neutral, t.tr("Local", "本机")))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(t.ui - 1.5))
-                            .text_color(t.c("shell-muted"))
-                            .truncate()
-                            .child(SharedString::from(subtitle)),
-                    ),
-            );
-
-        let mut right = row()
-            .gap(px(8.))
+        let id = provider.id.clone();
+        let count = format!(
+            "{}/{}",
+            provider.enabled_model_count, provider.total_model_count
+        );
+        let balance = provider.balance.as_ref().map_or_else(
+            || t.setting("providers.list.noBalance").to_owned(),
+            |value| format_balance(t, value),
+        );
+        let mut status = row()
+            .w(px(status_width))
+            .gap(px(4.))
             .flex_wrap()
-            .child(provider_status_badge(t, provider))
-            .child(
-                div()
-                    .text_size(px(t.ui - 1.))
-                    .text_color(t.c("shell-muted"))
-                    .child(SharedString::from(models_count)),
-            );
-        if let Some(balance) = &provider.balance {
-            right = right.child(
-                div()
-                    .font_family("JetBrains Mono")
-                    .text_size(px(t.ui - 1.))
-                    .text_color(t.c("shell-ink"))
-                    .child(SharedString::from(format_balance(t, balance))),
-            );
-        }
-        right = right.child(icon(
-            if expanded {
-                "ArrowUp01Icon"
+            .child(provider_status_badge(t, provider));
+        if !view.busy
+            && !provider.is_read_only()
+            && matches!(
+                provider.status,
+                ConnectionState::AuthError | ConnectionState::Error | ConnectionState::Unreachable
+            )
+        {
+            let target = provider.id.clone();
+            let key = provider.status == ConnectionState::AuthError;
+            let label = if key {
+                t.setting("providers.list.actionChangeKey")
             } else {
-                "ArrowDown01Icon"
-            },
-            14.,
-            t.c("shell-faint"),
-        ));
-
-        let row_body = if narrow {
-            col().gap(px(8.)).child(left).child(right)
-        } else {
-            row()
-                .justify_between()
-                .gap(px(12.))
-                .child(left)
-                .child(div().flex_shrink_0().child(right))
-        };
-
-        let trigger = div()
-            .id(("live-provider-row", idx))
-            .role(gpui::Role::Button)
-            .aria_label(SharedString::from(provider.name.clone()))
-            .aria_expanded(expanded)
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| {
-                s.shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
-                        .spread_radius(px(1.5))
-                        .inset(),
-                ])
-            })
-            .cursor_pointer()
-            .px(px(16.))
-            .py(px(12.))
-            .when(idx > 0, |el| {
-                el.border_t_1().border_color(t.c("border-subtle"))
-            })
-            .when(expanded, |el| el.bg(t.c("shell-select")))
-            .hover(|s| s.bg(t.c("shell-hover")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_live_provider(provider_id.clone(), cx);
-            }))
-            .child(row_body);
-
-        list_card = list_card.child(trigger);
-        if expanded {
-            list_card = list_card.child(render_provider_detail(view, idx, snapshot, ui, cx));
+                t.setting("providers.list.actionRetry")
+            };
+            status = status.child(
+                div()
+                    .id(("provider-row-action", idx))
+                    .role(gpui::Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("control-on"))
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if key {
+                            this.open_key_editor(target.clone(), window, cx);
+                        } else {
+                            this.stage_provider_mutation(
+                                Mutation::ProbeProvider {
+                                    provider_id: target.clone(),
+                                },
+                                cx,
+                            );
+                        }
+                    })),
+            );
         }
+        table = table.child(
+            columns(row().min_h(px(40.)))
+                .id(("live-provider-row", idx))
+                .focusable()
+                .tab_stop(true)
+                .role(gpui::Role::Button)
+                .aria_label(provider.name.clone())
+                .cursor_pointer()
+                .hover(|s| s.bg(t.c("shell-hover")))
+                .focus_visible(|s| s.bg(t.c("shell-select")))
+                .border_t(px(0.5))
+                .border_color(t.c("border-subtle"))
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("shell-muted"))
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .child(catalog::mark(
+                            t,
+                            provider.icon.as_deref().unwrap_or(&provider.id),
+                            provider.is_local,
+                            18.,
+                        ))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(t.ui))
+                                .text_color(t.c("shell-ink"))
+                                .child(provider.name.clone()),
+                        )
+                        .when(provider.is_local && !view.narrow, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(t.ui - 1.5))
+                                    .child(t.setting("providers.list.localInline")),
+                            )
+                        }),
+                )
+                .child(status)
+                .child(div().w(px(model_width)).child(count))
+                .when(!view.narrow, |el| {
+                    el.child(div().w(px(100.)).truncate().child(balance))
+                })
+                .child(icon("ArrowRight01Icon", 14., t.c("shell-faint")))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.select_live_provider(id.clone(), cx)),
+                ),
+        );
     }
-
-    col()
-        .child(first_group_head(
-            t,
-            t.tr("Configured providers", "已配置服务商"),
-            Some(snapshot.providers.len()),
-            None,
-            Some(t.tr(
-                "Click a provider to inspect protocol probe status and available models. Keys and custom headers stay on the host.",
-                "点击服务商可展开协议探测状态与可用模型。密钥与自定义请求头仅保留在宿主侧。",
-            )),
-        ))
-        .child(list_card)
+    table
 }
 
 fn render_discovered_section(
@@ -2265,183 +2285,126 @@ fn render_discovered_section(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = view.t;
-    let narrow = view.narrow;
-    let scan_action = (!view.busy).then(|| {
-        secondary_btn(
+    let mut items = col().gap(px(4.));
+    if !snapshot.discovered_checked && !view.busy {
+        items = items.child(row().child(ghost_btn(
             t,
-            "live-providers-scan-configs",
-            if snapshot.discovered_checked {
-                t.tr("Scan again", "重新扫描")
-            } else {
-                t.tr("Scan configs", "扫描已有配置")
-            },
-            Some("Search01Icon"),
+            "provider-scan",
+            t.tr("Scan agent configs", "扫描已有智能体配置"),
             cx,
             |this, _, cx| this.discover_live_providers(cx),
-        )
-        .into_any_element()
-    });
-    let count = snapshot
-        .discovered_checked
-        .then_some(snapshot.discovered.len());
-    let head = group_head(
-        t,
-        t.tr("Import from local agent configs", "从已有智能体配置导入"),
-        count,
-        scan_action,
-        Some(t.tr(
-            "Scans local agent config files only when you click. Source files stay read-only and importing never changes active agent defaults.",
-            "仅在你点击后按需扫描本机已有智能体配置。原配置文件保持只读，导入后不会自动切换默认路由或模型。",
-        )),
-    );
-
-    let mut list_card = card(t, false);
-    if !snapshot.discovered_checked {
-        list_card = list_card.child(
-            div()
-                .px(px(16.))
-                .py(px(12.))
-                .text_size(px(t.ui - 1.))
-                .text_color(t.c("shell-muted"))
-                .child(t.tr(
-                    "Not scanned yet. Click \"Scan configs\" to inspect existing local agent configs on demand.",
-                    "尚未扫描。点击「扫描已有配置」按需探测本机智能体已有配置。",
-                )),
-        );
-    } else if snapshot.discovered.is_empty() {
-        list_card = list_card.child(
-            div()
-                .px(px(16.))
-                .py(px(12.))
-                .text_size(px(t.ui - 1.))
-                .text_color(t.c("shell-muted"))
-                .child(t.tr(
-                    "No importable provider entries were found in local agent config files.",
-                    "未在已有本机智能体配置文件中发现可导入的模型 API。",
-                )),
-        );
-    } else {
-        for (idx, item) in snapshot.discovered.iter().enumerate() {
-            let mut meta = format!(
-                "{} · {} → {}",
-                item.agent_name, item.source_file_name, item.host_label
-            );
-            if let Some(model) = item.model.as_deref() {
-                meta.push_str(" · ");
-                meta.push_str(model);
-            }
-            let mut pills = row()
-                .gap(px(6.))
-                .flex_wrap()
-                .child(status_pill(
-                    t,
-                    PillTone::Neutral,
-                    item.protocol.short_label(),
-                ))
-                .child(status_pill(
-                    t,
-                    PillTone::Neutral,
-                    auth_kind_label(t, item.auth_kind),
-                ))
-                .child(status_pill(
-                    t,
-                    if item.key_found {
-                        PillTone::Success
-                    } else {
-                        PillTone::Neutral
-                    },
-                    if item.key_found {
-                        t.tr("Key found", "已检测到密钥")
-                    } else {
-                        t.tr("No key", "无密钥")
-                    },
-                ));
-            if item.is_local {
-                pills = pills.child(status_pill(t, PillTone::Neutral, t.tr("Local", "本机")));
-            }
-
-            let action = if item.matched_provider_id.is_some() {
-                Some(
-                    status_pill(t, PillTone::Success, t.tr("Already in library", "已在库中"))
-                        .into_any_element(),
+        )));
+    }
+    for (i, candidate) in snapshot.discovered.iter().enumerate() {
+        if candidate.matched_provider_id.is_some() {
+            continue;
+        }
+        let id = candidate.opaque_id.clone();
+        let lead = t
+            .setting("providers.discovered.stripLead")
+            .replace("{{agents}}", &candidate.agent_name);
+        let count = t
+            .setting("providers.discovered.stripCount")
+            .replace("{{names}}", &candidate.display_name)
+            .replace("{{count}}", "1");
+        items = items.child(
+            row()
+                .gap(px(8.))
+                .min_h(px(34.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(t.ui - 1.))
+                        .text_color(t.c("shell-muted"))
+                        .child(format!(
+                            "{lead} {count} {}",
+                            t.setting("providers.discovered.stripTail")
+                        )),
                 )
-            } else if !view.busy {
-                let opaque_id = item.opaque_id.clone();
-                Some(
-                    secondary_btn(
+                .when(!view.busy, |d| {
+                    d.child(secondary_btn(
                         t,
-                        ("live-provider-import", idx),
-                        t.tr("Import", "导入"),
-                        Some("Download01Icon"),
+                        ("provider-import", i),
+                        t.setting("providers.discovered.importButton"),
+                        None,
                         cx,
                         move |this, _, cx| {
                             this.stage_provider_mutation(
                                 Mutation::ImportDiscovered {
-                                    opaque_id: opaque_id.clone(),
+                                    opaque_id: id.clone(),
                                 },
                                 cx,
-                            );
+                            )
                         },
-                    )
-                    .into_any_element(),
-                )
-            } else {
-                None
-            };
+                    ))
+                }),
+        );
+    }
+    items
+}
 
-            let info = col()
-                .flex_1()
+fn official_row(
+    t: Theme,
+    agent: &crate::providers_live::AgentProviders,
+    busy: bool,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let native = matches!(agent.harness_id.as_str(), "opencode" | "pi");
+    let title = if native {
+        t.setting("agents.modelProviders.officialRow.nativeTitle")
+    } else {
+        t.setting("agents.modelProviders.officialRow.officialTitle")
+    };
+    let subtitle = match (agent.official_disabled, native) {
+        (true, true) => t.setting("agents.modelProviders.officialRow.disabledNativeSubtitle"),
+        (true, false) => t.setting("agents.modelProviders.officialRow.disabledSubtitle"),
+        (false, true) => t.setting("agents.modelProviders.officialRow.nativeActiveSubtitle"),
+        (false, false) => t.tr("Show official models", "展示官方原生模型"),
+    };
+    let id = agent.agent_id.clone();
+    let disabled = !agent.official_disabled;
+    row()
+        .px(px(14.))
+        .py(px(10.))
+        .gap(px(10.))
+        .border_t(px(0.5))
+        .border_color(t.c("border-subtle"))
+        .child(agent_mark(&agent.harness_id, 18., t))
+        .child(
+            col()
                 .min_w_0()
-                .gap(px(4.))
+                .flex_1()
+                .gap(px(2.))
                 .child(
-                    row()
-                        .gap(px(8.))
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .text_size(px(t.ui - 0.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("shell-strong"))
-                                .child(SharedString::from(item.display_name.clone())),
-                        )
-                        .child(pills),
+                    div()
+                        .text_size(px(t.ui))
+                        .text_color(t.c("shell-ink"))
+                        .child(title),
                 )
                 .child(
                     div()
-                        .font_family("JetBrains Mono")
-                        .text_size(px(t.ui - 1.5))
+                        .text_size(px(t.ui - 1.))
                         .text_color(t.c("shell-muted"))
-                        .truncate()
-                        .child(SharedString::from(meta)),
-                );
-
-            let entry_row = if narrow {
-                col()
-                    .px(px(16.))
-                    .py(px(10.))
-                    .gap(px(8.))
-                    .when(idx > 0, |el| {
-                        el.border_t_1().border_color(t.c("border-subtle"))
-                    })
-                    .child(info)
-                    .when_some(action, |el, act| el.child(act))
-            } else {
-                row()
-                    .px(px(16.))
-                    .py(px(10.))
-                    .gap(px(12.))
-                    .justify_between()
-                    .when(idx > 0, |el| {
-                        el.border_t_1().border_color(t.c("border-subtle"))
-                    })
-                    .child(info)
-                    .when_some(action, |el, act| el.child(div().flex_shrink_0().child(act)))
-            };
-            list_card = list_card.child(entry_row);
-        }
-    }
-
-    col().child(head).child(list_card)
+                        .child(subtitle),
+                ),
+        )
+        .child(switch_btn(
+            t,
+            "agent-official-enabled",
+            !agent.official_disabled,
+            busy,
+            cx,
+            move |this, _, cx| {
+                this.stage_provider_mutation(
+                    Mutation::SetOfficialDisabled {
+                        agent_id: id.clone(),
+                        disabled,
+                    },
+                    cx,
+                )
+            },
+        ))
 }
 
 fn render_agent_card(
@@ -2520,7 +2483,7 @@ fn render_agent_card(
         .flex_1()
         .min_w_0()
         .gap(px(10.))
-        .child(icon(mark(&agent.harness_id), 18., t.c("shell-ink")))
+        .child(agent_mark(&agent.harness_id, 18., t))
         .child(
             col()
                 .flex_1()
@@ -2563,7 +2526,9 @@ fn render_agent_card(
             .child(div().flex_shrink_0().child(header_right))
     };
 
-    let mut box_card = card(t, false).child(head);
+    let mut box_card = card(t, false)
+        .child(head)
+        .child(official_row(t, agent, busy, cx));
 
     if agent.compatible_providers.is_empty() {
         return box_card.child(
@@ -2783,6 +2748,129 @@ fn render_agent_card(
     box_card
 }
 
+pub(super) fn agent_section(
+    this: &mut Workbench,
+    agent_id: &str,
+    name: &str,
+    harness: &str,
+    cx: &mut Context<Workbench>,
+) -> Option<Div> {
+    if !matches!(
+        harness,
+        "claude-code" | "codex" | "opencode" | "pi" | "deepseek" | "gemini"
+    ) {
+        return None;
+    }
+    this.load_live_providers(cx);
+    if this.live.is_none() {
+        this.live_providers
+            .include_preview_agent(agent_id, name, harness);
+    }
+    let t = this.theme;
+    let state = &this.live_providers;
+    let busy = state.is_busy();
+    let narrow = this.settings.narrow_page;
+    let banner = state
+        .confirm
+        .as_ref()
+        .filter(|m| m.agent_id() == Some(agent_id));
+    let actions = ghost_btn(
+        t,
+        "agent-api-library",
+        t.setting("agents.modelProviders.manageLibrary"),
+        cx,
+        |this, _, cx| {
+            this.live_providers.confirm = None;
+            this.settings.open_section(super::SectionId::Providers);
+            cx.notify();
+        },
+    );
+    let mut group = col().child(group_head(
+        t,
+        t.setting("agents.modelProviders.title"),
+        None,
+        Some(actions.into_any_element()),
+        None,
+    ));
+    if let Some(snapshot) = state.snapshot.as_ref() {
+        if let Some(confirmation) =
+            banner.and_then(|m| render_confirmation_card(t, narrow, snapshot, m, cx))
+        {
+            group = group.child(confirmation);
+        }
+        if state.last_error.is_some() || state.partial_write.is_some() {
+            group = group.child(render_error_banner(
+                t,
+                state.last_error.as_deref(),
+                state.partial_write.as_ref(),
+                snapshot,
+                busy,
+                cx,
+            ));
+        }
+        if let Some(index) = snapshot.agents.iter().position(|a| a.agent_id == agent_id)
+            && !snapshot.providers.is_empty()
+        {
+            group = group.child(render_agent_card(t, narrow, busy, index, snapshot, cx));
+            if this.live.is_some() && !snapshot.agents[index].bindings.is_empty() {
+                this.load_provider_bridge(cx);
+                let state = bridge::BridgeCardState::from_workbench(this);
+                group = group.child(bridge::render_bridge_card(t, narrow, &state, cx));
+            }
+        } else {
+            group = group.child(
+                card(t, false)
+                    .when_some(
+                        snapshot.agents.iter().find(|a| a.agent_id == agent_id),
+                        |c, agent| c.child(official_row(t, agent, busy, cx)),
+                    )
+                    .child(
+                        col()
+                            .p(px(12.))
+                            .gap(px(8.))
+                            .text_size(px(t.ui - 0.5))
+                            .text_color(t.c("shell-muted"))
+                            .child(t.setting("agents.modelProviders.emptyHintLibrary"))
+                            .child(row().child(secondary_btn(
+                                t,
+                                "agent-new-api",
+                                t.setting("agents.modelProviders.addNewProvider"),
+                                Some("Add01Icon"),
+                                cx,
+                                |this, window, cx| {
+                                    this.settings.open_section(super::SectionId::Providers);
+                                    this.open_provider_catalog(window, cx);
+                                },
+                            ))),
+                    ),
+            );
+        }
+    } else if let Some(err) = state.last_error.as_deref() {
+        group = group.child(
+            row()
+                .gap(px(8.))
+                .text_color(t.c("danger"))
+                .child(safe_error_message(t, err))
+                .child(secondary_btn(
+                    t,
+                    "agent-api-retry",
+                    t.tr("Retry", "重试"),
+                    None,
+                    cx,
+                    |this, _, cx| this.refresh_live_providers(cx),
+                )),
+        );
+    } else {
+        group = group.child(
+            div()
+                .text_size(px(t.ui))
+                .text_color(t.c("shell-muted"))
+                .child(t.tr("Loading model providers…", "正在读取模型 API…")),
+        );
+    }
+    Some(group)
+}
+
 impl Workbench {
     pub(crate) fn render_live_providers_settings(
         &mut self,
@@ -2790,74 +2878,109 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         self.load_live_providers(cx);
-        self.load_provider_bridge(cx);
         if self.live_providers.editor.is_some() {
             self.ensure_provider_inputs(window, cx);
         }
         let t = self.theme;
         let narrow = self.settings.narrow_page;
-        let ready = self.services_ready();
+        let preview = self.live.is_none();
+        let ready = preview || self.services_ready();
         let busy = self.live_providers.is_busy();
-        let discovering = self.live_providers.is_discovering();
-        let mutating = self.live_providers.is_mutating();
-        let view = ViewCtx { t, narrow, busy };
-
-        let header_right = if !ready {
-            status_pill(t, PillTone::Warning, t.tr("Disconnected", "已断开")).into_any_element()
-        } else if busy {
-            status_pill(
-                t,
-                PillTone::Neutral,
-                if discovering {
-                    t.tr("Scanning…", "扫描中…")
-                } else if mutating {
-                    t.tr("Working…", "执行中…")
-                } else {
-                    t.tr("Refreshing…", "刷新中…")
-                },
-            )
-            .into_any_element()
-        } else {
-            row()
-                .gap(px(8.))
-                .flex_wrap()
-                .child(forms::add_provider_button(
-                    t,
-                    "live-providers-add-header",
-                    true,
-                    cx,
-                ))
-                .child(secondary_btn(
-                    t,
-                    "live-providers-refresh",
-                    t.tr("Refresh", "刷新"),
-                    Some("RefreshIcon"),
-                    cx,
-                    |this, _, cx| this.refresh_live_providers(cx),
-                ))
-                .into_any_element()
-        };
-
-        let header_text = page_header(
+        let view = ViewCtx {
             t,
-            t.tr("Model providers", "模型 API"),
-            t.tr(
-                "Configured third-party APIs and local proxies on this host. Binding or switching routes requires confirmation before future messages are redirected.",
-                "本机宿主已配置的第三方 API 与本地反代。绑定或切换默认路由前需明确确认目标，以免误改后续消息去向。",
-            ),
-        );
-        let header = if narrow {
-            col().gap(px(10.)).child(header_text).child(header_right)
-        } else {
-            row()
-                .justify_between()
-                .items_start()
-                .gap(px(12.))
-                .child(div().flex_1().min_w_0().child(header_text))
-                .child(div().flex_shrink_0().child(header_right))
+            narrow,
+            busy,
+            preview,
         };
-
-        let mut page = col().min_w_0().child(header);
+        let browsing = self.live_providers.browsing;
+        let selected = self
+            .live_providers
+            .selected_provider_id
+            .as_ref()
+            .and_then(|id| {
+                self.live_providers
+                    .snapshot
+                    .as_ref()?
+                    .providers
+                    .iter()
+                    .position(|p| p.id == *id)
+            });
+        let title = t.setting("sections.providers");
+        let mut page = col().min_w_0();
+        if self.live_providers.editor.is_none() {
+            if browsing {
+                page = page.child(subpage_header(
+                    t,
+                    "provider-catalog-back",
+                    title,
+                    t.setting("providers.add.title"),
+                    t.setting("providers.add.catalogDesc"),
+                    cx,
+                    |this, window, cx| this.close_provider_editor(window, cx),
+                ));
+            } else if let Some(index) = selected
+                && let Some(snapshot) = &self.live_providers.snapshot
+            {
+                let provider = &snapshot.providers[index];
+                let id = provider.id.clone();
+                page = page.child(subpage_header(
+                    t,
+                    "provider-detail-back",
+                    title,
+                    &provider.name,
+                    provider.host_label.as_deref().unwrap_or_default(),
+                    cx,
+                    move |this, window, cx| {
+                        this.cancel_provider_mutation(window, cx);
+                        this.select_live_provider(id.clone(), cx);
+                    },
+                ));
+            } else {
+                let header = row()
+                    .justify_between()
+                    .gap(px(12.))
+                    .when(self.settings.narrow_page, |el| el.pr(px(24.)))
+                    .child(page_header(t, title, ""))
+                    .when(ready && !busy, |el| {
+                        el.child(
+                            secondary_btn(
+                                t,
+                                "live-providers-add-header",
+                                t.setting("providers.list.addShort"),
+                                Some("Add01Icon"),
+                                cx,
+                                |this, window, cx| this.open_provider_catalog(window, cx),
+                            )
+                            .h(px(28.))
+                            .pl(px(8.))
+                            .pr(px(10.))
+                            .text_size(px(t.ui)),
+                        )
+                    })
+                    .when(busy, |el| {
+                        el.child(status_pill(
+                            t,
+                            PillTone::Neutral,
+                            if self.live_providers.is_discovering() {
+                                t.tr("Scanning…", "扫描中…")
+                            } else if self.live_providers.is_mutating() {
+                                t.tr("Working…", "执行中…")
+                            } else {
+                                t.tr("Refreshing…", "刷新中…")
+                            },
+                        ))
+                    });
+                page = page.child(header).child(
+                    div()
+                        .mt(px(4.))
+                        .mb(px(14.))
+                        .line_height(px(19.))
+                        .text_size(px(t.ui))
+                        .text_color(t.c("shell-muted"))
+                        .child(t.setting("pages.providers")),
+                );
+            }
+        }
 
         if !ready {
             return page.child(empty_state_card(
@@ -2886,7 +3009,6 @@ impl Workbench {
         let failed = self.live_providers.failed;
         let last_error = self.live_providers.last_error.clone();
         let partial_write = self.live_providers.partial_write.clone();
-        let selected_id = self.live_providers.selected_provider_id.clone();
         let model_filter = self.live_providers.model_filter;
         let confirm = self.live_providers.confirm.clone();
         let editor = self.live_providers.editor.clone();
@@ -2895,7 +3017,6 @@ impl Workbench {
             .map(|_| forms::FormInputs::from_workbench(self));
         let sync_selection = self.live_providers.sync_selection.clone();
         let dismissed_sync_token = self.live_providers.dismissed_sync_token.clone();
-        let bridge_state = bridge::BridgeCardState::from_workbench(self);
 
         let Some(snapshot) = snapshot else {
             if failed {
@@ -2958,99 +3079,43 @@ impl Workbench {
         if let (Some(ed), Some(inputs)) = (editor.as_ref(), form_inputs.as_ref())
             && let Some(card_el) = forms::render_editor_card(view, &snapshot, ed, inputs, cx)
         {
-            page = page.child(card_el);
+            return page.child(card_el);
         }
 
-        if snapshot.providers.is_empty() {
-            let empty_actions = (!busy).then(|| {
-                row()
-                    .gap(px(8.))
-                    .flex_wrap()
-                    .child(forms::add_provider_button(
-                        t,
-                        "live-providers-add-empty",
-                        true,
-                        cx,
-                    ))
-                    .child(secondary_btn(
-                        t,
-                        "live-providers-scan-empty",
-                        t.tr("Scan agent configs", "扫描已有智能体配置"),
-                        Some("Search01Icon"),
-                        cx,
-                        |this, _, cx| this.discover_live_providers(cx),
-                    ))
-                    .child(secondary_btn(
-                        t,
-                        "live-providers-refresh-empty",
-                        t.tr("Refresh", "刷新"),
-                        Some("RefreshIcon"),
-                        cx,
-                        |this, _, cx| this.refresh_live_providers(cx),
-                    ))
-                    .into_any_element()
-            });
-            page = page.child(empty_state_card(
-                t,
-                "PlugSocketIcon",
-                t.tr("No model providers configured", "尚未配置模型 API"),
-                t.tr(
-                    "Add a third-party API or local gateway manually, or scan existing local agent config files to import safely.",
-                    "可手动添加第三方模型 API 或本地反代，也可以按需扫描已有本机智能体配置文件安全导入。",
-                ),
-                empty_actions,
-            ));
-            if snapshot.discovered_checked {
-                page = page.child(render_discovered_section(view, &snapshot, cx));
-            }
-            page = page.child(bridge::render_bridge_card(t, narrow, &bridge_state, cx));
-            return page;
+        if let Some(index) = selected
+            && !browsing
+        {
+            return page.child(card(t, false).mt(px(14.)).child(render_provider_detail(
+                view,
+                index,
+                &snapshot,
+                LibraryUi {
+                    filter: model_filter,
+                    sync_selection: sync_selection.as_ref(),
+                    dismissed_sync_token: dismissed_sync_token.as_deref(),
+                },
+                cx,
+            )));
         }
 
-        page = page.child(render_providers_library(
-            view,
-            &snapshot,
-            LibraryUi {
-                selected_id: selected_id.as_deref(),
-                filter: model_filter,
-                sync_selection: sync_selection.as_ref(),
-                dismissed_sync_token: dismissed_sync_token.as_deref(),
-            },
-            cx,
-        ));
-
-        page = page.child(render_discovered_section(view, &snapshot, cx));
-
-        page = page.child(group_head(
+        let mut body = self.settings.row_state().apply(
+            col().id("providers-list"),
+            "providers-list",
             t,
-            t.tr("Agent routing bindings", "智能体路由绑定"),
-            Some(snapshot.agents.len()),
-            None,
-            Some(t.tr(
-                "Bind an existing provider to a compatible agent or switch its default route. Every change shows the target host and requires confirmation.",
-                "将已有服务商绑定到兼容智能体或切换其默认路由。每次更改都会提示目标主机并需要你确认。",
-            )),
-        ));
-
-        page = page.child(bridge::render_bridge_card(t, narrow, &bridge_state, cx));
-
-        if snapshot.agents.is_empty() {
-            page = page.child(empty_state_card(
-                t,
-                "ComputerTerminal01Icon",
-                t.tr("No compatible agents found", "未找到支持模型 API 的智能体"),
-                t.tr(
-                    "No enabled local agents on this host support external model providers.",
-                    "当前本机宿主中没有已启用且支持外部模型 API 的智能体。",
-                ),
-                None,
-            ));
-        } else {
-            for agent_idx in 0..snapshot.agents.len() {
-                page = page.child(render_agent_card(t, narrow, busy, agent_idx, &snapshot, cx));
-            }
+            true,
+            t.setting("providers.list.group"),
+        );
+        if !preview
+            && !browsing
+            && (!snapshot.discovered_checked || !snapshot.discovered.is_empty())
+        {
+            body = body.child(render_discovered_section(view, &snapshot, cx));
         }
-
-        page
+        if browsing || snapshot.providers.is_empty() {
+            body = body.child(catalog::render(self, cx));
+        } else {
+            body = body.child(render_providers_library(view, &snapshot, cx));
+        }
+        page.child(body)
     }
 }

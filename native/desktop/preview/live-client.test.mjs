@@ -1149,7 +1149,33 @@ export async function verifyWorkspaceLexicalBoundaries(sessionWorkspaceFolder) {
   }
 }
 
-async function verifyCacheDropProjection(LiveClient, displayCacheDrop) {
+async function verifyCacheDropProjection(LiveClient, displayCacheDrop, displayInfo) {
+  const expiryInfo = (used, ttl, kind) =>
+    displayInfo(
+      {
+        agentId: 'codex',
+        config: [{ category: 'model', type: 'select', value: 'gpt-5.5' }],
+        commands: [],
+        usage: { used, size: 100_000, cache: { lastRequestAt: 1000, ttl, secret: 'private' } },
+      },
+      null,
+      kind,
+    ).cacheExpiry
+  assert.equal(expiryInfo(19_999, 300_000, 'account'), undefined)
+  assert.equal(expiryInfo(20_000, null, 'gateway'), undefined)
+  assert.equal(expiryInfo(20_000, -1, 'account'), undefined)
+  assert.deepEqual(expiryInfo(20_000, null, 'account'), {
+    used: 20_000,
+    lastRequestAt: 1000,
+    expiresAt: 1_801_000,
+    estimate: true,
+  })
+  assert.deepEqual(expiryInfo(20_000, 300_000, 'gateway'), {
+    used: 20_000,
+    lastRequestAt: 1000,
+    expiresAt: 301_000,
+    estimate: false,
+  })
   assert.equal(displayCacheDrop(null), null)
   assert.equal(displayCacheDrop(undefined), null)
   assert.equal(displayCacheDrop('bad'), null)
@@ -1254,6 +1280,7 @@ async function verifyCacheDropProjection(LiveClient, displayCacheDrop) {
   const opened = frames.find((f) => f.op === 'thread' && f.id === 1)
   assert.ok(opened)
   assert.equal(opened.info.cacheDrop, undefined)
+  assert.equal(opened.info.cacheExpiry, undefined)
 
   frames.length = 0
   client.receive({
@@ -1266,6 +1293,7 @@ async function verifyCacheDropProjection(LiveClient, displayCacheDrop) {
           op: 'session.update',
           changes: {
             status: 'ready',
+            usage: { used: 31_000, size: 100_000, cache: { lastRequestAt: 5000, ttl: 300_000 } },
             cacheDrop: { ...base, reason: 'compacted', secret: 'hidden', path: '/secret' },
           },
         },
@@ -1275,6 +1303,12 @@ async function verifyCacheDropProjection(LiveClient, displayCacheDrop) {
   const dropped = frames.find((f) => f.op === 'thread' && f.id === 1)
   assert.ok(dropped)
   assert.deepEqual(dropped.info.cacheDrop, { ...base, reason: 'compacted' })
+  assert.deepEqual(dropped.info.cacheExpiry, {
+    used: 31_000,
+    lastRequestAt: 5000,
+    expiresAt: 305_000,
+    estimate: false,
+  })
   assert.equal('secret' in dropped.info.cacheDrop, false)
   assert.equal('path' in dropped.info.cacheDrop, false)
 
@@ -1284,12 +1318,15 @@ async function verifyCacheDropProjection(LiveClient, displayCacheDrop) {
     batch: {
       sessionId: saved.id,
       seq: 3,
-      patches: [{ op: 'session.update', changes: { status: 'running', cacheDrop: null } }],
+      patches: [
+        { op: 'session.update', changes: { status: 'running', usage: null, cacheDrop: null } },
+      ],
     },
   })
   const cleared = frames.find((f) => f.op === 'thread' && f.id === 1)
   assert.ok(cleared)
   assert.equal(cleared.info.cacheDrop, undefined)
+  assert.equal(cleared.info.cacheExpiry, undefined)
   await client.close()
 }
 
@@ -1874,7 +1911,11 @@ if (import.meta.main) {
   ])
   await verifyLiveClient(module.LiveClient)
   await verifyWorkspaceLexicalBoundaries(wf.sessionWorkspaceFolder)
-  await verifyCacheDropProjection(module.LiveClient, protocol.displayCacheDrop)
+  await verifyCacheDropProjection(
+    module.LiveClient,
+    protocol.displayCacheDrop,
+    protocol.displayInfo,
+  )
   await verifyLinkpreviewProjection(module.LiveClient)
   await verifyTerminalRowAndReplyCommand(module.LiveClient)
   console.log('Live client checks passed.')

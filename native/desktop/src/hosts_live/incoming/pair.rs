@@ -21,7 +21,10 @@ use super::{
 use crate::{
     Workbench,
     actions::Overlay,
-    settings::SectionId,
+    settings::{
+        SectionId,
+        controls::{inline_select_menu, segmented_enabled, select_trigger},
+    },
     ui::{Theme, col, icon, row},
 };
 
@@ -128,6 +131,42 @@ impl ShortCode {
     }
 }
 
+const ADDRESS_MENU: &str = "pair-browser-address";
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum BrowserKind {
+    Hosted,
+    Relay,
+    Direct,
+}
+
+// The host keeps the invitation and derives a stable ordered list of targets.
+// Only the selected link is returned on display/copy. Do not persist its fragment.
+#[derive(Deserialize, PartialEq, Eq)]
+pub(super) struct BrowserTarget {
+    kind: BrowserKind,
+    label: String,
+    origin: String,
+}
+
+impl BrowserTarget {
+    fn valid(&self) -> bool {
+        let Ok(parsed) = url::Url::parse(&self.origin) else {
+            return false;
+        };
+        !self.label.trim().is_empty()
+            && self.label.chars().count() <= 256
+            && !self.label.chars().any(char::is_control)
+            && parsed.origin().ascii_serialization() == self.origin
+            && match self.kind {
+                BrowserKind::Hosted => self.origin == "https://app.kettu.sh",
+                BrowserKind::Direct => parsed.scheme() == "http",
+                BrowserKind::Relay => matches!(parsed.scheme(), "https" | "http"),
+            }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) open: bool,
@@ -142,6 +181,10 @@ pub(super) struct Panel {
     short: Option<ShortCode>,
     requesting: Option<(u32, u64)>,
     short_failed: bool,
+    browser: bool,
+    selected: usize,
+    browsers: Vec<BrowserTarget>,
+    copied_code: bool,
 }
 
 impl Panel {
@@ -153,6 +196,10 @@ impl Panel {
     }
 
     pub(super) fn clear_code(&mut self) {
+        self.browser = false;
+        self.selected = 0;
+        self.browsers.clear();
+        self.copied_code = false;
         self.matrix = None;
         self.rendering = None;
         self.render_failed = false;
@@ -161,6 +208,30 @@ impl Panel {
         self.short = None;
         self.requesting = None;
         self.short_failed = false;
+    }
+
+    pub(super) fn accepts(&self, reply: &CopyLinkReply) -> bool {
+        if reply.browsers.len() > 128 || !reply.browsers.iter().all(BrowserTarget::valid) {
+            return false;
+        }
+        if !self.browser {
+            return reply.browser_index.is_none()
+                && super::validate_pairing_link(&reply.link).is_ok();
+        }
+        if reply.browser_index != Some(self.selected)
+            || reply.browsers != self.browsers
+            || reply.link.len() > super::super::MAX_LINK_CHARS
+        {
+            return false;
+        }
+        let Some(browser) = self.browsers.get(self.selected) else {
+            return false;
+        };
+        reply
+            .link
+            .strip_prefix(&browser.origin)
+            .and_then(|s| s.strip_prefix("/pair#"))
+            .is_some_and(super::super::valid_pairing_fragment)
     }
 
     pub(super) fn sync(&mut self, snapshot: &Snapshot) {
@@ -190,9 +261,25 @@ impl Workbench {
         panel.open && panel.matrix.is_some()
     }
 
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn hosting_browser_qr_ready(&self) -> bool {
+        self.hosting_qr_ready() && self.live_hosts.incoming.pair.browser
+    }
+
+    pub(crate) fn close_pair_address_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.settings.open_menu != Some(ADDRESS_MENU) {
+            return false;
+        }
+        self.settings.open_menu = None;
+        cx.notify();
+        true
+    }
+
     pub(super) fn prepare_hosting_qr(&mut self, reply: CopyLinkReply, cx: &mut Context<Self>) {
         let id = reply.code_id;
         let revision = reply.link_revision;
+        self.live_hosts.incoming.pair.browsers = reply.browsers;
+        let target = reply.browser_index;
         self.live_hosts.incoming.pair.job = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -202,6 +289,7 @@ impl Workbench {
                 let state = &mut app.live_hosts.incoming;
                 if state.pair.open
                     && state.pair.rendering == Some(id)
+                    && state.pair.browser.then_some(state.pair.selected) == target
                     && state
                         .snapshot
                         .as_ref()
@@ -282,6 +370,56 @@ impl Workbench {
         );
     }
 
+    pub(super) fn hosting_link_request(&self, action: &str, code_id: u64) -> Option<Value> {
+        let state = &self.live_hosts.incoming;
+        if !state.pair.open || !state.snapshot.as_ref()?.waiting(code_id, now_unix_ms()) {
+            return None;
+        }
+        if !state.pair.browser {
+            return Some(json!({"action":action,"codeId":code_id}));
+        }
+        state.pair.browsers.get(state.pair.selected)?;
+        let revision = state.snapshot.as_ref()?.pairing.as_ref()?.link_revision;
+        Some(
+            json!({"action":action,"codeId":code_id,"browserIndex":state.pair.selected,"linkRevision":revision}),
+        )
+    }
+
+    fn choose_pair_target(&mut self, id: u64, browser: bool, index: usize, cx: &mut Context<Self>) {
+        let state = &mut self.live_hosts.incoming;
+        if state.is_busy()
+            || !state.pair.open
+            || !state
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.waiting(id, now_unix_ms()))
+        {
+            return;
+        }
+        let panel = &mut state.pair;
+        if panel.browser == browser && (!browser || panel.selected == index) {
+            return;
+        }
+        self.settings.open_menu = None;
+        panel.browser = browser;
+        if browser {
+            panel.selected = index;
+        }
+        panel.matrix = None;
+        panel.job = None;
+        panel.render_failed = false;
+        panel.short = None;
+        panel.copied_code = false;
+        panel.short_failed = false;
+        panel.requesting = None;
+        state.last_notice = None;
+        state.last_error = None;
+        if let Some(request) = self.hosting_link_request("display", id) {
+            self.request_hosting(request, PendingKind::Display { code_id: id }, cx);
+        }
+        cx.notify();
+    }
+
     fn mint_hosting_short(&mut self, code_id: u64, cx: &mut Context<Self>) {
         let state = &self.live_hosts.incoming;
         if !state.pair.open
@@ -322,6 +460,7 @@ impl Workbench {
         state.pair.requesting = None;
         let now = now_unix_ms();
         if state.pair.open
+            && !state.pair.browser
             && state
                 .snapshot
                 .as_ref()
@@ -347,6 +486,9 @@ impl Workbench {
     }
 
     pub(crate) fn dismiss_hosting_pair(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.settings.open_menu == Some(ADDRESS_MENU) {
+            self.settings.open_menu = None;
+        }
         let state = &mut self.live_hosts.incoming;
         state.invite_after_start = false;
         if state.pair.review.take().is_some() {
@@ -604,13 +746,30 @@ impl Workbench {
         let now = now_unix_ms();
         match pair.state {
             InviteState::Waiting if snap.waiting(id, now) => {
-                body = body.child(hint(
-                    t,
-                    t.tr(
-                        "Scan this QR code with Kettu on your phone.",
-                        "在手机上打开 Kettu，扫描二维码添加这台电脑。",
-                    ),
-                ));
+                let selected = panel.selected;
+                body = body.child(
+                    row()
+                        .id("pair-targets")
+                        .role(Role::Group)
+                        .aria_label(t.setting("remote.pair.target"))
+                        .child(segmented_enabled(
+                            t,
+                            "pair-target",
+                            panel.browser,
+                            &[
+                                (false, t.setting("remote.pair.targets.app")),
+                                (true, t.setting("remote.pair.targets.browser")),
+                            ],
+                            !state.is_busy(),
+                            cx,
+                            move |app, browser, _, cx| {
+                                app.choose_pair_target(id, browser, selected, cx)
+                            },
+                        )),
+                );
+                if panel.browser && panel.browsers.is_empty() {
+                    return body.child(hint(t, t.setting("remote.pair.browserUnavailable")));
+                }
                 if let Some(matrix) = &panel.matrix {
                     body = body.child(matrix.view(t, edge));
                 } else if panel.render_failed || state.last_error.is_some() {
@@ -629,26 +788,105 @@ impl Workbench {
                             .child(t.tr("Preparing QR…", "正在生成二维码…")),
                     );
                 }
-                body = body.child(hint(t, format_invite_expiry(t, pair.expires_at, now)));
-                if !snap.relayed() {
+                if panel.browser {
+                    let Some(item) = panel.browsers.get(selected) else {
+                        return body.child(hint(t, t.setting("remote.pair.browserUnavailable")));
+                    };
+                    let kind = match item.kind {
+                        BrowserKind::Hosted => "remote.pair.browserHintHosted",
+                        BrowserKind::Relay => "remote.pair.browserHintOwnRelay",
+                        BrowserKind::Direct => "remote.pair.browserHint",
+                    };
                     body = body.child(hint(
                         t,
-                        t.tr(
-                            "Direct connection only. Use the same LAN or VPN.",
-                            "当前仅可直连，请将手机连接到同一局域网或 VPN。",
+                        format!(
+                            "{} {}",
+                            t.setting("remote.pair.browserScan"),
+                            t.setting(kind)
+                        ),
+                    ));
+                    if panel.browsers.len() > 1 {
+                        let options: Vec<_> = panel
+                            .browsers
+                            .iter()
+                            .enumerate()
+                            .map(|(index, target)| (index, target.label.as_str(), None))
+                            .collect();
+                        let mut address = row()
+                            .gap(px(8.))
+                            .flex_wrap()
+                            .justify_center()
+                            .child(t.setting("remote.pair.address"))
+                            .child(select_trigger(
+                                t,
+                                ADDRESS_MENU,
+                                self.settings.open_menu,
+                                None,
+                                &item.label,
+                                cx,
+                            ));
+                        if self.settings.open_menu == Some(ADDRESS_MENU) {
+                            address = address.child(inline_select_menu(
+                                t,
+                                ADDRESS_MENU,
+                                selected,
+                                &options,
+                                cx,
+                                move |app, index, _, cx| {
+                                    app.choose_pair_target(id, true, index, cx)
+                                },
+                            ));
+                        }
+                        body = body.child(address);
+                    }
+                } else {
+                    body = body.child(hint(
+                        t,
+                        format!(
+                            "{} {}",
+                            t.setting("remote.pair.scan"),
+                            t.setting("remote.pair.otherComputer")
                         ),
                     ));
                 }
                 let mut actions = row().gap(px(8.)).flex_wrap().justify_center();
-                if snap.cloud {
+                if snap.cloud && !panel.browser {
                     if let Some(short) = panel.short.as_ref().filter(|short| short.valid(id, now)) {
-                        actions = actions.child(
-                            div()
-                                .font_family("JetBrains Mono")
-                                .text_size(px(22.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(SharedString::new(&short.code)),
-                        );
+                        actions = actions
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(SharedString::new(&short.code)),
+                            )
+                            .child(secondary_btn(
+                                t,
+                                "pair-copy-short",
+                                if panel.copied_code {
+                                    t.setting("remote.pair.copied")
+                                } else {
+                                    t.setting("remote.pair.copyCode")
+                                },
+                                Some("Copy01Icon"),
+                                cx,
+                                move |app, _, cx| {
+                                    let panel = &mut app.live_hosts.incoming.pair;
+                                    if panel.open
+                                        && !panel.browser
+                                        && let Some(short) = panel
+                                            .short
+                                            .as_ref()
+                                            .filter(|s| s.valid(id, now_unix_ms()))
+                                    {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            short.code.clone(),
+                                        ));
+                                        panel.copied_code = true;
+                                        cx.notify();
+                                    }
+                                },
+                            ));
                     } else if panel.requesting.is_some() {
                         body = body.child(hint(t, t.tr("Requesting short code…", "正在申请短码…")));
                     } else {
@@ -687,6 +925,14 @@ impl Workbench {
                     cx,
                     move |app, _, cx| app.copy_live_hosting_invite(id, cx),
                 )))
+                .child(hint(
+                    t,
+                    format!(
+                        "{} · {}",
+                        t.setting("remote.pair.waiting"),
+                        format_invite_expiry(t, pair.expires_at, now)
+                    ),
+                ))
             }
             InviteState::Confirm => {
                 let name = pair
@@ -806,6 +1052,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.live_hosts.incoming.relay_edit.is_some()
+            && (self.overlay != Some(Overlay::Settings)
+                || self.settings.section != SectionId::Remote
+                || self.is_remote_workspace()
+                || !self
+                    .live_hosts
+                    .incoming
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.enabled))
+        {
+            self.clear_relay_editor(window, cx);
+        }
         if !self.services_ready() || self.is_remote_workspace() {
             return None;
         }
@@ -824,11 +1083,13 @@ impl Workbench {
             .map_or(278., |m| m.edge(max_edge, window.scale_factor()));
         let (title, mut body) = if state.pair.open && in_page {
             (
-                t.tr("Add device", "添加设备"),
+                t.setting("remote.pair.title"),
                 self.render_pair_body(snap, edge, cx),
             )
         } else {
-            let q = snap.discovery.as_ref()?;
+            let Some(q) = snap.discovery.as_ref() else {
+                return self.incoming_file_prompt(width, cx);
+            };
             if state.pair.review != Some(q.request_id) {
                 let id = q.request_id;
                 return Some(
@@ -883,8 +1144,19 @@ impl Workbench {
         if let Some(err) = state.last_error.as_deref() {
             body = body.child(hint(t, safe_error_message(t, err)).text_color(t.c("danger")));
         }
+        // A focused target tab or address selector disappears when a device
+        // requests approval. Give each new step its own keyboard focus.
+        let focus_id = if state.pair.review.is_some() {
+            "hosting-account-focus"
+        } else {
+            match snap.pairing.as_ref().map(|p| p.state) {
+                Some(InviteState::Waiting) => "hosting-qr-focus",
+                Some(InviteState::Confirm) => "hosting-confirm-focus",
+                _ => "hosting-modal-focus",
+            }
+        };
         let focus = window
-            .use_keyed_state("hosting-modal-focus", cx, |window, cx| {
+            .use_keyed_state(focus_id, cx, |window, cx| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
                 focus
@@ -975,6 +1247,36 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_links_must_match_the_shown_origin_and_current_target() {
+        let target =
+            json!({"kind":"direct","label":"192.0.2.4:5000","origin":"http://192.0.2.4:5000"});
+        let panel = Panel {
+            browser: true,
+            browsers: serde_json::from_value(json!([target])).unwrap(),
+            ..Default::default()
+        };
+        let response = |base: &str, index: usize| {
+            serde_json::from_value::<CopyLinkReply>(json!({
+                "codeId":1,"expiresAt":20000,"browserIndex":index,"browsers":[target],
+                "link":format!("{base}#{}","B".repeat(160))
+            }))
+            .unwrap()
+        };
+        assert!(panel.accepts(&response("http://192.0.2.4:5000/pair", 0)));
+        assert!(!panel.accepts(&response("http://192.0.2.4:5000/pair", 1)));
+        for base in [
+            "http://192.0.2.4:5000/pair?x=1",
+            "http://192.0.2.4:5000@invalid.test/pair",
+            "http://192.0.2.4:5000",
+            "https://kettu.sh/pair",
+            "http://192.0.2.5:5000/pair",
+        ] {
+            assert!(!panel.accepts(&response(base, 0)));
+        }
+        assert!(!Panel::default().accepts(&response("https://kettu.sh/pair", 0)));
+    }
 
     #[test]
     fn short_code_requires_valid_characters_and_live_invitation() {

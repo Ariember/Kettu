@@ -70,6 +70,10 @@ export default defineConfig({
     emptyOutDir: true,
     minify: false,
     rolldownOptions: {
+      // These CommonJS entries are also loaded independently by the verifier.
+      // Keep shared helpers in chunks so a back edge cannot capture an
+      // unfinished protocol export when live-client loads first.
+      preserveEntrySignatures: 'strict',
       input: {
         'test-host': resolve(root, 'native/desktop/preview/test-host.ts'),
         replica: resolve(root, 'native/desktop/preview/replica.ts'),

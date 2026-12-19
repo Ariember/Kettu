@@ -1716,15 +1716,17 @@ impl Workbench {
                     *slot = None;
                 }
                 if let Some(review) = info.as_deref().and_then(|i| i.review.as_ref()) {
-                    render_review_message(
-                        title,
-                        review,
-                        &self.live_review,
-                        (review_anchor, review_ready),
-                        card,
-                        cx,
-                    )
-                    .into_any_element()
+                    crate::settings::themes::protected(|| {
+                        render_review_message(
+                            title,
+                            review,
+                            &self.live_review,
+                            (review_anchor, review_ready),
+                            card,
+                            cx,
+                        )
+                        .into_any_element()
+                    })
                 } else {
                     match tool_plan.unwrap_or(ToolRowPlan::Standalone {
                         expanded: false,
@@ -1808,9 +1810,14 @@ impl Workbench {
                 if let Some(slot) = docs.get_mut(msg_ix) {
                     *slot = None;
                 }
-                let row = render_permission_message(
-                    title, detail, *approved, agent_mark, project, card, cx,
-                );
+                let row = crate::settings::themes::protected(|| {
+                    render_permission_message(
+                        title, detail, *approved, agent_mark, project, card, cx,
+                    )
+                    .when(crate::settings::themes::custom(), |row| {
+                        row.font_family("Inter")
+                    })
+                });
                 if focused && approved.is_none() {
                     thread.waiting.observe(row, session_ix, msg_ix, card.review)
                 } else {

@@ -169,7 +169,7 @@ export function sanitizeDeviceVerificationLocation(target: unknown): string | nu
   return location
 }
 
-async function openSystemBrowser(url: string, signal: AbortSignal): Promise<void> {
+export async function openSystemBrowser(url: string, signal: AbortSignal): Promise<void> {
   const options = { windowsHide: true, timeout: OPEN_BROWSER_TIMEOUT_MS, signal }
   if (process.platform === 'win32') {
     await execFileAsync(
@@ -237,6 +237,18 @@ export class LiveMarketCalls {
   bindAccount(getAccount: () => MarketAccountBridge): void {
     if (this.closed) return
     this.getAccount = getAccount
+  }
+
+  // A theme install is initiated from the native Marketplace. Reuse the
+  // existing authenticated, origin-restricted account bridge for its files.
+  themeClient(): import('../../../src/host-services/themes').ThemeMarketClient {
+    return {
+      cloudEnabled: () => !this.closed && this.getAccount?.().cloudEnabled() === true,
+      call: (call) =>
+        new Promise<MarketCallAnswer>((resolve) => {
+          this.handleMarketCall({ marketResult: (_, answer) => resolve(answer) }, 0, call)
+        }),
+    }
   }
 
   handle(host: MarketCallHost, message: HostToMain): boolean {

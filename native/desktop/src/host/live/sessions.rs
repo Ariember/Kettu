@@ -987,6 +987,37 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn apply_restored_archives(
+        &mut self,
+        value: &Value,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Ok(summaries) = serde_json::from_value::<Vec<Summary>>(value.clone()) else {
+            return false;
+        };
+        if self.live.is_none() || !self.valid_catalog(&summaries, false) {
+            return false;
+        }
+        for summary in summaries {
+            // A summary event can restore this row before the settings reply.
+            // Preserve any draft started after that host event.
+            let was_archived = self
+                .live
+                .as_ref()
+                .and_then(|live| live.rows.get(&summary.id))
+                .is_some_and(|&index| self.sessions[index].archived);
+            let index = self.catalog_row(summary);
+            if was_archived {
+                self.live_drafts.drop_row(index);
+            }
+            if let Some(live) = &mut self.live {
+                live.archives.ids.retain(|id| *id != index);
+            }
+        }
+        self.sync_live_sessions(cx);
+        true
+    }
+
     pub(crate) fn receive_sessions(
         &mut self,
         id: usize,
@@ -995,6 +1026,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if token != 0 && self.receive_settings_archives(id, token, &result, cx) {
+            return;
+        }
         let Some(live) = &self.live else { return };
         if token == 0 {
             if id == 0

@@ -1,0 +1,501 @@
+use std::time::Duration;
+
+use gpui::{Context, Div, FontWeight, HighlightStyle, StyledText, Window, div, prelude::*, px};
+
+use super::{
+    ALL_SECTIONS, SearchResults, SectionId,
+    catalog::{Candidate, SearchHit, excerpt, highlights},
+    controls::{card, first_group_head, group_head, page_header},
+};
+use crate::{
+    Workbench,
+    ui::{Theme, col, icon, row},
+};
+
+fn highlighted(t: Theme, label: &str, words: &[&str]) -> StyledText {
+    let style = HighlightStyle {
+        background_color: Some(t.c("mark")),
+        ..Default::default()
+    };
+    StyledText::new(label.to_owned()).with_highlights(
+        highlights(label, words)
+            .into_iter()
+            .map(|range| (range, style)),
+    )
+}
+
+impl Workbench {
+    pub(super) fn search_installed_settings(
+        &mut self,
+        query: &str,
+        results: &mut SearchResults,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_remote_workspace() || query.trim().is_empty() {
+            return;
+        }
+        self.filter_client_settings(results, cx);
+        let lower = query.to_lowercase();
+        let terms: Vec<_> = lower.split_whitespace().collect();
+        if let Some(scope) = &self.settings.host_scope {
+            scope.search(&terms, results, self.theme);
+            return;
+        }
+        self.search_computers(&terms, results, cx);
+        self.search_permission_items(&terms, results, cx);
+        for (project, entry) in self
+            .live_memory
+            .search_entries(self.active, self.live.is_some())
+        {
+            let mut item = Candidate::new(&entry.id, &entry.title, &entry.description);
+            item.project = project;
+            results.add_item(&terms, "memory.entries", item);
+        }
+        if self.live.is_some() && self.services_ready() {
+            if self.live_settings.agents_overview.is_none()
+                && self.live_settings.agents_overview_token.is_none()
+                && !self.live_settings.agents_overview_failed
+            {
+                self.refresh_live_agents_overview(cx);
+            }
+            self.load_live_providers(cx);
+            self.ensure_live_roles_loaded(cx);
+        }
+        if let Some(snapshot) = &self.live_providers.snapshot {
+            for item in &snapshot.providers {
+                results.add_item(
+                    &terms,
+                    "providers.list",
+                    Candidate::new(
+                        &item.id,
+                        &item.name,
+                        item.host_label.as_deref().unwrap_or_default(),
+                    ),
+                );
+            }
+        }
+        if self.live_roles.is_loaded_for(self.active) {
+            for role in self.live_roles.user_roles() {
+                results.add_item(
+                    &terms,
+                    "agents.user-roles",
+                    Candidate::new(&role.slug, &role.title, &role.description),
+                );
+            }
+        }
+        let preview;
+        let harnesses = if self.live.is_none() {
+            self.search_agent_rows(
+                &terms,
+                results,
+                self.settings.preview_agents.iter().map(|a| {
+                    (
+                        &*a.id,
+                        &*a.name,
+                        a.harness_name,
+                        a.account_label,
+                        a.account_email.filter(|_| a.account_kind != "none"),
+                    )
+                }),
+            );
+            preview = super::harnesses::previews(self);
+            preview.as_slice()
+        } else if let Some(overview) = &self.live_settings.agents_overview {
+            self.search_agent_rows(
+                &terms,
+                results,
+                overview.agents.iter().map(|a| {
+                    (
+                        &*a.id,
+                        &*a.name,
+                        &*a.harness_name,
+                        a.account_label.as_deref(),
+                        a.account_email
+                            .as_deref()
+                            .filter(|_| a.account_kind != "none"),
+                    )
+                }),
+            );
+            overview.harnesses.as_slice()
+        } else {
+            &[]
+        };
+        if !harnesses.is_empty() {
+            results.retain(|hit| hit.key != "harnesses.installed");
+        }
+        for item in harnesses {
+            results.add_item(
+                &terms,
+                "harnesses.installed",
+                Candidate::new(
+                    &item.id,
+                    &item.name,
+                    item.version.as_deref().unwrap_or_default(),
+                ),
+            );
+        }
+    }
+
+    fn search_agent_rows<'a>(
+        &self,
+        terms: &[&str],
+        results: &mut SearchResults,
+        agents: impl ExactSizeIterator<
+            Item = (&'a str, &'a str, &'a str, Option<&'a str>, Option<&'a str>),
+        >,
+    ) {
+        let empty = agents.len() == 0;
+        results.retain(|hit| {
+            if empty {
+                hit.key != "agents.add-agent"
+            } else {
+                hit.key != "agents.agents"
+            }
+        });
+        for (id, name, harness, label, email) in agents {
+            let words = format!("{harness} {}", email.unwrap_or_default());
+            results.add_item(
+                terms,
+                "agents.agents",
+                Candidate::new(id, name, label.unwrap_or_default()).keywords(&words),
+            );
+        }
+    }
+
+    fn search_permission_items(
+        &mut self,
+        terms: &[&str],
+        results: &mut SearchResults,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_permission_search_items(cx);
+        for (key, rows) in [
+            ("computer-use.allowed-apps", self.allowed_app_search()),
+            ("project-config.permissions", self.project_consent_search()),
+        ] {
+            if !rows.is_empty() {
+                results.retain(|hit| hit.key != key);
+            }
+            for (id, name, detail, words) in &rows {
+                results.add_item(terms, key, Candidate::new(id, name, detail).keywords(words));
+            }
+        }
+    }
+
+    fn search_computers(
+        &mut self,
+        terms: &[&str],
+        results: &mut SearchResults,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() {
+            self.prepare_hosting_preview();
+        } else if results.per_section[SectionId::Remote.index()] > 0 {
+            self.load_live_hosting(cx);
+        }
+        let t = self.theme;
+        let status = self.live_hosts.incoming.snapshot.as_ref();
+        let hosts = self.live_hosts.snapshot.as_ref();
+        results.retain(|hit| {
+            hit.section != SectionId::Remote
+                || match hit.key {
+                    "hosts.this-computer" => status.is_none(),
+                    "remote.devices" => false,
+                    _ => match hit.row_id {
+                        "remote-access"
+                        | "remote-desktop-row"
+                        | "remote-this-computer"
+                        | "remote-self-naming"
+                        | "relay-push" => true,
+                        "remote-account-hosts" => self.account_hosts_visible(),
+                        "remote-auto-update-ssh" => {
+                            hosts.is_some_and(|s| s.auto_update_ssh_daemons.is_some())
+                        }
+                        "remote-relay-nodes" => hosts.is_some_and(|s| !s.relay_nodes.is_empty()),
+                        id => status.is_some_and(|s| s.has_setting_row(id)),
+                    },
+                }
+        });
+        if let Some(status) = status {
+            let mut meta = vec![t.setting("hosts.self.label")];
+            if status.named
+                && !self.sidebar.host_name.is_empty()
+                && self.sidebar.host_name != status.name
+            {
+                meta.push(&self.sidebar.host_name);
+            }
+            let version = t
+                .setting("hosts.version")
+                .replace("{{version}}", env!("KETTU_APP_VERSION"));
+            meta.push(&version);
+            results.add_item(
+                terms,
+                "hosts.this-computer",
+                Candidate::new("self", &status.name, &meta.join(" · ")),
+            );
+            for device in &status.devices {
+                results.add_item(
+                    terms,
+                    "remote.devices",
+                    Candidate::new(&device.id, &device.name, &device.search_label(t)),
+                );
+            }
+        }
+        if let Some(hosts) = hosts {
+            for host in &hosts.hosts {
+                if host.stop_reason != Some(crate::hosts_live::StopReason::OtherAccount) {
+                    results.add_item(
+                        terms,
+                        "hosts.hosts",
+                        Candidate::new(&host.id, &host.name, &host.search_label(t)),
+                    );
+                }
+            }
+        }
+    }
+
+    fn jump_to_setting(&mut self, hit: &SearchHit, window: &mut Window, cx: &mut Context<Self>) {
+        self.live_ssh.close_page();
+        self.leave_settings_archives(cx);
+        self.settings.open_section(hit.section);
+        if self.settings.host_scope.is_some() && super::HOST_SECTIONS.contains(&hit.section) {
+            self.flash_setting(hit.row_id, cx);
+            self.settings.flashed_item = hit
+                .item
+                .as_ref()
+                .filter(|item| !item.id.is_empty())
+                .map(|item| item.id.clone());
+            return;
+        }
+        self.settings.subpage = hit.subpage();
+        if let Some(item) = &hit.item {
+            let id = &item.id;
+            match hit.section {
+                SectionId::Providers => {
+                    if self.live_providers.selected_provider_id.as_ref() != Some(id) {
+                        self.select_live_provider(id.clone(), cx);
+                    }
+                }
+                SectionId::Roles => self.open_live_role_edit(id, window, cx),
+                SectionId::Agents => {
+                    let compact = self
+                        .live_settings
+                        .agents_overview
+                        .as_ref()
+                        .is_some_and(|o| {
+                            o.agents.iter().any(|a| a.id == *id && a.takes_auto_compact)
+                        });
+                    self.open_settings_agent(id, self.live.is_some(), compact, cx);
+                }
+                SectionId::Memory => {
+                    let entry = self
+                        .live_memory
+                        .search_entries(self.active, self.live.is_some())
+                        .find(|(project, entry)| {
+                            *project == item.project.as_deref() && entry.id == *id
+                        })
+                        .map(|(_, entry)| entry.clone());
+                    if let Some(entry) = entry {
+                        use crate::memory_live::MemoryScope;
+                        let scope = match &item.project {
+                            Some(project) => MemoryScope::Project {
+                                project: project.clone(),
+                            },
+                            None => MemoryScope::Global,
+                        };
+                        self.open_live_memory_detail(scope, entry, cx);
+                    }
+                }
+                SectionId::Remote if hit.key == "hosts.this-computer" => {
+                    self.flash_setting(hit.row_id, cx)
+                }
+                SectionId::Permissions => {
+                    self.flash_setting(hit.row_id, cx);
+                    self.settings.flashed_item = Some(id.clone());
+                }
+                _ => {}
+            }
+            cx.notify();
+        } else {
+            if hit.row_id == "remote-relay-regions" {
+                self.live_hosts.incoming.expanded_pool = Some("official".into());
+            }
+            self.flash_setting(hit.row_id, cx);
+        }
+    }
+
+    pub(crate) fn flash_setting(&mut self, row_id: &'static str, cx: &mut Context<Self>) {
+        self.settings.flashed_row = Some(row_id);
+        self.settings.flashed_item = None;
+        self.settings.flash_timer = None;
+        cx.notify();
+    }
+
+    pub(super) fn time_setting_flash(&mut self, cx: &mut Context<Self>) {
+        let duration = if self.theme.reduce_motion { 1200 } else { 1800 };
+        self.settings.flash_timer = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(duration))
+                .await;
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |this, cx| {
+                    this.settings.flashed_row = None;
+                    this.settings.flashed_item = None;
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    pub(super) fn render_search_results_page(
+        &self,
+        query_str: &str,
+        results: &SearchResults,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let query = query_str.trim();
+        let count = results.hits.len();
+        let title = t.setting("page.results");
+        if count == 0 {
+            let narrow = self.settings.narrow_page;
+            return col().child(page_header(t, title, "")).child(
+                col()
+                    .mt(px(16.))
+                    .items_center()
+                    .text_center()
+                    .px(px(if narrow { 18. } else { 24. }))
+                    .pt(px(if narrow { 36. } else { 48. }))
+                    .pb(px(if narrow { 40. } else { 52. }))
+                    .rounded(px(12.))
+                    .bg(t.c("shell-frame"))
+                    .border(px(0.5))
+                    .border_color(t.c("border-subtle"))
+                    .child(
+                        row()
+                            .size(px(42.))
+                            .justify_center()
+                            .rounded(px(11.))
+                            .bg(t.c("shell-chip"))
+                            .child(icon("Search01Icon", 18., t.c("shell-muted"))),
+                    )
+                    .child(
+                        div()
+                            .mt(px(16.))
+                            .text_size(px(t.ui))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("shell-strong"))
+                            .child(t.setting("page.noMatch").replace("{{query}}", query)),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.))
+                            .max_w(px(430.))
+                            .text_size(px(t.ui))
+                            .line_height(px(20.))
+                            .text_color(t.c("shell-muted"))
+                            .child(t.setting("page.noMatchHint")),
+                    ),
+            );
+        }
+        let summary = if count == 1 {
+            t.setting("page.resultsLine_one")
+        } else {
+            t.setting("page.resultsLine_other")
+        }
+        .replace("{{count}}", &count.to_string())
+        .replace("{{query}}", query);
+        let mut root = col().child(page_header(t, title, &summary));
+        let lower = query.to_lowercase();
+        let words: Vec<_> = lower.split_whitespace().collect();
+        let mut first = true;
+        for &section in ALL_SECTIONS {
+            let size = results.per_section[section.index()];
+            if size == 0 {
+                continue;
+            }
+            let heading = if first { first_group_head } else { group_head };
+            first = false;
+            let mut group = card(t, false);
+            for (position, (idx, hit)) in results
+                .hits
+                .iter()
+                .enumerate()
+                .filter(|(_, hit)| hit.section == section)
+                .enumerate()
+            {
+                let hit = hit.clone();
+                let (title, detail) = if let Some(item) = &hit.item {
+                    (item.name.as_str(), item.detail.as_str())
+                } else {
+                    (
+                        hit.title[usize::from(t.zh)],
+                        hit.description[usize::from(t.zh)],
+                    )
+                };
+                let desc = excerpt(detail, &words);
+                let label = col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(t.ui))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("shell-strong"))
+                            .child(highlighted(t, title, &words)),
+                    )
+                    .when(!desc.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(t.ui - 1.))
+                                .line_height(px(16.))
+                                .line_clamp(2)
+                                .text_color(t.c("shell-muted"))
+                                .child(highlighted(t, &desc, &words)),
+                        )
+                    });
+                group = group.child(
+                    crate::ui::test_target(row(), &format!("setting-result-{}", hit.row_id))
+                        .id(("settings-hit", idx))
+                        .role(gpui::Role::Button)
+                        .aria_label(title.to_owned())
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                        .cursor_pointer()
+                        .relative()
+                        .when(position != 0, |s| {
+                            s.border_t(px(0.5)).border_color(t.c("border-subtle"))
+                        })
+                        .min_h(px(60.))
+                        .py(px(10.))
+                        .pl(px(16.))
+                        .pr(px(12.))
+                        .gap(px(12.))
+                        .group("settings-result")
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(4.))
+                                .right(px(4.))
+                                .top(px(3.))
+                                .bottom(px(3.))
+                                .rounded(px(9.))
+                                .group_hover("settings-result", |s| s.bg(t.c("shell-hover"))),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.jump_to_setting(&hit, window, cx)
+                        }))
+                        .child(label)
+                        .child(icon("ArrowRight01Icon", 14., t.c("shell-faint"))),
+                );
+            }
+            root = root
+                .child(heading(t, section.title(t), Some(size), None, None))
+                .child(group);
+        }
+        root
+    }
+}

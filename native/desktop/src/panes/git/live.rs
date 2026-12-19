@@ -1158,8 +1158,8 @@ fn inline_diff(state: &State, height: f32, t: Theme, cx: &Context<Workbench>) ->
             .h(px(viewport))
             .w_full()
             .min_w_0()
-            .font_family(MONO_FONT)
-            .text_size(px(11.5))
+            .font_family(gpui_component::Theme::global(cx).mono_font_family.clone())
+            .text_size(gpui_component::Theme::global(cx).mono_font_size)
             .line_height(px(21.))
             .whitespace_nowrap();
             return frame

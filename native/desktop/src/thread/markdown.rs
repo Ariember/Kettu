@@ -45,6 +45,18 @@ pub(super) enum SynKind {
 
 impl SynKind {
     pub fn style(self, t: Theme) -> HighlightStyle {
+        let role = match self {
+            Self::Keyword => Some("keyword"),
+            Self::StringLit => Some("string"),
+            Self::Number => Some("number"),
+            Self::Function => Some("function"),
+            Self::TypeName => Some("type"),
+            Self::Comment => Some("comment"),
+            _ => None,
+        };
+        if let Some(style) = role.and_then(|key| crate::settings::themes::syntax_style(t, key)) {
+            return style;
+        }
         match self {
             Self::Keyword => HighlightStyle {
                 color: Some(t.c("syntax-keyword")),
@@ -1443,7 +1455,7 @@ pub(super) fn render_markdown_doc_with_reply_commands(
         .w_full()
         .min_w_0()
         .gap(px(10.0))
-        .font_family(rctx.settings.prose_family())
+        .font(rctx.settings.prose_font())
         .text_size(px(t.prose))
         .line_height(px((t.prose * 1.65).round()))
         .text_color(t.c("shell-row"));
@@ -1904,10 +1916,14 @@ fn render_code_frame(
         .px(px(12.0))
         .pt(px(if compact { 9.0 } else { 4.0 }))
         .pb(px(10.0))
-        .font_family(rctx.settings.code_family())
+        .font(rctx.settings.code_font())
         .text_size(px(rctx.settings.code_px()))
         .line_height(px((rctx.settings.code_px() * 1.65).round()))
-        .text_color(t.c("text-primary"))
+        .text_color(crate::settings::themes::syntax_color(
+            t,
+            "editor",
+            "text-primary",
+        ))
         .when(!wrap, |d| d.overflow_x_scroll())
         .when(!compact, |d| {
             d.child(
@@ -1916,7 +1932,11 @@ fn render_code_frame(
                     .w(px(gutter_w))
                     .pr(px(12.0))
                     .text_align(TextAlign::Right)
-                    .text_color(t.c("text-disabled"))
+                    .text_color(crate::settings::themes::syntax_color(
+                        t,
+                        "gutter",
+                        "text-disabled",
+                    ))
                     .whitespace_nowrap()
                     .child(line_nums),
             )
@@ -1941,7 +1961,10 @@ fn render_code_frame(
         .w_full()
         .min_w_0()
         .relative()
-        .rounded(px(10.0))
+        .rounded(px(crate::settings::themes::radius(
+            "code-block-radius",
+            10.,
+        )))
         .bg(t.c("bg-code-block"))
         .border_1()
         .border_color(t.c("border-subtle"))

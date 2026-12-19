@@ -1,28 +1,27 @@
 //! Live Settings > Memory state, host service responses, and pure validation helpers
 //! for GPUI `--live` mode (`memory.*`).
+mod catalog;
+mod preview;
+
+use catalog::Catalog;
+pub(crate) use catalog::{MemoryBackend, ProjectItem, Routing};
+
 use std::collections::HashSet;
 
-use gpui::{AppContext as _, Context, Entity, Subscription, Window};
+use gpui::{AppContext as _, Context, Entity, Focusable, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::{Page, Workbench, settings::SectionId, ui::Theme};
+use crate::{Workbench, actions::Overlay, settings::SectionId, ui::Theme};
 
 pub(crate) const MEMORY_TITLE_CHARS: usize = 80;
 pub(crate) const MEMORY_DESCRIPTION_CHARS: usize = 200;
 pub(crate) const MEMORY_BODY_CHARS: usize = 8_000;
 pub(crate) const MEMORY_PAGE_SIZE: usize = 20;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum MemoryLayerTab {
-    #[default]
-    Global,
-    Project,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "layer", rename_all = "lowercase")]
 pub(crate) enum MemoryScope {
     Global,
@@ -65,6 +64,8 @@ pub(crate) enum MemoryLayerState {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MemoryLayerStatus {
+    #[serde(default)]
+    pub(crate) backend_id: String,
     pub(crate) backend_name: String,
     #[serde(default)]
     pub(crate) external: bool,
@@ -96,6 +97,12 @@ pub(crate) struct MemoryLayers {
 pub(crate) struct MemoryOverview {
     pub(crate) enabled: bool,
     #[serde(default)]
+    pub(crate) bot_enabled: Option<bool>,
+    #[serde(default)]
+    pub(crate) routing: Routing,
+    #[serde(default)]
+    pub(crate) global_entries: Option<Vec<MemoryEntry>>,
+    #[serde(default)]
     pub(crate) importable: usize,
     #[serde(default)]
     pub(crate) global_count: usize,
@@ -117,6 +124,8 @@ pub(crate) struct MemoryEntry {
     pub(crate) updated_at: i64,
     #[serde(default)]
     pub(crate) source_agent_id: Option<String>,
+    #[serde(default)]
+    pub(crate) source_session_id: Option<String>,
     #[serde(default)]
     pub(crate) read_only: bool,
     #[serde(default)]
@@ -199,7 +208,7 @@ pub(crate) enum MemoryView {
     Detail {
         scope: MemoryScope,
         entry_id: String,
-        entry: Option<MemoryEntry>,
+        entry: Option<std::sync::Arc<MemoryEntry>>,
         loading: bool,
         error: Option<String>,
     },
@@ -214,14 +223,8 @@ pub(crate) enum MemoryView {
 #[serde(rename_all = "camelCase")]
 struct OverviewResponse {
     revision: u64,
-    enabled: bool,
-    #[serde(default)]
-    importable: usize,
-    #[serde(default)]
-    global_count: usize,
-    #[serde(default)]
-    projects: Vec<MemoryProject>,
-    layers: MemoryLayers,
+    #[serde(flatten)]
+    overview: MemoryOverview,
 }
 
 #[derive(Deserialize)]
@@ -353,7 +356,7 @@ pub(crate) struct LiveMemoryInputs {
     pub(crate) title: Entity<InputState>,
     pub(crate) description: Entity<InputState>,
     pub(crate) body: Entity<TextareaState>,
-    last_zh: Option<bool>,
+    last_locale: Option<(bool, bool)>,
     _subs: Vec<Subscription>,
 }
 
@@ -368,7 +371,7 @@ pub(crate) struct State {
     bound_row: Option<usize>,
     revision: u64,
 
-    pub(crate) active_layer: MemoryLayerTab,
+    pub(crate) catalog: Catalog,
     pub(crate) selected_project: Option<String>,
 
     pub(crate) search_query: String,
@@ -384,22 +387,31 @@ pub(crate) struct State {
     pub(crate) view: MemoryView,
     detail_pending: Option<PendingDetail>,
     pub(crate) editor_draft: MemoryDraft,
+    editing_original: Option<MemoryEntry>,
     pub(crate) editor_validation: Option<ValidationError>,
 
     mutation_pending: Option<PendingMutation>,
     pub(crate) mutation_error: Option<String>,
 
-    pub(crate) confirm_toggle_enabled: Option<bool>,
     pub(crate) confirm_remove: Option<(MemoryScope, String, String)>,
-    pub(crate) confirm_move_to_global: Option<(String, String, String)>,
 
     pub(crate) inputs: Option<LiveMemoryInputs>,
     syncing_inputs: bool,
 }
 
 impl State {
-    pub(crate) fn overview_loading(&self) -> bool {
-        self.overview_pending.is_some()
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.catalog.import_open || self.confirm_remove.is_some()
+    }
+
+    pub(crate) fn editor_ready(&self) -> bool {
+        !self.mutation_busy()
+            && !self.editor_draft.title.trim().is_empty()
+            && self.editing_original.as_ref().is_none_or(|entry| {
+                entry.title != self.editor_draft.title
+                    || entry.description != self.editor_draft.description
+                    || entry.body != self.editor_draft.body
+            })
     }
 
     pub(crate) fn query_loading(&self) -> bool {
@@ -414,29 +426,44 @@ impl State {
         self.query_loaded
     }
 
+    /// Settings search sees loaded summaries only. Typing into another
+    /// section must not query a provider or scan project memory directories.
+    pub(crate) fn search_entries(
+        &self,
+        active: usize,
+        live: bool,
+    ) -> impl Iterator<Item = (Option<&str>, &MemoryEntry)> {
+        let overview = self.overview.as_ref().filter(|_| {
+            self.overview_loaded
+                && self.overview_error.is_none()
+                && (!live
+                    || (self.bound_row == Some(active)
+                        && !self.overview_dirty
+                        && self.overview_pending.is_none()))
+        });
+        let global = overview
+            .filter(|ov| ov.layers.global.is_ready())
+            .and_then(|ov| {
+                ov.global_entries.as_deref().or_else(|| {
+                    (self.query_loaded && !self.query_dirty && self.query_error.is_none())
+                        .then_some(self.query_items.as_slice())
+                })
+            })
+            .unwrap_or_default();
+        let projects = overview.is_some_and(|ov| ov.layers.project.is_ready())
+            && self.catalog.project_loaded
+            && self.catalog.project_error.is_none();
+        global.iter().map(|entry| (None, entry)).chain(
+            self.catalog
+                .projects
+                .iter()
+                .filter(move |_| projects)
+                .map(|item| (Some(item.project.as_str()), &item.entry)),
+        )
+    }
+
     pub(crate) fn mutation_busy(&self) -> bool {
-        self.mutation_pending.is_some()
-    }
-
-    pub(crate) fn active_layer_status(&self) -> Option<&MemoryLayerStatus> {
-        let ov = self.overview.as_ref()?;
-        Some(match self.active_layer {
-            MemoryLayerTab::Global => &ov.layers.global,
-            MemoryLayerTab::Project => &ov.layers.project,
-        })
-    }
-
-    pub(crate) fn current_scope(&self) -> Option<MemoryScope> {
-        match self.active_layer {
-            MemoryLayerTab::Global => Some(MemoryScope::Global),
-            MemoryLayerTab::Project => {
-                self.selected_project
-                    .as_ref()
-                    .map(|project| MemoryScope::Project {
-                        project: project.clone(),
-                    })
-            }
-        }
+        self.mutation_pending.is_some() || self.catalog.is_mutating()
     }
 
     pub(crate) fn selected_project_info(&self) -> Option<&MemoryProject> {
@@ -455,21 +482,26 @@ impl State {
             .map_or(path, |p| p.name.as_str())
     }
 
-    pub(crate) fn current_scope_ready(&self) -> bool {
-        self.active_layer_status()
-            .is_some_and(MemoryLayerStatus::is_ready)
-            && self.current_scope().is_some()
+    fn global_ready(&self) -> bool {
+        self.overview
+            .as_ref()
+            .is_some_and(|ov| ov.layers.global.is_ready())
     }
 
     fn reconcile_selected_project(&mut self) {
         let Some(ov) = &self.overview else {
             self.selected_project = None;
+            self.catalog.all_projects = false;
             return;
         };
+        let nonempty = ov.projects.iter().filter(|p| p.count > 0).count();
         let keep = self
             .selected_project
-            .as_deref()
-            .is_some_and(|path| ov.projects.iter().any(|p| p.path == path));
+            .as_ref()
+            .is_some_and(|path| ov.projects.iter().any(|p| &p.path == path));
+        self.catalog.all_projects = !ov.layers.project.external
+            && nonempty != 0
+            && (self.catalog.all_projects || (!keep && nonempty > 1));
         if !keep {
             self.selected_project = ov
                 .projects
@@ -477,14 +509,8 @@ impl State {
                 .find(|p| p.count > 0)
                 .or_else(|| ov.projects.first())
                 .map(|p| p.path.clone());
-            if self.active_layer == MemoryLayerTab::Project {
-                self.query_items.clear();
-                self.query_loaded = false;
-                self.query_has_more = false;
-                self.query_total = None;
-                self.query_dirty = true;
-            }
         }
+        self.catalog.invalidate_projects();
     }
 
     fn reset_query_for_scope_change(&mut self) {
@@ -497,7 +523,6 @@ impl State {
         self.query_error = None;
         self.query_dirty = true;
         self.confirm_remove = None;
-        self.confirm_move_to_global = None;
         self.mutation_error = None;
     }
 
@@ -553,23 +578,15 @@ impl State {
                     Ok(resp) => {
                         if resp.revision >= self.revision {
                             self.revision = resp.revision;
-                            self.overview = Some(MemoryOverview {
-                                enabled: resp.enabled,
-                                importable: resp.importable,
-                                global_count: resp.global_count,
-                                projects: resp.projects,
-                                layers: resp.layers,
-                            });
-                            if self.confirm_toggle_enabled == Some(resp.enabled) {
-                                self.confirm_toggle_enabled = None;
-                            }
+                            self.overview = Some(resp.overview);
+                            self.query_dirty = true;
                             self.reconcile_selected_project();
                         }
                         self.overview_loaded = true;
                         self.overview_dirty = false;
                         self.overview_error = None;
                         let reload_query = matches!(self.view, MemoryView::List)
-                            && self.current_scope_ready()
+                            && self.global_ready()
                             && (!self.query_loaded || self.query_dirty || pending.manual);
                         ReceiveEffects {
                             changed: true,
@@ -611,9 +628,7 @@ impl State {
                     notice: None,
                 };
             }
-            if self.current_scope().as_ref() != Some(&pending.scope)
-                || self.search_query != pending.query
-            {
+            if pending.scope != MemoryScope::Global || self.search_query != pending.query {
                 return ReceiveEffects::default();
             }
             return match result {
@@ -692,7 +707,7 @@ impl State {
                         self.view = MemoryView::Detail {
                             scope: pending.scope,
                             entry_id: pending.entry_id,
-                            entry: resp.entry,
+                            entry: resp.entry.map(Into::into),
                             loading: false,
                             error: None,
                         };
@@ -759,12 +774,13 @@ impl State {
                         }
                         self.mutation_error = None;
                         self.editor_validation = None;
+                        self.editing_original = None;
                         self.editor_draft = MemoryDraft::default();
                         let entry_id = resp.entry.id.clone();
                         self.view = MemoryView::Detail {
                             scope: resp.scope,
                             entry_id,
-                            entry: Some(resp.entry),
+                            entry: Some(resp.entry.into()),
                             loading: false,
                             error: None,
                         };
@@ -799,7 +815,8 @@ impl State {
                         }
                         self.mutation_error = None;
                         self.confirm_remove = None;
-                        if self.current_scope().as_ref() == Some(&resp.scope) {
+                        self.catalog.dialog_focus = None;
+                        if resp.scope == MemoryScope::Global {
                             self.query_items.retain(|e| e.id != resp.id);
                         }
                         self.view = MemoryView::List;
@@ -829,14 +846,12 @@ impl State {
                             self.revision = resp.revision;
                         }
                         self.mutation_error = None;
-                        self.confirm_move_to_global = None;
-                        self.active_layer = MemoryLayerTab::Global;
                         self.reset_query_for_scope_change();
                         let entry_id = resp.entry.id.clone();
                         self.view = MemoryView::Detail {
                             scope: MemoryScope::Global,
                             entry_id,
-                            entry: Some(resp.entry),
+                            entry: Some(resp.entry.into()),
                             loading: false,
                             error: None,
                         };
@@ -866,7 +881,6 @@ impl State {
                             self.revision = resp.revision;
                         }
                         self.mutation_error = None;
-                        self.confirm_toggle_enabled = None;
                         if let Some(ov) = &mut self.overview {
                             ov.enabled = resp.enabled;
                         }
@@ -946,31 +960,50 @@ pub(crate) fn error_label(code: &str, t: Theme) -> &'static str {
 }
 
 pub(crate) fn format_memory_timestamp(ms: i64, zh: bool) -> String {
-    let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000) else {
-        return String::new();
-    };
-    let local = UtcOffset::current_local_offset()
-        .map(|offset| utc.to_offset(offset))
-        .unwrap_or(utc);
-    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-    if local.date() == now.date() {
-        format!("{:02}:{:02}", local.hour(), local.minute())
-    } else if zh {
-        format!(
-            "{}月{}日 {:02}:{:02}",
-            local.month() as u8,
-            local.day(),
-            local.hour(),
-            local.minute()
-        )
-    } else {
-        format!(
-            "{:02}-{:02} {:02}:{:02}",
-            local.month() as u8,
-            local.day(),
-            local.hour(),
-            local.minute()
-        )
+    let now = OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    relative_timestamp(ms, now, zh)
+}
+
+fn relative_timestamp(ms: i64, now: i64, zh: bool) -> String {
+    let minutes = now.saturating_sub(ms).max(0) / 60_000;
+    match minutes {
+        0 => if zh { "刚刚" } else { "just now" }.to_owned(),
+        1..=59 => {
+            if zh {
+                format!("{minutes} 分钟前")
+            } else {
+                format!("{minutes} min ago")
+            }
+        }
+        60..=1439 => {
+            if zh {
+                format!("{} 小时前", minutes / 60)
+            } else {
+                format!("{} h ago", minutes / 60)
+            }
+        }
+        1440..=2879 => if zh { "昨天" } else { "yesterday" }.to_owned(),
+        2880..=10079 => {
+            if zh {
+                format!("{} 天前", minutes / 1440)
+            } else {
+                format!("{} days ago", minutes / 1440)
+            }
+        }
+        _ => {
+            let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+            else {
+                return String::new();
+            };
+            let local = UtcOffset::local_offset_at(utc)
+                .map(|offset| utc.to_offset(offset))
+                .unwrap_or(utc);
+            if zh {
+                format!("{}月{}日", local.month() as u8, local.day())
+            } else {
+                format!("{} {}", &local.month().to_string()[..3], local.day())
+            }
+        }
     }
 }
 
@@ -979,14 +1012,20 @@ fn notice_label(kind: NoticeKind, t: Theme) -> &'static str {
         NoticeKind::Refreshed => t.tr("Memory refreshed.", "记忆已刷新。"),
         NoticeKind::Created => t.tr("Memory entry added.", "已添加记忆条目。"),
         NoticeKind::Saved => t.tr("Memory entry updated.", "已更新记忆条目。"),
-        NoticeKind::Removed => t.tr("Memory entry deleted.", "已删除记忆条目。"),
-        NoticeKind::MovedToGlobal => t.tr("Moved to global memory.", "已移至全局记忆。"),
+        NoticeKind::Removed => t.setting("memory.entry.remove.done"),
+        NoticeKind::MovedToGlobal => t.setting("memory.entry.move.done"),
         NoticeKind::Enabled => t.tr("Memory enabled.", "已开启记忆。"),
         NoticeKind::Disabled => t.tr("Memory turned off.", "已关闭记忆。"),
     }
 }
 
 impl Workbench {
+    fn memory_settings_visible(&self) -> bool {
+        self.overlay == Some(Overlay::Settings)
+            && self.settings.section == SectionId::Memory
+            && self.settings.host_scope.is_none()
+    }
+
     pub(crate) fn receive_memory(
         &mut self,
         id: usize,
@@ -996,6 +1035,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let active = self.active;
+        if self.accept_memory_catalog_response(id, token, &result, cx) {
+            return;
+        }
         let fx = self.live_memory.apply_response(id, token, active, result);
         if fx.sync_inputs {
             self.sync_live_memory_inputs(window, cx);
@@ -1003,8 +1045,7 @@ impl Workbench {
         if let Some(kind) = fx.notice {
             self.notice(notice_label(kind, self.theme), cx);
         }
-        let memory_visible =
-            self.page == Page::Settings && self.settings.section == SectionId::Memory;
+        let memory_visible = self.memory_settings_visible();
         if memory_visible && self.services_ready() {
             if fx.reload_overview {
                 self.request_live_memory_overview(false, cx);
@@ -1026,8 +1067,14 @@ impl Workbench {
         let t = self.theme;
         if self.live_memory.inputs.is_none() {
             let search = cx.new(|cx| InputState::new(window, cx));
-            let title = cx.new(|cx| InputState::new(window, cx));
-            let description = cx.new(|cx| InputState::new(window, cx));
+            let title = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .validate(|value, _| value.chars().count() <= MEMORY_TITLE_CHARS)
+            });
+            let description = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .validate(|value, _| value.chars().count() <= MEMORY_DESCRIPTION_CHARS)
+            });
             let body = cx.new(|cx| TextareaState::new(window, cx));
 
             let mut subs = Vec::with_capacity(4);
@@ -1036,8 +1083,11 @@ impl Workbench {
                     &search,
                     window,
                     |this, entity, ev: &InputEvent, _, cx| match ev {
-                        InputEvent::Change => {
-                            cx.notify();
+                        InputEvent::Change if !entity.read(cx).is_composing() => {
+                            this.schedule_memory_search(
+                                entity.read(cx).value().trim().to_owned(),
+                                cx,
+                            );
                         }
                         InputEvent::PressEnter { .. } if !entity.read(cx).is_composing() => {
                             let next = entity.read(cx).value().trim().to_owned();
@@ -1080,46 +1130,52 @@ impl Workbench {
                 title,
                 description,
                 body,
-                last_zh: None,
+                last_locale: None,
                 _subs: subs,
             });
             self.sync_live_memory_inputs(window, cx);
         }
 
+        let semantic = self.live_memory.overview.as_ref().is_some_and(|ov| {
+            [&ov.layers.global, &ov.layers.project]
+                .iter()
+                .any(|s| s.is_ready() && s.capabilities.semantic_search)
+        });
         if let Some(inputs) = &mut self.live_memory.inputs
-            && inputs.last_zh != Some(t.zh)
+            && inputs.last_locale != Some((t.zh, semantic))
         {
-            inputs.last_zh = Some(t.zh);
-            let search = inputs.search.clone();
-            let title = inputs.title.clone();
-            let description = inputs.description.clone();
-            let body = inputs.body.clone();
-            search.update(cx, |s, cx| {
-                s.set_placeholder(t.tr("Search memory…", "搜索记忆…"), window, cx);
-            });
-            title.update(cx, |s, cx| {
-                s.set_placeholder(t.tr("Entry title", "记忆标题"), window, cx);
-            });
-            description.update(cx, |s, cx| {
+            inputs.last_locale = Some((t.zh, semantic));
+            inputs.search.update(cx, |s, cx| {
                 s.set_placeholder(
-                    t.tr(
-                        "One-line summary shown in the session index",
-                        "单行摘要，供会话索引展示",
-                    ),
+                    t.setting(if semantic {
+                        "memory.search.semanticPlaceholder"
+                    } else {
+                        "memory.search.placeholder"
+                    }),
                     window,
                     cx,
                 );
             });
-            body.update(cx, |s, cx| {
+            inputs.title.update(cx, |s, cx| {
+                s.set_placeholder(t.setting("memory.editor.titlePlaceholder"), window, cx);
+            });
+            inputs.description.update(cx, |s, cx| {
                 s.set_placeholder(
-                    t.tr(
-                        "Details in Markdown (no secrets or credentials)…",
-                        "详细内容（支持 Markdown，请勿写入密钥或凭据）…",
-                    ),
+                    t.setting("memory.editor.descriptionPlaceholder"),
                     window,
                     cx,
                 );
             });
+            inputs.body.update(cx, |s, cx| {
+                s.set_placeholder(t.setting("memory.editor.bodyPlaceholder"), window, cx);
+            });
+        }
+    }
+
+    fn focus_memory_title(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(inputs) = &self.live_memory.inputs {
+            let focus = inputs.title.read(cx).focus_handle(cx);
+            window.on_next_frame(move |window, cx| focus.focus(window, cx));
         }
     }
 
@@ -1139,7 +1195,11 @@ impl Workbench {
     }
 
     pub(crate) fn ensure_live_memory_loaded(&mut self, cx: &mut Context<Self>) {
-        if self.live.is_none() || !self.services_ready() {
+        if self.live.is_none() {
+            self.ensure_memory_preview();
+            return;
+        }
+        if !self.services_ready() {
             return;
         }
         let active = self.active;
@@ -1148,6 +1208,7 @@ impl Workbench {
             self.live_memory.overview_pending = None;
             self.live_memory.query_pending = None;
             self.live_memory.detail_pending = None;
+            self.live_memory.catalog.invalidate_projects();
             self.live_memory.overview_dirty = true;
             self.live_memory.query_dirty = true;
         }
@@ -1161,13 +1222,14 @@ impl Workbench {
 
         let need_query = self.live_memory.overview_loaded
             && matches!(self.live_memory.view, MemoryView::List)
-            && self.live_memory.current_scope_ready()
+            && self.live_memory.global_ready()
             && self.live_memory.query_pending.is_none()
             && ((!self.live_memory.query_loaded && self.live_memory.query_error.is_none())
                 || self.live_memory.query_dirty);
         if need_query {
             self.request_live_memory_query(false, cx);
         }
+        self.ensure_memory_catalog(cx);
     }
 
     pub(crate) fn refresh_live_memory(&mut self, cx: &mut Context<Self>) {
@@ -1178,9 +1240,7 @@ impl Workbench {
         self.live_memory.query_error = None;
         self.live_memory.mutation_error = None;
         self.request_live_memory_overview(true, cx);
-        if self.live_memory.current_scope_ready()
-            && matches!(self.live_memory.view, MemoryView::List)
-        {
+        if self.live_memory.global_ready() && matches!(self.live_memory.view, MemoryView::List) {
             self.request_live_memory_query(false, cx);
         }
     }
@@ -1198,13 +1258,16 @@ impl Workbench {
     }
 
     pub(crate) fn request_live_memory_query(&mut self, append: bool, cx: &mut Context<Self>) {
-        if self.live.is_none() || !self.services_ready() || !self.live_memory.current_scope_ready()
-        {
+        if !self.live_memory.global_ready() {
             return;
         }
-        let Some(scope) = self.live_memory.current_scope() else {
+        if self.live_memory.filter_builtin_global() {
             return;
-        };
+        }
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let scope = MemoryScope::Global;
         let offset = if append {
             self.live_memory.query_items.len()
         } else {
@@ -1244,57 +1307,15 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn switch_live_memory_layer(
-        &mut self,
-        layer: MemoryLayerTab,
-        cx: &mut Context<Self>,
-    ) {
-        if self.live_memory.active_layer == layer {
-            return;
-        }
-        self.live_memory.active_layer = layer;
-        self.live_memory.view = MemoryView::List;
-        self.live_memory.reset_query_for_scope_change();
-        if self.live_memory.current_scope_ready() {
-            self.request_live_memory_query(false, cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn select_live_memory_project(
-        &mut self,
-        project_path: String,
-        cx: &mut Context<Self>,
-    ) {
-        let authorized = self
-            .live_memory
-            .overview
-            .as_ref()
-            .is_some_and(|ov| ov.projects.iter().any(|p| p.path == project_path));
-        if !authorized {
-            return;
-        }
-        if self.live_memory.selected_project.as_deref() == Some(project_path.as_str()) {
-            return;
-        }
-        self.live_memory.selected_project = Some(project_path);
-        self.live_memory.active_layer = MemoryLayerTab::Project;
-        self.live_memory.view = MemoryView::List;
-        self.live_memory.reset_query_for_scope_change();
-        if self.live_memory.current_scope_ready() {
-            self.request_live_memory_query(false, cx);
-        }
-        cx.notify();
-    }
-
     pub(crate) fn submit_live_memory_search(&mut self, next: String, cx: &mut Context<Self>) {
         let trimmed = next.trim().to_owned();
         if self.live_memory.search_query == trimmed && self.live_memory.query_loaded {
             return;
         }
         self.live_memory.search_query = trimmed;
+        self.live_memory.catalog.clear_projects();
         self.live_memory.reset_query_for_scope_change();
-        if self.live_memory.current_scope_ready() {
+        if self.live_memory.global_ready() {
             self.request_live_memory_query(false, cx);
         }
         cx.notify();
@@ -1315,14 +1336,14 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let entry_id = entry.id.clone();
+        self.settings.scroll_epoch += 1;
         self.live_memory.confirm_remove = None;
-        self.live_memory.confirm_move_to_global = None;
         self.live_memory.mutation_error = None;
         self.live_memory.view = MemoryView::Detail {
             scope: scope.clone(),
             entry_id: entry_id.clone(),
-            entry: Some(entry),
-            loading: true,
+            entry: Some(entry.into()),
+            loading: self.live.is_some(),
             error: None,
         };
         self.request_live_memory_get(scope, entry_id, cx);
@@ -1362,16 +1383,18 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.live_memory.confirm_remove = None;
-        self.live_memory.confirm_move_to_global = None;
         self.live_memory.mutation_error = None;
         self.live_memory.editor_validation = None;
         self.live_memory.editor_draft = MemoryDraft::default();
+        self.settings.scroll_epoch += 1;
+        self.live_memory.editing_original = None;
         self.live_memory.view = MemoryView::Editor {
             scope,
             entry_id: None,
             expected_updated_at: None,
         };
         self.sync_live_memory_inputs(window, cx);
+        self.focus_memory_title(window, cx);
         cx.notify();
     }
 
@@ -1386,9 +1409,9 @@ impl Workbench {
             return;
         }
         self.live_memory.confirm_remove = None;
-        self.live_memory.confirm_move_to_global = None;
         self.live_memory.mutation_error = None;
         self.live_memory.editor_validation = None;
+        self.live_memory.editing_original = Some(entry.clone());
         self.live_memory.editor_draft = MemoryDraft {
             title: entry.title,
             description: entry.description,
@@ -1400,17 +1423,39 @@ impl Workbench {
             expected_updated_at: Some(entry.updated_at),
         };
         self.sync_live_memory_inputs(window, cx);
+        self.focus_memory_title(window, cx);
         cx.notify();
     }
 
+    pub(crate) fn cancel_memory_editor(&mut self, cx: &mut Context<Self>) {
+        if self.live_memory.mutation_busy() {
+            return;
+        }
+        if let Some(entry) = self.live_memory.editing_original.take()
+            && let MemoryView::Editor { scope, .. } = self.live_memory.view.clone()
+        {
+            self.live_memory.editor_draft = Default::default();
+            self.live_memory.editor_validation = None;
+            self.live_memory.mutation_error = None;
+            self.open_live_memory_detail(scope, entry, cx);
+        } else {
+            self.back_to_live_memory_list(cx);
+        }
+    }
+
     pub(crate) fn back_to_live_memory_list(&mut self, cx: &mut Context<Self>) {
+        if self.live_memory.mutation_busy() {
+            return;
+        }
+        self.settings.scroll_epoch += 1;
+        self.live_memory.editing_original = None;
+        self.live_memory.editor_draft = Default::default();
         self.live_memory.view = MemoryView::List;
         self.live_memory.detail_pending = None;
         self.live_memory.confirm_remove = None;
-        self.live_memory.confirm_move_to_global = None;
         self.live_memory.mutation_error = None;
         self.live_memory.editor_validation = None;
-        if self.live_memory.current_scope_ready()
+        if self.live_memory.global_ready()
             && (!self.live_memory.query_loaded || self.live_memory.query_dirty)
         {
             self.request_live_memory_query(false, cx);
@@ -1419,7 +1464,7 @@ impl Workbench {
     }
 
     pub(crate) fn save_live_memory_editor(&mut self, cx: &mut Context<Self>) {
-        if self.live.is_none() || !self.services_ready() || self.live_memory.mutation_busy() {
+        if (self.live.is_some() && !self.services_ready()) || !self.live_memory.editor_ready() {
             return;
         }
         let MemoryView::Editor {
@@ -1441,6 +1486,10 @@ impl Workbench {
         self.live_memory.editor_validation = None;
         self.live_memory.mutation_error = None;
         let id = self.active;
+        if self.live.is_none() {
+            self.preview_save_memory(scope, entry_id, clean, cx);
+            return;
+        }
         let payload = match (entry_id, expected_updated_at) {
             (Some(eid), Some(ts)) => json!({
                 "action": "save",
@@ -1484,11 +1533,15 @@ impl Workbench {
         expected_updated_at: i64,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || !self.services_ready() || self.live_memory.mutation_busy() {
+        if (self.live.is_some() && !self.services_ready()) || self.live_memory.mutation_busy() {
             return;
         }
         self.live_memory.mutation_error = None;
         let id = self.active;
+        if self.live.is_none() {
+            self.preview_remove_memory(scope, entry_id, cx);
+            return;
+        }
         let payload = json!({
             "action": "remove",
             "scope": scope,
@@ -1513,11 +1566,15 @@ impl Workbench {
         expected_updated_at: i64,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || !self.services_ready() || self.live_memory.mutation_busy() {
+        if (self.live.is_some() && !self.services_ready()) || self.live_memory.mutation_busy() {
             return;
         }
         self.live_memory.mutation_error = None;
         let id = self.active;
+        if self.live.is_none() {
+            self.preview_move_memory(project, entry_id, cx);
+            return;
+        }
         let payload = json!({
             "action": "moveToGlobal",
             "project": project,
@@ -1540,11 +1597,15 @@ impl Workbench {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || !self.services_ready() || self.live_memory.mutation_busy() {
+        if (self.live.is_some() && !self.services_ready()) || self.live_memory.mutation_busy() {
             return;
         }
         self.live_memory.mutation_error = None;
         let id = self.active;
+        if self.live.is_none() {
+            self.preview_memory_switch(false, enabled, cx);
+            return;
+        }
         let payload = json!({
             "action": "setEnabled",
             "enabled": enabled,
@@ -1618,6 +1679,38 @@ mod tests {
             "sourceAgentId": "codex",
             "readOnly": false
         })
+    }
+
+    #[test]
+    fn settings_search_is_bound_to_the_loaded_row_and_preserves_memory_scope() {
+        let mut state = State {
+            bound_row: Some(1),
+            overview_pending: Some(PendingOverview {
+                id: 1,
+                token: 4,
+                manual: false,
+            }),
+            ..Default::default()
+        };
+        let mut overview = sample_overview_json(1);
+        let entry = sample_entry_json("same", "Project conventions", 44);
+        overview["globalEntries"] = json!([entry.clone()]);
+        assert!(state.apply_response(1, 4, 1, Ok(overview)).changed);
+        state.catalog.project_loaded = true;
+        state.catalog.projects.push(ProjectItem {
+            project: "/repo/beta".into(),
+            entry: serde_json::from_value(entry).unwrap(),
+        });
+        let scopes = state
+            .search_entries(1, true)
+            .map(|(scope, item)| (scope, item.id.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(scopes, [(None, "same"), (Some("/repo/beta"), "same")]);
+        assert_eq!(state.search_entries(2, true).count(), 0);
+        state.catalog.project_error = Some("no_access".into());
+        assert_eq!(state.search_entries(1, true).count(), 1);
+        state.overview_dirty = true;
+        assert_eq!(state.search_entries(1, true).count(), 0);
     }
 
     #[test]
@@ -1736,6 +1829,68 @@ mod tests {
         assert!(fresh.reload_query);
         assert!(state.overview_dirty);
         assert!(state.query_dirty);
+    }
+
+    #[test]
+    fn both_memory_lists_share_a_filter_without_losing_project_ids() {
+        let mut response = sample_overview_json(1);
+        response["globalEntries"] = json!([
+            sample_entry_json("a", "Always use pnpm", 1),
+            sample_entry_json("b", "Use Python", 2)
+        ]);
+        response["projects"][0]["count"] = json!(2);
+        response["botEnabled"] = json!(false);
+        let mut state = State {
+            overview_pending: Some(PendingOverview {
+                id: 0,
+                token: 1,
+                manual: false,
+            }),
+            ..Default::default()
+        };
+        state.apply_response(0, 1, 0, Ok(response));
+        assert_eq!(state.overview.as_ref().unwrap().bot_enabled, Some(false));
+        assert!(state.catalog.all_projects);
+        assert_eq!(state.selected_project_path(), None);
+        state.search_query = "PyThOn".into();
+        assert!(state.filter_builtin_global());
+        assert_eq!(state.query_items.len(), 1);
+        assert_eq!(state.query_items[0].id, "b");
+        assert_eq!(state.query_total, Some(2));
+        state.overview.as_mut().unwrap().layers.project.external = true;
+        state.reconcile_selected_project();
+        assert!(!state.catalog.all_projects);
+        assert!(state.selected_project_path().is_some());
+    }
+
+    #[test]
+    fn editor_requires_a_new_or_changed_title_and_never_submits_an_unchanged_entry() {
+        let mut state = State::default();
+        assert!(!state.editor_ready());
+        let entry: MemoryEntry =
+            serde_json::from_value(sample_entry_json("one", "Title", 1)).unwrap();
+        state.editor_draft = MemoryDraft {
+            title: entry.title.clone(),
+            description: entry.description.clone(),
+            body: entry.body.clone(),
+        };
+        assert!(state.editor_ready());
+        state.editing_original = Some(entry);
+        assert!(!state.editor_ready());
+        state.editor_draft.description.push_str(" changed");
+        assert!(state.editor_ready());
+        state.editor_draft.title = "  ".into();
+        assert!(!state.editor_ready());
+    }
+
+    #[test]
+    fn medium_dates_match_the_memory_timeline_at_the_day_boundaries() {
+        let day = 86_400_000;
+        assert_eq!(relative_timestamp(0, 59_999, false), "just now");
+        assert_eq!(relative_timestamp(0, 60_000, true), "1 分钟前");
+        assert_eq!(relative_timestamp(0, day - 1, false), "23 h ago");
+        assert_eq!(relative_timestamp(0, day, true), "昨天");
+        assert_eq!(relative_timestamp(0, day * 2, false), "2 days ago");
     }
 
     #[test]

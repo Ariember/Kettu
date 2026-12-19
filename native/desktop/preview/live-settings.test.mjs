@@ -3,11 +3,22 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { platform, tmpdir } from 'node:os'
 import path, { join } from 'node:path'
+import { execPath } from 'node:process'
+import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
+import { verifySiteVisits } from './live-site-visits.test.mjs'
+import { verifyPluginUpdates } from './live-plugin-updates.test.mjs'
+import { verifyInstalledItems } from './live-installed-items.test.mjs'
+import { verifyInstalledWorkflows } from './live-installed-workflows.test.mjs'
+import { verifyComputerApps } from './live-computer-apps.test.mjs'
 
 export async function verifyLiveSettings(LiveSettings, LiveClient) {
+  await verifyPluginUpdates(LiveSettings, LiveClient)
+  await verifyInstalledItems(LiveSettings, LiveClient)
+  await verifyInstalledWorkflows(LiveSettings, LiveClient)
+  await verifyComputerApps(LiveSettings, LiveClient)
   const profile = await mkdtemp(join(tmpdir(), 'gpui-preferences-'))
   const settings = new LiveSettings(profile, 'en')
   const file = join(profile, 'settings.json')
@@ -19,6 +30,30 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
   const registration = Promise.withResolvers()
   let rejectHost = false
   let mockAgents = []
+  let lightAgents = []
+  let modelBindings = {}
+  let modelProviders = []
+  const usageLog = {
+    agentId: 'codex',
+    rows: 10,
+    locations: [canary],
+    error: canary,
+    found: true,
+    first: 100,
+    syncedAt: 200,
+  }
+  const usageStatus = {
+    scanning: null,
+    recordSince: 100,
+    unavailable: false,
+    fromComputer: true,
+    logs: [usageLog],
+  }
+  const workflow = {
+    suggest: true,
+    agents: [{ agentId: 'codex', allowed: true, byDefault: true, private: canary }],
+    autoModelPool: null,
+  }
   let mockOptions = []
   let mockEnvironment = {
     source: 'login-shell',
@@ -58,15 +93,118 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     err.code = code
     return err
   }
+  let repository = { gh: null, starred: false, private: canary }
+  let starSuccess = false
+  let onStarAdd
+  let pluginCheckError = false
+  let failWorkflows = false
+  let malformedDisplayTitle = false
+  let managedServer = ''
+  let managedSkill = ''
+  let skillAvailable = true
   const knownProject = join(profile, 'demo-project')
   const port = {
     async request(method, params) {
       calls.push([method, params])
       switch (method) {
+        case 'star.state':
+          return repository
+        case 'star.add':
+          repository = { gh: starSuccess, starred: starSuccess, private: canary }
+          onStarAdd?.()
+          return starSuccess
+        case 'star.opened':
+          return undefined
+        case 'plugins.list':
+        case 'plugins.checkUpdates':
+          return {
+            plugins: [
+              {
+                enabled: true,
+                updateError: pluginCheckError ? canary : null,
+                contents: { title: 'Update', titles: {}, settings: [] },
+                held: null,
+                availableUpdate: { version: '2', private: canary },
+              },
+              {
+                enabled: true,
+                contents: {
+                  title: malformedDisplayTitle ? 'token=' + canary : 'Review',
+                  titles: {},
+                  settings: [],
+                },
+                held: { version: '3', private: canary },
+              },
+            ],
+          }
+        case 'workflows.list':
+          if (failWorkflows) throw new Error(canary)
+          return []
+        case 'market.mcpChecks':
+        case 'market.connections':
+          return {}
+        case 'market.mcpToolChanges':
+          return managedServer ? [{ serverId: managedServer, private: canary }] : []
+        case 'market.mcpTerminal':
+          return []
+        case 'market.checkSkillUpdates':
+          return {
+            updates: {
+              [managedSkill]: { id: managedSkill, hasUpdate: skillAvailable, private: canary },
+            },
+          }
+        case 'workflows.settings':
+          return { ...workflow, private: canary }
+        case 'providers.list':
+          return modelProviders
+        case 'agentProviders.listAll':
+          return modelBindings
+        case 'workflows.setSettings':
+          if ('suggest' in params) workflow.suggest = params.suggest
+          if ('autoModelPool' in params) workflow.autoModelPool = params.autoModelPool
+          if (params.autoPick) {
+            workflow.agents[0].allowed = params.autoPick.codex ?? workflow.agents[0].byDefault
+          }
+          return workflow
         case 'projects.list':
           return [{ path: knownProject, name: 'Demo', missing: false }]
+        case 'market.commandsAndRoles': {
+          const commandsDir = join(profile, 'marketplace', 'commands')
+          return {
+            commandsDir,
+            commands: [
+              {
+                name: 'review',
+                description: 'Review',
+                origin: 'user',
+                file: join(commandsDir, 'review.md'),
+                private: canary,
+              },
+              { name: 'plugin-only', description: canary, origin: 'plugin', file: canary },
+            ],
+          }
+        }
         case 'agents.list':
           return mockAgents
+        case 'agentProviders.get':
+          return { officialDisabled: false, bindings: [] }
+        case 'agents.setApiKey':
+        case 'agents.clearApiKey': {
+          const status = mockAgents.find((agent) => agent.id === params.agentId)
+          assert.equal(status?.harnessId, 'glm')
+          if (method === 'agents.setApiKey') assert.equal(params.key, canary)
+          status.apiKey.set = method === 'agents.setApiKey'
+          return
+        }
+        case 'agents.authenticate':
+        case 'agents.logout':
+          return null
+        case 'agents.startAgyLogin':
+          return { url: 'https://accounts.google.com/login?mock=' + canary }
+        case 'agents.finishAgyLogin':
+          return { email: canary }
+        case 'agents.cancelAgyLogin':
+          return null
         case 'agents.options':
           if (optionsReadError) throw optionsReadError
           return mockOptions
@@ -305,7 +443,15 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
           )
           return
         case 'agents.lightAgents':
-          return { agents: [] }
+          return { agents: lightAgents }
+        case 'agents.readFirstOptions':
+          throw makePortError('agent_unavailable')
+        case 'git.tools':
+          return {
+            git: { found: true, version: '2.50.0.windows.1', path: canary },
+            gh: { state: 'ready', version: '2.90.0', account: 'octo', auth: canary },
+            glab: { hosts: { [canary]: {} } },
+          }
         case 'sessions.idleRelease':
           return {
             memory: 'plenty',
@@ -314,14 +460,12 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
           }
         case 'sessions.list':
           return [{ origin: 'user', id: 'local-session', agentId: 'codex' }]
+        case 'sessions.removeAll':
+          return
         case 'usage.status':
-          return {
-            scanning: null,
-            recordSince: 100,
-            unavailable: false,
-            fromComputer: false,
-            logs: [{ agentId: 'codex', rows: 10, locations: [canary], error: canary }],
-          }
+          return usageStatus
+        case 'usage.reimport':
+          return
         case 'usage.total':
           return { total: 5432, cost: 0.04, unpricedTokens: 123, private: canary }
         case 'usage.sync':
@@ -371,6 +515,197 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     return frames.shift()
   }
   try {
+    // Reproduce lockProfile's first-open boundary without starting any real
+    // agent, account, network or extension runtime.
+    {
+      const root = join(profile, 'extension-update-defaults')
+      const locked = join(root, 'Kettu GPUI Dev')
+      const file = join(locked, 'settings.json')
+      await mkdir(locked, { recursive: true })
+      const lock = new DatabaseSync(join(locked, 'gpui-lock.sqlite'))
+      const open = async () => {
+        const prefs = new LiveSettings(locked, 'en')
+        await prefs.load()
+        return prefs
+      }
+      try {
+        lock.exec('BEGIN EXCLUSIVE')
+        const fresh = await open()
+        assert.equal(fresh.host().autoUpdateSafeExtensions, true)
+        assert.deepEqual(fresh.snapshot().onboarding, { done: false, step: 'welcome' })
+        assert.equal(
+          JSON.parse(await readFile(file, 'utf8')).updates.autoUpdateSafeExtensions,
+          true,
+        )
+        await mkdir(join(locked, 'state'))
+        assert.equal((await open()).host().autoUpdateSafeExtensions, true)
+        const applied = []
+        await fresh.bind(async (next) => applied.push(next.autoUpdateSafeExtensions))
+        await fresh.handle(0, 1, {
+          action: 'patch',
+          patch: { updates: { autoUpdateSafeExtensions: false } },
+        })
+        assert.deepEqual(applied, [false])
+        assert.equal((await open()).host().autoUpdateSafeExtensions, false)
+        for (const [updates, expected] of [
+          [undefined, false],
+          [{ automatic: 'off' }, false],
+          [{ autoUpdateSafeExtensions: false }, false],
+          [{ autoUpdateSafeExtensions: true }, true],
+        ]) {
+          const previous = JSON.stringify({ version: 1, general: { language: 'zh-CN' }, updates })
+          await writeFile(file, previous)
+          const existing = await open()
+          assert.equal(existing.host().autoUpdateSafeExtensions, expected)
+          assert.equal(existing.snapshot().onboarding.done, true)
+          assert.equal(await readFile(file, 'utf8'), previous)
+        }
+        await rm(file)
+        assert.equal((await open()).host().autoUpdateSafeExtensions, false)
+        await assert.rejects(readFile(file), { code: 'ENOENT' })
+      } finally {
+        lock.close()
+      }
+    }
+    // New profiles leave agent-managed background work disabled. An explicit
+    // local change must reach the running host and survive the next launch.
+    {
+      const dir = join(profile, 'background-options')
+      await mkdir(dir)
+      const prefs = new LiveSettings(dir, 'en')
+      await prefs.load()
+      const fields = [
+        'sessionTitles',
+        'localizeUpstreamTitles',
+        'promptSuggestions',
+        'continueAfterLimit',
+        'autoResumeAfterUpdate',
+      ]
+      const read = (value) => fields.map((key) => value[key])
+      const current = (enabled) => fields.map(() => enabled)
+      const applied = []
+      let reject = false
+      await prefs.bind(async (value) => {
+        applied.push(read(value))
+        if (reject && !value.continueAfterLimit) throw new Error('isolated host rejected change')
+      })
+      assert.deepEqual(read(prefs.host()), current(false))
+      const patch = (enabled) =>
+        prefs.handle(0, 1, {
+          action: 'patch',
+          patch: { general: Object.fromEntries(fields.map((key) => [key, enabled])) },
+        })
+      await patch(true)
+      assert.deepEqual(applied.at(-1), current(true))
+      const reload = async () => {
+        const reopened = new LiveSettings(dir, 'en')
+        await reopened.load()
+        return read(reopened.host())
+      }
+      assert.deepEqual(await reload(), current(true))
+      reject = true
+      await assert.rejects(patch(false), { code: 'request_failed' })
+      assert.deepEqual(applied.slice(-2), [current(false), current(true)])
+      assert.deepEqual(read(prefs.host()), current(true))
+      assert.deepEqual(await reload(), current(true))
+      reject = false
+      await patch(false)
+      assert.deepEqual(applied.at(-1), current(false))
+      assert.deepEqual(await reload(), current(false))
+    }
+    for (const [system, launch] of [
+      ['en', 'zh-CN'],
+      ['zh-CN', 'en'],
+    ]) {
+      const dir = join(profile, `launch-${launch}`)
+      await mkdir(dir)
+      const cli = new LiveSettings(dir, system, launch)
+      await cli.load()
+      const applied = []
+      const events = []
+      let rejectLocale = false
+      await cli.bind(async (next) => {
+        if (rejectLocale && next.locale === system) throw new Error('locale rejected')
+        applied.push(next.locale)
+      })
+      cli.onExternalChange((update) => events.push(update))
+      assert.equal(cli.host().locale, launch)
+      assert.equal(cli.locale(), launch)
+      assert.equal(cli.snapshot().general.language, 'system')
+      await cli.applyExternalPatch({ general: { restoreLastSession: false } })
+      assert.equal(cli.host().locale, launch)
+      assert.equal(cli.locale(), launch)
+      assert.equal(events.length, 1)
+      assert.equal(events[0].languageSelected, undefined)
+      const reconnect = new LiveSettings(dir, system, launch)
+      await reconnect.load()
+      assert.equal(reconnect.snapshot().general.language, 'system')
+      assert.equal(reconnect.host().locale, launch)
+      rejectLocale = true
+      await assert.rejects(
+        cli.applyExternalPatch({ general: { language: 'system' } }),
+        (error) => error.code === 'request_failed',
+      )
+      assert.equal(events.length, 1)
+      assert.equal(cli.locale(), launch)
+      assert.equal(applied.at(-1), launch)
+      rejectLocale = false
+      await cli.applyExternalPatch({ general: { language: 'system' } })
+      assert.equal(events.length, 2)
+      assert.equal(events[1].languageSelected, true)
+      assert.equal(applied.at(-1), system)
+      assert.equal(cli.host().locale, system)
+      assert.equal(cli.locale(), system)
+
+      // A launch flag temporarily overrides a saved explicit preference, too.
+      await cli.applyExternalPatch({ general: { language: system } })
+      const saved = new LiveSettings(dir, system, launch)
+      await saved.load()
+      await saved.bind(async (next) => applied.push(next.locale))
+      assert.equal(saved.host().locale, launch)
+      assert.equal(saved.snapshot().general.language, system)
+      await saved.handle(0, 1, { action: 'patch', patch: { general: { language: 'system' } } })
+      assert.equal(saved.host().locale, system)
+      assert.equal(applied.at(-1), system)
+      assert.equal(saved.snapshot().general.language, 'system')
+    }
+
+    {
+      const dir = join(profile, 'automatic-daemons')
+      await mkdir(dir)
+      const saved = new LiveSettings(dir, 'en')
+      await saved.load()
+      await saved.bind(async () => {})
+      const changes = []
+      const unsubscribe = saved.onSshAutoUpdateChange((enabled) => {
+        changes.push([enabled, saved.snapshot().remote.autoUpdateSshDaemons])
+      })
+      const set = (enabled) =>
+        saved.mutate((current) => ({
+          ...current,
+          remote: { ...current.remote, autoUpdateSshDaemons: enabled },
+        }))
+      await set(true)
+      await set(true)
+      assert.deepEqual(changes, [[true, true]])
+      const reload = new LiveSettings(dir, 'en')
+      await reload.load()
+      assert.equal(reload.snapshot().remote.autoUpdateSshDaemons, true)
+      const pinned = join(dir, 'hardlink.json')
+      await link(join(dir, 'settings.json'), pinned)
+      await assert.rejects(() => set(false), { code: 'request_failed' })
+      assert.deepEqual(changes, [[true, true]])
+      assert.equal(saved.snapshot().remote.autoUpdateSshDaemons, true)
+      await rm(pinned)
+      await set(false)
+      unsubscribe()
+      await set(true)
+      assert.deepEqual(changes, [
+        [true, true],
+        [false, false],
+      ])
+    }
+
     const scan = new LiveSettings(profile, 'en')
     assert.equal(scan.host().initialSetupDone, false)
     const updates = []
@@ -430,7 +765,67 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(frames.shift().op, 'catalog')
     const get = { action: 'get' }
     const initial = (await invoke(get)).data
+    await verifySiteVisits(invoke, profile, LiveSettings)
     assert.equal(initial.general.language, 'system')
+    assert.equal(initial.general.openAtLogin, false)
+    assert.equal(initial.general.background, false)
+    assert.equal(initial.general.trayIcon, true)
+    assert.equal(initial.notificationBadge, 0)
+    assert.equal(settings.notifications.handle({ type: 'host:badge', count: 3 }), true)
+    assert.deepEqual(frames.shift().data, { event: 'badge', count: 3 })
+    assert.equal((await invoke(get)).data.notificationBadge, 3)
+    settings.notifications.handle({ type: 'host:badge', count: -1 })
+    settings.notifications.handle({ type: 'host:sound', scenario: 'unknown' })
+    settings.notifications.handle({ type: 'host:attention', kind: 'error', title: canary })
+    assert.equal(frames.length, 0)
+    settings.notifications.handle({ type: 'host:sound', scenario: 'subtask' })
+    assert.deepEqual(frames.shift().data, { event: 'sound', scenario: 'subtask' })
+    settings.notifications.handle({
+      type: 'host:attention',
+      kind: 'turn-ended',
+      title: canary,
+      body: canary,
+      soundScenario: 'bot',
+      sessionId: 'local-session',
+    })
+    assert.deepEqual(frames.shift().data, {
+      event: 'attention',
+      kind: 'turn-ended',
+      scenario: 'bot',
+      sessionId: 'local-session',
+    })
+    for (const sessionId of ['related-session', '', 'a'.repeat(201)]) {
+      settings.notifications.handle({
+        type: 'host:attention',
+        kind: 'task-ended',
+        taskId: 'local-task',
+        sessionId,
+        title: canary,
+        body: canary,
+      })
+      assert.deepEqual(frames.shift().data, {
+        event: 'attention',
+        kind: 'task-ended',
+        scenario: 'turnEnded',
+        taskId: 'local-task',
+        ...(sessionId === 'related-session' && { relatedSessionId: sessionId }),
+      })
+    }
+    settings.notifications.handle({
+      type: 'host:attention',
+      kind: 'plan-limit',
+      level: 'reached',
+      agentId: 'codex',
+      key: canary,
+      title: canary,
+      body: canary,
+    })
+    assert.deepEqual(frames.shift().data, {
+      event: 'attention',
+      kind: 'plan-limit',
+      level: 'reached',
+      scenario: 'error',
+    })
     assert.equal(initial.usage.fromComputer, false)
     assert.equal(initial.general.sessionTitles, false)
     assert.equal(initial.cloud.enabled, true)
@@ -528,6 +923,112 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.deepEqual(reloaded.lastSplit, preSplit)
     assert.equal(reloaded.general.language, 'en')
     assert.equal(reloaded.general.defaultAgent, 'codex')
+    assert.equal(reloaded.shortcuts.toggleWindow, '')
+    {
+      const register = (toggleWindow) =>
+        invoke({ action: 'patch', patch: { shortcuts: { toggleWindow } } })
+      assert.equal(
+        (await register('shift+alt+space')).data.shortcuts.toggleWindow,
+        'Alt+Shift+Space',
+      )
+      const saved = new LiveSettings(profile, 'en')
+      await saved.load()
+      assert.equal((await saved.handle(0, 1, get)).shortcuts.toggleWindow, 'Alt+Shift+Space')
+      for (const invalid of [
+        'X',
+        'Shift+Space',
+        'Mod+C',
+        'Alt+F4',
+        platform() === 'darwin' ? 'Mod+H' : 'Ctrl+C',
+        null,
+      ]) {
+        assert.equal((await register(invalid)).error, 'invalid_request')
+      }
+      assert.equal((await invoke(get)).data.shortcuts.toggleWindow, 'Alt+Shift+Space')
+      assert.equal((await register('')).data.shortcuts.toggleWindow, '')
+    }
+    {
+      const policy = {
+        bots: { maxConcurrent: 50, allowAgentHandoff: false },
+        general: { autoArchiveFinishedBotWork: true },
+        workflow: {
+          enabled: false,
+          maxWorkingSteps: 12,
+          defaultStepAgent: { mode: 'pinned', agentId: 'codex', model: 'example', effort: 'high' },
+          customModels: { codex: ['example'] },
+          customModelTiers: { 'codex:example': 'strong' },
+        },
+      }
+      const changedPolicy = (await invoke({ action: 'patch', patch: policy })).data
+      assert.deepEqual(changedPolicy.bots, policy.bots)
+      assert.deepEqual(changedPolicy.workflow, policy.workflow)
+      assert.equal(applied.at(-1).autoArchiveFinishedBotWork, true)
+      assert.deepEqual(applied.at(-1).bots, policy.bots)
+      assert.deepEqual(applied.at(-1).workflow, policy.workflow)
+      const restoredPolicy = new LiveSettings(profile, 'en')
+      await restoredPolicy.load()
+      const restored = await restoredPolicy.handle(0, 1, get)
+      assert.deepEqual(restored.bots, policy.bots)
+      assert.deepEqual(restored.workflow, policy.workflow)
+      assert.equal(restored.general.autoArchiveFinishedBotWork, true)
+      for (const patch of [
+        { bots: { maxConcurrent: 0 } },
+        { bots: { maxConcurrent: 51 } },
+        { bots: { allowAgentHandoff: 1 } },
+        { workflow: { maxWorkingSteps: 13 } },
+        { workflow: { defaultStepAgent: { mode: 'pinned', agentId: 'codex', model: '' } } },
+      ]) {
+        assert.equal((await invoke({ action: 'patch', patch })).error, 'invalid_request')
+      }
+      assert.deepEqual((await invoke(get)).data.bots, policy.bots)
+      const reset = await invoke({
+        action: 'patch',
+        patch: {
+          bots: reloaded.bots,
+          general: { autoArchiveFinishedBotWork: reloaded.general.autoArchiveFinishedBotWork },
+          workflow: reloaded.workflow,
+        },
+      })
+      assert.deepEqual(reset.data.bots, { maxConcurrent: null, allowAgentHandoff: true })
+      assert.deepEqual(reset.data.workflow, reloaded.workflow)
+      const choices = (change) =>
+        invoke({ action: 'workflowSettings', ...(change === undefined ? {} : { change }) })
+      assert.deepEqual((await invoke({ action: 'workflowModels' })).data, [])
+      assert.equal(
+        (await invoke({ action: 'workflowModels', id: canary })).error,
+        'unexpected_field',
+      )
+      assert.deepEqual((await choices()).data, {
+        suggest: true,
+        agents: [{ agentId: 'codex', allowed: true, byDefault: true }],
+        autoModelPool: null,
+      })
+      const pair = { agentId: 'codex', model: 'example' }
+      const restricted = await choices({
+        suggest: false,
+        autoPick: { codex: false },
+        autoModelPool: [pair, pair],
+      })
+      assert.equal(restricted.data.agents[0].allowed, false)
+      assert.equal(restricted.data.suggest, false)
+      assert.deepEqual(restricted.data.autoModelPool, [pair])
+      assert.deepEqual((await choices({ autoModelPool: [] })).data.autoModelPool, [])
+      const unrestricted = await choices({ autoPick: { codex: null }, autoModelPool: null })
+      assert.equal(unrestricted.data.agents[0].allowed, true)
+      assert.equal(unrestricted.data.autoModelPool, null)
+      const beforeInvalidChoice = calls.length
+      for (const invalid of [
+        { suggest: 'true' },
+        { autoPick: { codex: 1 } },
+        { autoModelPool: Array(65).fill(pair) },
+        { autoModelPool: [{ ...pair, path: canary }] },
+        { autoModelPool: [{ agentId: 'codex', model: '  ' }] },
+      ]) {
+        assert.equal((await choices(invalid)).error, 'invalid_request')
+      }
+      assert.equal((await choices({ other: canary })).error, 'unexpected_field')
+      assert.equal(calls.length, beforeInvalidChoice)
+    }
     await invoke({ action: 'patch', patch: { general: { language: 'system' } } })
     applied.length = 0
     assert.equal(
@@ -570,6 +1071,8 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       { general: { agentPasswords: true } },
       { terminal: { shellPath: canary } },
       { appearance: { zoom: 2.5 } },
+      { appearance: { thisComputerName: 'custom' } },
+      { remote: { name: 'unexpected' } },
       { mcp: {} },
       { remote: { enabled: true } },
       { constructor: {} },
@@ -617,8 +1120,426 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(settings.cloud(), false)
     assert.equal(applied.at(-1).usage.fromComputer, true)
     assert.equal(applied.at(-1).downloadService, false)
+    assert.equal(applied.at(-1).autoUpdateSafeExtensions, false)
+    assert.match((await invoke({ action: 'systemName' })).data.system, /\S/)
+    {
+      const request = (operation, extra = {}) =>
+        invoke({ action: 'repositoryStar', operation, ...extra })
+      assert.equal((await request('add', { confirmed: true })).error, 'operation_restricted')
+      assert.equal((await request('status', { url: canary })).error, 'unexpected_field')
+      const unknown = (await request('status')).data
+      assert.deepEqual(unknown, { gh: null, starred: false, revision: 1 })
+      repository = { ...repository, gh: true }
+      client.receive({ type: 'star.changed', state: repository })
+      const state = frames.shift().data
+      assert.deepEqual(state, { event: 'repositoryStar', revision: 2, gh: true, starred: false })
+      const confirm = { revision: state.revision, confirmed: true }
+      assert.equal(
+        (await request('add', { revision: state.revision })).error,
+        'operation_restricted',
+      )
+      assert.equal(
+        (await request('add', { ...confirm, revision: unknown.revision })).error,
+        'operation_restricted',
+      )
+      assert.equal(
+        (await request('add', { ...confirm, command: canary })).error,
+        'unexpected_field',
+      )
+      assert.equal((await request('opened', confirm)).error, 'operation_restricted')
+      repository.gh = false
+      assert.equal((await request('add', confirm)).error, 'operation_restricted')
+      assert(!calls.some(([method]) => method === 'star.add'))
+      repository.gh = true
+      const retry = (await request('status')).data
+      const fallback = (await request('add', { revision: retry.revision, confirmed: true })).data
+      assert.equal(fallback.browser, true)
+      assert.equal(fallback.starred, false)
+      assert.deepEqual(
+        (await request('opened', { revision: fallback.revision, confirmed: true })).data,
+        { recorded: true },
+      )
+      repository.gh = true
+      starSuccess = true
+      const before = (await request('status')).data
+      const add = { revision: before.revision, confirmed: true }
+      const starred = (await request('add', add)).data
+      assert.equal(starred.starred, true)
+      assert.equal(starred.browser, false)
+      assert.equal((await request('add', add)).error, 'operation_restricted')
+      assert.deepEqual(
+        calls.filter(([method]) => method === 'star.add'),
+        [
+          ['star.add', undefined],
+          ['star.add', undefined],
+        ],
+      )
+      // The account's newer state wins if the CLI reply arrives afterwards.
+      repository = { ...repository, gh: true, starred: false }
+      const changed = (await request('status')).data
+      starSuccess = false
+      onStarAdd = () => {
+        repository = { ...repository, gh: true, starred: true }
+        client.receive({ type: 'star.changed', state: repository })
+      }
+      send({
+        action: 'repositoryStar',
+        operation: 'add',
+        confirmed: true,
+        revision: changed.revision,
+      })
+      await client.drain()
+      onStarAdd = undefined
+      assert.equal(frames.length, 2)
+      const event = frames.shift().data
+      assert.equal(event.event, 'repositoryStar')
+      assert.deepEqual(frames.shift().data, {
+        gh: true,
+        starred: true,
+        revision: event.revision,
+        browser: false,
+      })
+      assert.equal(
+        (await request('add', { confirmed: true, revision: changed.revision })).error,
+        'operation_restricted',
+      )
+    }
+    {
+      const initial = calls.length
+      const passive = { action: 'extensionStatus' }
+      const check = { action: 'checkExtensionUpdates' }
+      const expected = {
+        available: 1,
+        review: 1,
+        deferred: 0,
+        names: 'Review, Update',
+        failed: false,
+        inventory: { skills: [], workflows: [], themes: [] },
+        byKind: {
+          plugins: { attention: 1, updates: 1 },
+          skills: { attention: 0, updates: 0 },
+          mcp: { attention: 0, updates: 0 },
+          workflows: { attention: 0, updates: 0 },
+          themes: { attention: 0, updates: 0 },
+        },
+      }
+      assert.deepEqual((await invoke(passive)).data, expected)
+      assert.equal((await invoke({ ...check, ids: ['forged'] })).error, 'unexpected_field')
+      assert.equal((await invoke({ ...passive, refresh: true })).error, 'unexpected_field')
+      assert(
+        !calls
+          .slice(initial)
+          .some(([m]) =>
+            [
+              'plugins.checkUpdates',
+              'market.communityInstalled',
+              'market.checkSkillUpdates',
+            ].includes(m),
+          ),
+      )
+      pluginCheckError = true
+      assert.deepEqual((await invoke(passive)).data, { ...expected, failed: true })
+      pluginCheckError = false
+      malformedDisplayTitle = true
+      failWorkflows = true
+      assert.deepEqual((await invoke(check)).data, { ...expected, names: 'Update', failed: true })
+      malformedDisplayTitle = false
+      failWorkflows = false
+      assert.equal((await invoke(passive)).data.failed, true)
+      assert.deepEqual((await invoke(check)).data, expected)
+    }
+    const network = { action: 'networkProxy' }
+    const custom = {
+      action: 'setNetworkProxy',
+      mode: 'custom',
+      url: 'http://proxy.invalid:9191',
+      noProxy: 'localhost, .local',
+    }
+    assert.deepEqual((await invoke(network)).data, { mode: 'environment' })
+    for (const invalid of [
+      { url: 'bad' },
+      { url: 'http://proxy.invalid/?q=' + canary },
+      { url: 'socks5://test:' + canary + '@invalid' },
+      { noProxy: 'http://test@invalid' },
+      { keepUrl: true },
+      { mode: 'off' },
+    ])
+      assert.equal((await invoke({ ...custom, ...invalid })).error, 'invalid_request')
+    assert.equal((await invoke(custom)).data.url, custom.url)
+    assert.equal(applied.at(-1).proxy.url, custom.url)
+    assert.equal((await invoke(get)).data.proxy, undefined)
+    const authUrl = 'http://test:' + canary + '@proxy.invalid:9191'
+    if (process.platform === 'win32') {
+      assert.equal((await invoke({ ...custom, url: authUrl })).data.authenticated, true)
+      assert.equal((await invoke(network)).data.url, custom.url)
+      assert.equal(
+        (await invoke({ ...custom, keepUrl: true, url: 'http://other.invalid' })).error,
+        'invalid_request',
+      )
+      assert.equal(
+        (await invoke({ ...custom, keepUrl: true, noProxy: '127.0.0.1' })).data.noProxy,
+        '127.0.0.1',
+      )
+      assert.equal(applied.at(-1).proxy.url, authUrl)
+      assert(!(await readFile(file, 'utf8')).includes(canary))
+    } else {
+      assert.equal((await invoke({ ...custom, url: authUrl })).error, 'operation_restricted')
+    }
+    const browserProxy = { action: 'browserProxy' }
+    const browserCustom = {
+      ...custom,
+      action: 'setBrowserProxy',
+      url: 'http://browser.invalid:9090',
+    }
+    assert.deepEqual((await invoke(browserProxy)).data, { mode: 'follow' })
+    assert.equal(
+      (await invoke({ ...browserCustom, applyToBrowser: true })).error,
+      'unexpected_field',
+    )
+    assert.equal(
+      (await invoke({ ...browserCustom, keepUrl: true, url: custom.url })).error,
+      'invalid_request',
+    )
+    assert.equal((await invoke({ ...custom, applyToBrowser: 'true' })).error, 'invalid_request')
+    assert.equal(
+      (await invoke({ ...custom, keepUrl: true, applyToBrowser: true })).data.applyToBrowser,
+      true,
+    )
+    const browserAuth = 'http://test:' + canary + '@browser.invalid:9090'
+    if (process.platform === 'win32') {
+      assert.equal((await invoke({ ...browserCustom, url: browserAuth })).data.authenticated, true)
+      assert.equal(
+        (await invoke({ ...browserCustom, keepUrl: true, noProxy: '.local' })).data.url,
+        browserCustom.url,
+      )
+    } else {
+      assert.equal(
+        (await invoke({ ...browserCustom, url: browserAuth })).error,
+        'operation_restricted',
+      )
+      assert.equal((await invoke(browserCustom)).data.url, browserCustom.url)
+    }
+    assert.equal(
+      (await invoke({ ...browserCustom, keepUrl: true, url: custom.url })).error,
+      'invalid_request',
+    )
+    assert.equal((await invoke(network)).data.url, custom.url)
+    assert.equal((await invoke(get)).data.browser.proxy, undefined)
+    assert(!(await readFile(file, 'utf8')).includes(canary))
+    const restoredProxy = new LiveSettings(profile, 'en')
+    await restoredProxy.load()
+    assert.equal(
+      restoredProxy.host().proxy.url,
+      process.platform === 'win32' ? authUrl : custom.url,
+    )
+    await restoredProxy.bind(async () => {})
+    const restoredNetwork = await restoredProxy.readTrustedSnapshot()
+    assert.equal(restoredNetwork.proxy.applyToBrowser, true)
+    assert.equal(
+      restoredNetwork.browser.proxy.url,
+      process.platform === 'win32' ? browserAuth : browserCustom.url,
+    )
+    assert.deepEqual((await invoke({ action: 'setBrowserProxy', mode: 'direct' })).data, {
+      mode: 'direct',
+    })
+    const direct = new LiveSettings(profile, 'en')
+    await direct.load()
+    await direct.bind(async () => {})
+    assert.deepEqual((await direct.readTrustedSnapshot()).browser.proxy, { mode: 'direct' })
+    assert.deepEqual((await invoke({ action: 'setBrowserProxy', mode: 'follow' })).data, {
+      mode: 'follow',
+    })
+    assert(!Object.hasOwn(JSON.parse(await readFile(file, 'utf8')), 'browserProxy'))
+    assert.deepEqual((await invoke({ action: 'setNetworkProxy', mode: 'environment' })).data, {
+      mode: 'environment',
+    })
+    assert(!Object.hasOwn(JSON.parse(await readFile(file, 'utf8')), 'networkProxy'))
+    assert.deepEqual((await invoke({ action: 'gitTools' })).data, {
+      gitFound: true,
+      gitVersion: '2.50.0.windows.1',
+      ghState: 'ready',
+      ghVersion: '2.90.0',
+      ghAccount: 'octo',
+    })
+    const permission = (field, value, extra) =>
+      invoke({ action: 'setDesktopPermission', field, value, ...extra })
+    for (const field of ['allowRemoteAgentAutomation', 'agentPasswords']) {
+      assert.equal((await permission(field, true)).error, 'operation_restricted')
+      assert.equal((await permission(field, true, { confirmed: true })).data[field], true)
+      assert.equal((await permission(field, false)).data[field], false)
+    }
+    assert.equal((await permission('allowedApps', [])).error, 'invalid_request')
+    assert.equal((await permission('stopShortcut', 'K')).error, 'invalid_request')
+    assert.equal(
+      (await permission('stopShortcut', 'Control+Alt+Shift+P')).data.stopShortcut,
+      'Control+Alt+Shift+P',
+    )
+    assert.equal((await permission('documentProjectFiles', true)).data.documentProjectFiles, true)
+    assert.equal(applied.at(-1).documentProjectFiles, true)
+    assert.equal((await permission('pauseOnUse', false)).data.pauseOnUse, false)
+    assert.equal(applied.at(-1).computerUse.pauseOnUse, false)
+    assert.equal((await invoke(get)).data.computerUse, undefined)
+    assert.equal((await invoke({ action: 'desktopFolders' })).data.profile, profile)
+    const sitesFile = join(profile, 'state', 'browser-origins.json')
+    const sites = () => invoke({ action: 'browserSites' })
+    const revoke = (revision, index = 0) => invoke({ action: 'removeBrowserSite', revision, index })
+    assert.deepEqual((await sites()).data.sites, [])
+    await mkdir(join(profile, 'state'), { recursive: true })
+    const alpha = join(profile, 'alpha')
+    const beta = join(profile, 'beta')
+    const sharedOrigin = 'https://site.invalid'
+    const projects = { [alpha]: [sharedOrigin, 'https://keep.invalid'], [beta]: [sharedOrigin] }
+    const saveSites = (projects) => writeFile(sitesFile, JSON.stringify({ version: 1, projects }))
+    await saveSites(projects)
+    const listing = (await sites()).data
+    assert.deepEqual(listing.sites, [
+      { name: 'site.invalid', projects: ['alpha', 'beta'] },
+      { name: 'keep.invalid', projects: ['alpha'] },
+    ])
+    assert(!JSON.stringify(listing).includes(profile))
+    assert.equal((await revoke(listing.revision, 10)).error, 'operation_restricted')
+    await saveSites({ ...projects, [join(profile, 'other')]: [sharedOrigin] })
+    assert.equal((await revoke(listing.revision)).error, 'operation_restricted')
+    const revoked = (await revoke((await sites()).data.revision)).data
+    assert.equal(revoked.removed, 'site.invalid')
+    assert.deepEqual(JSON.parse(await readFile(sitesFile, 'utf8')).projects, {
+      [alpha]: ['https://keep.invalid'],
+    })
+    assert.equal((await revoke(listing.revision)).error, 'operation_restricted')
+    await saveSites({ [alpha]: ['https://test:' + canary + '@site.invalid'] })
+    assert.equal((await sites()).error, 'request_failed')
+    await rm(sitesFile)
+    await link(file, sitesFile)
+    assert.equal((await sites()).error, 'operation_restricted')
+    await rm(sitesFile)
+    const scratch = (path) => invoke({ action: 'setScratchRoot', path })
+    assert.equal((await scratch(execPath)).error, 'invalid_request')
+    assert.equal((await scratch('relative')).error, 'invalid_request')
+    assert.equal((await scratch(profile)).data.scratchRoot, profile)
+    const restoredDesktop = new LiveSettings(profile, 'en')
+    await restoredDesktop.load()
+    assert.equal(restoredDesktop.host().scratchRoot, profile)
+    assert.equal(restoredDesktop.host().computerUse.stopShortcut, 'Control+Alt+Shift+P')
+    assert.equal(restoredDesktop.host().documentProjectFiles, true)
+    await permission('pauseOnUse', true)
+    await permission('documentProjectFiles', false)
+    await permission('stopShortcut', '')
+    assert.equal((await scratch(null)).data.scratchRoot, null)
+    const review = () => invoke({ action: 'reviewRemoveSessions' })
+    const firstReview = (await review()).data
+    assert.equal(firstReview.count, 1)
+    const clear = (reviewed) =>
+      invoke({ action: 'confirmRemoveSessions', ...reviewed, confirmed: true })
+    assert.equal((await clear({ ...firstReview, count: 2 })).error, 'operation_restricted')
+    assert.equal((await clear(firstReview)).error, 'operation_restricted')
+    assert.equal((await clear((await review()).data)).data.removed, 1)
+    assert.equal(calls.filter(([method]) => method === 'sessions.removeAll').length, 1)
+    const paths = { action: 'developerPaths' }
+    const pick = (field, path) => invoke({ action: 'pickDeveloperPath', field, path })
+    assert.deepEqual((await invoke(paths)).data, { shellPath: null, worktreeRoot: null })
+    for (const [field, candidate] of [
+      ['shellPath', profile],
+      ['shellPath', 'relative-shell'],
+      ['worktreeRoot', execPath],
+      ['worktreeRoot', 'relative-folder'],
+      ['other', profile],
+    ]) {
+      assert.equal((await pick(field, candidate)).error, 'invalid_request')
+    }
+    assert.equal((await pick('worktreeRoot', profile)).data.worktreeRoot, profile)
+    assert.equal((await pick('shellPath', execPath)).data.shellPath, execPath)
+    assert.equal(applied.at(-1).terminalShellPath, execPath)
+    assert.equal(applied.at(-1).git.worktreeRoot, profile)
+    for (const patch of [
+      { git: { worktreeRoot: profile } },
+      { terminal: { shellPath: execPath } },
+      { git: { autoFixMaxFailures: 0 } },
+      { git: { autoFixMaxFailures: 21 } },
+      { browser: { proxy: { mode: 'direct' } } },
+      { updates: { source: 'invalid' } },
+      { updates: { channel: 'invalid' } },
+      { updates: { automatic: true } },
+      { terminal: { fontFamily: 'not\na font' } },
+    ]) {
+      assert(
+        ['unexpected_field', 'invalid_request'].includes(
+          (await invoke({ action: 'patch', patch })).error,
+        ),
+      )
+    }
+    const developerSettings = await invoke({
+      action: 'patch',
+      patch: {
+        terminal: { fontFamily: 'Cascadia Mono' },
+        git: { autoFixMaxFailures: 20 },
+        updates: {
+          autoUpdateSafeExtensions: true,
+          automatic: 'notify',
+          channel: 'beta',
+          source: 'github',
+        },
+      },
+    })
+    assert.equal(developerSettings.data.git.worktreeRoot, undefined)
+    assert.equal(developerSettings.data.terminal.shellPath, undefined)
+    assert.equal(developerSettings.data.terminal.fontFamily, 'Cascadia Mono')
+    assert.equal(applied.at(-1).git.autoFixMaxFailures, 20)
+    assert.equal(applied.at(-1).autoUpdateSafeExtensions, true)
+    const reloadDeveloper = new LiveSettings(profile, 'en')
+    await reloadDeveloper.load()
+    assert.equal(reloadDeveloper.host().git.worktreeRoot, profile)
+    assert.equal(reloadDeveloper.host().terminalShellPath, execPath)
+    assert.equal(reloadDeveloper.host().autoUpdateSafeExtensions, true)
+    assert.deepEqual(reloadDeveloper.snapshot().updates, {
+      autoUpdateSafeExtensions: true,
+      automatic: 'notify',
+      channel: 'beta',
+      source: 'github',
+    })
+    assert.equal(reloadDeveloper.snapshot().terminal.fontFamily, 'Cascadia Mono')
+    assert.equal((await pick('worktreeRoot', null)).data.worktreeRoot, null)
+    assert.equal((await pick('shellPath', null)).data.shellPath, null)
+    assert.equal(applied.at(-1).terminalShellPath, null)
+    assert.equal(applied.at(-1).git.worktreeRoot, null)
+    assert.equal(
+      (
+        await invoke({
+          action: 'patch',
+          patch: {
+            terminal: { fontFamily: null },
+            git: { autoFixMaxFailures: 3 },
+            updates: {
+              autoUpdateSafeExtensions: false,
+              automatic: 'download',
+              channel: 'stable',
+              source: 'auto',
+            },
+          },
+        })
+      ).data.terminal.fontFamily,
+      undefined,
+    )
+    const appearance = {
+      theme: 'dark',
+      thisComputerName: 'systemName',
+      appIcon: 'origami-night',
+      trayIconStyle: 'color',
+      trayIconColor: '#3C85E9',
+      effortStyle: 'harmonic',
+      effortGlow: true,
+      zoom: 1.25,
+      alwaysOnTop: true,
+      sidebarAutoFollow: false,
+      sidebarOrder: ['usage', 'artifacts', 'routines', 'marketplace', 'overview', 'remoteDesktop'],
+      sidebarPins: 'global',
+      sidebarHidden: ['usage'],
+      toolbarLeft: ['pin', 'activity'],
+      toolbarRight: ['new-session', 'search', 'overview', 'all-history', 'terminal', 'settings'],
+      toolbarHidden: ['history', 'overview'],
+      fonts: { prose: 'A User Face', code: 'Cascadia Mono', uiCjk: '思源黑体' },
+    }
     const patch = {
-      appearance: { theme: 'dark', zoom: 1.25, sidebarHidden: ['usage'] },
+      appearance,
       terminal: { fontSize: 14, ctrlCopyPaste: true },
     }
     assert.equal((await invoke({ action: 'patch', patch })).data.terminal.fontSize, 14)
@@ -626,11 +1547,25 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert(!written.includes(canary))
     const restored = new LiveSettings(profile, 'en')
     await restored.load()
-    const { revision: restoredRev, ...restoredSnap } = await restored.handle(0, 1, get)
-    const { revision: liveRev, ...liveSnap } = (await invoke(get)).data
+    const {
+      revision: restoredRev,
+      notificationBadge: restoredBadge,
+      ...restoredSnap
+    } = await restored.handle(0, 1, get)
+    const {
+      revision: liveRev,
+      notificationBadge: liveBadge,
+      ...liveSnap
+    } = (await invoke(get)).data
     assert.equal(restoredRev, 0)
     assert(liveRev > 0)
+    assert.equal(restoredBadge, 0)
+    assert.equal(liveBadge, 3)
+    assert(!Object.hasOwn(JSON.parse(written), 'notificationBadge'))
     assert.deepEqual(restoredSnap, liveSnap)
+    for (const [key, expected] of Object.entries(appearance)) {
+      assert.deepEqual(restoredSnap.appearance[key], expected, key)
+    }
     rejectHost = true
     const failed = await invoke({ action: 'patch', patch: { git: { backgroundFetch: true } } })
     assert.equal(failed.error, 'request_failed')
@@ -638,7 +1573,39 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(await readFile(file, 'utf8'), written)
     const today = (await invoke({ action: 'today' })).data
     assert.equal(today.total, 5432)
-    assert.deepEqual(today.logs, [{ agentId: 'codex', rows: 10, failed: true }])
+    assert.deepEqual(today.logs, [
+      { agentId: 'codex', rows: 10, failed: true, found: true, first: 100, syncedAt: 200 },
+    ])
+    assert(!JSON.stringify(today).includes(canary))
+    {
+      const reimport = { action: 'reimport', agentId: 'codex', confirm: true }
+      for (const request of [
+        { action: 'reimport', agentId: 'codex' },
+        { ...reimport, confirm: false },
+        { ...reimport, agentId: 'claude-code' },
+        { ...reimport, location: 'untrusted' },
+      ])
+        assert.equal((await invoke(request)).error, 'invalid_request')
+      usageLog.found = false
+      assert.equal((await invoke(reimport)).error, 'invalid_request')
+      usageLog.found = true
+      usageLog.sharedWith = 'claude-code'
+      assert.equal((await invoke(reimport)).error, 'invalid_request')
+      delete usageLog.sharedWith
+      usageStatus.scanning = { bytes: 200, doneBytes: 30, files: 10, private: canary }
+      assert.deepEqual((await invoke({ action: 'today' })).data.progress, { bytes: 200, done: 30 })
+      assert.equal((await invoke(reimport)).error, 'invalid_request')
+      usageStatus.scanning = null
+      usageStatus.fromComputer = false
+      assert.equal((await invoke(reimport)).error, 'invalid_request')
+      usageStatus.fromComputer = true
+      assert(!calls.some(([method]) => method === 'usage.reimport'))
+      assert.deepEqual((await invoke(reimport)).data, { reimported: true })
+      assert.deepEqual(
+        calls.filter(([method]) => method === 'usage.reimport'),
+        [['usage.reimport', { agentId: 'codex' }]],
+      )
+    }
     assert.equal((await invoke({ action: 'sync' })).error, 'request_failed')
     assert.equal((await invoke({ action: 'clearRecord' })).error, 'invalid_request')
     assert(!calls.some(([method]) => method === 'usage.clearRecord'))
@@ -705,6 +1672,21 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal('shell' in overview.environment, false)
     assert.equal('npmPath' in overview.environment, false)
     assert.equal(overview.maxPinnedModels, 4)
+    assert.deepEqual((await invoke({ action: 'agentCommands' })).data, {
+      commands: [{ name: 'review', description: 'Review' }],
+    })
+    assert.equal(
+      (await invoke({ action: 'agentCommands', file: canary })).error,
+      'unexpected_field',
+    )
+    assert.equal(
+      (await invoke({ action: 'agentShowCommand', name: '../review' })).error,
+      'invalid_request',
+    )
+    assert.equal(
+      (await invoke({ action: 'agentShowCommand', name: 'plugin-only' })).error,
+      'not_found',
+    )
 
     // Populate mock agents + options to verify CLI check, environment reload,
     // update status, pinned models, and auto-compact with readback and capability errors.
@@ -852,6 +1834,224 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(checkedOne.data.agents[0].cliFound, true)
     assert.equal(checkedOne.data.agents[0].takesAutoCompact, true)
     assert.deepEqual(checkedOne.data.agents[0].pinnedModels, ['claude-sonnet-4-6'])
+    assert.equal(checkedOne.data.agents[0].canBeLightTask, false)
+    assert.deepEqual(checkedOne.data.agents[0].proxy, { mode: 'follow' })
+    const agentProxy = (proxy, agentId = 'claude-code') =>
+      invoke({ action: 'agentSetProxy', agentId, proxy })
+    const endpoint = 'http://agent.invalid:8123'
+    const auth = 'http://test:' + canary + '@agent.invalid:8123'
+    const rawProxy = { mode: 'custom', url: endpoint, noProxy: 'localhost' }
+    assert.equal(
+      (await agentProxy({ ...rawProxy, applyToBrowser: true })).error,
+      'unexpected_field',
+    )
+    assert.equal((await agentProxy({ ...rawProxy, keepUrl: true })).error, 'invalid_request')
+    assert.equal((await agentProxy({ mode: 'environment' })).error, 'invalid_request')
+    assert.equal(
+      (await agentProxy({ ...rawProxy, url: 'socks5://test:pass@agent.invalid' })).error,
+      'invalid_request',
+    )
+    const privateAgentProxy = await agentProxy({ ...rawProxy, url: auth })
+    if (process.platform !== 'win32') {
+      assert.equal(privateAgentProxy.error, 'operation_restricted')
+      assert.equal((await agentProxy(rawProxy)).error, undefined)
+    } else {
+      assert.equal(privateAgentProxy.error, undefined)
+      assert.deepEqual(privateAgentProxy.data.agents[0].proxy, { ...rawProxy, authenticated: true })
+      assert(!JSON.stringify(privateAgentProxy).includes(canary))
+    }
+    const retained = { ...rawProxy, keepUrl: true, noProxy: '.internal' }
+    assert.equal(
+      (await agentProxy({ ...retained, url: 'http://elsewhere.invalid' })).error,
+      'invalid_request',
+    )
+    assert.equal((await agentProxy(retained, 'antigravity')).error, 'invalid_request')
+    assert.equal((await agentProxy(retained)).data.agents[0].proxy.noProxy, '.internal')
+    const chosen = process.platform === 'win32' ? auth : endpoint
+    assert.equal(applied.at(-1).agentProxies['claude-code'].url, chosen)
+    assert.equal((await invoke(get)).data.agentProxies, undefined)
+    assert(!(await readFile(file, 'utf8')).includes(canary))
+    const restoredAgentProxy = new LiveSettings(profile, 'en')
+    await restoredAgentProxy.load()
+    await restoredAgentProxy.bind(async () => {})
+    assert.deepEqual((await restoredAgentProxy.readTrustedSnapshot()).agentProxies['claude-code'], {
+      ...rawProxy,
+      url: chosen,
+      noProxy: '.internal',
+    })
+    assert.deepEqual((await agentProxy({ mode: 'direct' })).data.agents[0].proxy, {
+      mode: 'direct',
+    })
+    assert.deepEqual((await agentProxy({ mode: 'follow' })).data.agents[0].proxy, {
+      mode: 'follow',
+    })
+    assert.equal(applied.at(-1).agentProxies['claude-code'], undefined)
+    const sourceOptions = await invoke({ action: 'agentAddSources' })
+    assert.equal(sourceOptions.error, undefined)
+    assert(Array.isArray(sourceOptions.data))
+    assert(!JSON.stringify(sourceOptions).includes(canary))
+    const vendor = {
+      ...mockAgents[0],
+      id: 'glm',
+      harnessId: 'glm',
+      name: 'GLM Agent',
+      harnessName: 'GLM Agent',
+      apiKey: { set: false, providers: false },
+      account: null,
+    }
+    mockAgents.push(vendor)
+    const changeKey = { action: 'agentApiKey', agentId: 'glm', op: 'set', confirmed: true }
+    assert.equal(
+      (await invoke({ ...changeKey, key: canary, agentId: 'claude-code' })).error,
+      'agent_unavailable',
+    )
+    const keyResponse = await invoke({ ...changeKey, key: canary })
+    assert.equal(keyResponse.data.agents.find((a) => a.id === 'glm').apiKeySet, true)
+    assert(!JSON.stringify(keyResponse).includes(canary))
+    assert(!(await readFile(file, 'utf8')).includes(canary))
+    const cleared = await invoke({ ...changeKey, op: 'clear' })
+    assert.equal(cleared.data.agents.find((a) => a.id === 'glm').apiKeySet, false)
+    mockAgents.pop()
+    const google = checkedOne.data.agents.find((a) => a.id === 'antigravity').googleSignIn
+    const requestGoogle = (op, extra = {}) =>
+      invoke({
+        action: 'agentGoogleLogin',
+        agentId: 'antigravity',
+        flow: 81,
+        op,
+        ...extra,
+      })
+    assert.equal(
+      (await requestGoogle('start', { key: google.key, confirmed: false })).error,
+      'invalid_request',
+    )
+    const googleStart = await requestGoogle('start', { key: google.key, confirmed: true })
+    assert.deepEqual(googleStart.data, { origin: 'https://accounts.google.com' })
+    assert.equal((await requestGoogle('finish', { code: 'abc\nxyz' })).error, 'invalid_request')
+    const googleFinish = await requestGoogle('finish', { code: 'dummy-callback' })
+    assert.equal(googleFinish.error, undefined)
+    assert(!JSON.stringify(googleFinish).includes(canary))
+    assert.equal(
+      (await requestGoogle('finish', { code: 'dummy-callback' })).error,
+      'operation_restricted',
+    )
+
+    // The list of agents able to remove temporary sessions is authoritative.
+    // Cached labels are safe to read on load. First discovery needs an open menu.
+    const light = (read) => invoke({ action: 'agentLightModels', read })
+    assert.deepEqual((await light(true)).data, [])
+    assert.equal(
+      (await invoke({ action: 'agentLightModels', read: 'true' })).error,
+      'invalid_request',
+    )
+    const originalOptions = mockOptions
+    const originalAgents = mockAgents
+    const codex = { ...mockAgents[0], id: 'codex', harnessId: 'codex', name: 'Codex' }
+    mockAgents = [...mockAgents, codex]
+    lightAgents = [{ agentId: 'codex' }, { agentId: 'claude-code' }, { agentId: 'antigravity' }]
+    const choices = Array.from({ length: 14 }, (_, index) => ({
+      value: 'model-' + index,
+      name: 'Model ' + index,
+      group: 'Official',
+    }))
+    mockOptions = ['claude-code', 'codex'].map((agentId) => ({
+      agentId,
+      provisional: agentId === 'codex',
+      config: [
+        {
+          id: 'model',
+          type: 'select',
+          category: 'model',
+          choices: [
+            ...choices,
+            { value: 'hidden', name: 'Hidden', shownAs: 'alias' },
+            { value: 'kettu_partial', name: 'Internal' },
+            { value: 'kettu-provider:forged/test', name: 'Forged' },
+          ],
+        },
+      ],
+    }))
+    modelBindings = { codex: { officialDisabled: true, bindings: [{ providerId: 'relay' }] } }
+    modelProviders = [
+      {
+        id: 'relay',
+        name: 'Relay',
+        endpoints: { responses: 'https://example.invalid/' + canary },
+        models: [
+          { id: 'api/model', name: 'API model', enabled: true, private: canary },
+          { id: 'off', enabled: false },
+          { id: 'missing', enabled: true, missingUpstream: true },
+        ],
+      },
+    ]
+    const cached = (await light(false)).data
+    assert.deepEqual(
+      cached.map((a) => a.id),
+      ['codex', 'claude-code', 'antigravity'],
+    )
+    assert.equal(cached[1].models.length, 14)
+    assert.equal(cached[1].models.at(-1).id, 'model-13')
+    assert.deepEqual(cached[0].models, [
+      { id: 'kettu-provider:relay/api/model', name: 'API model', group: 'Relay', provider: true },
+    ])
+    assert(!JSON.stringify(cached).includes(canary))
+    assert(!calls.some(([m]) => m === 'agents.readFirstOptions'))
+    const readModels = (await light(true)).data
+    assert.equal(readModels[2].failed, true)
+    assert.deepEqual(
+      calls.filter(([m]) => m === 'agents.readFirstOptions'),
+      [['agents.readFirstOptions', { agentId: 'antigravity' }]],
+    )
+    mockAgents = originalAgents
+    mockOptions = originalOptions
+    modelProviders = []
+    modelBindings = {}
+    lightAgents = []
+
+    // Only an advertised, current login is selectable. Authentication commands
+    // and internal method IDs are never serialized to the GPUI client.
+    const loginStatus = mockAgents.find((a) => a.id === 'claude-code')
+    loginStatus.authMethods = [
+      { type: 'agent', id: canary, name: 'Sign in with browser' },
+      { type: 'terminal', id: 'cli', name: 'Terminal', command: 'claude login --folder ' + canary },
+      {
+        type: 'env',
+        id: 'env',
+        name: 'API key',
+        envVars: [{ name: 'ANTHROPIC_API_KEY', optional: false, set: true, value: canary }],
+      },
+    ]
+    const methods = (await invoke({ action: 'agentsOverview' })).data.agents[0].signInMethods
+    assert.deepEqual(
+      methods.map((m) => m.kind),
+      ['agent', 'terminal', 'env'],
+    )
+    assert(!JSON.stringify(methods).includes(canary))
+    assert.deepEqual(methods[2].variables, [
+      { name: 'ANTHROPIC_API_KEY', optional: false, set: true },
+    ])
+    const login = {
+      action: 'agentAuthenticate',
+      agentId: 'claude-code',
+      key: methods[0].key,
+      confirmed: true,
+    }
+    assert.equal((await invoke({ ...login, confirmed: false })).error, 'invalid_request')
+    assert.equal((await invoke({ ...login, command: 'echo forged' })).error, 'invalid_request')
+    assert.equal((await invoke({ ...login, key: methods[1].key })).error, 'operation_restricted')
+    assert.equal((await invoke(login)).error, undefined)
+    assert.deepEqual(
+      calls.filter(([method]) => method === 'agents.authenticate'),
+      [['agents.authenticate', { agentId: 'claude-code', methodId: canary }]],
+    )
+    loginStatus.authMethods = []
+    assert.equal((await invoke(login)).error, 'operation_restricted')
+    loginStatus.sharesSignIn = true
+    const logout = { action: 'agentLogout', agentId: 'claude-code', confirmed: false }
+    assert.equal((await invoke(logout)).error, 'operation_restricted')
+    assert(!calls.some(([method]) => method === 'agents.logout'))
+    assert.equal((await invoke({ ...logout, confirmed: true })).error, undefined)
+    loginStatus.sharesSignIn = false
 
     assert.equal(
       (await invoke({ action: 'agentCheck', agentId: 'fake-agent' })).error,
@@ -1089,6 +2289,35 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       },
     })
 
+    // Unregistered default harnesses still appear in the install catalog, but not in the
+    // agent list. Never expose a launch command or arguments from a user's path override.
+    const unregistered = mockAgents.at(-1)
+    unregistered.registered = false
+    unregistered.program = { command: 'codex --token=' + canary }
+    const catalog = (await invoke({ action: 'agentsOverview' })).data
+    assert(!catalog.agents.some((agent) => agent.id === 'codex'))
+    const missingHarness = catalog.harnesses.find((item) => item.id === 'codex')
+    assert.equal(missingHarness.installed, false)
+    assert.equal(missingHarness.command, null)
+    assert.equal(missingHarness.canInstall, false)
+    assert.equal(
+      (await invoke({ action: 'harnessUninstall', agentId: 'codex', removeProgram: true })).error,
+      'invalid_request',
+    )
+    assert.equal(
+      (await invoke({ action: 'harnessUpdateCli', agentId: 'codex', confirmed: true })).error,
+      'conflict',
+    )
+    assert.equal(
+      (await invoke({ action: 'harnessAutoUpdate', agentId: 'codex', enabled: false })).error,
+      'unsupported_op',
+    )
+    assert.equal(
+      (await invoke({ action: 'harnessReinstall', agentId: 'codex', confirmed: true })).error,
+      'conflict',
+    )
+    unregistered.registered = true
+    delete unregistered.program
     // Disabled agents are not eligible for install until re-enabled.
     const disabledOffer = await invoke({ action: 'agentInstallOffer', agentId: 'codex' })
     assert.equal(disabledOffer.error, undefined)
@@ -1494,6 +2723,38 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     })
     assert.equal(applied.at(-1).marketplace.skills.length, 1)
     assert.equal(applied.at(-1).marketplace.mcp.length, 1)
+    {
+      managedServer = applied.at(-1).marketplace.mcp[0].id
+      managedSkill = applied.at(-1).marketplace.skills[0].id
+      const before = calls.length
+      const checked = (await invoke({ action: 'checkExtensionUpdates' })).data
+      assert.equal(checked.review, 2)
+      assert.equal(checked.available, 2)
+      assert.equal(checked.failed, false)
+      assert.equal(checked.names, 'Helper Server, Review, Review helper…')
+      assert.equal(checked.byKind.mcp.attention, 1)
+      assert.equal(checked.byKind.skills.updates, 1)
+      const reread = (await invoke({ action: 'extensionStatus' })).data
+      assert.equal(checked.inventory.skills[0].title, 'Review helper')
+      assert.match(checked.inventory.skills[0].key, /^skill_[0-9a-f]{32}$/)
+      assert.notEqual(checked.inventory.skills[0].key, reread.inventory.skills[0].key)
+      assert.deepEqual(reread, {
+        ...checked,
+        inventory: {
+          ...checked.inventory,
+          skills: [{ ...checked.inventory.skills[0], key: reread.inventory.skills[0].key }],
+        },
+      })
+      assert.equal(calls.slice(before).filter(([m]) => m === 'market.checkSkillUpdates').length, 1)
+      assert(!calls.slice(before).some(([m]) => m === 'market.communityInstalled'))
+      skillAvailable = false
+      assert.equal(
+        (await invoke({ action: 'checkExtensionUpdates' })).data.byKind.skills.updates,
+        0,
+      )
+      managedServer = ''
+      managedSkill = ''
+    }
     const publicAfterPlugin = (await invoke(get)).data
     assert.equal('marketplace' in publicAfterPlugin, false)
     assert.equal('pluginMarketplace' in publicAfterPlugin, false)
@@ -2004,15 +3265,36 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       },
     })
     frames.length = 0
+    for (const bad of [
+      { thread: { openLinksIn: 'file' } },
+      { thread: { alwaysOpenIn: { 'https://example.com/private?secret': 'browser' } } },
+      { thread: { alwaysOpenIn: { 'example.com': 'ask' } } },
+      { browser: { defaultEngine: 'unsafe' } },
+      { browser: { idleDetach: 'unknown' } },
+    ]) {
+      assert.equal((await invoke({ action: 'patch', patch: bad })).error, 'invalid_request')
+    }
+    const browserPrefs = { defaultEngine: 'extension', isolateTabs: false, idleDetach: '5m' }
+    const rememberedSites = { 'z.example': 'browser', 'a.example': 'session' }
     const appliedBeforeBotWork = applied.length
     const sharedPatchReply = (
       await invoke({
         action: 'patch',
         patch: {
-          general: { newSessionList: 'artifacts' },
+          general: {
+            newSessionList: 'artifacts',
+            background: true,
+            trayIcon: false,
+            openAtLogin: true,
+            autoResumeAfterUpdate: false,
+          },
           appearance: { codeBlockExpand: true },
+          browser: browserPrefs,
           thread: {
             autoExpandDepth: 'full',
+            openLinksIn: 'ask',
+            confirmLinks: false,
+            alwaysOpenIn: rememberedSites,
             outlineSummaries: false,
             webLinkPreviews: false,
             promptCacheDropNotice: true,
@@ -2031,7 +3313,15 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       })
     ).data
     assert.equal(sharedPatchReply.general.newSessionList, 'artifacts')
+    assert.equal(sharedPatchReply.general.background, true)
+    assert.equal(sharedPatchReply.general.trayIcon, false)
+    assert.equal(sharedPatchReply.general.openAtLogin, true)
+    assert.equal(sharedPatchReply.general.autoResumeAfterUpdate, false)
     assert.equal(sharedPatchReply.appearance.codeBlockExpand, true)
+    assert.deepEqual(sharedPatchReply.browser, browserPrefs)
+    assert.equal(sharedPatchReply.thread.openLinksIn, 'ask')
+    assert.equal(sharedPatchReply.thread.confirmLinks, false)
+    assert.deepEqual(sharedPatchReply.thread.alwaysOpenIn, rememberedSites)
     assert.equal(sharedPatchReply.thread.autoExpandDepth, 'full')
     assert.equal(sharedPatchReply.thread.outlineSummaries, false)
     assert.equal(sharedPatchReply.thread.webLinkPreviews, false)
@@ -2076,7 +3366,23 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     await reloadedShared.load()
     const reloadedSharedWire = await reloadedShared.handle(0, 1, get)
     assert.equal(reloadedSharedWire.general.newSessionList, 'artifacts')
+    assert.equal(reloadedSharedWire.general.background, true)
+    assert.equal(reloadedSharedWire.general.trayIcon, false)
+    assert.equal(reloadedSharedWire.general.openAtLogin, true)
+    assert.equal(reloadedSharedWire.general.autoResumeAfterUpdate, false)
     assert.equal(reloadedSharedWire.appearance.codeBlockExpand, true)
+    assert.deepEqual(reloadedSharedWire.browser, browserPrefs)
+    assert.equal(reloadedSharedWire.thread.openLinksIn, 'ask')
+    assert.equal(reloadedSharedWire.thread.confirmLinks, false)
+    assert.deepEqual(
+      Object.entries(reloadedSharedWire.thread.alwaysOpenIn),
+      Object.entries(rememberedSites),
+    )
+    const forgotten = await settings.handle(0, 1, {
+      action: 'patch',
+      patch: { thread: { alwaysOpenIn: {} } },
+    })
+    assert.deepEqual(forgotten.thread.alwaysOpenIn, {})
     assert.equal(reloadedSharedWire.thread.autoExpandDepth, 'full')
     assert.equal(reloadedSharedWire.thread.outlineSummaries, false)
     assert.equal(reloadedSharedWire.thread.webLinkPreviews, false)

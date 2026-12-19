@@ -1,6 +1,7 @@
 // Run alone with `node native/desktop/preview/live-providers.test.mjs` or pass the bundled class.
 import assert from 'node:assert/strict'
 import console from 'node:console'
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 
@@ -312,6 +313,12 @@ export async function verifyLiveProviders(ProvidersService) {
     },
   ]
 
+  const presets = JSON.parse(
+    await readFile(
+      path.resolve(import.meta.dirname, '../../../src/agent-host/providers/presets.json'),
+      'utf8',
+    ),
+  )
   const ctx = {
     profile: 'mock-profile',
     locale: () => 'en',
@@ -323,6 +330,7 @@ export async function verifyLiveProviders(ProvidersService) {
     port: {
       async request(method, params) {
         calls.push([method, params])
+        if (method === 'providers.presets') return structuredClone(presets)
         if (method === 'providers.list') {
           if (failList) throw new Error(SECRET_ERROR_TEXT)
           if (malformedProviders) return { bad: true }
@@ -361,6 +369,12 @@ export async function verifyLiveProviders(ProvidersService) {
             bindings: nextBindings,
             ...(nextDefault ? { defaultSelection: nextDefault } : { defaultSelection: undefined }),
           }
+          return structuredClone(agentConfigs[params.agentId])
+        }
+        if (method === 'agentProviders.setOfficialDisabled') {
+          if (failWrite) throw new Error(SECRET_ERROR_TEXT)
+          const prev = agentConfigs[params.agentId] ?? { bindings: [] }
+          agentConfigs[params.agentId] = { ...prev, officialDisabled: params.disabled }
           return structuredClone(agentConfigs[params.agentId])
         }
         if (method === 'agentProviders.setDefault') {
@@ -516,7 +530,7 @@ export async function verifyLiveProviders(ProvidersService) {
         }
         if (method === 'providers.create') {
           if (failCreate) throw new Error(SECRET_ERROR_TEXT)
-          const id = `manual-${providersStore.length + 1}`
+          const id = params.presetId ?? `manual-${providersStore.length + 1}`
           const endpoints = structuredClone(params.endpoints)
           const urls = Object.values(endpoints).filter((v) => typeof v === 'string' && v.trim())
           const isLocal =
@@ -657,6 +671,8 @@ export async function verifyLiveProviders(ProvidersService) {
     { action: 'unbind', agentId: 'claude-code', providerId: 'anthropic-relay' },
     { action: 'setDefault', agentId: 'claude-code', target: { kind: 'official' } },
     { action: 'setConvert', agentId: 'claude-code', providerId: 'anthropic-relay', convert: false },
+    { action: 'setOfficialDisabled', agentId: 'codex', disabled: true },
+    { action: 'setOfficialDisabled', agentId: 'codex', disabled: 'true', confirmed: true },
     { action: 'bind', agentId: 'codex', providerId: 'INVALID ID!', confirmed: true },
     { action: 'setDefault', agentId: 'claude-code', target: { kind: 'custom' }, confirmed: true },
     { action: 'discover', agentId: 'claude-code' },
@@ -901,7 +917,13 @@ export async function verifyLiveProviders(ProvidersService) {
       }),
     { name: 'PreviewError', code: 'operation_restricted' },
   )
-  agentConfigs.codex.officialDisabled = true
+  const disabled = await send({
+    action: 'setOfficialDisabled',
+    agentId: 'codex',
+    disabled: true,
+    confirmed: true,
+  })
+  assert.equal(disabled.agents.find((a) => a.agentId === 'codex').officialDisabled, true)
   await assert.rejects(
     () =>
       send({
@@ -912,7 +934,13 @@ export async function verifyLiveProviders(ProvidersService) {
       }),
     { name: 'PreviewError', code: 'operation_restricted' },
   )
-  agentConfigs.codex.officialDisabled = false
+  const restored = await send({
+    action: 'setOfficialDisabled',
+    agentId: 'codex',
+    disabled: false,
+    confirmed: true,
+  })
+  assert.equal(restored.agents.find((a) => a.agentId === 'codex').officialDisabled, false)
 
   // 4. Confirmed bind + read-back: bind local-ollama (chat) to codex (responses via conversion).
   const afterBind = await send({
@@ -921,7 +949,9 @@ export async function verifyLiveProviders(ProvidersService) {
     providerId: 'local-ollama',
     confirmed: true,
   })
-  assert.equal(afterBind.revision, 2)
+  assert.equal(disabled.revision, 2)
+  assert.equal(restored.revision, 3)
+  assert.equal(afterBind.revision, 4)
   const codexAfterBind = afterBind.agents.find((a) => a.agentId === 'codex')
   assert.equal(codexAfterBind.bindings.length, 1)
   assert.equal(codexAfterBind.bindings[0].providerId, 'local-ollama')
@@ -2016,6 +2046,44 @@ export async function verifyLiveProviders(ProvidersService) {
   await setImmediate()
   assert.equal(emitted.length, 1)
   assert.equal(emitted[0].providers[0].status, 'connected')
+
+  // The signed catalog is projected without raw URLs or settings secrets. Endpoint drift
+  // invalidates the confirmation instead of sending the key to a different destination.
+  const { catalog } = await send({ action: 'list', catalog: true })
+  assert.equal(catalog.presets.length, presets.presets.length)
+  const chosen = presets.presets.find((p) => p.routes?.length)
+  const first = chosen.routes[0]
+  const input = {
+    action: 'createProvider',
+    confirmed: true,
+    name: 'Selected catalog provider',
+    presetId: chosen.id,
+    routeId: first.id,
+    catalogSequence: catalog.sequence,
+    apiKey: SECRET_NEW_KEY,
+  }
+  const writes = () => calls.filter(([method]) => method === 'providers.create')
+  const before = writes().length
+  await assert.rejects(send({ ...input, endpoints: first.endpoints }), { code: 'invalid_request' })
+  await assert.rejects(send({ ...input, catalogSequence: catalog.sequence + 1 }), {
+    code: 'conflict',
+  })
+  const original = first.endpoints
+  first.endpoints = { chat: 'https://changed.example.test' }
+  await assert.rejects(send(input), { code: 'conflict' })
+  assert.equal(writes().length, before)
+  first.endpoints = original
+  await send(input)
+  const [, presetCreated] = writes().at(-1)
+  assert.equal(presetCreated.presetId, chosen.id)
+  assert.equal(presetCreated.routeId, first.id)
+  assert.deepEqual(presetCreated.endpoints, first.endpoints)
+  assert.deepEqual(
+    presetCreated.models.map((m) => m.enabled),
+    chosen.models.map((m) => !!m.recommended),
+  )
+  assert.equal(presetCreated.models[0].source, 'preset')
+  assert.equal(presetCreated.apiKey, SECRET_NEW_KEY)
 
   // 10. Close stops future requests and event pushes.
   await service.close()

@@ -1,15 +1,14 @@
-//! Opt-in post-turn prompt cache hit-drop notice rendered above the composer.
-//!
-//! Displays only host-measured values projected onto `HostInfo::cache_drop`,
-//! never guesses missing causes or costs, and tracks dismissal per session by
-//! the measured `at` anchor.
-use gpui::{Context, Div, FontWeight, MouseButton, Role, div, prelude::*, px};
+//! Pre-send cache expiration and post-turn hit drop notices share one surface.
+//! Each can be dismissed independently for a single request in a single session.
+use gpui::{Context, Div, FontWeight, MouseButton, Role, Task, div, prelude::*, px};
+use std::time::Duration;
 
 use crate::{
     Workbench,
     host::live::Status,
-    session::{CacheDropReason, PromptCacheDrop},
+    session::{CacheDropReason, PromptCacheDrop, PromptCacheExpiry},
     settings::TokenUnit,
+    sidebar::plan_ring::now_ms,
     ui::{Theme, col, icon, row},
 };
 
@@ -18,13 +17,24 @@ const NARROW_NOTICE_WIDTH: f32 = 420.;
 
 #[derive(Default)]
 pub(super) struct State {
-    // Stores `(session_key, dismissed_at)` in LRU order so dismissal stays
-    // scoped to the exact session and `at` anchor without growing unbounded.
     dismissed: Vec<(String, i64)>,
+    expired: Vec<(String, i64)>,
+    next: Option<(i64, Task<()>)>,
+}
+
+fn record(history: &mut Vec<(String, i64)>, session_key: &str, at: i64) {
+    if session_key.is_empty() || at <= 0 {
+        return;
+    }
+    history.retain(|(key, _)| key != session_key);
+    history.push((session_key.to_owned(), at));
+    if history.len() > MAX_DISMISSED_SESSIONS {
+        history.remove(0);
+    }
 }
 
 impl State {
-    pub(super) fn dismissed_at(&self, session_key: &str) -> Option<i64> {
+    fn dismissed_at(&self, session_key: &str) -> Option<i64> {
         self.dismissed
             .iter()
             .rev()
@@ -32,16 +42,37 @@ impl State {
             .map(|(_, at)| *at)
     }
 
-    pub(super) fn dismiss(&mut self, session_key: &str, at: i64) {
-        if session_key.is_empty() || at <= 0 {
+    fn dismiss(&mut self, session_key: &str, at: i64) {
+        record(&mut self.dismissed, session_key, at);
+    }
+
+    /// A split view can contain several occupied composers. Wake for the first
+    /// deadline; the next render schedules the remaining one, without polling.
+    pub(super) fn schedule_expiry(&mut self, deadline: i64, cx: &mut Context<Workbench>) {
+        let now = now_ms();
+        if deadline <= now || self.next.as_ref().is_some_and(|(at, _)| *at <= deadline) {
             return;
         }
-        self.dismissed.retain(|(key, _)| key != session_key);
-        self.dismissed.push((session_key.to_owned(), at));
-        if self.dismissed.len() > MAX_DISMISSED_SESSIONS {
-            let extra = self.dismissed.len() - MAX_DISMISSED_SESSIONS;
-            self.dismissed.drain(..extra);
-        }
+        let delay = Duration::from_millis((deadline - now) as u64);
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.composer.cache_notice.next = None;
+                cx.notify();
+            });
+        });
+        self.next = Some((deadline, timer));
+    }
+
+    fn show_expiry(&self, key: &str, cache: PromptCacheExpiry, now: i64) -> bool {
+        cache.used > 0
+            && cache.last_request_at > 0
+            && cache.expires_at > cache.last_request_at
+            && now >= cache.expires_at
+            && !self
+                .expired
+                .iter()
+                .any(|(id, at)| id == key && *at == cache.last_request_at)
     }
 }
 
@@ -58,25 +89,54 @@ pub(super) struct Visibility<'a> {
     pub(super) dismissed_at: Option<i64>,
 }
 
-pub(super) fn should_show(input: Visibility<'_>) -> Option<&PromptCacheDrop> {
-    if !input.live_mode
-        || !input.enabled
-        || input.archived
-        || input.is_draft
-        || input.running
-        || input.waiting
-        || matches!(
-            input.status,
-            Some(Status::Starting | Status::Running | Status::AwaitingPermission)
-        )
-    {
-        return None;
+impl<'a> Visibility<'a> {
+    fn idle_session(&self) -> Option<&'a str> {
+        if !self.live_mode
+            || self.archived
+            || self.is_draft
+            || self.running
+            || self.waiting
+            || matches!(
+                self.status,
+                Some(Status::Starting | Status::Running | Status::AwaitingPermission)
+            )
+        {
+            return None;
+        }
+        self.session_key.filter(|k| !k.is_empty())
     }
-    input.session_key.filter(|k| !k.is_empty())?;
-    let drop = input.drop.filter(|drop| drop.is_valid())?;
-    (input.dismissed_at != Some(drop.at)).then_some(drop)
 }
 
+pub(super) fn should_show(input: Visibility<'_>) -> Option<&PromptCacheDrop> {
+    input.idle_session()?;
+    let drop = input.drop.filter(|drop| drop.is_valid())?;
+    (input.enabled && input.dismissed_at != Some(drop.at)).then_some(drop)
+}
+
+fn expiry_lines(cache: PromptCacheExpiry, t: Theme, unit: TokenUnit) -> (&'static str, String) {
+    let tokens = super::usage::token_count(cache.used, t.zh, unit);
+    if cache.estimate {
+        (
+            t.tr("Prompt cache probably expired", "提示词缓存可能已过期"),
+            if t.zh {
+                format!("如果已过期，下一条消息会按全价重新读取约 {tokens} token。")
+            } else {
+                format!(
+                    "If it has expired, the next message reads about {tokens} tokens again at full price."
+                )
+            },
+        )
+    } else {
+        (
+            t.tr("Prompt cache expired", "提示词缓存已过期"),
+            if t.zh {
+                format!("下一条消息会按全价重新读取约 {tokens} token。")
+            } else {
+                format!("The next message reads about {tokens} tokens again at full price.")
+            },
+        )
+    }
+}
 fn reason_label(reason: CacheDropReason, t: Theme) -> &'static str {
     match reason {
         CacheDropReason::ModelChanged => t.tr("Model changed", "切换了模型"),
@@ -125,29 +185,25 @@ pub(super) fn summary_lines(
 }
 
 impl Workbench {
-    pub(super) fn dismiss_cache_drop(&mut self, index: usize, at: i64, cx: &mut Context<Self>) {
-        let Some(key) = self
-            .sessions
-            .get(index)
-            .and_then(|session| session.live.session_key())
-            .map(str::to_owned)
-        else {
-            return;
-        };
-        self.composer.cache_notice.dismiss(&key, at);
-        cx.notify();
-    }
-
-    pub(super) fn cache_drop_tray(
+    pub(super) fn cache_notice_tray(
         &self,
         index: usize,
         width: f32,
+        has_content: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let session = self.sessions.get(index)?;
+        if session
+            .host_info
+            .swarm
+            .as_ref()
+            .is_some_and(|s| s.worker.is_some())
+        {
+            return None;
+        }
         let key = session.live.session_key();
-        let dismissed_at = key.and_then(|k| self.composer.cache_notice.dismissed_at(k));
-        let drop = should_show(Visibility {
+        let notices = &self.composer.cache_notice;
+        let visibility = Visibility {
             live_mode: self.live.is_some() && !self.demo,
             enabled: self.settings.prompt_cache_drop_notice,
             drop: session.host_info.cache_drop.as_ref(),
@@ -157,22 +213,43 @@ impl Workbench {
             status: session.host_info.status,
             archived: session.archived,
             is_draft: session.is_draft(),
-            dismissed_at,
-        })?;
-
+            dismissed_at: key.and_then(|k| notices.dismissed_at(k)),
+        };
+        let key = visibility.idle_session()?;
+        let expiry = session.host_info.cache_expiry.filter(|cache| {
+            self.settings.prompt_cache_notices
+                && has_content
+                && notices.show_expiry(key, *cache, now_ms())
+        });
         let t = self.theme;
         let narrow = width < NARROW_NOTICE_WIDTH;
-        let at = drop.at;
-        let glyph = if drop.reason == Some(CacheDropReason::Expired) {
-            "Timer02Icon"
+        let unit = self.settings.usage_token_unit;
+        let (title, change, detail, at, glyph) = if let Some(cache) = expiry {
+            let (title, change) = expiry_lines(cache, t, unit);
+            (title, change, None, cache.last_request_at, "Timer02Icon")
         } else {
-            "Alert02Icon"
+            let drop = should_show(visibility)?;
+            let (title, change, detail) = summary_lines(drop, t, unit);
+            let glyph = if drop.reason == Some(CacheDropReason::Expired) {
+                "Timer02Icon"
+            } else {
+                "Database02Icon"
+            };
+            (title, change, detail, drop.at, glyph)
         };
-        let (title, change, detail) = summary_lines(drop, t, self.settings.usage_token_unit);
+        let expired = expiry.is_some();
+        let key = key.to_owned();
         let dismiss_label = t.tr("Dismiss", "关闭");
 
         let dismiss = row()
-            .id(("cache-drop-dismiss", index))
+            .id((
+                if expired {
+                    "cache-expiry-dismiss"
+                } else {
+                    "cache-drop-dismiss"
+                },
+                index,
+            ))
             .size(px(24.))
             .justify_center()
             .flex_shrink_0()
@@ -190,13 +267,26 @@ impl Workbench {
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.dismiss_cache_drop(index, at, cx);
+                let notices = &mut this.composer.cache_notice;
+                if expired {
+                    record(&mut notices.expired, &key, at);
+                } else {
+                    notices.dismiss(&key, at);
+                }
+                cx.notify();
                 cx.stop_propagation();
             }))
             .child(icon("Cancel01Icon", 12., t.c("composer-muted")));
 
         let card = row()
-            .id(("cache-drop-notice", index))
+            .id((
+                if expired {
+                    "cache-expiry-notice"
+                } else {
+                    "cache-drop-notice"
+                },
+                index,
+            ))
             .w_full()
             .min_w_0()
             .items_start()
@@ -239,6 +329,34 @@ impl Workbench {
                             .whitespace_normal()
                             .child(change),
                     )
+                    .when(expired, |d| {
+                        let label = t.tr("Don’t show again", "不再提示");
+                        d.child(
+                            row()
+                                .id(("cache-expiry-disable", index))
+                                .self_start()
+                                .h(px(24.))
+                                .px(px(6.))
+                                .rounded(px(6.))
+                                .role(Role::Button)
+                                .aria_label(label)
+                                .focusable()
+                                .tab_stop(true)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.c("composer-chip-hover")))
+                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                .text_color(t.c("composer-ink"))
+                                .text_size(px(12.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.prompt_cache_notices = false;
+                                    this.sync_live_settings(cx);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }))
+                                .child(label),
+                        )
+                    })
                     .when_some(detail, |d, line| {
                         d.child(
                             div()
@@ -291,6 +409,77 @@ mod tests {
             is_draft: false,
             dismissed_at,
         }
+    }
+
+    #[test]
+    fn expired_cache_requires_an_elapsed_deadline_and_a_fresh_request_per_session() {
+        let mut state = State::default();
+        let expiry = PromptCacheExpiry {
+            used: 20_000,
+            estimate: false,
+            last_request_at: 1_000,
+            expires_at: 301_000,
+        };
+        assert!(!state.show_expiry("first", expiry, 300_999));
+        assert!(state.show_expiry("first", expiry, 301_000));
+        record(&mut state.expired, "first", expiry.last_request_at);
+        assert!(!state.show_expiry("first", expiry, 302_000));
+        assert!(state.show_expiry("second", expiry, 302_000));
+        assert_eq!(state.dismissed_at("first"), None);
+        let later = PromptCacheExpiry {
+            last_request_at: 2_000,
+            expires_at: 302_000,
+            ..expiry
+        };
+        assert!(state.show_expiry("first", later, 302_000));
+        assert!(!state.show_expiry(
+            "first",
+            PromptCacheExpiry {
+                expires_at: 0,
+                ..expiry
+            },
+            302_000
+        ));
+    }
+
+    #[test]
+    fn expiration_copy_distinguishes_estimates_from_agent_reported_lifetimes() {
+        let expiry = PromptCacheExpiry {
+            used: 25_000,
+            estimate: false,
+            last_request_at: 1_000,
+            expires_at: 301_000,
+        };
+        let en = Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = Theme { zh: true, ..en };
+        assert_eq!(
+            expiry_lines(expiry, en, TokenUnit::Kmb),
+            (
+                "Prompt cache expired",
+                "The next message reads about 25K tokens again at full price.".into()
+            )
+        );
+        assert_eq!(
+            expiry_lines(
+                PromptCacheExpiry {
+                    estimate: true,
+                    ..expiry
+                },
+                zh,
+                TokenUnit::Kmb
+            ),
+            (
+                "提示词缓存可能已过期",
+                "如果已过期，下一条消息会按全价重新读取约 25K token。".into()
+            )
+        );
     }
 
     #[test]

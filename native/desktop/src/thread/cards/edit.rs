@@ -364,7 +364,7 @@ impl UserEdits {
             .border_1()
             .border_color(t.c("border-default"))
             .in_focus(|s| s.border_color(t.c("focus")))
-            .font_family(settings.prose_family())
+            .font(settings.prose_font())
             .on_key_down(|event, _, cx| {
                 // Text input and the thread share navigation and selection shortcuts.
                 let key = &event.keystroke;

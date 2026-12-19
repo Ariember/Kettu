@@ -188,6 +188,16 @@ impl Workbench {
             });
 
         let content = match &target {
+            LiveDetailTarget::RemoteDesktop => {
+                // The signed native component has its own installer and permission prompts.
+                col()
+                    .child(crate::settings::controls::page_header(
+                        t,
+                        t.setting("remote.remoteDesktop.name"),
+                        t.setting("remote.remoteDesktop.description"),
+                    ))
+                    .child(self.render_live_sharing_section(cx))
+            }
             LiveDetailTarget::BuiltinKettu => {
                 self.render_live_market_builtin_kettu_body(two_cols, cx)
             }
@@ -471,7 +481,18 @@ impl Workbench {
                 ),
             );
         } else {
-            for (group, tools) in grouped {
+            if !self.is_remote_workspace()
+                && builtin
+                    .tools
+                    .iter()
+                    .any(|tool| !tool.locked && tool.group != "plugins")
+            {
+                main_col = main_col.child(self.builtin_presets(cx));
+            }
+            let focus = self.live_settings.system.installed.group.as_deref();
+            let mut groups = grouped.into_iter().collect::<Vec<_>>();
+            groups.sort_by_key(|(group, _)| focus != Some(group.as_str()));
+            for (group, tools) in groups {
                 main_col = main_col.child(
                     col()
                         .gap(px(6.))
@@ -483,14 +504,15 @@ impl Workbench {
                                         .text_size(px(13.))
                                         .font_weight(text_medium(&group))
                                         .text_color(t.c("shell-muted"))
-                                        .child(group),
+                                        .child(group.clone()),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(t.c("shell-faint"))
                                         .child(tools.len().to_string()),
-                                ),
+                                )
+                                .children(self.builtin_group_switch(&group, &tools, cx)),
                         )
                         .child(card_surface(t).overflow_hidden().children(
                             tools.into_iter().enumerate().map(|(idx, tool)| {
@@ -554,7 +576,8 @@ impl Workbench {
                                                     t.tr("Read-only", "只读"),
                                                     PillTone::Neutral,
                                                 ))
-                                            }),
+                                            })
+                                            .children(self.builtin_tool_switch(tool, cx)),
                                     )
                             }),
                         )),
@@ -696,6 +719,7 @@ impl Workbench {
         let enabled = plugin.enabled;
         let toggling = self.live_market.is_plugin_toggling(&plugin.id);
         let uninstalling = self.live_market.is_uninstall_pending(&plugin.id);
+        let reviewing = self.live_settings.system.plugin_updates.blocks(&plugin.id);
         let uninstall_open = self
             .live_market
             .uninstall_confirm
@@ -791,9 +815,10 @@ impl Workbench {
                     })
                     .child(
                         toggle_switch("live-detail-plugin-sw", enabled, t)
-                            .when(toggling || uninstalling, |el| el.opacity(0.5))
+                            .when(toggling || uninstalling || reviewing, |el| el.opacity(0.5))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.live_market.is_uninstall_pending(&pid_toggle) {
+                                if !reviewing && !this.live_market.is_uninstall_pending(&pid_toggle)
+                                {
                                     this.toggle_live_plugin_enabled(
                                         pid_toggle.clone(),
                                         !enabled,
@@ -815,9 +840,9 @@ impl Workbench {
                             BtnSize::Sm,
                             t,
                         )
-                        .when(toggling || uninstalling, |el| el.opacity(0.5))
+                        .when(toggling || uninstalling || reviewing, |el| el.opacity(0.5))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.live_market.is_plugin_toggling(&pid_uninstall) {
+                            if !reviewing && !this.live_market.is_plugin_toggling(&pid_uninstall) {
                                 this.open_live_plugin_uninstall_confirm(
                                     pid_uninstall.clone(),
                                     pver_uninstall.clone(),
@@ -892,6 +917,16 @@ impl Workbench {
             main_col = main_col.child(self.render_live_market_plugin_uninstall_card(
                 &plugin,
                 uninstalling,
+                cx,
+            ));
+        }
+        if !uninstall_open && !uninstalling {
+            main_col = main_col.children(self.plugin_update_actions(&plugin, true, cx));
+        }
+        if !plugin.channels.is_empty() {
+            main_col = main_col.child(self.plugin_channel_controls(
+                &plugin,
+                toggling || uninstalling || uninstall_open || reviewing,
                 cx,
             ));
         }
@@ -2996,7 +3031,10 @@ impl Workbench {
                                 .child(desc),
                         )
                     }),
-            );
+            )
+            .when_some(overview_skill.as_ref(), |el, skill| {
+                el.children(self.builtin_skill_switch(skill, cx))
+            });
 
         let mut main_col = col().gap(px(12.));
         if let Some(banner) = self.render_live_market_detail_status(target, cx) {
@@ -3288,7 +3326,14 @@ impl Workbench {
             .cloned();
         let listing_for_inspect = listing_id.to_owned();
 
-        let hero_actions = if let Some(installed_id) = installed_plugin_id {
+        let theme_listing = item.kind == "theme"
+            && !self.is_remote_workspace()
+            && detail_payload
+                .as_ref()
+                .is_some_and(|(state, ..)| state == "listed");
+        let hero_actions = if theme_listing {
+            self.theme_listing_actions(listing_id, item.version.as_deref(), cx)
+        } else if let Some(installed_id) = installed_plugin_id {
             row()
                 .flex_none()
                 .gap(px(8.))
@@ -3577,7 +3622,9 @@ impl Workbench {
                     ),
             );
         }
-        if can_preview_install {
+        if theme_listing {
+            side_col = side_col.child(self.theme_listing_notice(cx));
+        } else if can_preview_install {
             side_col = side_col.child(controlled_plugin_preview_notice(t));
         } else {
             side_col = side_col.child(controlled_install_notice(t));

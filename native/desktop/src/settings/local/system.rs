@@ -1,411 +1,541 @@
-use gpui::{ClipboardItem, Context, Div, prelude::*, px};
+mod advanced;
+pub(crate) use advanced::proxy_field;
+mod reports;
+
+use gpui::{ClipboardItem, Context, Div, SharedString, Stateful, div, prelude::*, px};
+use std::collections::BTreeSet;
 
 use crate::{
     Workbench,
     settings::{
         SectionId,
+        agents_page::render_agent_task_confirm_card,
         controls::{
-            PillTone, card, first_group_head, group_head, nav_row, page_header, secondary_btn,
-            setting_row, status_pill,
+            card, first_group_head, ghost_btn, group_head, page_header, primary_btn, row_label,
+            secondary_btn, setting_row,
         },
     },
-    ui::{col, icon, row},
+    settings_live::LiveSettingsAgent,
+    ui::{Theme, col, row},
 };
 
 use super::controls::{
-    CONTACT_EMAIL, KETTU_APP_VERSION, NEW_ISSUE_URL, RELEASES_URL, SOURCE_URL, ServiceStatus,
-    X_URL, app_hero_card, community_url, copy_diagnostics_btn, count_available_updates,
-    open_public_url, retry_service_btn, status_row,
+    CONTACT_EMAIL, KETTU_APP_VERSION, NEW_ISSUE_URL, SOURCE_URL, ServiceStatus, X_URL,
+    app_hero_card, community_url, copy_diagnostics_btn, count_available_updates, open_public_url,
+    retry_service_btn,
 };
+pub(in crate::settings) use advanced::advanced;
 
-pub(super) fn advanced(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
-    let t = this.theme;
-    let state = this.settings.row_state();
-    let status = ServiceStatus::current(this);
-    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-
-    let diag_actions = row()
-        .flex_wrap()
-        .gap(px(6.))
-        .when(status.can_retry(), |el| {
-            el.child(retry_service_btn(t, "btn-live-adv-retry", cx))
+fn pending_harnesses(this: &Workbench) -> Vec<&LiveSettingsAgent> {
+    let mut seen = BTreeSet::new();
+    this.live_settings
+        .agents_overview
+        .iter()
+        .flat_map(|s| &s.agents)
+        .filter(|agent| {
+            agent.update_available && !agent.update_skipped && seen.insert(&agent.harness_id)
         })
-        .child(copy_diagnostics_btn(
-            t,
-            "btn-live-adv-copy-diag",
-            t.tr("Copy summary", "复制摘要"),
-            "Copied diagnostic summary to clipboard.",
-            "已复制诊断摘要。",
-            cx,
-        ));
-
-    col()
-        .child(page_header(
-            t,
-            t.tr("Advanced", "高级"),
-            t.tr("Proxy status and diagnostics.", "网络代理与诊断。"),
-        ))
-        .child(first_group_head(
-            t,
-            t.tr("Network", "网络"),
-            None,
-            None,
-            None,
-        ))
-        .child(card(t, false).child(status_row(
-            this,
-            "advanced-proxy",
-            true,
-            t.tr("Proxy", "代理"),
-            t.tr(
-                "Uses your system environment proxy. Custom proxy settings cannot be changed here yet.",
-                "沿用系统环境代理，暂不支持在此自定义代理。",
-            ),
-            PillTone::Neutral,
-            t.tr("Environment", "系统环境"),
-        )))
-        .child(group_head(
-            t,
-            t.tr("Diagnostics", "诊断"),
-            None,
-            None,
-            None,
-        ))
-        .child(
-            card(t, false)
-                .child(setting_row(
-                    t,
-                    "advanced-diagnostics",
-                    state,
-                    true,
-                    t.tr("Diagnostic summary", "诊断摘要"),
-                    Some(&format!(
-                        "{} · {os}/{arch} · {}",
-                        status.label(t),
-                        t.tr(
-                            "Version, platform, theme, and service status only—no credentials or paths.",
-                            "仅含版本、平台、主题与服务状态，不含凭据或路径。"
-                        )
-                    )),
-                    diag_actions,
-                ))
-                .child(status_row(
-                    this,
-                    "advanced-host-diagnostics",
-                    false,
-                    t.tr("Reports, logs & debug mode", "问题报告、日志与调试模式"),
-                    t.tr(
-                        "Packaging reports, opening the logs folder, recording steps, detailed logs, and debug ports are not available here yet.",
-                        "暂不支持在此打包问题报告、打开日志目录、录制步骤、开启详细记录或调试端口。",
-                    ),
-                    PillTone::Neutral,
-                    t.tr("Unavailable", "暂不可用"),
-                )),
-        )
+        .collect()
 }
 
-pub(super) fn updates(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
-    let t = this.theme;
-    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-    let agent_updates = this.live_settings.agents_overview.as_ref().map(|overview| {
-        count_available_updates(overview.agents.iter().map(|agent| agent.update_available))
-    });
-    let agent_meta = match agent_updates {
-        Some(n) if n > 0 => {
-            if t.zh {
-                format!("{n} 项可更新")
-            } else {
-                format!("{n} available")
-            }
-        }
-        _ => t.tr("Open Agents", "打开智能体").to_owned(),
-    };
+fn build_status(t: Theme) -> &'static str {
+    // Packaged GPUI builds are distributed as standalone binaries; they cannot
+    // safely run the Electron application's installer on top of this program.
+    if cfg!(debug_assertions) {
+        t.setting("about.updates.offDevelopment")
+    } else {
+        t.setting("about.updates.none")
+    }
+}
 
-    col()
-        .child(page_header(
+fn whats_new(t: Theme, id: &'static str, cx: &mut Context<Workbench>) -> Stateful<Div> {
+    secondary_btn(
+        t,
+        id,
+        t.setting("about.updates.whatsNew"),
+        None,
+        cx,
+        |this, window, cx| this.open_installed_notes(window, cx),
+    )
+}
+
+pub(in crate::settings) fn updates(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
+    this.ensure_fleet_updates(cx);
+    this.ensure_extension_status(cx);
+    this.ensure_browser_connection(cx);
+    let fleet = this.has_fleet_updates_page();
+    let t = this.theme;
+    let state = this.settings.row_state();
+    let busy = this.live_settings.active_agent_action() == Some("checkUpdates")
+        || this.live_settings.system.extensions.checking()
+        || this.live_settings.system.fleet.checking();
+    let live = this.live.is_some() && !this.is_remote_workspace();
+    let title = t.setting("sections.updates");
+    let header = col()
+        .gap(px(4.))
+        .child(
+            row()
+                .gap(px(16.))
+                .justify_between()
+                .child(page_header(t, title, ""))
+                .when(fleet, |r| {
+                    r.child(
+                        secondary_btn(
+                            t,
+                            "updates-check-all",
+                            if busy {
+                                t.setting("about.updates.checking")
+                            } else {
+                                t.setting("about.updates.check")
+                            },
+                            None,
+                            cx,
+                            |this, _, cx| this.check_installed_updates(cx),
+                        )
+                        .when(busy, |el| el.opacity(0.6).cursor_default()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(t.ui))
+                .line_height(px(20.))
+                .text_color(t.c("shell-text"))
+                .child(t.setting("pages.updates")),
+        );
+    let overview = if live {
+        setting_row(
             t,
-            t.tr("Updates", "更新"),
-            t.tr(
-                "Current Kettu version and agent CLI update checks.",
-                "当前版本与智能体 CLI 更新检查。",
-            ),
-        ))
-        .child(app_hero_card(
+            "updates-overview",
+            state,
+            true,
+            build_status(t),
+            None,
+            whats_new(t, "updates-whats-new", cx),
+        )
+    } else {
+        setting_row(
             t,
-            this.settings.narrow_page,
-            format!("Kettu {KETTU_APP_VERSION}"),
-            Some((PillTone::Neutral, t.tr("Manual updates", "手动更新"))),
-            format!("{os}/{arch}"),
-            vec![
+            "updates-overview",
+            state,
+            true,
+            title,
+            None,
+            div()
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("shell-muted"))
+                .child(t.setting("about.updates.notChecked")),
+        )
+    };
+    let mut body = col()
+        .child(header)
+        .child(card(t, true).mt(px(32.)).child(overview));
+
+    body = body.child(this.render_fleet_updates(cx));
+    body = body.children(this.browser_update_group(cx));
+    let agents = pending_harnesses(this);
+    let note = this.live_settings.agents_extra.last_updates_note.as_deref();
+    if fleet && (!agents.is_empty() || busy || note.is_some()) {
+        let mut harnesses = card(t, false);
+        if agents.is_empty() {
+            let message = if busy {
+                t.setting("about.updates.checking")
+            } else {
+                note.unwrap_or_else(|| t.setting("about.updates.notChecked"))
+            };
+            harnesses = harnesses.child(setting_row(
+                t,
+                "updates-harnesses",
+                state,
+                true,
+                message,
+                None,
                 secondary_btn(
                     t,
-                    "btn-live-open-releases",
-                    t.tr("Releases", "查看发布页"),
-                    Some("ArrowUpRight01Icon"),
+                    "open-harnesses",
+                    t.tr("Open Harnesses", "前往 Harness 设置"),
+                    None,
                     cx,
-                    |this, _, cx| open_public_url(this, RELEASES_URL, cx),
-                )
-                .into_any_element(),
-            ],
-        ))
-        .child(group_head(
-            t,
-            t.tr("Application updates", "应用更新"),
-            None,
-            None,
-            None,
-        ))
-        .child(card(t, false).child(status_row(
-            this,
-            "updates-channel",
-            true,
-            t.tr("Automatic updates & channel", "自动更新与通道"),
-            t.tr(
-                "In-app updates are not available here yet. Download new releases from GitHub.",
-                "暂不支持应用内自动更新与通道切换，请前往 GitHub 发布页下载新版本。",
-            ),
-            PillTone::Neutral,
-            t.tr("Unavailable", "暂不可用"),
-        )))
-        .child(group_head(
-            t,
-            t.tr("Agent CLIs", "智能体 CLI"),
-            None,
-            None,
-            None,
-        ))
-        .child(card(t, false).child(nav_row(
-            t,
-            ("updates-jump-agents", true),
-            Some(icon("AiBrain01Icon", 16., t.c("shell-muted")).into_any_element()),
-            (
-                t.tr("Agent CLI updates", "智能体 CLI 更新"),
-                Some(t.tr(
-                    "Open Agents to view installed versions and check for updates without installing.",
-                    "前往「智能体」查看已安装版本并检查更新（不会自动安装）。",
-                )),
-            ),
-            Some(&agent_meta),
-            cx,
-            |this, _, cx| {
-                this.settings.open_section(SectionId::Agents);
-                cx.notify();
-            },
-        )))
+                    |this, _, cx| {
+                        this.settings.open_section(SectionId::Harnesses);
+                        cx.notify();
+                    },
+                ),
+            ));
+        } else {
+            for (index, agent) in agents.into_iter().enumerate() {
+                let id = agent.id.clone();
+                let current = agent.cli_version.as_deref().or(agent.version.as_deref());
+                let target = agent
+                    .update_version
+                    .as_deref()
+                    .or(agent.managed_update_version.as_deref());
+                let versions = match (current, target) {
+                    (Some(before), Some(after)) => Some(format!("{before} → {after}")),
+                    (None, target) => target.map(str::to_owned),
+                    (current, None) => current.map(str::to_owned),
+                };
+                let line = if state.narrow {
+                    col()
+                } else {
+                    row().justify_between()
+                };
+                let mut line = line
+                    .gap(px(10.))
+                    .py(px(12.))
+                    .px(px(16.))
+                    .when(index > 0, |el| {
+                        el.border_t(px(0.5)).border_color(t.c("border-subtle"))
+                    })
+                    .child(row_label(t, &agent.harness_name, versions.as_deref()));
+                if agent.can_update {
+                    line = line.child(secondary_btn(
+                        t,
+                        ("update-cli", index),
+                        t.setting("about.updates.update"),
+                        None,
+                        cx,
+                        move |this, _, cx| this.open_live_agent_update_confirm(&id, cx),
+                    ));
+                } else {
+                    line = line.child(
+                        div()
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-muted"))
+                            .child(t.tr(
+                                "Installed manually · no automatic update command",
+                                "手动安装 · 没有自动更新命令",
+                            )),
+                    );
+                }
+                harnesses = harnesses.child(line);
+            }
+        }
+        body = body
+            .child(group_head(
+                t,
+                t.tr("Agent harnesses", "智能体 Harness"),
+                None,
+                None,
+                None,
+            ))
+            .child(harnesses);
+    }
+    if this.live_settings.agents_extra.task_confirm.is_some() {
+        body = body.child(render_agent_task_confirm_card(this, cx));
+    }
+
+    body.child(group_head(
+        t,
+        t.tr("Marketplace extensions", "市场扩展"),
+        None,
+        None,
+        None,
+    ))
+    .child(this.render_extension_summary(true, cx))
+    .child(group_head(
+        t,
+        t.setting("about.groups.preferences"),
+        None,
+        None,
+        None,
+    ))
+    .child(crate::settings::update_preferences::render(this, cx))
 }
 
-pub(super) fn about(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
+fn about_counts(this: &Workbench) -> (usize, usize) {
+    if this.live.is_none() || this.is_remote_workspace() {
+        return (0, 0);
+    }
+    let (available, review) = this
+        .live_settings
+        .system
+        .fleet
+        .counts(this.live_hosts.snapshot.as_ref());
+    let pending = pending_harnesses(this);
+    let ready = count_available_updates(pending.iter().map(|a| {
+        a.can_update
+            && !(a.task_kind.as_deref() == Some("update")
+                && matches!(a.task_state.as_deref(), Some("failed" | "running")))
+    }));
+    let failed = count_available_updates(
+        this.live_settings
+            .agents_overview
+            .iter()
+            .flat_map(|s| &s.agents)
+            .map(|a| {
+                a.is_default
+                    && a.task_kind.as_deref() == Some("update")
+                    && a.task_state.as_deref() == Some("failed")
+                    && !a.update_skipped
+            }),
+    );
+    (available + ready, review + failed)
+}
+
+fn about_summary(this: &Workbench, available: usize, review: usize) -> String {
+    let t = this.theme;
+    let (n, key) = if review != 0 {
+        (
+            review,
+            if review == 1 && !t.zh {
+                "about.updates.summaryAttention_one"
+            } else {
+                "about.updates.summaryAttention_other"
+            },
+        )
+    } else {
+        (
+            available,
+            if available == 1 && !t.zh {
+                "about.updates.summaryAvailable_one"
+            } else {
+                "about.updates.summaryAvailable_other"
+            },
+        )
+    };
+    if n > 0 {
+        t.setting(key).replace("{{count}}", &n.to_string())
+    } else if this.live_settings.active_agent_action() == Some("checkUpdates")
+        || this.live_settings.system.fleet.checking()
+    {
+        t.setting("about.updates.checking").to_owned()
+    } else if this.live.is_none() {
+        t.setting("about.updates.notChecked").to_owned()
+    } else {
+        build_status(t).to_owned()
+    }
+}
+
+impl Workbench {
+    pub(crate) fn open_star_repository(&mut self, cx: &mut Context<Self>) {
+        open_public_url(self, SOURCE_URL, cx);
+    }
+}
+
+pub(in crate::settings) fn about(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
+    this.ensure_system_name(cx);
+    this.ensure_fleet_updates(cx);
+    let (available, review) = about_counts(this);
+    let highlight = available + review > 0;
+    let star = this.star_button(cx);
     let t = this.theme;
     let state = this.settings.row_state();
     let status = ServiceStatus::current(this);
-    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-
-    let diag_actions = row()
-        .flex_wrap()
-        .gap(px(6.))
-        .when(status.can_retry(), |el| {
-            el.child(retry_service_btn(t, "btn-live-about-retry", cx))
-        })
-        .child(copy_diagnostics_btn(
-            t,
-            "btn-live-about-copy-diag",
-            t.tr("Copy diagnostics", "复制诊断摘要"),
-            "Copied version, platform, language, theme and service status.",
-            "已复制版本、平台、语言、主题和服务状态。",
-            cx,
-        ));
-
-    col()
+    let system = this.live_settings.system.system.clone().unwrap_or_else(|| {
+        let os = match std::env::consts::OS {
+            "windows" => "Windows",
+            "macos" => "macOS",
+            "linux" => "Linux",
+            os => os,
+        };
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            arch => arch,
+        };
+        format!("{os} ({arch})")
+    });
+    let version = t
+        .setting("about.version.line")
+        .replace("{{version}}", KETTU_APP_VERSION)
+        .replace("{{system}}", &system);
+    let mut body = col()
         .child(page_header(
             t,
-            t.tr("About", "关于"),
-            t.tr(
-                "Kettu’s version, diagnostics, license, and links.",
-                "Kettu 的版本、诊断信息、许可证和联系方式。",
-            ),
+            t.setting("sections.about"),
+            t.setting("pages.about"),
         ))
         .child(app_hero_card(
-            t,
-            this.settings.narrow_page,
-            "Kettu".to_owned(),
-            None,
-            format!(
-                "{} {KETTU_APP_VERSION} · {os}/{arch}",
-                t.tr("Version", "版本")
-            ),
+            this,
+            version,
             vec![
                 secondary_btn(
                     t,
                     "btn-live-about-github",
-                    "GitHub",
-                    Some("ArrowUpRight01Icon"),
+                    t.setting("about.github.name"),
+                    Some("GithubIcon"),
                     cx,
                     |this, _, cx| open_public_url(this, SOURCE_URL, cx),
                 )
                 .into_any_element(),
-                secondary_btn(
-                    t,
-                    "btn-live-copy-version",
-                    t.tr("Copy version", "复制版本"),
-                    Some("Copy01Icon"),
-                    cx,
-                    |this, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(format!(
-                            "Kettu {KETTU_APP_VERSION} (Rust + GPUI)"
-                        )));
-                        this.notice(
-                            this.theme.tr(
-                                "Copied version string to clipboard.",
-                                "已复制版本号信息到剪贴板。",
-                            ),
-                            cx,
-                        );
-                    },
-                )
-                .into_any_element(),
+                star.into_any_element(),
             ],
+        ));
+    // A failed local connection has no settings pages to retry from except About.
+    if this.live.is_some() && status.can_retry() {
+        let actions = row()
+            .gap(px(6.))
+            .child(retry_service_btn(t, "btn-live-about-retry", cx))
+            .child(copy_diagnostics_btn(
+                t,
+                "btn-live-about-copy-diag",
+                t.tr("Copy diagnostics", "复制诊断摘要"),
+                "Copied version, platform, language, theme and service status.",
+                "已复制版本、平台、语言、主题和服务状态。",
+                cx,
+            ));
+        body = body.child(card(t, false).mt(px(12.)).child(setting_row(
+            t,
+            "about-diagnostics",
+            state,
+            true,
+            t.tr("Local service", "本机服务"),
+            Some(status.label(t)),
+            actions,
+        )));
+    }
+    let show_notes = this.live.is_some() && !this.is_remote_workspace();
+    let open_updates = |this: &mut Workbench, _: &mut gpui::Window, cx: &mut Context<Workbench>| {
+        this.settings.open_section(SectionId::Updates);
+        cx.notify();
+    };
+    let label = t.setting("about.updates.viewUpdates");
+    let view = if highlight {
+        primary_btn(t, "about-view-updates", label, None, cx, open_updates)
+    } else {
+        secondary_btn(t, "about-view-updates", label, None, cx, open_updates)
+    };
+    let updates = crate::ui::test_target(row(), "about-whats-new")
+        .flex_wrap()
+        .gap(px(8.))
+        .when(show_notes, |el| {
+            el.child(whats_new(t, "about-whats-new", cx))
+        })
+        .child(view.child(crate::ui::icon(
+            "ArrowRight01Icon",
+            13.,
+            t.c(if highlight {
+                "primary-foreground"
+            } else {
+                "shell-ink"
+            }),
+        )));
+    let summary = t
+        .setting("about.updates.summaryVersion")
+        .replace("{{version}}", KETTU_APP_VERSION);
+    let mut update_state = state;
+    update_state.narrow = state.narrow
+        && this.settings.body_width < (if show_notes { 408. } else { 316. }) * (t.ui / 13.).max(1.);
+    let title = about_summary(this, available, review);
+    let details = this.live.is_some().then_some(summary.as_str());
+    let summary_row = if review > 0 {
+        let name = row()
+            .gap(px(7.))
+            .min_w_0()
+            .flex_1()
+            .child(
+                div()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(t.c("warning"))
+                    .flex_shrink_0(),
+            )
+            .child(row_label(t, &title, details));
+        let line = if update_state.narrow {
+            col()
+                .py(px(12.))
+                .px(px(14.))
+                .gap(px(10.))
+                .child(name.w_full())
+                .child(updates)
+        } else {
+            row()
+                .min_h(px(60.))
+                .py(px(10.))
+                .pl(px(16.))
+                .pr(px(12.))
+                .gap(px(24.))
+                .justify_between()
+                .child(name)
+                .child(updates.flex_shrink_0())
+        };
+        update_state.apply(
+            line.id("about-updates-summary"),
+            "about-updates-summary",
+            t,
+            true,
+            &title,
+        )
+    } else {
+        setting_row(
+            t,
+            "about-updates-summary",
+            update_state,
+            true,
+            &title,
+            details,
+            updates,
+        )
+    };
+    body = body
+        .child(first_group_head(
+            t,
+            t.setting("about.groups.updates"),
+            None,
+            None,
+            None,
         ))
+        .child(card(t, false).child(summary_row))
         .child(group_head(
             t,
-            t.tr("Status & updates", "状态与更新"),
+            t.setting("about.groups.contact"),
             None,
             None,
             None,
-        ))
-        .child(
-            card(t, false)
-                .child(setting_row(
-                    t,
-                    "about-diagnostics",
-                    state,
-                    true,
-                    t.tr("Local service", "本机服务"),
-                    Some(&format!("{} · {os}/{arch}", status.label(t))),
-                    diag_actions,
-                ))
-                .child(nav_row(
-                    t,
-                    ("about-jump-updates", false),
-                    Some(icon("RefreshIcon", 16., t.c("shell-muted")).into_any_element()),
-                    (
-                        t.tr("Updates", "更新"),
-                        Some(&format!(
-                            "{} {KETTU_APP_VERSION}",
-                            t.tr("Current version", "当前版本")
-                        )),
-                    ),
-                    Some(t.tr("View updates", "查看更新")),
+        ));
+    let mut contact = card(t, false);
+    for (id, key, action, url, icon) in [
+        (
+            "about-issues",
+            "issues",
+            "open",
+            Some(NEW_ISSUE_URL),
+            Some("GithubIcon"),
+        ),
+        ("about-email", "email", "copy", None, Some("Copy01Icon")),
+        ("about-x", "x", "open", Some(X_URL), Some("NewTwitterIcon")),
+        (
+            "about-wechat",
+            "wechat",
+            "open",
+            Some(community_url(t.zh)),
+            Some("WechatIcon"),
+        ),
+    ] {
+        let label = t.setting(&format!("about.{key}.{action}"));
+        let button = if let Some(url) = url {
+            secondary_btn(
+                t,
+                SharedString::from(format!("btn-{id}")),
+                label,
+                icon,
+                cx,
+                move |this, _, cx| open_public_url(this, url, cx),
+            )
+        } else {
+            ghost_btn(t, "btn-about-email", "", cx, |this, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(CONTACT_EMAIL.to_owned()));
+                this.notice(
+                    this.theme.tr("Email address copied.", "已复制邮箱地址。"),
                     cx,
-                    |this, _, cx| {
-                        this.settings.open_section(SectionId::Updates);
-                        cx.notify();
-                    },
-                )),
-        )
-        .child(group_head(
+                );
+            })
+            .aria_label(label)
+            .size(px(28.))
+            .justify_center()
+            .px_0()
+            .child(crate::ui::icon("Copy01Icon", 16., t.c("shell-muted")))
+        };
+        contact = contact.child(setting_row(
             t,
-            t.tr("Contact & links", "联系与链接"),
-            None,
-            None,
-            None,
-        ))
-        .child(
-            card(t, false)
-                .child(setting_row(
-                    t,
-                    "about-issues",
-                    state,
-                    true,
-                    t.tr("Issues & suggestions", "问题和建议"),
-                    Some(t.tr(
-                        "Open an issue on GitHub in any language.",
-                        "在 GitHub 上提 issue，用什么语言都可以。",
-                    )),
-                    secondary_btn(
-                        t,
-                        "btn-live-about-issue",
-                        t.tr("New issue", "新建 issue"),
-                        Some("ArrowUpRight01Icon"),
-                        cx,
-                        |this, _, cx| open_public_url(this, NEW_ISSUE_URL, cx),
-                    ),
-                ))
-                .child(setting_row(
-                    t,
-                    "about-contact",
-                    state,
-                    false,
-                    t.tr("Email", "邮箱"),
-                    Some(CONTACT_EMAIL),
-                    secondary_btn(
-                        t,
-                        "btn-live-copy-email",
-                        t.tr("Copy email", "复制邮箱"),
-                        Some("Copy01Icon"),
-                        cx,
-                        |this, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                CONTACT_EMAIL.to_owned(),
-                            ));
-                            this.notice(
-                                this.theme.tr(
-                                    "Copied hello@kettu.sh to clipboard.",
-                                    "已将 hello@kettu.sh 复制到剪贴板。",
-                                ),
-                                cx,
-                            );
-                        },
-                    ),
-                ))
-                .child(setting_row(
-                    t,
-                    "about-x",
-                    state,
-                    false,
-                    "X",
-                    Some("@KettuAI"),
-                    secondary_btn(
-                        t,
-                        "btn-live-about-x",
-                        t.tr("Open X", "前往 X"),
-                        Some("ArrowUpRight01Icon"),
-                        cx,
-                        |this, _, cx| open_public_url(this, X_URL, cx),
-                    ),
-                ))
-                .child(setting_row(
-                    t,
-                    "about-wechat",
-                    state,
-                    false,
-                    t.tr("Community & WeChat group", "社区与微信群"),
-                    Some(t.tr(
-                        "Open the Kettu community page for the latest WeChat group QR.",
-                        "打开 Kettu 社区页面查看最新微信群二维码。",
-                    )),
-                    secondary_btn(
-                        t,
-                        "btn-live-about-wechat",
-                        t.tr("Open page", "打开页面"),
-                        Some("ArrowUpRight01Icon"),
-                        cx,
-                        |this, _, cx| {
-                            let url = community_url(this.theme.zh);
-                            open_public_url(this, url, cx);
-                        },
-                    ),
-                ))
-                .child(setting_row(
-                    t,
-                    "about-info",
-                    state,
-                    false,
-                    t.tr("Open-source license", "开源许可证"),
-                    Some(t.tr(
-                        "Licensed under GNU AGPL-3.0 with the affectUI exception.",
-                        "遵循 GNU AGPL-3.0 协议（含 affectUI 附加许可例外）。",
-                    )),
-                    status_pill(t, PillTone::Neutral, "AGPL-3.0"),
-                )),
-        )
+            id,
+            state,
+            key == "issues",
+            t.setting(&format!("about.{key}.name")),
+            Some(t.setting(&format!("about.{key}.description"))),
+            button,
+        ));
+    }
+    body.child(contact)
 }

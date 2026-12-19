@@ -784,7 +784,14 @@ impl Workbench {
         }
         let allow_notifications = self.live.is_some() && !self.demo && cfg!(not(test));
         let target = if self.live.is_some() {
-            transport::Target::Live { zh: self.theme.zh }
+            let system_zh = crate::ui::Theme::system(cx).zh;
+            match self.live_settings.launch_language() {
+                Some(launch_zh) => transport::Target::LiveWithLanguage {
+                    system_zh,
+                    launch_zh,
+                },
+                None => transport::Target::Live { zh: system_zh },
+            }
         } else {
             transport::Target::Test
         };

@@ -28,6 +28,10 @@ fn one_line(s: &str) -> String {
 }
 
 fn suggested_name(title: &str) -> String {
+    format!("{}.md", suggested_name_stem(title))
+}
+
+pub(crate) fn suggested_name_stem(title: &str) -> String {
     let clean: String = title
         .chars()
         .take(76)
@@ -65,9 +69,9 @@ fn suggested_name(title: &str) -> String {
             | "LPT9"
     );
     if stem.is_empty() || reserved {
-        "Kettu.md".into()
+        "Kettu".into()
     } else {
-        format!("{stem}.md")
+        stem.to_owned()
     }
 }
 
@@ -127,9 +131,9 @@ impl Transcript {
     }
 }
 
-fn save(path: &Path, markdown: &str) -> io::Result<()> {
+pub(crate) fn save(path: &Path, text: &str) -> io::Result<()> {
     let mut f = File::create_new(path)?;
-    f.write_all(markdown.as_bytes())?;
+    f.write_all(text.as_bytes())?;
     f.flush()
 }
 

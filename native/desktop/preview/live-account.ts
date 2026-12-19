@@ -5,16 +5,21 @@ import { hostname } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual, promisify } from 'node:util'
 import type { AccountStatus } from '@shared/account'
+import { submitFailure, type ReportUpload } from '@shared/account-api'
+import type { ReportSubmitFailure } from '@shared/report'
 import type { HostEvent } from '@shared/agent-host'
 import { parseAccountRelayGroups, relayTokenGroups, type RelayGroup } from '@shared/remote/relay'
 import {
   createShortPairingCode,
+  redeemShortPairingCode,
   revokeShortPairingCode,
   type ShortPairingCode,
 } from '@shared/remote/short-pairing'
 import { version } from '../../../package.json'
 import { privateFolder } from '../../../src/daemon/key'
 import { Account, NotSignedIn } from '../../../src/host-services/account'
+import { accountAvatarRequestUrl, Avatars } from '../../../src/host-services/avatars'
+import { createLogger } from '../../../src/host-services/log'
 import {
   ACCOUNT_URL,
   AccountApi,
@@ -27,6 +32,8 @@ import {
   loadAccountDeviceId,
   peekAccount,
 } from '../../../src/host-services/account/store'
+import type { KettuAccess } from '../../../src/host-services/sharing'
+import { KettuUnauthorized } from '../../../src/host-services/sharing/kettu'
 import { nodeSystemReleaseForRun } from '../../../src/host-services/system-name'
 import { LiveAgents, type LiveAgent } from './live-agents'
 import {
@@ -39,11 +46,22 @@ import {
 } from './live-account-sync'
 import { liveIdentityCipher } from './live-identity-cipher'
 import type { DesktopRuntime, ServiceContext } from './live-services'
+import { createWorkspaceSync } from './live-sync-workspace'
+import { backendRequest, LocalSyncBackends } from './live-sync-backends'
+import * as syncNetwork from './live-sync-hosts'
+import * as syncSecrets from './live-sync-secrets'
 import { PreviewError } from './protocol'
+import { comparisonRequest, projectComparison, type CompareRequest } from './live-sync-comparison'
 
-export type AccountRuntime = Pick<DesktopRuntime, 'settings' | 'agentsReady'>
+export type AccountRuntime = Pick<DesktopRuntime, 'settings' | 'agentsReady'> &
+  Partial<DesktopRuntime>
 
-type Action = 'status' | 'refresh' | 'sign-in' | 'cancel' | 'sign-out' | 'manage'
+export type ReportAccess = (
+  upload: ReportUpload,
+) => Promise<{ ok: true; id: string } | { ok: false; reason: ReportSubmitFailure }>
+
+type Action =
+  'status' | 'refresh' | 'sign-in' | 'cancel' | 'sign-out' | 'manage' | 'devices' | 'points'
 type Problem = 'refresh' | 'storage' | 'revoke'
 type Agent = Pick<LiveAgent, 'id' | 'name' | 'state'>
 
@@ -63,23 +81,47 @@ function actionOf(data: unknown): Action {
       case 'cancel':
       case 'sign-out':
       case 'manage':
+      case 'devices':
+      case 'points':
         return action
     }
   }
   throw new PreviewError('invalid_request')
 }
 
-function display(status: AccountStatus) {
+const avatarLog = createLogger('account-avatar')
+const syncLog = createLogger('account-sync')
+
+function approvedAvatar(raw: string): string | null {
+  const canonical = accountAvatarRequestUrl(raw, ACCOUNT_URL)
+  if (!canonical) return null
+  const url = new URL(canonical)
+  if (url.protocol !== 'https:' || url.hash) return null
+  // Official profile pictures never need a user's credentials, signed query,
+  // or account cookie. Only the public CDN size/version parameters are kept.
+  for (const [key, value] of url.searchParams) {
+    if (!['v', 's', 'sz', 'size', 'd'].includes(key) || !/^\d{1,10}$/.test(value)) return null
+  }
+  return url.href
+}
+
+function display(status: AccountStatus, cloud: boolean) {
   switch (status.state) {
     case 'signing-in':
       return { state: status.state }
     case 'signed-out':
-      return { state: status.state, reason: status.reason, failure: status.failure }
+      return {
+        state: status.state,
+        reason: status.reason,
+        failure: status.failure,
+        ...(status.devicesUrl && { manageDevices: true }),
+      }
     case 'signed-in':
       return {
         state: status.state,
         name: status.account.name,
         email: status.account.email,
+        ...(cloud && status.account.avatar && { avatar: status.account.avatar }),
         subscription: status.subscription,
         plan: status.plan?.name,
         devices: status.usage?.devices,
@@ -87,6 +129,7 @@ function display(status: AccountStatus) {
         storageBytes: status.usage?.storageBytes,
         maxStorageBytes: status.plan?.storageBytes,
         points: status.points,
+        ...(status.refreshProblem && { refreshProblem: status.refreshProblem }),
         plainText: status.plainText,
       }
   }
@@ -107,7 +150,7 @@ async function checkPath(path: string, folder = false): Promise<void> {
   }
 }
 
-async function checkStore(file: string): Promise<void> {
+export async function checkStore(file: string): Promise<void> {
   await checkPath(dirname(file), true)
   await checkPath(file)
   await checkPath(file + '.tmp')
@@ -117,6 +160,17 @@ export class AccountService {
   private account?: Account
   private loading?: Promise<Account | undefined>
   private readonly shutdown = new AbortController()
+  private readonly avatars = new Avatars(
+    (url, init) => {
+      if (!this.enabled() || this.cancelled || this.busy === 'sign-out') {
+        throw new PreviewError('operation_restricted')
+      }
+      return this.request(url, { ...init, credentials: 'omit', referrerPolicy: 'no-referrer' })
+    },
+    approvedAvatar,
+    Date.now,
+    () => avatarLog.warn('Could not load the account picture'),
+  )
   private busy?: Action
   private cancelled = false
   private saving?: PromiseWithResolvers<void>
@@ -128,6 +182,8 @@ export class AccountService {
   private readonly relayListeners = new Set<() => void>()
   private lastRelayAccountId: string | null | undefined = undefined
   private sync?: LiveConfigSyncHandle
+  private readonly backends?: LocalSyncBackends
+  private backendMenu?: 'listing' | 'changing'
   private syncLoading?: Promise<LiveConfigSyncHandle>
   private syncEpoch = 0
   private syncAbort = new AbortController()
@@ -138,8 +194,22 @@ export class AccountService {
   constructor(
     private readonly ctx: ServiceContext,
     private readonly runtime?: AccountRuntime,
+    private readonly syncRelay?: import('./live-sync-relay').LiveSyncRelay,
+    backendCipher = liveIdentityCipher,
   ) {
+    if (runtime?.profile === ctx.profile && runtime.syncPlugins && runtime.syncRelaySecrets) {
+      this.backends = new LocalSyncBackends({
+        profile: ctx.profile,
+        cipher: backendCipher,
+        checkStore,
+        owner: () => this.backendOwner(),
+        remote: () => runtime.settings.snapshot().remote,
+        plugins: runtime.syncPlugins,
+        keys: runtime.syncRelaySecrets,
+      })
+    }
     this.unsubCloudDisable = this.runtime?.settings.onCloudDisable?.(() => {
+      this.avatars.resetRetryState()
       this.reconcileSyncLifecycle(true)
     })
   }
@@ -157,6 +227,32 @@ export class AccountService {
     return id ? id : null
   }
 
+  private backendOwner(): string | null | undefined {
+    if (this.shutdown.signal.aborted || this.saving || this.busy === 'sign-out') return
+    if (!this.enabled()) return null
+    if (!this.account) return
+    if (this.account.status().state === 'signed-out') return null
+    return this.syncAccountId() ?? undefined
+  }
+
+  private storageAccountId(): string | null {
+    const owner = this.backendOwner()
+    if (owner === undefined) return null
+    return this.backends?.scope(owner) ?? owner
+  }
+
+  private storageEnabled(): boolean {
+    return (
+      this.enabled() ||
+      (!!this.backends && !this.backends.isOfficial && this.backendOwner() !== undefined)
+    )
+  }
+
+  private async loadBackend(): Promise<void> {
+    const owner = this.backendOwner()
+    if (owner !== undefined && this.backends) await this.backends.load(owner)
+  }
+
   private abortSyncOperations(): void {
     this.syncEpoch += 1
     const current = this.syncAbort
@@ -169,6 +265,7 @@ export class AccountService {
   }
 
   private invalidateSync(): void {
+    this.backends?.clear()
     this.abortSyncOperations()
     try {
       this.sync?.invalidate()
@@ -178,8 +275,8 @@ export class AccountService {
   }
 
   private reconcileSyncLifecycle(force = false): void {
-    const currentAccountId = this.syncAccountId()
     const currentCloud = this.enabled()
+    const currentAccountId = currentCloud ? this.syncAccountId() : null
     if (this.lastSyncAccountId === undefined && this.lastSyncCloud === undefined) {
       this.lastSyncAccountId = currentAccountId
       this.lastSyncCloud = currentCloud
@@ -187,10 +284,10 @@ export class AccountService {
       return
     }
     const accountChanged = currentAccountId !== this.lastSyncAccountId
-    const cloudDisabled = this.lastSyncCloud === true && !currentCloud
+    const cloudChanged = this.lastSyncCloud !== currentCloud
     this.lastSyncAccountId = currentAccountId
     this.lastSyncCloud = currentCloud
-    if (force || accountChanged || cloudDisabled) {
+    if (force || accountChanged || cloudChanged) {
       this.invalidateSync()
     }
   }
@@ -291,7 +388,8 @@ export class AccountService {
       cloud: () => this.enabled() && !this.cancelled,
       openBrowser: (url) => this.openBrowser(url),
       bringToFront: () => {},
-      avatar: async () => null,
+      avatar: (url) => this.avatars.load(url),
+      resetAvatarRetry: () => this.avatars.resetRetryState(),
       failureText: () =>
         this.ctx.locale() === 'zh-CN'
           ? '登录失败，请返回 Kettu 重试。'
@@ -343,7 +441,7 @@ export class AccountService {
       account: this.saving
         ? { state: 'saving' }
         : status
-          ? display(status)
+          ? display(status, this.enabled())
           : { state: 'unavailable' },
       problem:
         this.problem === 'refresh' && status?.state !== 'signed-in' ? undefined : this.problem,
@@ -432,6 +530,31 @@ export class AccountService {
     return account.withAccessToken(call, refused)
   }
 
+  async resumeSync(): Promise<void> {
+    if (!this.runtime || !this.syncRelay || this.shutdown.signal.aborted) return
+    try {
+      const folder = await lstat(join(this.ctx.profile, 'sync')).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+        throw error
+      })
+      if (!folder) return
+      if (!folder.isDirectory() || folder.isSymbolicLink())
+        throw new PreviewError('operation_restricted')
+      // A guest can opt in to a private destination while Kettu Cloud is
+      // off. Only resume a saved grant in that destination's own scope.
+      if (this.enabled()) await this.ensureLoadedAccount()
+      this.reconcileSyncLifecycle()
+      const epoch = this.syncEpoch
+      await this.loadBackend()
+      if (!this.storageEnabled() || !this.storageAccountId()) return
+      const sync = await this.ensureSync()
+      this.checkSyncDestination(epoch)
+      await sync.resume?.()
+    } catch {
+      if (!this.shutdown.signal.aborted) syncLog.warn('Unable to resume preference sync')
+    }
+  }
+
   private createSyncDeps(): LiveConfigSyncDeps {
     const runtime = this.runtime
     if (!runtime || !isAbsolute(this.ctx.profile)) {
@@ -439,9 +562,19 @@ export class AccountService {
     }
     return {
       profile: this.ctx.profile,
-      cloud: () => this.enabled(),
-      accountId: () => this.syncAccountId(),
+      cloud: () => this.storageEnabled(),
+      accountId: () => this.storageAccountId(),
       deviceId: () => this.loadSyncDeviceId(),
+      relay: this.syncRelay,
+      initialRelayPush: () => this.backends?.relayPush === true,
+      workspace:
+        runtime.configSync && runtime.profile === this.ctx.profile
+          ? createWorkspaceSync({ ...runtime, profile: this.ctx.profile }, syncNetwork, syncSecrets)
+          : undefined,
+      publish: (snapshot) => {
+        if (this.storageEnabled() && this.storageAccountId())
+          this.ctx.emit(0, projectWireSyncSnapshot(snapshot))
+      },
       settings: {
         snapshot: () => runtime.settings.snapshot(),
         applyExternalPatch: async (rawPatch: unknown) => {
@@ -457,6 +590,9 @@ export class AccountService {
           this.syncAbort.signal,
           signal,
         ])
+        if (this.backends && !this.backends.isOfficial) {
+          return this.backends.create(deviceId, accountId, combinedSignal)
+        }
         return createOfficialSyncBackend({
           deviceId,
           accountId,
@@ -513,23 +649,40 @@ export class AccountService {
     return loading
   }
 
-  private async handleSync(data: unknown): Promise<unknown> {
+  private async handleSync(data: unknown, compare?: CompareRequest): Promise<unknown> {
     if (this.shutdown.signal.aborted || !this.runtime) {
       throw new PreviewError('operation_restricted')
     }
-    await this.ensureLoadedAccount()
+    if (this.enabled()) await this.ensureLoadedAccount()
     this.reconcileSyncLifecycle()
+    const epoch = this.syncEpoch
+    if (this.backendMenu === 'changing') throw new PreviewError('session_busy')
+    await this.loadBackend()
     const sync = await this.ensureSync()
     if (this.shutdown.signal.aborted) {
       throw new PreviewError('operation_restricted')
     }
+    this.checkSyncDestination(epoch)
     try {
+      if (compare) {
+        if (!sync.compare) throw new PreviewError('operation_restricted')
+        const raw = await sync.compare(compare)
+        this.checkSyncDestination(epoch)
+        return projectComparison(raw, compare)
+      }
       const result = await sync.handle(data)
       return projectWireSyncSnapshot(result)
     } catch (error) {
       if (error instanceof PreviewError) throw error
       throw new PreviewError('request_failed')
     }
+  }
+
+  // Selection and sync initialization both await local I/O. Neither may
+  // finish an operation against a destination chosen during that wait.
+  private checkSyncDestination(epoch: number): void {
+    if (this.syncEpoch !== epoch) throw new PreviewError('conflict')
+    if (this.backendMenu === 'changing') throw new PreviewError('session_busy')
   }
 
   private list(): Promise<void> {
@@ -564,6 +717,31 @@ export class AccountService {
   }
 
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
+    const selection = backendRequest(data)
+    if (selection !== undefined) {
+      if (!this.backends || !this.runtime || this.shutdown.signal.aborted)
+        throw new PreviewError('operation_restricted')
+      if (this.enabled()) await this.ensureLoadedAccount()
+      this.reconcileSyncLifecycle()
+      const owner = this.backendOwner()
+      if (owner === undefined) throw new PreviewError('operation_restricted')
+      if (this.backendMenu || (selection && this.sync?.running))
+        throw new PreviewError('session_busy')
+      this.backendMenu = selection ? 'changing' : 'listing'
+      try {
+        await this.runtime.agentsReady()
+        if (this.backendOwner() !== owner) throw new PreviewError('conflict')
+        if (selection && this.sync?.running) throw new PreviewError('session_busy')
+        return await this.backends.menu(owner, selection, () => {
+          this.abortSyncOperations()
+          this.sync?.invalidate()
+        })
+      } finally {
+        this.backendMenu = undefined
+      }
+    }
+    const compare = comparisonRequest(data)
+    if (compare) return this.handleSync(data, compare)
     const syncAction = validateSyncWireRequest(data)
     if (syncAction !== null) {
       return this.handleSync(data)
@@ -587,7 +765,11 @@ export class AccountService {
     const status = account.status()
     if (
       (action !== 'sign-out' && !this.enabled()) ||
-      (action === 'sign-in' ? status.state !== 'signed-out' : status.state !== 'signed-in')
+      (action === 'sign-in' || action === 'devices'
+        ? status.state !== 'signed-out'
+        : status.state !== 'signed-in') ||
+      (action === 'devices' && (status.state !== 'signed-out' || !status.devicesUrl)) ||
+      (action === 'points' && (status.state !== 'signed-in' || status.points === null))
     )
       throw new PreviewError('operation_restricted')
     this.busy = action
@@ -604,8 +786,10 @@ export class AccountService {
         return await this.signOut(account)
       } else if (action === 'refresh') {
         await Promise.all([account.check(), this.list()])
+      } else if (action === 'devices' && status.state === 'signed-out' && status.devicesUrl) {
+        await this.openBrowser(status.devicesUrl)
       } else if (status.state === 'signed-in') {
-        await this.openBrowser(status.manageUrl)
+        await this.openBrowser(action === 'points' ? status.pointsUrl : status.manageUrl)
       }
       return this.snapshot(account.status())
     } catch {
@@ -651,8 +835,88 @@ export class AccountService {
     return account.withAccessToken(call, refused)
   }
 
+  /** Bound to the sign-in that was current when the user prepared a report. */
+  async reportAccess(): Promise<ReportAccess | null> {
+    if (!this.enabled() || !(await this.ensureLoadedAccount())) return null
+    const owner = this.syncAccountId()
+    if (!owner || !this.enabled()) return null
+    const signal = this.syncAbort.signal
+    const valid = () => !signal.aborted && this.enabled() && owner === this.syncAccountId()
+    const api = new AccountApi(ACCOUNT_URL, (url, init) => {
+      if (!valid() || url !== ACCOUNT_URL + '/api/v1/reports' || init.method !== 'POST') {
+        throw new NotSignedIn()
+      }
+      return this.request(url, {
+        ...init,
+        redirect: 'error',
+        signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
+      })
+    })
+    return async (upload) => {
+      if (!valid()) return { ok: false, reason: 'signed_out' }
+      try {
+        const id = await this.withAccessToken(
+          (token) => api.submitReport(token, upload),
+          (error) =>
+            valid() && error instanceof AccountServiceError && error.code === 'unauthorized',
+        )
+        return valid() ? { ok: true, id } : { ok: false, reason: 'signed_out' }
+      } catch (error) {
+        return {
+          ok: false,
+          reason: valid() && !(error instanceof NotSignedIn) ? submitFailure(error) : 'signed_out',
+        }
+      }
+    }
+  }
+
+  /** Host-only dependency for Sharing. This object is never an account wire response. */
+  async sharingAccess(): Promise<KettuAccess> {
+    if (this.enabled() && !(await this.ensureLoadedAccount())) {
+      throw new PreviewError('request_failed')
+    }
+    const account = () =>
+      this.enabled() && this.syncAccountId() ? (this.account?.signedIn() ?? null) : null
+    const withToken = async <T>(call: (token: string) => Promise<T>): Promise<T> => {
+      const owner = account()?.id
+      if (!owner) throw new NotSignedIn()
+      const epoch = this.syncEpoch
+      const checkOwner = () => {
+        if (this.syncEpoch !== epoch || owner !== account()?.id) throw new NotSignedIn()
+      }
+      return this.withAccessToken(
+        async (token) => {
+          checkOwner()
+          const result = await call(token)
+          checkOwner()
+          return result
+        },
+        (error) => {
+          checkOwner()
+          return error instanceof KettuUnauthorized
+        },
+      )
+    }
+    return { base: ACCOUNT_URL, account, withToken }
+  }
+
   private relayAvailable(): boolean {
     return this.enabled() && !this.saving && this.busy !== 'sign-out'
+  }
+
+  async redeemPairingCode(code: string, signal: AbortSignal) {
+    if (!this.enabled() || signal.aborted) throw new PreviewError('operation_restricted')
+    const redeemed = await redeemShortPairingCode({
+      code,
+      signal,
+      base: ACCOUNT_URL,
+      fetch: (url, init) => {
+        if (!this.enabled() || signal.aborted) throw new PreviewError('operation_restricted')
+        return this.request(url, { ...init, redirect: 'error' })
+      },
+    })
+    if (!this.enabled() || signal.aborted) throw new PreviewError('operation_restricted')
+    return redeemed
   }
 
   async issuePairingCode(
@@ -791,6 +1055,7 @@ export class AccountService {
 
   async close(): Promise<void> {
     this.shutdown.abort()
+    this.avatars.resetRetryState()
     this.unsubCloudDisable?.()
     this.abortSyncOperations()
     this.lastRelayAccountId = null

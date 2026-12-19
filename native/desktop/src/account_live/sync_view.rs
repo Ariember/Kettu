@@ -1,6 +1,18 @@
-//! GPUI view for Settings › Account › Cloud sync (manual common-preference sync).
+//! GPUI view for Settings › Account › Cloud sync.
 //! Renders truthful status, explicit confirmations, busy/cancel state, one-time masked
 //! recovery code input, recoverable errors, sync counts/timestamps, and honest scope limits.
+
+pub(super) mod backends;
+mod dialogs;
+mod handoff;
+mod intro;
+mod preferences;
+mod reset;
+mod status;
+mod workspace;
+use super::collections::{Collection, Decision};
+use super::sync::{DialogKind, MAX_BACKUPS};
+use preferences::Choice;
 
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, MouseButton, SharedString, div, prelude::*, px,
@@ -8,22 +20,50 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 
 use super::sync::{
-    SyncAction, SyncConfirm, SyncDraftError, SyncHealth, SyncNoticeKind, SyncProblem,
-    SyncRequestError, SyncSnapshot, notice_message,
+    ClientChoice, ClientConflict, ClientField, SyncAction, SyncConfirm, SyncDraftError, SyncExtras,
+    SyncHealth, SyncNoticeKind, SyncPreferences, SyncProblem, SyncRequestError, SyncSnapshot,
+    notice_message,
 };
+use super::{Account, Action, usage_size};
 use crate::{
     Workbench,
-    artifacts_live::format_relative_time,
     routines_live::{format_timestamp_short, now_ms},
     settings::controls::{
         PillTone, card, ghost_btn, group_head, primary_btn, secondary_btn, setting_row,
-        status_pill, subpage_header,
+        status_pill, subpage_header, switch_btn,
     },
     ui::{Theme, col, icon, row},
 };
 
+fn capture_control(id: &'static str, control: gpui::Stateful<Div>) -> gpui::Stateful<Div> {
+    #[cfg(feature = "visual-tests")]
+    let control = control.relative().child(
+        gpui::canvas(
+            move |bounds, _, _| crate::visual_tests::record_target(id, bounds),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+    );
+    #[cfg(not(feature = "visual-tests"))]
+    let _ = id;
+    control
+}
+
 fn problem_message(t: Theme, problem: SyncProblem) -> &'static str {
     match problem {
+        SyncProblem::ResetCancelled => t.tr(
+            "The vault changed or confirmation expired. No reset was sent. Sync is paused on this computer.",
+            "加密库状态已变化或确认已过期，未发出重置请求。本机同步已暂停。",
+        ),
+        SyncProblem::ResetLocal => t.tr(
+            "Cloud reset succeeded, but local cleanup failed. Sync is paused. Check this computer’s sync state before continuing.",
+            "云端已重置，但本机同步信息未能清理。同步已暂停，请核对本机状态再继续。",
+        ),
+        SyncProblem::ResetUnknown => t.tr(
+            "The reset result is unknown. Sync is paused and the local key is intact. Check the vault before trying again.",
+            "无法确认云端是否已重置。本机同步已暂停并保留原密钥，请先核对云端状态。",
+        ),
         SyncProblem::Network => t.tr(
             "Could not reach the sync service. Check your connection or proxy, then try again.",
             "无法连接同步服务，请检查网络或代理后重试。",
@@ -45,9 +85,10 @@ fn problem_message(t: Theme, problem: SyncProblem) -> &'static str {
             "云端密文库中已有数据，不能新建密钥覆盖；请使用已有恢复码在本机恢复。",
         ),
         SyncProblem::Generation => t.tr(
-            "The cloud vault generation changed on another device. Manual sync refused a cloud reset to protect your local preferences.",
-            "云端密文库代次已变更；为保护本机偏好，手动同步已拒绝接受云端重置。",
+            "Another device reset the vault. Sync stopped to protect your local data.",
+            "其他设备已重置加密库。为保护本机数据，同步已停止。",
         ),
+        SyncProblem::Review => t.tr("Review the pending changes below to finish syncing.","请复核下方待处理的变更以完成同步。"),
         SyncProblem::Conflict => t.tr(
             "Remote preferences changed during sync. Refresh status and try syncing again.",
             "同步期间远端偏好发生冲突，请刷新状态后重试。",
@@ -90,8 +131,8 @@ fn request_error_message(t: Theme, err: SyncRequestError) -> &'static str {
             "同步状态在提交前已变化，请刷新状态后重试。",
         ),
         SyncRequestError::Unsupported => t.tr(
-            "This local host does not support manual preference sync yet.",
-            "当前本机宿主暂不支持手动偏好同步。",
+            "This host does not support the selected sync operation.",
+            "当前本机宿主不支持此同步操作。",
         ),
         SyncRequestError::RequestFailed => t.tr(
             "Sync request failed. Refresh status or try again.",
@@ -120,36 +161,73 @@ fn draft_error_message(t: Theme, err: SyncDraftError) -> &'static str {
 fn busy_label(t: Theme, action: SyncAction) -> &'static str {
     match action {
         SyncAction::Status => t.tr("Checking local sync status…", "正在检查本机同步状态…"),
+        SyncAction::ResetReview => t.tr("Checking the cloud vault…", "正在检查云端加密库…"),
+        SyncAction::ResetVault => t.tr("Resetting the cloud vault…", "正在重置云端加密库…"),
+        SyncAction::Handoff(..) => t.setting("sync.dialogs.key.waitingConfirm"),
+        SyncAction::EnableFresh(_) => t.tr(
+            "Creating a key and starting encrypted sync…",
+            "正在创建密钥并开启加密同步…",
+        ),
         SyncAction::Create => t.tr("Creating local sync key…", "正在创建本机同步密钥…"),
         SyncAction::Copy => t.tr("Copying recovery code…", "正在复制恢复码到系统剪贴板…"),
         SyncAction::Restore => t.tr("Verifying and restoring key…", "正在验证并恢复同步密钥…"),
-        SyncAction::SyncNow => t.tr("Syncing common preferences…", "正在手动同步常用偏好…"),
+        SyncAction::Configure(_) => t.tr("Saving sync preferences…", "正在保存同步设置…"),
+        SyncAction::Review(..) | SyncAction::Gate(..) => {
+            t.tr("Checking reviewed changes…", "正在核对已确认的变更…")
+        }
+        SyncAction::SyncNow => t.setting("sync.status.syncing"),
+        SyncAction::Rollback(_) => t.tr("Restoring local snapshot…", "正在恢复本机快照…"),
     }
 }
 
-fn format_last_sync(t: Theme, last_sync_at: Option<i64>) -> String {
-    let Some(ts) = last_sync_at else {
-        return t.tr("Never synced", "尚未手动同步").to_owned();
-    };
-    let short = format_timestamp_short(ts, t);
-    let rel = format_relative_time(ts, now_ms(), t);
-    format!("{short} · {rel}")
-}
-
-fn masked_input_box(t: Theme, state: &Entity<InputState>, invalid: bool) -> Div {
-    row()
-        .h(px(34.))
-        .px(px(10.))
+fn masked_input_box(
+    t: Theme,
+    state: &Entity<InputState>,
+    invalid: bool,
+    cx: &mut Context<Workbench>,
+) -> gpui::Stateful<Div> {
+    use gpui::Focusable as _;
+    let focus = state.read(cx).focus_handle(cx);
+    // Use a masked input, including for IME and clipboard actions. Textarea
+    // mode cannot mask input, so give the field the same padded hit area.
+    div()
+        .id("sync-restore-field")
+        .aria_label(t.setting("sync.dialogs.key.restoreLabel"))
+        .aria_description(t.tr(
+            "Your recovery code is masked and cleared after submission.",
+            "恢复码输入时已遮罩，提交后立即清空。",
+        ))
+        .h(px(76.))
+        .px(px(11.))
+        .py(px(9.))
         .rounded(px(8.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(if invalid {
-            t.c("danger")
-        } else {
-            t.c("border-default")
+        .bg(t.c("bg-surface"))
+        .shadow(vec![
+            gpui::BoxShadow::new(
+                px(0.),
+                px(0.),
+                if invalid {
+                    t.c("danger")
+                } else {
+                    t.c("border-strong")
+                },
+            )
+            .spread_radius(px(0.5))
+            .inset(),
+        ])
+        .in_focus(|s| {
+            s.shadow(vec![
+                gpui::BoxShadow::new(px(0.), px(0.), t.c("control-on"))
+                    .spread_radius(px(1.5))
+                    .inset(),
+            ])
         })
         .font_family("JetBrains Mono")
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .cursor_text()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            focus.focus(window, cx);
+            cx.stop_propagation();
+        })
         .child(
             Input::new(state)
                 .appearance(false)
@@ -158,8 +236,9 @@ fn masked_input_box(t: Theme, state: &Entity<InputState>, invalid: bool) -> Div 
                 .px_0()
                 .py_0()
                 .w_full()
-                .text_size(px(t.ui))
-                .text_color(t.c("shell-ink")),
+                .line_height(px(18.))
+                .text_size(px(t.ui - 0.5))
+                .text_color(t.c("text-primary")),
         )
 }
 
@@ -202,8 +281,103 @@ fn info_banner(
         .when_some(action, |el, act| el.child(div().flex_shrink_0().child(act)))
 }
 
+fn client_review(
+    t: Theme,
+    review: &ClientConflict,
+    can_choose: bool,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let names = review
+        .fields
+        .iter()
+        .map(|field| match field {
+            ClientField::Language => t.setting("general.language.name"),
+            ClientField::DefaultAgent => t.setting("general.defaultAgent.name"),
+            ClientField::SendKey => t.setting("general.sendKey.name"),
+            ClientField::Theme => t.setting("appearance.theme.name"),
+            ClientField::ColorTheme => t.tr("Color theme", "配色主题"),
+            ClientField::ThemeMix => t.tr("Theme mix", "主题混搭"),
+            ClientField::EffortStyle => t.setting("appearance.effortStyle.name"),
+            ClientField::EffortGlow => t.setting("appearance.effortGlow.name"),
+            ClientField::TextSize => t.setting("appearance.textSize.name"),
+            ClientField::CodeSize => t.setting("appearance.codeSize.name"),
+            ClientField::ConversationWidth => t.setting("appearance.conversationWidth.name"),
+            ClientField::Zoom => t.setting("appearance.zoom.name"),
+            ClientField::ReduceMotion => t.setting("appearance.reduceMotion.name"),
+            ClientField::TokenUnit => t.tr("Usage units", "用量单位"),
+            ClientField::Indicators => t.tr("Usage indicators", "用量指示器"),
+        })
+        .collect::<Vec<_>>()
+        .join(if t.zh { "、" } else { ", " });
+    let msg = if t.zh {
+        format!("本机与云端的跨端偏好不一致。请核对以下项目并选择保留哪一侧的设置。\n{names}")
+    } else {
+        format!(
+            "Your local and cloud preferences differ. Review the following items and choose which copy to keep.\n{names}"
+        )
+    };
+    let usage = review.usage;
+    let client_only = review.client_only;
+    let stage = move |choice| {
+        SyncConfirm::SyncNow(SyncExtras {
+            client_prefs: true,
+            decision: Some(choice),
+            usage,
+            client_only,
+            ..Default::default()
+        })
+    };
+    col()
+        .child(info_banner(
+            t,
+            "AlertCircleIcon",
+            "settings-warn-bg",
+            "settings-warn-ink",
+            msg,
+            None,
+        ))
+        .when(can_choose, |panel| {
+            panel.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .pb(px(12.))
+                    .child(secondary_btn(
+                        t,
+                        "sync-client-local",
+                        t.tr("Keep this computer’s preferences", "保留本机设置"),
+                        None,
+                        cx,
+                        move |this, window, cx| {
+                            this.stage_live_sync_confirm(stage(ClientChoice::Local), window, cx)
+                        },
+                    ))
+                    .child(secondary_btn(
+                        t,
+                        "sync-client-remote",
+                        t.tr("Use cloud preferences", "采用云端设置"),
+                        None,
+                        cx,
+                        move |this, window, cx| {
+                            this.stage_live_sync_confirm(stage(ClientChoice::Remote), window, cx)
+                        },
+                    )),
+            )
+        })
+}
+
 fn confirm_panel(t: Theme, confirm: SyncConfirm, cx: &mut Context<Workbench>) -> Div {
     let (title, body, confirm_label, confirm_icon) = match confirm {
+        SyncConfirm::EnableFresh(_) => (
+            t.setting("sync.onboarding.startFresh"),
+            t.tr(
+                "Create a key in this empty vault and sync the selected items. New profiles trust paired devices on this account for key transfer and use this computer’s relay preference. Credentials and other domains need separate approval.",
+                "确认加密库为空后创建密钥并同步所选内容。新配置默认信任同账号已配对设备的密钥转交，沿用本机的中继热推设置。凭据与其他同步域需另行开启。",
+            ),
+            t.tr("Enable and sync", "开启并同步"),
+            Some("Key01Icon"),
+        ),
         SyncConfirm::Create => (
             t.tr("Create local encrypted sync key?", "确认创建本机加密同步密钥？"),
             t.tr(
@@ -222,29 +396,82 @@ fn confirm_panel(t: Theme, confirm: SyncConfirm, cx: &mut Context<Workbench>) ->
             t.tr("Confirm copy", "确认复制"),
             Some("Copy01Icon"),
         ),
-        SyncConfirm::SyncNow => (
+        SyncConfirm::Review(choice,_)=>(
+            workspace::label(t,choice),
+            workspace::confirm_text(t,choice),
+            workspace::label(t,choice),
+            Some("Shield01Icon"),
+        ),
+        SyncConfirm::Rollback(_,SyncExtras{collections:true,..})=>(
+            t.tr("Review saved collections?","复核快照中的已选项目？"),
+            t.tr("Only selected collections present in the local snapshot are eligible. Review changes before restoring. The cloud vault is unchanged.","仅恢复快照中存在且已勾选的项目。恢复前需要复核变更，云端内容保持不变。"),
+            t.tr("Review","复核"),
+            Some("RefreshIcon"),
+        ),
+        SyncConfirm::Rollback(..) => (
+            t.tr("Restore this snapshot?", "恢复此快照？"),
+            t.tr(
+                "Replace this computer’s common preferences with the saved values. The cloud vault is unchanged. Choose any additional preferences to restore from this snapshot.",
+                "将本机常用偏好替换为快照中的值，云端内容保持不变。可勾选要一并恢复的其他偏好。",
+            ),
+            t.tr("Restore snapshot", "恢复快照"),
+            Some("RefreshIcon"),
+        ),
+        SyncConfirm::SyncNow(SyncExtras { decision: Some(ClientChoice::Local), .. }) => (
+            t.tr("Keep this computer’s preferences?", "保留本机设置？"),
+            t.tr(
+                "Sync the reviewed local preferences to the cloud. If either copy has changed you will see a new review.",
+                "将上方列出的本机偏好同步至云端。若复核后任一侧发生变化，需重新选择。",
+            ),
+            t.tr("Keep local", "保留本机"),
+            Some("RefreshIcon"),
+        ),
+        SyncConfirm::SyncNow(SyncExtras { decision: Some(ClientChoice::Remote), .. }) => (
+            t.tr("Use cloud preferences?", "采用云端设置？"),
+            t.tr(
+                "Save a local snapshot, then apply the reviewed cloud preferences. If either copy has changed you will see a new review.",
+                "先保存本机快照，再将上方列出的云端偏好应用至本机。若复核后任一侧发生变化，需重新选择。",
+            ),
+            t.tr("Use cloud", "采用云端"),
+            Some("RefreshIcon"),
+        ),
+        SyncConfirm::Configure(_) => (
+            t.tr("Enable these sync settings?", "启用以下同步设置？"),
+            t.tr(
+                "This choice applies to the current storage backend on this computer. Enabling sync runs it once. Leaving backup-only mode checks Bots again. Relay push exchanges change notices with paired computers.",
+                "此选择仅对本机的当前存储后端生效。打开同步总开关会立即同步一次，退出 Bot 仅备份模式会重新核对 Bot。中继热推让配对电脑交换变更通知。",
+            ),
+            t.tr("Enable", "启用"),
+            Some("RefreshIcon"),
+        ),
+        SyncConfirm::SyncNow(SyncExtras {collections:true,..})=>(
+            t.tr("Sync selected items?","同步已选项目？"),
+            t.tr("Selected preferences sync in both directions. Review workspace uploads, local changes and deletions before they are applied.","已选偏好会双向同步。工作区的上传、写入和删除操作会在执行前请求复核。"),
+            t.tr("Confirm sync","确认同步"),
+            Some("RefreshIcon"),
+        ),
+        SyncConfirm::SyncNow(SyncExtras {client_only:true,..}) => (
+            t.tr("Sync cross-device preferences?", "同步跨端偏好？"),
+            t.tr("Only the selected client preferences will sync. Desktop settings are excluded.", "仅同步已选的跨端偏好，不同步桌面设置。"),
+            t.tr("Confirm sync", "确认同步"),
+            Some("RefreshIcon"),
+        ),
+        SyncConfirm::SyncNow(_) => (
             t.tr("Sync common preferences now?", "确认立即手动同步常用偏好？"),
             t.tr(
-                "Runs a one-time two-way sync of allowlisted common preferences (General, Appearance, Conversation, Notifications). Cloud vault resets are refused.",
-                "将执行一次安全白名单常用偏好（通用、外观、对话、通知）的双向同步；拒绝云端重置，绝不同步会话或凭据。",
+                "Sync common General, Appearance, Conversation and Notifications preferences in both directions. The following choices apply only to this sync.",
+                "双向同步通用、外观、对话和通知中的常用偏好。以下选项仅对本次同步生效。",
             ),
             t.tr("Confirm sync", "确认同步"),
             Some("RefreshIcon"),
         ),
     };
     col()
-        .mx(px(16.))
-        .mb(px(12.))
-        .p(px(12.))
-        .gap(px(8.))
-        .rounded(px(9.))
-        .bg(t.c("bg-subtle"))
-        .border_1()
-        .border_color(t.c("border-default"))
+        .gap(px(10.))
         .child(
             row()
                 .gap(px(6.))
-                .child(icon("Shield01Icon", 14., t.c("shell-strong")))
+                .child(icon("Shield01Icon", 16., t.c("shell-strong")))
                 .child(
                     div()
                         .text_size(px(t.ui - 0.5))
@@ -259,6 +486,84 @@ fn confirm_panel(t: Theme, confirm: SyncConfirm, cx: &mut Context<Workbench>) ->
                 .line_height(px(17.))
                 .text_color(t.c("shell-muted"))
                 .child(SharedString::from(body.to_owned())),
+        )
+        .when_some(
+            if let SyncConfirm::EnableFresh(starter) = confirm {
+                Some(starter)
+            } else {
+                None
+            },
+            |panel, starter| panel.child(preferences::starter_choices(t, starter, cx)),
+        )
+        .when_some(
+            if let SyncConfirm::Configure(prefs) = confirm {
+                Some(prefs)
+            } else {
+                None
+            },
+            |panel, prefs| panel.child(preferences::description(t, prefs)),
+        )
+        .when_some(
+            match confirm {
+                SyncConfirm::SyncNow(extras) | SyncConfirm::Rollback(_, extras)
+                    if extras.decision.is_none()
+                        && !extras.client_only
+                        && !extras.collections_only =>
+                {
+                    Some(extras)
+                }
+                _ => None,
+            },
+            |panel, mut extras| {
+                let mut option =
+                    |id: &'static str,
+                     name: &'static str,
+                     select: fn(&mut SyncExtras) -> &mut bool| {
+                        let enabled = *select(&mut extras);
+                        row()
+                            .gap(px(12.))
+                            .py(px(3.))
+                            .text_size(px(t.ui - 1.))
+                            .text_color(t.c("shell-ink"))
+                            .child(div().flex_1().min_w_0().child(name))
+                            .child(switch_btn(t, id, enabled, false, cx, move |this, _, cx| {
+                                this.change_sync_extras(
+                                    confirm,
+                                    |target| *select(target) = !enabled,
+                                    cx,
+                                )
+                            }))
+                    };
+                panel
+                    .child(option(
+                        "sync-extra-layout",
+                        t.tr(
+                            "App icon, sidebar pins and page order",
+                            "应用图标、侧边栏置顶位置与页面顺序",
+                        ),
+                        |target| &mut target.layout,
+                    ))
+                    .child(option(
+                        "sync-extra-usage",
+                        t.tr(
+                            "Usage units, indicators, limits and sidebar display",
+                            "用量单位、指示器、额度与侧边栏显示",
+                        ),
+                        |target| &mut target.usage,
+                    ))
+                    .child(option(
+                        "sync-extra-terminal",
+                        t.tr("Terminal font size", "终端字号"),
+                        |target| &mut target.terminal,
+                    ))
+                    .when(matches!(confirm, SyncConfirm::SyncNow(_)), |panel| {
+                        panel.child(option(
+                            "sync-extra-client-prefs",
+                            t.setting("sync.core.clientPrefs.name"),
+                            |target| &mut target.client_prefs,
+                        ))
+                    })
+            },
         )
         .child(
             row()
@@ -288,74 +593,55 @@ fn restore_panel(
     draft_error: Option<SyncDraftError>,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let mut box_el = col()
-        .mx(px(16.))
-        .mb(px(12.))
-        .p(px(12.))
-        .gap(px(8.))
-        .rounded(px(9.))
+    let enabled = super::sync::restore_ready(&input.read(cx).value());
+    col()
+        .px(px(14.))
+        .py(px(13.))
+        .gap(px(10.))
+        .rounded(px(10.))
         .bg(t.c("bg-subtle"))
-        .border_1()
-        .border_color(t.c("border-default"))
+        .shadow(vec![
+            gpui::BoxShadow::new(px(0.), px(0.), t.c("border-strong"))
+                .spread_radius(px(0.5))
+                .inset(),
+        ])
+        .child(
+            div()
+                .text_size(px(t.ui - 0.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.c("text-primary"))
+                .child(t.setting("sync.dialogs.key.restoreLabel")),
+        )
+        .child(masked_input_box(t, input, draft_error.is_some(), cx))
+        .when_some(draft_error, |panel, err| {
+            panel.child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("settings-warn-ink"))
+                    .child(draft_error_message(t, err)),
+            )
+        })
         .child(
             row()
-                .gap(px(6.))
-                .child(icon("SquareLock02Icon", 14., t.c("shell-strong")))
-                .child(
-                    div()
-                        .text_size(px(t.ui - 0.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("shell-strong"))
-                        .child(SharedString::from(
-                            t.tr("Restore with recovery code", "使用恢复码恢复同步密钥")
-                                .to_owned(),
-                        )),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(t.ui - 1.))
-                .line_height(px(17.))
-                .text_color(t.c("shell-muted"))
-                .child(SharedString::from(
-                    t.tr(
-                        "One-time masked input. Paste your recovery code manually; it is cleared immediately after submit, verified before saving, and never shown or logged.",
-                        "一次性遮罩输入，请手动粘贴恢复码。提交后将立即清空草稿，验证通过后才写入本机加密存储，绝不明文显示或写入日志。",
-                    )
-                    .to_owned(),
+                .flex_wrap()
+                .justify_end()
+                .gap(px(8.))
+                .child(capture_control(
+                    if enabled {
+                        "sync-restore-enabled"
+                    } else {
+                        "sync-restore-disabled"
+                    },
+                    crate::settings::controls::primary_btn_small(
+                        t,
+                        "live-sync-restore-submit",
+                        t.setting("sync.dialogs.key.restoreSubmit"),
+                        enabled,
+                        cx,
+                        |this, window, cx| this.submit_live_sync_restore(window, cx),
+                    ),
                 )),
         )
-        .child(masked_input_box(t, input, draft_error.is_some()));
-
-    if let Some(err) = draft_error {
-        box_el = box_el.child(
-            div()
-                .text_size(px(t.ui - 1.))
-                .text_color(t.c("settings-warn-ink"))
-                .child(SharedString::from(draft_error_message(t, err).to_owned())),
-        );
-    }
-
-    box_el.child(
-        row()
-            .flex_wrap()
-            .gap(px(8.))
-            .child(primary_btn(
-                t,
-                "live-sync-restore-submit",
-                t.tr("Confirm & restore", "确认并恢复"),
-                Some("SquareLock02Icon"),
-                cx,
-                |this, window, cx| this.submit_live_sync_restore(window, cx),
-            ))
-            .child(ghost_btn(
-                t,
-                "live-sync-restore-cancel",
-                t.tr("Cancel", "取消"),
-                cx,
-                |this, window, cx| this.dismiss_live_sync_confirm(window, cx),
-            )),
-    )
 }
 
 struct StatusViewInput<'a> {
@@ -373,8 +659,8 @@ fn status_summary(t: Theme, input: StatusViewInput<'_>) -> (&'static str, PillTo
     if input.remote {
         return (
             t.tr(
-                "Manual preference sync is only available on this computer’s local host. No sync or clipboard actions run on remote workspaces.",
-                "手动同步常用偏好仅在连接本机宿主时可用；远端工作区不会执行任何同步或剪贴板操作。",
+                "Manage cloud sync on this computer. Remote workspaces cannot run sync or clipboard actions.",
+                "请在本机管理云同步。远端工作区无法执行同步或剪贴板操作。",
             ),
             PillTone::Warning,
             t.tr("Local only", "仅本机可用"),
@@ -413,8 +699,8 @@ fn status_summary(t: Theme, input: StatusViewInput<'_>) -> (&'static str, PillTo
     if !input.signed_in {
         return (
             t.tr(
-                "Sign in to your official Kettu account on the Account page to enable manual preference sync.",
-                "请先在「账号」页登录官方 Kettu 账号，再启用手动同步常用偏好。",
+                "Sign in on the Account page to use Kettu Cloud, or select another available storage backend.",
+                "登录 Kettu 账号即可使用官方云服务，也可选择其他可用的存储后端。",
             ),
             PillTone::Neutral,
             t.tr("Not signed in", "未登录"),
@@ -456,8 +742,8 @@ fn status_summary(t: Theme, input: StatusViewInput<'_>) -> (&'static str, PillTo
         ),
         Some(SyncHealth::Unavailable) => (
             t.tr(
-                "System encryption or local sync storage is unavailable on this computer. Manual sync cannot run until encryption is available.",
-                "当前电脑的系统加密或本机同步存储不可用；在系统加密恢复前无法启用手动同步。",
+                "Sync needs this computer’s system encryption and local storage. Check both before continuing.",
+                "当前电脑的系统加密或本机存储不可用，请检查后再继续同步。",
             ),
             PillTone::Warning,
             t.tr("Unavailable", "不可用"),
@@ -470,13 +756,27 @@ fn status_summary(t: Theme, input: StatusViewInput<'_>) -> (&'static str, PillTo
             PillTone::Accent,
             t.tr("No key", "尚未配置密钥"),
         ),
+        Some(SyncHealth::Ready) if input.snapshot.and_then(|s|s.preferences).is_some_and(|p|p.enabled) => (
+            if input.snapshot.is_some_and(|s| s.relay_failed) {
+                t.tr("Synced, but a paired computer missed the notice. Sync manually there.", "已同步，但有配对电脑未收到通知。请在该电脑上手动同步。")
+            } else if input.snapshot.is_some_and(|s|s.relay_available && s.preferences.is_some_and(|p|p.relay_push)) {
+                t.tr("Sync enabled. Paired computers can notify this device when the selected settings change.", "同步已开启。已配对电脑可在所选设置发生变化时通知此设备。")
+            } else {
+                t.tr("Sync enabled. Use Sync now to update the selected preferences.", "同步已开启。点击「立即同步」可更新已选偏好。")
+            },
+            PillTone::Success,
+            t.tr("Enabled","已开启"),
+        ),
         Some(SyncHealth::Ready) => (
             t.tr(
-                "Ready for explicit one-time sync of common preferences. Nothing syncs until you trigger it.",
-                "已就绪，可由你逐次手动触发常用偏好双向同步；未手动点击前绝不联网或上传。",
+                "Sync is off. Choose what to sync and turn it on, or use Sync now for a single run.",
+                "同步已关闭。请选择同步范围后开启，或点击「立即同步」执行一次同步。",
             ),
             PillTone::Success,
             t.tr("Ready", "已就绪"),
+        ),
+        Some(SyncHealth::Error) if input.snapshot.is_some_and(|s|s.problem==Some(SyncProblem::Review))=>(
+            t.tr("Check pending changes before they are applied.","请先复核待处理的同步变更。"),PillTone::Warning,t.setting("sync.pending.badgeTodo")
         ),
         Some(SyncHealth::Error) => (
             t.tr(
@@ -488,8 +788,8 @@ fn status_summary(t: Theme, input: StatusViewInput<'_>) -> (&'static str, PillTo
         ),
         None => (
             t.tr(
-                "Check local sync status on this computer. This reads local state only and makes no network request.",
-                "可检查本机同步状态；状态检查仅读取本机信息，不发起任何外网请求。",
+                "Refresh to check this computer’s sync settings.",
+                "刷新以检查本机的同步设置。",
             ),
             PillTone::Neutral,
             t.tr("Not checked", "未检查"),
@@ -500,6 +800,7 @@ fn status_summary(t: Theme, input: StatusViewInput<'_>) -> (&'static str, PillTo
 impl Workbench {
     pub(crate) fn render_live_cloud_sync(&mut self, cx: &mut Context<Self>) -> Div {
         self.load_live_account(cx);
+        self.load_sync_backends(cx);
         self.load_live_sync(cx);
 
         let t = self.theme;
@@ -512,45 +813,65 @@ impl Workbench {
         } else {
             self.live_account.snapshot.as_ref().is_some_and(|s| s.cloud)
         };
-        let signed_in = self.live_account_signed_in();
+        let signed_in =
+            (cloud && self.live_account_signed_in()) || self.live_account.backends.external();
+        let cloud = cloud || self.live_account.backends.external();
 
         let pending = self.live_account.sync.pending_action();
         let snapshot = self.live_account.sync.snapshot().cloned();
         let confirm = self.live_account.sync.confirm();
         let restore_open = self.live_account.sync.restore_open();
-        let restore_input = self.live_account.sync.restore_input().cloned();
-        let draft_error = self.live_account.sync.draft_error();
+
         let req_error = self.live_account.sync.request_error();
         let notice = self.live_account.sync.notice();
         let copied_notice = self.live_account.sync.copied_notice();
 
-        let (desc, pill_tone, pill_label) = status_summary(
-            t,
-            StatusViewInput {
-                remote,
-                connected,
-                account_loaded,
-                cloud,
-                signed_in,
-                pending,
-                snapshot: snapshot.as_ref(),
-                has_req_error: req_error.is_some(),
-            },
-        );
+        let status = StatusViewInput {
+            remote,
+            connected,
+            account_loaded,
+            cloud,
+            signed_in,
+            pending,
+            snapshot: snapshot.as_ref(),
+            has_req_error: req_error.is_some(),
+        };
+        if (self.demo || connected && account_loaded && !remote && !cloud) && !signed_in {
+            return intro::render(self, intro::Intro::SignedOut, cx);
+        }
+        if notice.is_none()
+            && self.live_account.pending().is_none()
+            && let Some(mode) = intro::mode(&status, self.live_account.account())
+        {
+            return intro::render(self, mode, cx);
+        }
+        let (desc, pill_tone, pill_label) = status_summary(t, status);
 
-        let mut main_card = card(t, true).child(setting_row(
-            t,
-            "account-sync",
-            row_state,
-            true,
-            t.tr("Manual preference sync", "手动同步常用偏好"),
-            Some(desc),
-            status_pill(t, pill_tone, pill_label),
-        ));
+        let master = snapshot
+            .as_ref()
+            .filter(|s| s.has_key)
+            .and_then(|s| s.preferences.map(|prefs| (s, prefs)));
+        let mut main_card = card(t, true).child(match master {
+            Some((snap, prefs)) => self.sync_master(snap, prefs, desc, cx),
+            None => setting_row(
+                t,
+                "live-sync-host-state",
+                row_state,
+                true,
+                t.setting("sync.status.masterName"),
+                Some(desc),
+                status_pill(t, pill_tone, pill_label),
+            ),
+        });
+        if let Some(quota) = snapshot.as_ref().and_then(|s| self.quota_row(s)) {
+            main_card = main_card.child(quota);
+        }
 
         if let Some(action) = pending {
             let busy = busy_label(t, action);
-            let waiting_note = if t.zh {
+            let waiting_note = if action == SyncAction::ResetVault {
+                busy.to_owned()
+            } else if t.zh {
                 format!("{busy} 停止等待仅结束本机界面等待，不会中断宿主已发出的操作。")
             } else {
                 format!(
@@ -563,7 +884,7 @@ impl Workbench {
                 "bg-subtle",
                 "shell-ink",
                 waiting_note,
-                Some(
+                (action != SyncAction::ResetVault).then(|| {
                     ghost_btn(
                         t,
                         "live-sync-cancel-busy",
@@ -571,8 +892,8 @@ impl Workbench {
                         cx,
                         |this, window, cx| this.cancel_live_sync(Some(window), cx),
                     )
-                    .into_any_element(),
-                ),
+                    .into_any_element()
+                }),
             ));
         } else {
             if let Some(err) = req_error {
@@ -593,6 +914,19 @@ impl Workbench {
                         )
                         .into_any_element()
                     }),
+                ));
+            } else if let Some(review) = snapshot.as_ref().and_then(|s| s.client_conflict.as_ref())
+            {
+                main_card = main_card.child(client_review(
+                    t,
+                    review,
+                    !remote
+                        && connected
+                        && signed_in
+                        && cloud
+                        && confirm.is_none()
+                        && !restore_open,
+                    cx,
                 ));
             } else if let Some(problem) = snapshot.as_ref().and_then(|s| s.problem) {
                 main_card = main_card.child(info_banner(
@@ -632,18 +966,12 @@ impl Workbench {
                     ));
                 }
             }
-
-            if let Some(active_confirm) = confirm {
-                main_card = main_card.child(confirm_panel(t, active_confirm, cx));
-            } else if restore_open && let Some(input) = restore_input.as_ref() {
-                main_card = main_card.child(restore_panel(t, input, draft_error, cx));
-            }
         }
 
         // Dynamic user action bar based on current real state.
         let mut actions: Vec<AnyElement> = Vec::new();
         if pending.is_none() && confirm.is_none() && !restore_open {
-            if !connected {
+            if !connected && self.live.is_some() && !remote {
                 actions.push(
                     secondary_btn(
                         t,
@@ -662,7 +990,7 @@ impl Workbench {
                     )
                     .into_any_element(),
                 );
-            } else if !remote {
+            } else if connected && !remote {
                 if !account_loaded && self.live_account.failed {
                     actions.push(
                         secondary_btn(
@@ -676,6 +1004,36 @@ impl Workbench {
                         .into_any_element(),
                     );
                 } else if !cloud || !signed_in {
+                    if cloud && let Some(account) = self.live_account.account() {
+                        match account {
+                            Account::SignedOut { .. } if self.live_account.pending().is_none() => {
+                                actions.push(
+                                    primary_btn(
+                                        t,
+                                        "sync-sign-in",
+                                        t.setting("sync.free.signInAction"),
+                                        None,
+                                        cx,
+                                        |this, _, cx| this.request_account(Action::SignIn, cx),
+                                    )
+                                    .into_any_element(),
+                                );
+                            }
+                            Account::SigningIn => {
+                                actions.push(
+                                    ghost_btn(
+                                        t,
+                                        "sync-cancel-sign-in",
+                                        t.setting("account.cancel"),
+                                        cx,
+                                        |this, _, cx| this.request_account(Action::Cancel, cx),
+                                    )
+                                    .into_any_element(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                     actions.push(
                         secondary_btn(
                             t,
@@ -690,41 +1048,6 @@ impl Workbench {
                 } else {
                     match snapshot.as_ref() {
                         Some(snap)
-                            if snap.has_key
-                                && matches!(snap.state, SyncHealth::Ready | SyncHealth::Error) =>
-                        {
-                            actions.push(
-                                primary_btn(
-                                    t,
-                                    "live-sync-now",
-                                    t.tr("Sync now", "立即手动同步"),
-                                    Some("RefreshIcon"),
-                                    cx,
-                                    |this, window, cx| {
-                                        this.stage_live_sync_confirm(
-                                            SyncConfirm::SyncNow,
-                                            window,
-                                            cx,
-                                        )
-                                    },
-                                )
-                                .into_any_element(),
-                            );
-                            actions.push(
-                                secondary_btn(
-                                    t,
-                                    "live-sync-copy",
-                                    t.tr("Copy recovery code", "复制恢复码"),
-                                    Some("Copy01Icon"),
-                                    cx,
-                                    |this, window, cx| {
-                                        this.stage_live_sync_confirm(SyncConfirm::Copy, window, cx)
-                                    },
-                                )
-                                .into_any_element(),
-                            );
-                        }
-                        Some(snap)
                             if !snap.has_key
                                 && matches!(snap.state, SyncHealth::NoKey | SyncHealth::Error) =>
                         {
@@ -733,7 +1056,7 @@ impl Workbench {
                                     primary_btn(
                                         t,
                                         "live-sync-restore-primary",
-                                        t.tr("Restore with recovery code", "使用恢复码恢复"),
+                                        t.setting("sync.onboarding.restoreWithCode"),
                                         Some("SquareLock02Icon"),
                                         cx,
                                         |this, window, cx| this.open_live_sync_restore(window, cx),
@@ -745,7 +1068,7 @@ impl Workbench {
                                     primary_btn(
                                         t,
                                         "live-sync-create",
-                                        t.tr("Create sync key", "创建同步密钥"),
+                                        t.setting("sync.onboarding.startFresh"),
                                         Some("SquareLock02Icon"),
                                         cx,
                                         |this, window, cx| {
@@ -762,7 +1085,7 @@ impl Workbench {
                                     secondary_btn(
                                         t,
                                         "live-sync-restore",
-                                        t.tr("Restore with recovery code", "使用恢复码恢复"),
+                                        t.setting("sync.onboarding.restoreWithCode"),
                                         None,
                                         cx,
                                         |this, window, cx| this.open_live_sync_restore(window, cx),
@@ -773,16 +1096,18 @@ impl Workbench {
                         }
                         _ => {}
                     }
-                    actions.push(
-                        ghost_btn(
-                            t,
-                            "live-sync-refresh-status",
-                            t.tr("Refresh status", "刷新状态"),
-                            cx,
-                            |this, window, cx| this.refresh_live_sync_status(window, cx),
-                        )
-                        .into_any_element(),
-                    );
+                    if master.is_none() {
+                        actions.push(
+                            ghost_btn(
+                                t,
+                                "live-sync-refresh-status",
+                                t.tr("Refresh status", "刷新状态"),
+                                cx,
+                                |this, window, cx| this.refresh_live_sync_status(window, cx),
+                            )
+                            .into_any_element(),
+                        );
+                    }
                 }
             }
         }
@@ -800,17 +1125,19 @@ impl Workbench {
             );
         }
 
+        let mut crypto_card = card(t, false);
+        let has_crypto = !remote && cloud && signed_in && snapshot.is_some();
         if !remote
             && cloud
             && signed_in
             && let Some(snap) = snapshot.as_ref()
         {
-            main_card = main_card.child(setting_row(
+            crypto_card = crypto_card.child(setting_row(
                 t,
                 "live-sync-key-state",
                 row_state,
-                false,
-                t.tr("Local encryption key", "本机加密同步密钥"),
+                true,
+                t.setting("sync.crypto.keyName"),
                 Some(if snap.has_key {
                     t.tr(
                         "Stored in this computer’s encrypted keystore. Never displayed in plain text.",
@@ -822,171 +1149,63 @@ impl Workbench {
                         "本机尚无同步密钥，可新建密钥或使用已有恢复码恢复。",
                     )
                 }),
-                status_pill(
-                    t,
-                    if snap.has_key {
-                        PillTone::Success
-                    } else {
-                        PillTone::Neutral
-                    },
-                    if snap.has_key {
-                        t.tr("Stored locally", "已保存")
-                    } else {
-                        t.tr("Not set", "未配置")
-                    },
-                ),
+                if snap.has_key {
+                    self.sync_key_actions(snap,cx)
+                } else {
+                    status_pill(t,PillTone::Neutral,t.tr("Not set","未配置"))
+                },
             ));
 
-            if snap.has_key || snap.last_sync_at.is_some() {
-                let last_text = format_last_sync(t, snap.last_sync_at);
-                main_card = main_card.child(setting_row(
-                    t,
-                    "live-sync-last-run",
-                    row_state,
-                    false,
-                    t.tr("Last manual sync", "上次手动同步"),
-                    Some(t.tr(
-                        "Updated only when you explicitly run Sync now.",
-                        "仅在你手动点击「立即手动同步」后更新。",
-                    )),
-                    div()
-                        .text_size(px(t.ui - 1.))
-                        .text_color(t.c("shell-muted"))
-                        .child(SharedString::from(last_text)),
-                ));
+            if let Some(transfer) = self.handoff_panel(snap, cx) {
+                main_card = main_card.child(transfer);
+            }
+            if snap.has_key {
+                crypto_card = crypto_card
+                    .child(setting_row(
+                        t,
+                        "auto-trust-handoff",
+                        row_state,
+                        false,
+                        t.setting("sync.crypto.autoTrustHandoffName"),
+                        Some(t.setting("sync.crypto.autoTrustHandoffDesc")),
+                        self.preference_control(Choice::AutoTrust, div(), cx),
+                    ))
+                    .child(setting_row(
+                        t,
+                        "require-executable-gate",
+                        row_state,
+                        false,
+                        t.setting("sync.crypto.executableGateName"),
+                        Some(t.setting("sync.crypto.executableGateDesc")),
+                        self.preference_control(Choice::ExecutableGate, div(), cx),
+                    ));
             }
 
-            if snap.pulled.is_some() || snap.pushed.is_some() {
-                let pulled = snap.pulled.unwrap_or(0);
-                let pushed = snap.pushed.unwrap_or(0);
-                let transfer = if t.zh {
-                    format!("拉取 {pulled} 项 · 上传 {pushed} 项")
-                } else {
-                    format!("Pulled {pulled} · Pushed {pushed}")
-                };
-                main_card = main_card.child(setting_row(
-                    t,
-                    "live-sync-transfer",
-                    row_state,
-                    false,
-                    t.tr("Last transfer counts", "上次同步数量"),
-                    Some(t.tr(
-                        "Allowlisted preference entries applied locally or uploaded in the last run.",
-                        "上次手动同步中拉取到本机与上传至云端的白名单偏好项数量。",
-                    )),
-                    div()
-                        .text_size(px(t.ui - 1.))
-                        .text_color(t.c("shell-muted"))
-                        .child(SharedString::from(transfer)),
-                ));
-            }
-
-            if let Some(backups) = snap.backup_count {
-                let label = if t.zh {
-                    format!("{backups} 份本机备份")
-                } else if backups == 1 {
-                    "1 local backup".to_owned()
-                } else {
-                    format!("{backups} local backups")
-                };
-                main_card = main_card.child(setting_row(
+            if snap.backup_count.is_some() {
+                let revision = snap.revision;
+                let details = t
+                    .setting("sync.crypto.snapshotsDesc")
+                    .replace("{{max}}", &MAX_BACKUPS.to_string());
+                crypto_card = crypto_card.child(setting_row(
                     t,
                     "live-sync-backups",
                     row_state,
                     false,
-                    t.tr("Local rollback backups", "本机回滚备份"),
-                    Some(t.tr(
-                        "Snapshots kept locally before applying remote preference changes.",
-                        "应用远端偏好变更前在本机保留的增量备份份数。",
-                    )),
-                    div()
-                        .text_size(px(t.ui - 1.))
-                        .text_color(t.c("shell-muted"))
-                        .child(SharedString::from(label)),
+                    t.setting("sync.crypto.snapshotsName"),
+                    Some(&details),
+                    secondary_btn(
+                        t,
+                        "sync-manage-snapshots",
+                        t.setting("sync.crypto.manageSnapshots"),
+                        None,
+                        cx,
+                        move |this, window, cx| {
+                            this.open_sync_review(DialogKind::Conflicts, revision, window, cx)
+                        },
+                    ),
                 ));
             }
         }
-
-        let requirements_card = card(t, false)
-            .child(setting_row(
-                t,
-                "live-sync-host-state",
-                row_state,
-                true,
-                t.tr("Host environment", "宿主环境"),
-                Some(if remote {
-                    t.tr(
-                        "Connected to a remote host. Switch to a local workspace to manage sync.",
-                        "当前处于远端工作区；仅连接本机宿主时允许管理同步与剪贴板。",
-                    )
-                } else {
-                    t.tr(
-                        "Running on this computer’s local host.",
-                        "当前运行在本机宿主上。",
-                    )
-                }),
-                status_pill(
-                    t,
-                    if remote {
-                        PillTone::Warning
-                    } else {
-                        PillTone::Success
-                    },
-                    if remote {
-                        t.tr("Remote", "远端")
-                    } else {
-                        t.tr("Local", "本机")
-                    },
-                ),
-            ))
-            .child(setting_row(
-                t,
-                "live-sync-cloud-state",
-                row_state,
-                false,
-                t.tr("Kettu cloud", "Kettu 云服务"),
-                Some(t.tr(
-                    "Manage cloud access and sign-in on the Account page.",
-                    "可在上一级「账号」页面管理云服务开关与登录状态。",
-                )),
-                status_pill(
-                    t,
-                    if cloud {
-                        PillTone::Accent
-                    } else {
-                        PillTone::Neutral
-                    },
-                    if cloud {
-                        t.tr("On", "已开启")
-                    } else {
-                        t.tr("Off", "已关闭")
-                    },
-                ),
-            ))
-            .child(setting_row(
-                t,
-                "live-sync-account-state",
-                row_state,
-                false,
-                t.tr("Account status", "账号状态"),
-                Some(t.tr(
-                    "Official Kettu account sign-in status on this computer.",
-                    "此电脑当前的官方 Kettu 账号登录状态。",
-                )),
-                status_pill(
-                    t,
-                    if signed_in {
-                        PillTone::Success
-                    } else {
-                        PillTone::Neutral
-                    },
-                    if signed_in {
-                        t.tr("Signed in", "已登录")
-                    } else {
-                        t.tr("Not signed in", "未登录")
-                    },
-                ),
-            ));
 
         let scope_card = card(t, false)
             .child(setting_row(
@@ -994,70 +1213,94 @@ impl Workbench {
                 "live-sync-scope-included",
                 row_state,
                 true,
-                t.tr("Included preferences", "本次同步内容"),
+                t.setting("sync.core.settings.name"),
                 Some(t.tr(
-                    "Safe allowlisted common preferences only: General, Appearance, Conversation, and Notifications.",
-                    "仅同步安全白名单内的常用偏好：通用、外观、对话与通知设置。",
+                    "General, Appearance, Conversation and Notifications. You can include layout, usage display and terminal font size for each sync.",
+                    "通用、外观、对话和通知中的常用偏好。每次确认同步时可额外选择布局、用量显示和终端字号。",
                 )),
-                status_pill(t, PillTone::Accent, t.tr("Manual only", "仅手动")),
+                self.preference_control(Choice::Settings, status_pill(t, PillTone::Accent, t.tr("Unavailable", "暂不可用")), cx),
             ))
+            .children(snapshot.as_ref().map(|s|self.collection_rows(s,false,cx)).unwrap_or_default())
             .child(setting_row(
                 t,
-                "live-sync-scope-excluded",
+                "live-sync-scope-client-prefs",
                 row_state,
                 false,
-                t.tr("Not synced", "明确不同步的内容"),
-                Some(t.tr(
-                    "Sessions, credentials, API keys, plugins, workflows, permissions, themes, skills, roles, memory, and device hosts remain strictly local.",
-                    "会话记录、凭据与密钥、插件、工作流、权限、主题、技能、角色、记忆与设备主机配置均仅留在本机，不会被上传或同步。",
-                )),
-                status_pill(t, PillTone::Neutral, t.tr("Local only", "仅留本机")),
+                t.setting("sync.core.clientPrefs.name"),
+                Some(t.setting("sync.core.clientPrefs.description")),
+                self.preference_control(Choice::Client, status_pill(t, PillTone::Neutral, t.tr("Unavailable", "暂不可用")), cx),
             ))
-            .child(setting_row(
+            .children(self.extra_preference_rows(cx));
+        let pending_group = snapshot.as_ref().filter(|_| has_crypto).and_then(|snap| {
+            workspace::pending(
                 t,
-                "live-sync-scope-safety",
                 row_state,
-                false,
-                t.tr("Safety boundaries", "安全边界"),
-                Some(t.tr(
-                    "Never runs automatically, never overwrites an existing local key, refuses cloud vault resets, and never displays or logs recovery codes.",
-                    "绝不自动联网或后台上传，不会覆盖已有本机密钥，拒绝云端重置，且绝不明文展示或写入日志。",
-                )),
-                status_pill(t, PillTone::Neutral, t.tr("Protected", "受保护")),
-            ));
+                snap,
+                connected && pending.is_none() && confirm.is_none() && !restore_open,
+                cx,
+            )
+        });
 
         col()
-            .child(subpage_header(
-                t,
-                "back-from-live-cloud-sync",
-                t.tr("Account", "账号"),
-                t.tr("Cloud sync", "云同步"),
-                t.tr(
-                    "Manually sync common preferences on this computer.",
-                    "在本机手动同步常用偏好，不自动上传或同步会话与凭据。",
-                ),
-                cx,
-                |this, window, cx| this.leave_live_cloud_sync(window, cx),
-            ))
+            .child(intro::header(t, cx))
+            .when(master.is_none(), |page| {
+                page.child(group_head(
+                    t,
+                    if signed_in {
+                        t.setting("sync.status.group")
+                    } else {
+                        t.setting("sections.account")
+                    },
+                    None,
+                    None,
+                    None,
+                ))
+            })
             .child(main_card)
-            .child(group_head(
-                t,
-                t.tr("Requirements", "前提条件"),
-                None,
-                None,
-                None,
-            ))
-            .child(requirements_card)
-            .child(group_head(
-                t,
-                t.tr("Scope & limits", "同步范围与限制"),
-                None,
-                None,
-                Some(t.tr(
-                    "Only common preferences are supported on this path; full workspace domains are not enabled here.",
-                    "当前路径仅支持常用偏好手动同步，未启用全量工作区多域同步。",
-                )),
-            ))
-            .child(scope_card)
+            .when_some(pending_group, |page, group| page.child(group))
+            .when(
+                has_crypto && snapshot.as_ref().is_some_and(|s| s.has_key),
+                |page| {
+                    page.child(group_head(
+                        t,
+                        t.setting("sync.core.group"),
+                        Some(12),
+                        None,
+                        Some(t.setting("sync.core.description")),
+                    ))
+                    .child(scope_card)
+                    .child(group_head(
+                        t,
+                        t.setting("sync.optional.group"),
+                        None,
+                        None,
+                        Some(t.setting("sync.optional.description")),
+                    ))
+                    .child(
+                        card(t, false).children(
+                            snapshot
+                                .as_ref()
+                                .map(|s| self.collection_rows(s, true, cx))
+                                .unwrap_or_default(),
+                        ),
+                    )
+                },
+            )
+            .when(has_crypto, |page| {
+                page.child(group_head(
+                    t,
+                    t.setting("sync.crypto.group"),
+                    None,
+                    None,
+                    Some(t.setting("sync.crypto.description")),
+                ))
+                .child(crypto_card)
+            })
+            .when(cloud && connected && !remote && signed_in, |page| {
+                page.child(self.sync_storage_group(cx))
+            })
+            .when(self.reset_vault_visible(), |page| {
+                self.reset_vault_group(page, cx)
+            })
     }
 }

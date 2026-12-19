@@ -22,7 +22,7 @@ import {
 type SessionOp = 'cancel' | 'page' | 'choose' | 'unqueue' | 'sendnow' | 'resume'
 export type PanelRequest = SideRequest | Extract<AdapterRequest, { op: 'requests' | 'context' }>
 
-const services = [
+export const services = [
   'usage',
   'settings',
   'account',

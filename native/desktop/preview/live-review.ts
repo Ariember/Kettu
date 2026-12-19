@@ -73,6 +73,7 @@ export interface WireReviewResult {
 }
 
 export interface ReviewServiceOptions {
+  computer?: Pick<import('./live-desktop-preferences').LocalComputer, 'generation' | 'canApprove'>
   allowLocalHtmlWindow?: boolean
   htmlWindow?: Omit<LiveReviewHtmlOptions, 'allowLocalHtmlWindow'>
 }
@@ -251,10 +252,12 @@ function classifyHostError(error: unknown): PreviewError {
 export class ReviewService {
   private readonly context: ReviewServiceContext
   private readonly htmlManager: LiveReviewHtmlManager
+  private readonly computer: ReviewServiceOptions['computer']
   private closed = false
 
   constructor(context: ServiceContext, options?: ReviewServiceOptions) {
     this.context = context as ReviewServiceContext
+    this.computer = options?.computer
     this.htmlManager = new LiveReviewHtmlManager({
       ...options?.htmlWindow,
       allowLocalHtmlWindow: options?.allowLocalHtmlWindow === true,
@@ -304,7 +307,11 @@ export class ReviewService {
     const entryId = parseEntryId(entry.id)
     if (!entryId) throw new PreviewError('invalid_entry')
 
-    const projected = projectReviewEntry(entry)
+    const scope =
+      entry.kind === 'computer_app' && this.computer
+        ? { sessionId, generation: this.computer.generation(sessionId) }
+        : undefined
+    const projected = projectReviewEntry(entry, scope)
     if (!projected) throw new PreviewError('not_found')
 
     if (projected.review.digest !== req.digest) {
@@ -394,6 +401,29 @@ export class ReviewService {
       throw new PreviewError('operation_restricted')
     }
 
+    if (entry.kind === 'computer_app' && req.decision !== 'decline') {
+      if (
+        !req.confirmed ||
+        scope?.generation === undefined ||
+        !this.computer ||
+        !(await this.computer.canApprove(sessionId, scope.generation))
+      ) {
+        throw new PreviewError('operation_restricted')
+      }
+      // The driver check is asynchronous. Re-bind the active replica and the exact
+      // pending request after it, before delivering any positive decision.
+      const current = this.context.reviewEntry(id, req.anchor)
+      if (
+        this.closed ||
+        !current ||
+        current.kind !== 'computer_app' ||
+        this.context.session(id) !== sessionId ||
+        this.computer.generation(sessionId) !== scope.generation ||
+        projectReviewEntry(current, scope)?.review.digest !== req.digest
+      ) {
+        throw new PreviewError('conflict')
+      }
+    }
     try {
       const openArtifactId = await this.dispatch(sessionId, entryId, entry, projected.review, req)
       return {
@@ -542,11 +572,14 @@ export class ReviewService {
         throw new PreviewError('operation_restricted')
 
       case 'computer_app':
-        if (entry.decision === null && decision === 'decline') {
+        if (
+          entry.decision === null &&
+          (decision === 'decline' || decision === 'use' || decision === 'all')
+        ) {
           await this.context.port.request('computer.answerApp', {
             sessionId,
             entryId,
-            decision: 'deny',
+            decision: decision === 'decline' ? 'deny' : decision === 'use' ? 'session' : 'always',
           })
           return undefined
         }

@@ -1,13 +1,14 @@
-//! External navigation from chat and the board. The preview has no site icon
-//! service, so visits and explicit site preferences live in this window.
+//! External navigation from chat and the board. First-visit markers are kept
+//! in the local profile separately from the user's explicit site choices.
 mod browser;
 mod dialog;
 mod local;
 pub(crate) mod preview;
+mod visits;
+
+pub(crate) use visits::VisitRequests;
 
 pub(crate) use local::is_explicit_code_file_path;
-
-use std::collections::VecDeque;
 
 use gpui::{AnyElement, ClipboardItem, Context, FocusHandle, KeyDownEvent, Window};
 use url::{Host, Url};
@@ -15,6 +16,90 @@ use url::{Host, Url};
 use crate::Workbench;
 
 const MAX_SITES: usize = 500;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Engine {
+    #[default]
+    Builtin,
+    Extension,
+    Autoconnect,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum IdleDetach {
+    Immediate,
+    #[default]
+    #[serde(rename = "60s")]
+    Minute,
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BrowserPrefs {
+    pub(crate) default_engine: Engine,
+    pub(crate) isolate_tabs: bool,
+    pub(crate) idle_detach: IdleDetach,
+}
+
+impl Default for BrowserPrefs {
+    fn default() -> Self {
+        Self {
+            default_engine: Engine::Builtin,
+            isolate_tabs: true,
+            idle_detach: IdleDetach::Minute,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum OpenLinksIn {
+    #[default]
+    Browser,
+    Session,
+    Ask,
+}
+
+/// The host validates site keys and destinations against shared/settings.ts.
+/// Use an insertion-ordered map so the oldest choice is evicted first.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(crate) struct RememberedSites(serde_json::Map<String, serde_json::Value>);
+
+impl RememberedSites {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.0
+            .iter()
+            .map(|(key, value)| (key.as_str(), value == "session"))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn contains(&self, site: &str) -> bool {
+        self.0.contains_key(site)
+    }
+
+    pub(crate) fn remove(&mut self, site: &str) -> bool {
+        self.0.shift_remove(site).is_some()
+    }
+
+    fn remember(&mut self, site: &str) {
+        self.remove(site);
+        if self.0.len() == MAX_SITES
+            && let Some(oldest) = self.0.keys().next().cloned()
+        {
+            self.remove(&oldest);
+        }
+        self.0.insert(site.to_owned(), "browser".into());
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
@@ -140,8 +225,7 @@ impl Prompt {
 pub(crate) struct Links {
     pending: Option<Prompt>,
     previous: Option<FocusHandle>,
-    visited: VecDeque<String>,
-    remembered: VecDeque<String>,
+    visited: visits::Visits,
     browser: Option<browser::Browser>,
     browser_requested: bool,
     #[cfg(feature = "visual-tests")]
@@ -154,6 +238,18 @@ impl Links {
         self.pending
             .as_ref()
             .is_some_and(|p| p.domain == domain && p.remember == remember)
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn capture_visit(&mut self) {
+        let prompt = Prompt::parse_for_source("https://first-visit.invalid/", 0, true)
+            .expect("synthetic site");
+        self.visited.opened(&prompt);
+    }
+
+    #[cfg(feature = "visual-tests")]
+    pub(crate) fn has_capture_visit(&self) -> bool {
+        self.visited.contains("first-visit.invalid")
     }
 
     #[cfg(feature = "visual-tests")]
@@ -177,14 +273,27 @@ impl Links {
         Some((prompt.session, url))
     }
 
-    fn confirm(&self, prompt: &mut Prompt, confirm_first: bool) -> bool {
+    fn confirm(
+        &self,
+        prompt: &mut Prompt,
+        confirm_first: bool,
+        destination: OpenLinksIn,
+        sites: &RememberedSites,
+    ) -> bool {
         prompt.first_visit = !self.visited.contains(&prompt.host);
-        prompt.userinfo
-            || (confirm_first && prompt.first_visit && !self.remembered.contains(&prompt.domain))
+        if prompt.userinfo {
+            return true;
+        }
+        if let Some(saved) = sites.0.get(&prompt.domain) {
+            // A destination imported from Electron may be the session browser.
+            // Never silently send it to a different application.
+            return saved != "browser";
+        }
+        (prompt.from_thread && destination != OpenLinksIn::Browser)
+            || (confirm_first && prompt.first_visit)
     }
 
     fn launch(&mut self, prompt: &Prompt, cx: &gpui::App) {
-        self.opened(prompt);
         #[cfg(feature = "visual-tests")]
         if let Some(requests) = &mut self.intercepted {
             requests.push(prompt.address.as_str().to_owned());
@@ -193,24 +302,47 @@ impl Links {
         cx.open_url(prompt.address.as_str());
     }
 
-    fn opened(&mut self, prompt: &Prompt) {
-        fn add(items: &mut VecDeque<String>, key: &str) {
-            items.retain(|value| value != key);
-            if items.len() == MAX_SITES {
-                items.pop_front();
-            }
-            items.push_back(key.to_owned());
-        }
+    fn opened(&mut self, prompt: &Prompt, sites: &mut RememberedSites) -> bool {
         if !prompt.userinfo {
-            add(&mut self.visited, &prompt.host);
+            self.visited.opened(prompt);
             if prompt.remember && prompt.can_remember {
-                add(&mut self.remembered, &prompt.domain);
+                sites.remember(&prompt.domain);
+                return true;
             }
         }
+        false
+    }
+
+    pub(crate) fn default_browser_name(&self) -> Option<&str> {
+        self.browser.as_ref().map(|browser| browser.name.as_str())
     }
 }
 
 impl Workbench {
+    fn launch_link(&mut self, prompt: &Prompt, cx: &mut Context<Self>) {
+        if self.links.opened(prompt, &mut self.settings.browser_sites) && self.live.is_some() {
+            self.sync_live_settings(cx);
+        }
+        self.save_site_visit(prompt, cx);
+        self.links.launch(prompt, cx);
+    }
+
+    pub(crate) fn load_default_browser(&mut self, cx: &mut Context<Self>) {
+        if self.links.browser_requested {
+            return;
+        }
+        self.links.browser_requested = true;
+        let handler = cx.background_executor().spawn(async { browser::read() });
+        cx.spawn(async move |view, cx| {
+            let browser = handler.await;
+            let _ = view.update(cx, |app, cx| {
+                app.links.browser = browser;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn request_thread_link(
         &mut self,
         session_ix: usize,
@@ -391,27 +523,16 @@ impl Workbench {
             );
             return;
         };
-        if !self
-            .links
-            .confirm(&mut prompt, self.settings.browser_confirm_links)
-        {
-            self.links.launch(&prompt, cx);
+        if !self.links.confirm(
+            &mut prompt,
+            self.settings.browser_confirm_links,
+            self.settings.browser_open_links_in,
+            &self.settings.browser_sites,
+        ) {
+            self.launch_link(&prompt, cx);
             return;
         }
-        if !self.links.browser_requested {
-            self.links.browser_requested = true;
-            let handler = cx.background_executor().spawn(async { browser::read() });
-            cx.spawn(async move |view, cx| {
-                let browser = handler.await;
-                let _ = view.update(cx, |app, cx| {
-                    app.links.browser = browser;
-                    if app.links.showing() {
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
+        self.load_default_browser(cx);
         self.live_linkpreview.clear();
         self.links.previous = window.focused(cx);
         self.links.pending = Some(prompt);
@@ -468,7 +589,7 @@ impl Workbench {
                     window.focus(&previous, cx);
                 }
                 if choice == Choice::Open && prompt.session == self.active {
-                    self.links.launch(&prompt, cx);
+                    self.launch_link(&prompt, cx);
                 }
             }
         }
@@ -547,19 +668,20 @@ mod tests {
     #[test]
     fn confirmed_addresses_use_host_and_port_but_explicit_choices_cover_the_site() {
         let mut links = Links::default();
+        let mut sites = RememberedSites::default();
         let mut first = Prompt::parse("https://docs.example.org/", 0).unwrap();
-        assert!(links.confirm(&mut first, true));
-        assert!(!links.confirm(&mut first, false));
-        links.opened(&first);
-        assert!(!links.confirm(&mut first, true));
+        assert!(links.confirm(&mut first, true, OpenLinksIn::Browser, &sites));
+        assert!(!links.confirm(&mut first, false, OpenLinksIn::Browser, &sites));
+        links.opened(&first, &mut sites);
+        assert!(!links.confirm(&mut first, true, OpenLinksIn::Browser, &sites));
         let mut other = Prompt::parse("https://docs.example.org:4000/", 0).unwrap();
-        assert!(links.confirm(&mut other, true));
+        assert!(links.confirm(&mut other, true, OpenLinksIn::Browser, &sites));
         other.remember = true;
-        links.opened(&other);
+        links.opened(&other, &mut sites);
         let mut sub = Prompt::parse("https://www.example.org/", 0).unwrap();
-        assert!(!links.confirm(&mut sub, true));
+        assert!(!links.confirm(&mut sub, true, OpenLinksIn::Browser, &sites));
         let mut separate = Prompt::parse("https://example.org.invalid/", 0).unwrap();
-        assert!(links.confirm(&mut separate, true));
+        assert!(links.confirm(&mut separate, true, OpenLinksIn::Browser, &sites));
         assert!(Prompt::parse("file:///notes", 0).is_none());
         assert!(Prompt::parse("data:text/plain,untrusted", 0).is_none());
         assert!(Prompt::parse("relative.md", 0).is_none());
@@ -568,20 +690,61 @@ mod tests {
     #[test]
     fn userinfo_always_opens_on_cancel_and_cannot_be_remembered() {
         let mut links = Links::default();
+        let mut sites = RememberedSites::default();
         let mut p = Prompt::parse("https://display.invalid@actual.example.org/help", 0).unwrap();
         assert_eq!(p.domain, "example.org");
         assert_eq!(p.selected, Choice::Cancel);
         assert!(p.userinfo && !p.can_remember);
-        assert!(links.confirm(&mut p, false));
+        assert!(links.confirm(&mut p, false, OpenLinksIn::Browser, &sites));
         p.cycle(true, false);
         assert_eq!(p.selected, Choice::Copy);
         p.cycle(false, false);
         assert_eq!(p.selected, Choice::Cancel);
         p.remember = true;
-        links.opened(&p);
-        assert!(links.visited.is_empty() && links.remembered.is_empty());
+        links.opened(&p, &mut sites);
+        assert!(links.visited.is_empty() && sites.is_empty());
     }
 
+    #[test]
+    fn ask_applies_to_visited_replies_and_removal_restores_confirmation() {
+        let mut links = Links::default();
+        let mut sites = RememberedSites::default();
+        let mut reply =
+            Prompt::parse_for_source("https://docs.example.com:443/a?secret=abc", 0, true).unwrap();
+        links.opened(&reply, &mut sites);
+        assert!(links.confirm(&mut reply, false, OpenLinksIn::Ask, &sites));
+        reply.remember = true;
+        assert!(links.opened(&reply, &mut sites));
+        assert!(!links.confirm(&mut reply, true, OpenLinksIn::Ask, &sites));
+        let saved = serde_json::to_value(&sites).unwrap();
+        assert_eq!(saved, serde_json::json!({ "example.com": "browser" }));
+        let mut restored: RememberedSites = serde_json::from_value(saved).unwrap();
+        assert!(restored.remove("example.com"));
+        links.visited.forget("example.com");
+        assert!(links.confirm(&mut reply, true, OpenLinksIn::Browser, &restored));
+        let session: RememberedSites =
+            serde_json::from_value(serde_json::json!({ "example.com": "session" })).unwrap();
+        assert!(links.confirm(&mut reply, false, OpenLinksIn::Browser, &session));
+        let mut credential = Prompt::parse("https://user@docs.example.com", 0).unwrap();
+        assert!(links.confirm(&mut credential, false, OpenLinksIn::Browser, &sites));
+    }
+
+    #[test]
+    fn site_limit_evicts_by_visit_order_after_profile_round_trip() {
+        let mut sites = RememberedSites::default();
+        for i in 0..MAX_SITES {
+            sites.remember(&format!("site-{i}.test"));
+        }
+        sites.remember("site-0.test");
+        let mut restored: RememberedSites =
+            serde_json::from_value(serde_json::to_value(&sites).unwrap()).unwrap();
+        restored.remember("new.test");
+        assert_eq!(restored.entries().count(), MAX_SITES);
+        assert_eq!(restored.entries().next(), Some(("site-2.test", false)));
+        assert_eq!(restored.entries().last(), Some(("new.test", false)));
+        assert!(!restored.remove("site-1.test"));
+        assert!(restored.remove("site-0.test"));
+    }
     #[test]
     fn thread_source_gates_preview_url_and_keyboard_cycle() {
         let non_thread = Prompt::parse("https://docs.rust-lang.org/book/", 0).unwrap();

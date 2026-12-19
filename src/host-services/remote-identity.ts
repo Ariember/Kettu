@@ -231,6 +231,7 @@ function parseAccessKeysV2(raw: unknown): AccessKeysFileV2 | null {
 export async function loadAccessKeys(
   userDataPath: string,
   cipher: IdentityCipher,
+  options?: { encryptedOnly: true },
 ): Promise<Record<string, string>> {
   const path = join(userDataPath, 'remote', ACCESS_KEY_FILE)
   const read = await readJsonFile(path)
@@ -239,6 +240,8 @@ export async function loadAccessKeys(
     const version = (read.value as { version?: unknown } | null)?.version
     if (version === ACCESS_KEYS_VERSION) {
       const file = parseAccessKeysV2(read.value)
+      if (options?.encryptedOnly && (!file?.encrypted || file.plainText))
+        throw new Error('Encrypted relay store unavailable')
       if (!file) {
         log.warn(`remote/${ACCESS_KEY_FILE} is invalid; self-hosted relay keys are needed again`)
         log.warn(`Moved the invalid file to ${await quarantineFile(path)}`)
@@ -256,12 +259,15 @@ export async function loadAccessKeys(
       }
       const map = validateAccessKeyMap(parsed)
       if (!map) throw new Error(`remote/${ACCESS_KEY_FILE} does not decrypt to valid relay keys`)
-      if (shouldReEncrypt) await saveAccessKeys(userDataPath, cipher, map)
+      if (shouldReEncrypt && !options?.encryptedOnly)
+        await saveAccessKeys(userDataPath, cipher, map)
       return map
     }
   }
   // Legacy v1 single-key format: migrate transparently under `'default'`.
   const file = read.kind === 'ok' ? parseFile(read.value, isAccessKey) : null
+  if (options?.encryptedOnly && (!file?.encrypted || file.plainText))
+    throw new Error('Encrypted relay store unavailable')
   if (!file) {
     log.warn(`remote/${ACCESS_KEY_FILE} is invalid; the relay's access key is needed again`)
     log.warn(`Moved the invalid file to ${await quarantineFile(path)}`)
@@ -271,7 +277,8 @@ export async function loadAccessKeys(
   const { result, shouldReEncrypt } = await cipher.decrypt(Buffer.from(file.privateKey, 'base64'))
   if (!isAccessKey(result)) throw new Error(`remote/${ACCESS_KEY_FILE} does not decrypt to a key`)
   const migrated = { default: result }
-  if (shouldReEncrypt) await saveAccessKeys(userDataPath, cipher, migrated)
+  if (shouldReEncrypt && !options?.encryptedOnly)
+    await saveAccessKeys(userDataPath, cipher, migrated)
   return migrated
 }
 
@@ -280,6 +287,7 @@ export async function saveAccessKeys(
   userDataPath: string,
   cipher: IdentityCipher,
   keys: Readonly<Record<string, string>>,
+  options?: { encryptedOnly: true },
 ): Promise<void> {
   const path = join(userDataPath, 'remote', ACCESS_KEY_FILE)
   const clean: Record<string, string> = {}
@@ -294,6 +302,7 @@ export async function saveAccessKeys(
   }
   const encrypted = await cipher.available()
   const plainText = !encrypted || cipher.plainText()
+  if (options?.encryptedOnly && plainText) throw new Error('Encrypted relay store unavailable')
   const stored = encrypted
     ? (await cipher.encrypt(JSON.stringify(clean))).toString('base64')
     : clean

@@ -68,6 +68,9 @@ pub(super) fn workflow_below_budget(viewport_h: f32, has_cap: bool, has_attachme
 
 impl Workbench {
     pub(super) fn activate_workflow_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.workflow.enabled {
+            return;
+        }
         if self.live.is_none() {
             self.select_workflow_mode(cx);
             return;
@@ -96,6 +99,9 @@ impl Workbench {
     }
 
     pub(crate) fn select_workflow_mode(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.workflow.enabled {
+            return;
+        }
         if self.live.is_some() {
             self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
             return;

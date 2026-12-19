@@ -44,20 +44,80 @@ pub(super) struct Hit {
     anchor: String,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ArchiveHit {
+    key: usize,
+    pub(super) title: String,
+    pub(super) project_name: String,
+    pub(super) agent: String,
+    pub(super) snippet: Option<String>,
+    pub(super) matches: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchivedHits {
+    revision: u64,
+    items: Vec<ArchiveHit>,
+    more: bool,
+}
+
+impl ArchivedHits {
+    fn valid(&self) -> bool {
+        let mut seen = HashSet::new();
+        let valid_text =
+            |s: &str| s.chars().take(257).count() <= 256 && !s.chars().any(char::is_control);
+        self.revision > 0
+            && self.items.len() <= 150
+            && self.items.iter().all(|hit| {
+                hit.key > 0
+                    && seen.insert(hit.key)
+                    && !hit.agent.is_empty()
+                    && hit.agent != "fake-agent"
+                    && hit.agent.len() <= 64
+                    && hit
+                        .agent
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && valid_text(&hit.title)
+                    && valid_text(&hit.project_name)
+                    && match (&hit.snippet, hit.matches) {
+                        (None, None) => true,
+                        (Some(snippet), Some(count)) => {
+                            count > 0 && !snippet.trim().is_empty() && valid_text(snippet)
+                        }
+                        _ => false,
+                    }
+            })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Results {
     hits: Vec<Hit>,
     indexing: bool,
     limited: bool,
+    archives: Option<ArchivedHits>,
 }
 
 impl Results {
     fn decode<'a>(value: Value, keys: impl Iterator<Item = &'a str>) -> Option<Self> {
-        if value.get("hits")?.as_array()?.len() > MAX_HITS {
+        if value.get("hits")?.as_array()?.len() > MAX_HITS
+            || value.get("archives").is_some_and(|archives| {
+                archives
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .is_none_or(|items| items.len() > 150)
+            })
+        {
             return None;
         }
         let mut results: Self = serde_json::from_value(value).ok()?;
+        if results.archives.as_ref().is_some_and(|set| !set.valid()) {
+            return None;
+        }
         let mut visible: HashSet<_> = keys.collect();
         results
             .hits
@@ -86,6 +146,7 @@ pub(super) enum Notice {
     Searching,
     Indexing,
     Limited,
+    ArchivedLimited,
     Failed,
     BadReply,
 }
@@ -126,6 +187,10 @@ impl Notice {
                 "Showing the first 50 matching conversations.",
                 "仅显示前 50 个匹配的对话。",
             ),
+            Self::ArchivedLimited => t.tr(
+                "Showing the first 50 matching archived sessions.",
+                "仅显示前 50 个匹配的归档会话。",
+            ),
             Self::Failed => t.tr(
                 "Could not search local conversations.",
                 "搜索本机对话失败。",
@@ -164,6 +229,7 @@ enum Stage {
 #[derive(Default)]
 pub(super) struct History {
     query: String,
+    include_archived: bool,
     stage: Stage,
 }
 
@@ -175,12 +241,26 @@ impl History {
         }
     }
 
+    pub(super) fn archived_hits(&self) -> Option<(u32, u64, &[ArchiveHit])> {
+        if !self.include_archived {
+            return None;
+        }
+        let Stage::Ready { token, results } = &self.stage else {
+            return None;
+        };
+        let archived = results.archives.as_ref()?;
+        Some((*token, archived.revision, &archived.items))
+    }
+
     fn notice(&self) -> Option<Notice> {
         match &self.stage {
             Stage::Debouncing { .. } | Stage::Pending { .. } => Some(Notice::Searching),
             Stage::Failed(error) => Some(*error),
             Stage::Ready { results, .. } if results.indexing => Some(Notice::Indexing),
             Stage::Ready { results, .. } if results.limited => Some(Notice::Limited),
+            Stage::Ready { results, .. } if results.archives.as_ref().is_some_and(|a| a.more) => {
+                Some(Notice::ArchivedLimited)
+            }
             _ => None,
         }
     }
@@ -221,7 +301,9 @@ impl History {
             return true;
         }
         self.stage = match result {
-            Ok(data) => match Results::decode(data, sessions.iter().filter_map(listed_key)) {
+            Ok(data) => match Results::decode(data, sessions.iter().filter_map(listed_key))
+                .filter(|results| results.archives.is_some() == self.include_archived)
+            {
                 Some(results) => Stage::Ready { token, results },
                 None => Stage::Failed(Notice::BadReply),
             },
@@ -244,8 +326,44 @@ impl Workbench {
             .is_some_and(|(_, hits)| !hits.is_empty())
     }
 
+    fn history_includes_archives(&self) -> bool {
+        self.live.is_some()
+            && !self.is_remote_workspace()
+            && self.finder.global.include_archived
+            && self.finder.global.scope.supports_archived()
+    }
+
+    pub(super) fn open_archive_hit(
+        &mut self,
+        token: u32,
+        rank: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.history_includes_archives() || !self.current_history_query(cx) {
+            return;
+        }
+        let Some((current, revision, hits)) = self.finder.history.archived_hits() else {
+            return;
+        };
+        let Some(hit) = hits.get(rank).filter(|_| current == token) else {
+            return;
+        };
+        let link = super::ArchivedSearchLink {
+            revision,
+            key: hit.key,
+            title: hit.title.clone(),
+            project_name: hit.project_name.clone(),
+            query: self.finder.history.query.clone(),
+            scope: self.finder.global.scope,
+        };
+        self.disconnect_search();
+        self.open_read_only_archive(link, window, cx);
+    }
+
     fn current_history_query(&self, cx: &Context<Self>) -> bool {
         self.overlay == Some(Overlay::Find(Mode::Global))
+            && self.finder.history.include_archived == self.history_includes_archives()
             && self.services_ready()
             && self.finder.global_input.as_ref().is_some_and(|input| {
                 let input = input.read(cx);
@@ -260,7 +378,12 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Option<Notice> {
         let live = self.live.as_ref()?;
-        if self.finder.history.query != query || composing || !self.services_ready() {
+        let include_archived = self.history_includes_archives();
+        if self.finder.history.query != query
+            || self.finder.history.include_archived != include_archived
+            || composing
+            || !self.services_ready()
+        {
             self.finder.history = History::default();
         }
         if query.is_empty() || composing {
@@ -288,7 +411,10 @@ impl Workbench {
                     return;
                 }
                 let id = this.active;
-                let data = json!({"action":"search","query":this.finder.history.query});
+                let mut data = json!({"action":"search","query":this.finder.history.query});
+                if this.finder.history.include_archived {
+                    data["includeArchived"] = json!(true);
+                }
                 this.finder.history.stage = match this.send_service("search", id, data, cx) {
                     Some(token) => Stage::Pending { id, token },
                     None => Stage::Failed(Notice::Failed),
@@ -298,6 +424,7 @@ impl Workbench {
         });
         self.finder.history = History {
             query: query.to_owned(),
+            include_archived,
             stage: Stage::Debouncing { _timer: timer },
         };
         self.finder.history.notice()
@@ -687,6 +814,7 @@ mod tests {
     fn only_the_current_request_can_replace_results_or_show_an_error() {
         let mut history = History {
             query: "saved".into(),
+            include_archived: false,
             stage: Stage::Pending { id: 2, token: 10 },
         };
         for (id, token) in [(1, 10), (2, 9), (2, 0)] {
@@ -709,6 +837,51 @@ mod tests {
         assert!(history.query.is_empty());
         assert_eq!(history.notice(), None);
         assert!(!history.receive(2, 12, true, Ok(reply(vec![])), &[]));
+    }
+
+    #[test]
+    fn archived_search_requires_opt_in_and_read_only_ephemeral_rows() {
+        let mut data = reply(Vec::new());
+        let message = json!({"key":35,"agent":"codex","title":"Report","projectName":"Docs","snippet":"Hello","matches":2});
+        let title = json!({"key":36,"agent":"claude","title":"Hello title","projectName":""});
+        data["archives"] =
+            json!({"revision":4,"items":[message.clone(),title.clone()],"more":false});
+        let pending = |include_archived| History {
+            query: "Hello".into(),
+            include_archived,
+            stage: Stage::Pending { id: 0, token: 7 },
+        };
+        let mut normal = pending(false);
+        assert!(normal.receive(0, 7, true, Ok(data.clone()), &[]));
+        assert_eq!(normal.notice(), Some(Notice::BadReply));
+        assert!(normal.archived_hits().is_none());
+        let mut archived = pending(true);
+        assert!(archived.receive(0, 7, true, Ok(data.clone()), &[]));
+        let (token, revision, items) = archived.archived_hits().unwrap();
+        assert_eq!((token, revision, items.len()), (7, 4, 2));
+        assert_eq!(items[0].snippet.as_deref(), Some("Hello"));
+        assert!(items[1].snippet.is_none());
+        assert!(archived.hits().unwrap().1.is_empty());
+        for (field, bad_value) in [
+            ("key", json!(0)),
+            ("key", json!(36)),
+            ("agent", json!("fake-agent")),
+            ("snippet", json!("")),
+            ("matches", json!(0)),
+            ("deletable", json!(true)),
+            ("handle", json!("untrusted")),
+            ("sessionId", json!("active-id")),
+        ] {
+            let mut malformed = data.clone();
+            malformed["archives"]["items"][0][field] = bad_value;
+            let mut search = pending(true);
+            assert!(search.receive(0, 7, true, Ok(malformed), &[]));
+            assert!(search.archived_hits().is_none());
+            assert_eq!(search.notice(), Some(Notice::BadReply));
+        }
+        let mut expired = pending(true);
+        assert!(expired.receive(0, 7, false, Ok(data), &[]));
+        assert!(expired.archived_hits().is_none());
     }
 
     #[test]

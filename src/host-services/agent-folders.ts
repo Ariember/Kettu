@@ -8,7 +8,7 @@ import { chmod, cp, mkdir, open, readFile, realpath, rename, rm, stat } from 'no
 import os from 'node:os'
 import { join, relative, isAbsolute } from 'node:path'
 import { detachSharedAgyConfig, ensureSharedAgyConfig } from '@shared/antigravity-config-link'
-import type { AddedAgent } from '@shared/settings'
+import type { AddedAgent, SettingsFile } from '@shared/settings'
 import {
   addedAgentId,
   harnessOf,
@@ -39,11 +39,7 @@ async function exists(folder: string): Promise<boolean> {
 }
 
 export class AgentFolders {
-  /**
-   * The folders the dialog returned this run, or a device typed and the host found, the only
-   * existing ones an agent may be given.
-   */
-  private readonly picked = new Set<string>()
+  private readonly draft: AgentFolderDraft
 
   constructor(
     private readonly settings: SettingsStore,
@@ -52,8 +48,10 @@ export class AgentFolders {
     /** Moves a folder Kettu made out of the way: to the trash, or where the daemon keeps them. */
     private readonly trash: (folder: string) => Promise<void>,
     private readonly log: (message: string) => void = (message) => console.warn(message),
-    private readonly homeDir: string = os.homedir(),
-  ) {}
+    homeDir: string = os.homedir(),
+  ) {
+    this.draft = new AgentFolderDraft(root, homeDir)
+  }
 
   /**
    * Moves the folders Kettu made while they lived beside its own data, once: they belong to the
@@ -91,16 +89,79 @@ export class AgentFolders {
     return path !== '' && !path.startsWith('..') && !isAbsolute(path)
   }
 
+  remember(folder: string): void {
+    this.draft.remember(folder)
+  }
+
+  async add(harness: unknown, name: unknown, folder: unknown, options?: unknown): Promise<AgentId> {
+    const agent = await this.draft.prepare(this.settings.get(), harness, name, folder, options)
+    this.settings.addAgent(agent)
+    return agent.id
+  }
+
+  async setSharedConfig(agentId: unknown, sharedConfig: unknown): Promise<void> {
+    await this.draft.setSharedConfig(this.settings.get(), agentId, sharedConfig)
+    this.settings.setAgentSharedConfig(agentId, sharedConfig)
+  }
+
+  rename(agentId: unknown, name: unknown): void {
+    if (!isAgentId(agentId)) throw new SettingsError(`Unknown agent "${String(agentId)}"`)
+    this.settings.renameAgent(agentId, agentName(name))
+  }
+
+  /**
+   * Removes an added agent. Its folder moves to the trash only when Kettu made it and the user
+   * chose so; a folder the user picked stays as it is.
+   */
+  async remove(agentId: unknown, trash: unknown): Promise<void> {
+    if (!isAgentId(agentId)) throw new SettingsError(`Unknown agent "${String(agentId)}"`)
+    if (typeof trash !== 'boolean') throw new SettingsError('"trash" must be a boolean')
+    const agent = this.settings.get().addedAgents.find((candidate) => candidate.id === agentId)
+    if (!agent && !isHarnessId(agentId)) throw new SettingsError(`No added agent "${agentId}"`)
+    this.settings.removeAgent(agentId)
+    if (trash && agent?.created && this.inRoot(agent.configDir)) {
+      if (harnessOf(agent.id) === 'antigravity') {
+        // Always unlink a shared `~/.gemini/config` symlink/junction before trashing the folder.
+        await detachSharedAgyConfig(agent.configDir).catch(() => {})
+      }
+      await this.trash(agent.configDir)
+    }
+  }
+
+  private inRoot(folder: string): boolean {
+    return this.inside(this.root, folder)
+  }
+}
+
+/** Shared folder preparation for the synchronous desktop and asynchronous GPUI stores. */
+export class AgentFolderDraft {
+  /**
+   * The folders the dialog returned this run, or a device typed and the host found, the only
+   * existing ones an agent may be given.
+   */
+  private readonly picked = new Set<string>()
+
+  constructor(
+    private readonly root: string,
+    private readonly homeDir: string = os.homedir(),
+  ) {}
+
   /** Records a folder the user picked in the dialog or the host checked, which `add` may take. */
   remember(folder: string): void {
     this.picked.add(folder)
   }
 
   /**
-   * Adds an agent to a harness that carries agents, with a new folder when `folder` is null.
-   * Resolves to the new agent's id.
+   * Prepares an agent for a harness that carries agents, with a new folder when `folder` is null.
+   * The caller persists the validated entry using its own settings store.
    */
-  async add(harness: unknown, name: unknown, folder: unknown, options?: unknown): Promise<AgentId> {
+  async prepare(
+    current: SettingsFile,
+    harness: unknown,
+    name: unknown,
+    folder: unknown,
+    options?: unknown,
+  ): Promise<AddedAgent> {
     if (!isHarnessId(harness) || !MULTI_AGENT_HARNESSES.includes(harness)) {
       throw new SettingsError(`Agents cannot be added to "${String(harness)}"`)
     }
@@ -116,7 +177,6 @@ export class AgentFolders {
       if (harness === 'antigravity' && raw === true) sharedConfig = true
     }
     const shown = agentName(name)
-    const current = this.settings.get()
     const id = addedAgentId(
       harness,
       shown,
@@ -132,7 +192,7 @@ export class AgentFolders {
       if (typeof folder !== 'string' || !this.picked.has(folder)) {
         throw new SettingsError('Choose the folder in the dialog')
       }
-      await this.assertFree(harness, folder)
+      await this.assertFree(current, harness, folder)
       configDir = folder
       created = false
     }
@@ -165,68 +225,40 @@ export class AgentFolders {
         }
       }
     }
-    const agent: AddedAgent = {
+    return {
       id,
       name: shown,
       configDir,
       created,
       ...(sharedConfig ? { sharedConfig: true } : {}),
     }
-    this.settings.addAgent(agent)
-    return id
   }
 
   /** Switches an added Antigravity agent between isolated and shared `~/.gemini/config`. */
-  async setSharedConfig(agentId: unknown, sharedConfig: unknown): Promise<void> {
+  async setSharedConfig(
+    current: SettingsFile,
+    agentId: unknown,
+    sharedConfig: unknown,
+  ): Promise<{ backupPath: string | null }> {
     if (!isAgentId(agentId)) throw new SettingsError(`Unknown agent "${String(agentId)}"`)
     if (typeof sharedConfig !== 'boolean') {
       throw new SettingsError('"sharedConfig" must be a boolean')
     }
-    const agent = this.settings.get().addedAgents.find((candidate) => candidate.id === agentId)
+    const agent = current.addedAgents.find((candidate) => candidate.id === agentId)
     if (!agent) throw new SettingsError(`No added agent "${agentId}"`)
     if (harnessOf(agent.id) !== 'antigravity') {
       throw new SettingsError(`Agent "${agentId}" does not support shared config`)
     }
     if (sharedConfig) {
-      await ensureSharedAgyConfig(agent.configDir, { homeDir: this.homeDir })
-    } else {
-      await detachSharedAgyConfig(agent.configDir, { recreateEmptyDir: true })
+      return ensureSharedAgyConfig(agent.configDir, { homeDir: this.homeDir })
     }
-    this.settings.setAgentSharedConfig(agentId, sharedConfig)
-  }
-
-  rename(agentId: unknown, name: unknown): void {
-    if (!isAgentId(agentId)) throw new SettingsError(`Unknown agent "${String(agentId)}"`)
-    this.settings.renameAgent(agentId, agentName(name))
-  }
-
-  /**
-   * Removes an added agent. Its folder moves to the trash only when Kettu made it and the user
-   * chose so; a folder the user picked stays as it is.
-   */
-  async remove(agentId: unknown, trash: unknown): Promise<void> {
-    if (!isAgentId(agentId)) throw new SettingsError(`Unknown agent "${String(agentId)}"`)
-    if (typeof trash !== 'boolean') throw new SettingsError('"trash" must be a boolean')
-    const agent = this.settings.get().addedAgents.find((candidate) => candidate.id === agentId)
-    if (!agent && !isHarnessId(agentId)) throw new SettingsError(`No added agent "${agentId}"`)
-    this.settings.removeAgent(agentId)
-    if (trash && agent?.created && this.inRoot(agent.configDir)) {
-      if (harnessOf(agent.id) === 'antigravity') {
-        // Always unlink a shared `~/.gemini/config` symlink/junction before trashing the folder.
-        await detachSharedAgyConfig(agent.configDir).catch(() => {})
-      }
-      await this.trash(agent.configDir)
-    }
-  }
-
-  private inRoot(folder: string): boolean {
-    return this.inside(this.root, folder)
+    await detachSharedAgyConfig(agent.configDir, { recreateEmptyDir: true })
+    return { backupPath: null }
   }
 
   /** Refuses a folder another agent already has: an added one, or a harness's default folder. */
-  private async assertFree(harness: HarnessId, folder: string): Promise<void> {
+  async assertFree(current: SettingsFile, harness: HarnessId, folder: string): Promise<void> {
     const wanted = await resolved(folder)
-    const current = this.settings.get()
     for (const other of current.addedAgents) {
       if ((await resolved(other.configDir)) === wanted) {
         throw new SettingsError(t('agents.folderTaken', { agent: other.name }))

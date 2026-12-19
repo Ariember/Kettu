@@ -238,6 +238,9 @@ export const REPORTS_FEATURE = 'reports'
  */
 export const ACCESS_KEY_FEATURE = 'access-key'
 
+/** The relay serves the web client on its own origin, its pairing page at `/pair`. */
+export const WEB_FEATURE = 'web'
+
 /** The relay forwards external Bot webhook requests (`/v1/host` + `/hooks/<entryId>`). */
 export const WEBHOOKS_FEATURE = 'webhooks'
 

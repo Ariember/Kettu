@@ -355,19 +355,8 @@ impl Workbench {
         mode: LanguagePref,
         cx: &mut Context<Self>,
     ) {
+        self.live_settings.select_language(mode);
         self.settings.language = mode;
-        if let Some(baseline) = self.live_settings.baseline.as_mut()
-            && let Some(server_lang) = self
-                .live_settings
-                .server_baseline
-                .as_ref()
-                .and_then(|s| s.get("general"))
-                .and_then(|g| g.get("language"))
-                .cloned()
-            && let Some(base_general) = baseline.get_mut("general").and_then(Value::as_object_mut)
-        {
-            base_general.insert("language".to_owned(), server_lang);
-        }
         self.sync_live_settings(cx);
     }
 }

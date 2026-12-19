@@ -12,6 +12,7 @@ import {
   type WorkflowProblem,
 } from '@shared/workflow'
 import type { ServiceContext } from './live-services'
+import type { SessionsService } from './live-sessions'
 import {
   handleSessionSearch,
   parseSessionSearchRequest,
@@ -53,7 +54,7 @@ const VALID_WORKFLOW_APPROVALS: ReadonlySet<string> = new Set<string>([
 
 type ResourceKind = 'tasks' | 'workflows'
 type ParsedRequest =
-  | { action: 'search'; query: string }
+  | { action: 'search'; query: string; includeArchived: boolean }
   | { action: 'resources'; kinds: ResourceKind[] }
   | SessionSearchRequest
 
@@ -64,14 +65,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function parseRequest(data: unknown): ParsedRequest {
   if (!isRecord(data)) throw new PreviewError('invalid_request')
   if (data.action === 'search') {
-    if (Object.keys(data).some((key) => key !== 'action' && key !== 'query'))
+    if (
+      Object.keys(data).some(
+        (key) => key !== 'action' && key !== 'query' && key !== 'includeArchived',
+      )
+    )
       throw new PreviewError('unexpected_field')
+    if (data.includeArchived !== undefined && typeof data.includeArchived !== 'boolean')
+      throw new PreviewError('invalid_request')
     if (typeof data.query !== 'string') throw new PreviewError('invalid_request')
     if (data.query.length > QUERY_UNITS) throw new PreviewError('text_too_long')
     if (/[\p{Cc}\ud800-\udfff]/u.test(data.query)) throw new PreviewError('invalid_request')
     const query = data.query.trim()
     if (!longEnough(queryWords(query))) throw new PreviewError('invalid_request')
-    return { action: 'search', query }
+    return { action: 'search', query, includeArchived: data.includeArchived === true }
   }
   if (data.action === 'resources') {
     if (Object.keys(data).some((key) => key !== 'action' && key !== 'kinds'))
@@ -275,7 +282,10 @@ function projectHit(hit: ConversationHit, sessionId: string): Hit {
 export class SearchService {
   private closing = false
 
-  constructor(private readonly ctx: ServiceContext) {}
+  constructor(
+    private readonly ctx: ServiceContext,
+    private readonly searchArchives?: SessionsService['searchArchives'],
+  ) {}
 
   private async fetchTasks(): Promise<ResourceBucket<SearchTaskItem>> {
     try {
@@ -348,7 +358,12 @@ export class SearchService {
       }
     }
     try {
-      const result = await this.ctx.port.request('sessions.search', { query: req.query })
+      if (req.includeArchived && !this.searchArchives)
+        throw new PreviewError('operation_restricted')
+      const archived = req.includeArchived ? await this.searchArchives!(req.query) : undefined
+      const result =
+        archived?.result ?? (await this.ctx.port.request('sessions.search', { query: req.query }))
+      if (this.closing) throw new PreviewError('session_closed')
       if (!Array.isArray(result.hits)) throw new PreviewError('request_failed')
       const hits: Hit[] = []
       const seen = new Set<string>()
@@ -375,7 +390,12 @@ export class SearchService {
         seen.add(key)
       }
       // Index progress counts include sessions outside this window's catalog.
-      return { hits, indexing: result.indexing != null, limited }
+      return {
+        hits,
+        indexing: result.indexing != null,
+        limited,
+        ...(archived ? { archives: archived.archives } : {}),
+      }
     } catch (error) {
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
     }

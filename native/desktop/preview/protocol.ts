@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { harnessOf, isAgentId } from '@shared/agents'
 import { hunksOfDiff, structuredDiffToPatch } from '@shared/diff-hunks'
 import { PortRequestError } from '@shared/port-rpc'
+import type { OwnRelayProblem } from '@shared/remote/own-relay'
 import { FORM_FIELDS, FORM_KEY_CHARS } from '../../../src/agent-host/elicitation'
 import {
   assignSwarmMemberColors,
@@ -40,13 +41,21 @@ import { authorizationOrigin, validateMarketBrowserUrl } from './authorization-u
 import { projectInterruption, type WireInterruption } from './live-recovery'
 import { projectReviewEntry, type WireReview } from './review-entries'
 import { isSideOp, sideIdentifier, SIDE_TEXT, type SideRequest, type WireSideChat } from './side'
-import { displayContext, displayUsage, shownUsage, type DisplayPlan } from './usage'
+import {
+  displayCacheExpiry,
+  displayContext,
+  displayUsage,
+  shownUsage,
+  type DisplayPlan,
+  type PreviewPlan,
+} from './usage'
 import { patchPreview, workingPath, type WireFileChange, type WireWorkingDiff } from './working'
 export { displaySideChat } from './side'
 
 export type RequestOp = AdapterRequest['op']
 
 export type SafeErrorCode =
+  | `relay_${OwnRelayProblem}`
   | 'invalid_json'
   | 'invalid_request'
   | 'unsupported_version'
@@ -1272,6 +1281,7 @@ function mapEntryUncached(
   projectPath: string | null,
   liveSession?: string,
   canOpenAuthorization = false,
+  computerGeneration?: (sessionId: string) => number | undefined,
 ): WireMessage | null {
   switch (entry.kind) {
     case 'user': {
@@ -1338,7 +1348,12 @@ function mapEntryUncached(
       }
     default: {
       if (!liveSession) return null
-      const projected = projectReviewEntry(entry)
+      const projected = projectReviewEntry(
+        entry,
+        entry.kind === 'computer_app' && computerGeneration
+          ? { sessionId: liveSession, generation: computerGeneration(liveSession) }
+          : undefined,
+      )
       if (!projected) return null
       return {
         kind: 'tool',
@@ -1376,6 +1391,7 @@ export class MessageMapper {
     private readonly projectPath: string | null = null,
     private readonly live = false,
     private readonly canOpenAuthorization = false,
+    private readonly computerGeneration?: (sessionId: string) => number | undefined,
   ) {}
 
   private anchored<T extends WireMessage | null>(message: T, session: string, id: string): T {
@@ -1405,7 +1421,13 @@ export class MessageMapper {
       case 'compaction':
         return null
     }
-    const mapped = mapEntryUncached(entry, this.projectPath, sessionId)
+    const mapped = mapEntryUncached(
+      entry,
+      this.projectPath,
+      sessionId,
+      false,
+      this.computerGeneration,
+    )
     return mapped ? this.anchored(mapped, sessionId, entry.id) : null
   }
 
@@ -1416,6 +1438,7 @@ export class MessageMapper {
       this.projectPath,
       sessionId,
       this.live && this.canOpenAuthorization,
+      this.computerGeneration,
     )
     return mapped ? this.anchored(mapped, sessionId, entry.id) : null
   }
@@ -1434,13 +1457,15 @@ export class MessageMapper {
         this.cache.delete(entry)
         this.permissionSessions.set(entry, state.session.id)
       }
-      let mapped = this.cache.get(entry)
+      // App grants are scoped to this turn and the current local permission epoch.
+      let mapped = entry.kind === 'computer_app' ? undefined : this.cache.get(entry)
       if (mapped === undefined) {
         mapped = mapEntryUncached(
           entry,
           this.projectPath,
           this.live ? state.session.id : undefined,
           this.live && this.canOpenAuthorization,
+          this.computerGeneration,
         )
         if (this.live) this.anchored(mapped, state.session.id, entry.id)
         this.cache.set(entry, mapped)
@@ -2165,6 +2190,7 @@ export interface DisplayInfo {
   context: ReturnType<typeof displayContext>
   usage: ReturnType<typeof displayUsage>
   plan: DisplayPlan | null
+  cacheExpiry?: ReturnType<typeof displayCacheExpiry>
   cacheDrop?: DisplayCacheDrop | null
   interruption?: WireInterruption | null
   swarmSupported?: boolean
@@ -2172,7 +2198,11 @@ export interface DisplayInfo {
   backgroundDigest?: string
 }
 
-export function displayInfo(session: SessionView, plan: DisplayPlan | null = null): DisplayInfo {
+export function displayInfo(
+  session: SessionView,
+  plan: DisplayPlan | null = null,
+  accountKind: PreviewPlan['accountKind'] = null,
+): DisplayInfo {
   function selected(category: 'model' | 'mode' | 'thought_level') {
     const item = session.config.find(
       (option) => option.category === category && option.type === 'select',
@@ -2187,6 +2217,7 @@ export function displayInfo(session: SessionView, plan: DisplayPlan | null = nul
     usage.size > 0 &&
     Number.isSafeInteger(usage.used) &&
     usage.used >= 0
+  const cacheExpiry = displayCacheExpiry(session, accountKind)
   const cacheDrop = displayCacheDrop(session.cacheDrop)
   const interruption = projectInterruption(session)
   const swarmSupported = hasSwarmSlashCommand(session.commands)
@@ -2207,6 +2238,7 @@ export function displayInfo(session: SessionView, plan: DisplayPlan | null = nul
     context: displayContext(session),
     usage: displayUsage(session),
     plan,
+    ...(cacheExpiry ? { cacheExpiry } : {}),
     ...(cacheDrop ? { cacheDrop } : {}),
     ...(interruption ? { interruption } : {}),
     ...(swarmSupported ? { swarmSupported: true } : {}),
@@ -2236,6 +2268,7 @@ function sameInfo(a: DisplayInfo, b: DisplayInfo): boolean {
     isDeepStrictEqual(a.context, b.context) &&
     isDeepStrictEqual(a.usage, b.usage) &&
     isDeepStrictEqual(a.plan, b.plan) &&
+    isDeepStrictEqual(a.cacheExpiry ?? null, b.cacheExpiry ?? null) &&
     isDeepStrictEqual(a.cacheDrop ?? null, b.cacheDrop ?? null) &&
     isDeepStrictEqual(a.interruption ?? null, b.interruption ?? null)
   )

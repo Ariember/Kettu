@@ -24,6 +24,14 @@ import {
   PLUGIN_MEMORY_LIMITS,
 } from '@shared/plugin-memory'
 import { PortRequestError } from '@shared/port-rpc'
+import {
+  importSelection,
+  authorizeImport,
+  projectProviders,
+  providerChange,
+  changeRouting,
+  type ProviderChange,
+} from './live-memory-settings'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
@@ -49,6 +57,9 @@ const SAVE_KEYS = new Set([
 ])
 const REMOVE_KEYS = new Set(['action', 'scope', 'id', 'confirmed', 'expectedUpdatedAt'])
 const MOVE_TO_GLOBAL_KEYS = new Set(['action', 'project', 'id', 'confirmed', 'expectedUpdatedAt'])
+const SET_PROVIDER_KEYS = new Set(['action', 'layer', 'backend', 'previous', 'reset', 'confirmed'])
+const IMPORT_KEYS = new Set(['action', 'scan', 'global', 'confirmed'])
+const QUERY_PROJECTS_KEYS = new Set(['action', 'query', 'offset', 'limit'])
 const SET_ENABLED_KEYS = new Set(['action', 'enabled', 'confirmed'])
 
 const VALID_LAYER_STATES = new Set<MemoryLayerBackendState>([
@@ -92,6 +103,7 @@ export interface WireMemoryEntry {
   createdAt: number
   updatedAt: number
   sourceAgentId: string | null
+  sourceSessionId?: string
   readOnly: boolean
   externalUrl?: string
 }
@@ -100,6 +112,9 @@ export interface WireMemoryOverviewResult {
   action: 'overview'
   revision: number
   enabled: boolean
+  botEnabled?: boolean
+  routing: ReturnType<typeof projectProviders>
+  globalEntries: WireMemoryEntry[]
   importable: number
   globalCount: number
   projects: WireMemoryProject[]
@@ -165,6 +180,10 @@ export interface WireMemoryChangedEvent {
 
 type ParsedRequest =
   | { action: 'overview' }
+  | { action: 'configureProvider'; change: ProviderChange }
+  | { action: 'scanImport' }
+  | { action: 'applyImport'; scan: number; global: number[] }
+  | { action: 'queryProjects'; query: string; offset: number; limit: number }
   | {
       action: 'query'
       scope: WireMemoryScope
@@ -195,7 +214,7 @@ type ParsedRequest =
       expectedUpdatedAt?: number
     }
   | {
-      action: 'setEnabled'
+      action: 'setEnabled' | 'setBotEnabled'
       enabled: boolean
     }
 
@@ -440,6 +459,8 @@ function projectLayerStatus(
 export class MemoryService {
   private revision = 0
   private closing = false
+  private scan: { id: number; fingerprint: string } | undefined
+  private scanGeneration = 0
 
   constructor(private readonly ctx: ServiceContext) {}
 
@@ -486,9 +507,30 @@ export class MemoryService {
         return { action: 'overview' }
       }
 
+      case 'scanImport': {
+        checkAllowedKeys(data, OVERVIEW_KEYS)
+        return { action: data.action }
+      }
+      case 'applyImport': {
+        checkAllowedKeys(data, IMPORT_KEYS)
+        parseConfirmed(data.confirmed)
+        if (
+          !isNonNegativeInt(data.scan) ||
+          !Array.isArray(data.global) ||
+          !data.global.every(isNonNegativeInt)
+        ) {
+          throw new PreviewError('invalid_request')
+        }
+        return { action: data.action, scan: data.scan, global: data.global }
+      }
+      case 'configureProvider': {
+        checkAllowedKeys(data, SET_PROVIDER_KEYS)
+        parseConfirmed(data.confirmed)
+        return { action: data.action, change: providerChange(data) }
+      }
+      case 'queryProjects':
       case 'query': {
-        checkAllowedKeys(data, QUERY_KEYS)
-        const scope = this.parseScope(data.scope)
+        checkAllowedKeys(data, data.action === 'queryProjects' ? QUERY_PROJECTS_KEYS : QUERY_KEYS)
         let query = ''
         if (data.query !== undefined) {
           if (typeof data.query !== 'string') throw new PreviewError('invalid_request')
@@ -519,7 +561,8 @@ export class MemoryService {
           }
           limit = data.limit
         }
-        return { action: 'query', scope, query, offset, limit }
+        if (data.action === 'queryProjects') return { action: data.action, query, offset, limit }
+        return { action: 'query', scope: this.parseScope(data.scope), query, offset, limit }
       }
 
       case 'get': {
@@ -581,11 +624,12 @@ export class MemoryService {
         }
       }
 
+      case 'setBotEnabled':
       case 'setEnabled': {
         checkAllowedKeys(data, SET_ENABLED_KEYS)
         parseConfirmed(data.confirmed)
         if (typeof data.enabled !== 'boolean') throw new PreviewError('invalid_request')
-        return { action: 'setEnabled', enabled: data.enabled }
+        return { action: data.action, enabled: data.enabled }
       }
 
       default:
@@ -650,6 +694,11 @@ export class MemoryService {
             action: 'overview',
             revision: this.nextRevision(),
             enabled: raw.enabled,
+            ...(typeof raw.botEnabled === 'boolean' ? { botEnabled: raw.botEnabled } : {}),
+            routing: projectProviders(raw),
+            globalEntries: Array.isArray(raw.global)
+              ? raw.global.map(projectEntry).filter((item) => item !== null)
+              : [],
             importable,
             globalCount,
             projects,
@@ -659,6 +708,48 @@ export class MemoryService {
             },
           }
           return response
+        }
+
+        case 'queryProjects': {
+          const overview = await this.ctx.port.request('memory.overview', undefined)
+          const status = projectLayerStatus(overview.layers?.project, overview.availableBackends)
+          if (status.external || status.state !== 'ready')
+            throw new PreviewError('operation_restricted')
+          const projects = this.projectAuthorizedProjects(overview.projects)
+          const items: Array<{ project: string; entry: WireMemoryEntry }> = []
+          const needle = req.query.toLowerCase()
+          // A project owns its entry ids. Don't merge equally named entries across repositories.
+          for (const { path, name, count } of projects) {
+            if (!count) continue
+            const project = this.authorizeProject(path)
+            const rows = await this.ctx.port.request('memory.list', {
+              scope: { layer: 'project', project },
+            })
+            if (!Array.isArray(rows)) throw new PreviewError('request_failed')
+            const seen = new Set<string>()
+            for (const row of rows) {
+              const entry = projectEntry(row)
+              if (!entry || seen.has(entry.id)) continue
+              seen.add(entry.id)
+              if (
+                needle &&
+                ![entry.title, entry.description, entry.body, name].some((part) =>
+                  part.toLowerCase().includes(needle),
+                )
+              )
+                continue
+              items.push({ project, entry })
+            }
+          }
+          items.sort((a, b) => b.entry.updatedAt - a.entry.updatedAt)
+          return {
+            action: req.action,
+            revision: this.nextRevision(),
+            query: req.query,
+            items: items.slice(req.offset, req.offset + req.limit),
+            total: items.length,
+            hasMore: items.length > req.offset + req.limit,
+          }
         }
 
         case 'query': {
@@ -703,6 +794,17 @@ export class MemoryService {
           })
           const entry = raw === null ? null : projectEntry(raw)
           if (raw !== null && entry === null) throw new PreviewError('request_failed')
+          // Follow an attribution only while its originating session remains visible
+          // in this connection. Never send a plugin-supplied session key on its own.
+          const sourceSessionId = raw?.source?.sessionId
+          if (
+            entry &&
+            typeof sourceSessionId === 'string' &&
+            this.ctx.listed?.(sourceSessionId) &&
+            this.ctx.sessionDirectory?.has(sourceSessionId)
+          ) {
+            entry.sourceSessionId = sourceSessionId
+          }
           const response: WireMemoryGetResult = {
             action: 'get',
             revision: this.nextRevision(),
@@ -771,6 +873,57 @@ export class MemoryService {
           return response
         }
 
+        case 'configureProvider': {
+          const overview = await this.ctx.port.request('memory.overview', undefined)
+          const next = changeRouting(overview, req.change)
+          if (this.closing) throw new PreviewError('request_failed')
+          const providers = await this.ctx.port.request('memory.setProviders', next)
+          return {
+            action: req.action,
+            revision: this.nextRevision(),
+            providers: projectProviders({ ...overview, providers }).providers,
+          }
+        }
+
+        case 'scanImport':
+        case 'applyImport': {
+          const generation =
+            req.action === 'scanImport' ? ++this.scanGeneration : this.scanGeneration
+          if (req.action === 'applyImport' && this.scan?.id !== req.scan)
+            throw new PreviewError('conflict')
+          const overview = await this.ctx.port.request('memory.overview', undefined)
+          const scan = await this.ctx.port.request('memory.importScan', undefined)
+          const selection = importSelection(
+            scan,
+            (path) => this.authorizeProject(path),
+            projectProviders(overview).providers,
+          )
+          if (this.closing || generation !== this.scanGeneration) throw new PreviewError('conflict')
+          if (req.action === 'scanImport') {
+            const id = this.nextRevision()
+            this.scan = { id, fingerprint: selection.fingerprint }
+            return { action: req.action, revision: id, scan: id, groups: selection.groups }
+          }
+          if (this.scan?.id !== req.scan || this.scan.fingerprint !== selection.fingerprint) {
+            throw new PreviewError('conflict')
+          }
+          const params = authorizeImport(overview, selection, req.global)
+          this.scan = undefined
+          const result = await this.ctx.port.request('memory.import', params)
+          const { imported, skipped, global } = result
+          if (![imported, skipped, global].every(isNonNegativeInt))
+            throw new PreviewError('request_failed')
+          return { action: req.action, revision: this.nextRevision(), imported, skipped, global }
+        }
+
+        case 'setBotEnabled': {
+          const overview = await this.ctx.port.request('memory.overview', undefined)
+          if (typeof overview.botEnabled !== 'boolean') throw new PreviewError('unsupported_op')
+          if (this.closing) throw new PreviewError('request_failed')
+          await this.ctx.port.request('memory.setBotEnabled', { enabled: req.enabled })
+          return { action: req.action, revision: this.nextRevision(), enabled: req.enabled }
+        }
+
         case 'setEnabled': {
           await this.ctx.port.request('memory.setEnabled', { enabled: req.enabled })
           const response: WireMemorySetEnabledResult = {
@@ -797,5 +950,6 @@ export class MemoryService {
 
   async close(): Promise<void> {
     this.closing = true
+    this.scan = undefined
   }
 }

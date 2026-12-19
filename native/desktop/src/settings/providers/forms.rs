@@ -7,7 +7,8 @@ use gpui_component::input::{Input, InputState};
 
 use super::{
     super::controls::{
-        PillTone, card, ghost_btn, primary_btn, secondary_btn, segmented, status_pill, switch_btn,
+        PillTone, card, ghost_btn, inline_select_menu, primary_btn, segmented, select_trigger,
+        status_pill, switch_btn,
     },
     ViewCtx,
 };
@@ -23,6 +24,9 @@ use crate::{
 #[derive(Clone)]
 pub(super) struct FormInputs {
     pub(super) name: Option<Entity<InputState>>,
+    preset: Option<crate::providers_live::catalog::SelectedPreset>,
+    menu: Option<&'static str>,
+    preview: bool,
     pub(super) url_anthropic: Option<Entity<InputState>>,
     pub(super) url_chat: Option<Entity<InputState>>,
     pub(super) url_responses: Option<Entity<InputState>>,
@@ -39,6 +43,9 @@ impl FormInputs {
         let inp = &wb.live_providers.inputs;
         Self {
             name: inp.name.clone(),
+            preset: wb.live_providers.preset.clone(),
+            menu: wb.settings.open_menu,
+            preview: wb.live.is_none(),
             url_anthropic: inp.url_anthropic.clone(),
             url_chat: inp.url_chat.clone(),
             url_responses: inp.url_responses.clone(),
@@ -261,7 +268,7 @@ fn render_endpoints_editor(
 fn render_auth_picker(t: Theme, auth_kind: AuthKind, cx: &mut Context<Workbench>) -> Div {
     field_block(
         t,
-        t.tr("Authentication header", "鉴权方式"),
+        t.setting("providers.add.authModeLabel"),
         Some(t.tr(
             "Gemini endpoints always use x-goog-api-key. Local gateways without auth can use No auth.",
             "Gemini 端点固定使用 x-goog-api-key；无需密钥的本地反代可选无鉴权。",
@@ -458,20 +465,99 @@ pub(super) fn render_editor_card(
                 );
                 body = body.child(field_block(
                     t,
-                    t.tr("Provider name", "服务商名称"),
+                    t.setting("providers.add.nameLabel"),
                     None,
                     styled_input(t, name_ent, false, invalid),
                 ));
             }
-            body = body.child(render_endpoints_editor(
-                t,
-                busy,
-                *protocols,
-                inputs,
-                *validation_error,
-                cx,
-            ));
-            body = body.child(render_auth_picker(t, *auth_kind, cx));
+            let mut local = false;
+            if let Some(selection) = &inputs.preset {
+                local = selection.target().1;
+                let options = selection
+                    .preset
+                    .routes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let label = if t.zh {
+                            r.zh_name.as_deref().unwrap_or(&r.name)
+                        } else {
+                            &r.name
+                        };
+                        (i, label, None)
+                    })
+                    .collect::<Vec<_>>();
+                if let Some((_, current, _)) = options.get(selection.route) {
+                    let menu = "provider-preset-route";
+                    let control = col()
+                        .child(select_trigger(t, menu, inputs.menu, None, current, cx).w_full())
+                        .when(inputs.menu == Some(menu), |d| {
+                            d.child(inline_select_menu(
+                                t,
+                                menu,
+                                selection.route,
+                                &options,
+                                cx,
+                                |this, route, window, cx| {
+                                    if let Some(preset) = this.live_providers.preset.as_mut() {
+                                        preset.route = route;
+                                    }
+                                    this.cancel_provider_mutation(window, cx);
+                                },
+                            ))
+                        });
+                    body = body.child(field_block(
+                        t,
+                        t.setting("providers.add.routeLabel"),
+                        None,
+                        control,
+                    ));
+                }
+                let protocols = selection.target().0.iter().map(|(p, host)| {
+                    status_pill(
+                        t,
+                        PillTone::Neutral,
+                        &format!("{} · {host}", p.short_label()),
+                    )
+                });
+                body = body.child(field_block(
+                    t,
+                    t.setting("providers.add.addressLabel"),
+                    None,
+                    row().gap(px(6.)).flex_wrap().children(protocols),
+                ));
+            } else {
+                body = body
+                    .child(render_endpoints_editor(
+                        t,
+                        busy,
+                        *protocols,
+                        inputs,
+                        *validation_error,
+                        cx,
+                    ))
+                    .child(render_auth_picker(t, *auth_kind, cx));
+            }
+            if !inputs.preview && *auth_kind != AuthKind::None {
+                body = body.child(render_masked_key_field(
+                    t,
+                    t.setting("providers.add.apiKeyLabel"),
+                    if local {
+                        t.setting("providers.add.localKeyOptionalHint")
+                    } else {
+                        t.setting("providers.add.keychainNote")
+                    },
+                    inputs,
+                    matches!(
+                        validation_error,
+                        Some(
+                            DraftError::ApiKeyRequired
+                                | DraftError::ApiKeyTooLarge
+                                | DraftError::ApiKeyInvalid
+                        )
+                    ),
+                ));
+            }
             if let Some(models_ent) = inputs.initial_models.as_ref() {
                 let invalid = matches!(
                     validation_error,
@@ -487,35 +573,17 @@ pub(super) fn render_editor_card(
                     styled_input(t, models_ent, true, invalid),
                 ));
             }
-            let key_invalid = matches!(
-                validation_error,
-                Some(
-                    DraftError::ApiKeyRequired
-                        | DraftError::ApiKeyTooLarge
-                        | DraftError::ApiKeyInvalid
-                )
-            );
-            body = body.child(render_masked_key_field(
-                t,
-                t.tr("API key (optional, one-way masked)", "API 密钥（可选，单向掩码）"),
-                t.tr(
-                    "Sent directly to the local host only when you confirm creation; cleared immediately from the UI and never stored in logs or responses.",
-                    "仅在你确认创建时通过私有管道提交到本机宿主，随后立即清空输入框，绝不留存在界面、日志或响应中。",
-                ),
-                inputs,
-                key_invalid,
-            ));
-
             Some(render_editor_shell(
                 view,
                 EditorShellMeta {
-                    title: t.tr("Add model provider", "添加模型 API").to_owned(),
-                    subtitle: t
-                        .tr(
-                            "Configure protocol endpoints, auth mode, optional initial models, and optional API key. Adding a provider never auto-probes or changes active agent defaults.",
-                            "配置协议地址、鉴权方式、可选初始模型与可选密钥。添加后不会自动发起探测或更改当前智能体默认路由。",
-                        )
-                        .to_owned(),
+                    title: inputs.preset.as_ref().map_or_else(
+                        || t.setting("providers.add.customStepTitle").to_owned(),
+                        |selection| {
+                            t.setting("providers.add.presetTitle")
+                                .replace("{{name}}", selection.preset.title(t))
+                        },
+                    ),
+                    subtitle: t.setting("providers.add.nextFromSettings").to_owned(),
                     submit_id: "live-provider-create-stage",
                     submit_label: t.tr("Review & add", "核对并添加"),
                 },
@@ -551,7 +619,7 @@ pub(super) fn render_editor_card(
                 );
                 body = body.child(field_block(
                     t,
-                    t.tr("Provider name", "服务商名称"),
+                    t.setting("providers.add.nameLabel"),
                     None,
                     styled_input(t, name_ent, false, invalid),
                 ));
@@ -1007,25 +1075,5 @@ pub(super) fn render_editor_card(
                 cx,
             ))
         }
-    }
-}
-
-pub(super) fn add_provider_button(
-    t: Theme,
-    id: &'static str,
-    primary: bool,
-    cx: &mut Context<Workbench>,
-) -> gpui::AnyElement {
-    let label = t.tr("Add provider", "添加模型 API");
-    if primary {
-        primary_btn(t, id, label, Some("Add01Icon"), cx, |this, window, cx| {
-            this.open_create_provider_editor(window, cx);
-        })
-        .into_any_element()
-    } else {
-        secondary_btn(t, id, label, Some("Add01Icon"), cx, |this, window, cx| {
-            this.open_create_provider_editor(window, cx);
-        })
-        .into_any_element()
     }
 }

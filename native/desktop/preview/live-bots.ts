@@ -33,6 +33,7 @@ import {
 import { PortRequestError } from '@shared/port-rpc'
 import type { SessionSnapshot, SessionStatus, ThreadEntry, UserContent } from '@shared/thread'
 import type { ServiceContext } from './live-services'
+import { BotChannelSettings } from './live-bot-channels'
 import { parseEntryId, PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
 const MAX_PROJECT_GRANTS = 50
@@ -828,7 +829,7 @@ function extractUserText(content: readonly UserContent[]): string {
   return cleanMultiline(parts.join('\n'), MAX_ENTRY_TEXT_CHARS).trim()
 }
 
-function projectTranscriptEntries(entries: readonly ThreadEntry[]): WireTranscriptEntry[] {
+export function projectTranscriptEntries(entries: readonly ThreadEntry[]): WireTranscriptEntry[] {
   const out: WireTranscriptEntry[] = []
   const slice = entries.slice(-MAX_TRANSCRIPT_ENTRIES)
   for (const entry of slice) {
@@ -913,7 +914,14 @@ export class BotsService {
   private readonly sessionToBot = new Map<string, string>()
   private closing = false
 
-  constructor(private readonly ctx: ServiceContext) {}
+  private readonly channels?: BotChannelSettings
+  constructor(
+    private readonly ctx: ServiceContext,
+    localSettings = false,
+  ) {
+    if (localSettings)
+      this.channels = new BotChannelSettings(ctx, (id) => !this.closing && this.bots.has(id))
+  }
 
   private locale(): string {
     return typeof this.ctx.locale === 'function' ? this.ctx.locale() : 'en'
@@ -1525,6 +1533,14 @@ export class BotsService {
 
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
     if (this.closing) throw new PreviewError('request_failed')
+    if (isRecord(data) && data.action === 'cancelBotPairing') {
+      if (!this.channels) throw new PreviewError('operation_restricted')
+      return this.channels.cancelPairing(data)
+    }
+    if (isRecord(data) && data.action === 'channelSettings') {
+      if (!this.channels) throw new PreviewError('operation_restricted')
+      return this.channels.handle(data)
+    }
     const req = this.parseRequest(data)
     switch (req.action) {
       case 'list':
@@ -1659,6 +1675,7 @@ export class BotsService {
 
   async close(): Promise<void> {
     this.closing = true
+    this.channels?.close()
     this.bots.clear()
     this.botChannelKeys.clear()
     this.channelMeta.clear()

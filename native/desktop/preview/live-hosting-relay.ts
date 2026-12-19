@@ -2,8 +2,10 @@
 // Account tokens, self-hosted access keys and the signing seed stay on the Node side.
 import {
   RELAY_URL,
+  WEB_FEATURE,
   hostProfile,
   importRelayKey,
+  parseRelayInfo,
   relayHostId,
   relayTokenFamily,
   type HostRelay,
@@ -60,6 +62,9 @@ export interface WireRelayNode {
 }
 export interface WireHostingPool {
   slot: string
+  url?: string
+  alias?: string
+  pinned?: boolean
   name?: string
   enabled: boolean
   state: RelayState
@@ -68,6 +73,7 @@ export interface WireHostingPool {
   nodes: WireRelayNode[]
 }
 export interface WireHostingRelay {
+  mode: Remote['relayMode']
   pools: WireHostingPool[]
   issue?: RelayIssue
   discoverable: boolean
@@ -107,11 +113,18 @@ export function enabledSlot(remote: Remote, slot: string): boolean {
 
 function slotInfo(remote: Remote, slot: string) {
   const own = remote.ownRelays.find((entry) => 'own:' + entry.id === slot)
-  return { slot, enabled: enabledSlot(remote, slot), ...(own ? { name: own.name || own.url } : {}) }
+  return {
+    slot,
+    enabled: enabledSlot(remote, slot),
+    ...(own
+      ? { name: own.name || own.url, url: own.url, alias: own.name ?? '', pinned: own.pin !== null }
+      : {}),
+  }
 }
 
 export function idleRelay(remote: Remote): WireHostingRelay {
   return {
+    mode: remote.relayMode,
     discoverable: remote.discoverable,
     listed: false,
     measuring: false,
@@ -145,6 +158,7 @@ export class HostingRelays {
   private measuring = false
   private readonly pools = new Map<string, RelaySwitch>()
   private readonly ownKeys = new Map<string, string>()
+  private readonly webServers = new WeakSet<RelayHost>()
   private sentRoute: string | undefined
   private lastAccount: string | null = null
   plainTextKey = false
@@ -202,6 +216,13 @@ export class HostingRelays {
   }
   private get owns(): OwnRelayConfig[] {
     return orderedEnabledOwnRelays(this.remote).filter(({ id }) => this.ownKeys.has(id))
+  }
+
+  browserSources() {
+    return this.owns.map(({ url, id, name }) => {
+      const active = this.pools.get('own:' + id)?.current
+      return { url, name, web: !!active && this.webServers.has(active) }
+    })
   }
   private get policy(): RelayPolicy {
     const order: string[] = []
@@ -329,6 +350,7 @@ export class HostingRelays {
     })
     return {
       pools,
+      mode: this.remote.relayMode,
       ...(this.issue ? { issue: this.issue } : {}),
       discoverable: this.remote.discoverable,
       listed:
@@ -357,7 +379,14 @@ export class HostingRelays {
       ...(group === 'official' ? { noMain: true } : {}),
       ...(own ? { own: { id: own.id, url: main, ...(own.pin ? { pin: own.pin } : {}) } } : {}),
       openSocket: this.options.openSocket ?? openRelaySocket,
-      fetchInfo: this.options.fetchInfo ?? readRelayInfo,
+      fetchInfo: async (url, pin): Promise<unknown> => {
+        const info = await (this.options.fetchInfo ?? readRelayInfo)(url, pin)
+        if (own && !this.closed) {
+          if (parseRelayInfo(info)?.features.includes(WEB_FEATURE)) this.webServers.add(host)
+          else this.webServers.delete(host)
+        }
+        return info
+      },
       accepted: (socket, origin) => {
         const via = own
           ? 'own-relay'

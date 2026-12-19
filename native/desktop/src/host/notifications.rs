@@ -2,19 +2,32 @@
 //!
 //! Pure state tracking and delivery decisions live separately from GPUI
 //! platform calls so automated tests never emit real OS notifications.
+mod audio;
+mod events;
+
 use super::{RemoteSession, live};
-use crate::{Page, Session, Workbench, settings::Settings};
+use crate::{
+    Page, Session, Workbench,
+    settings::{
+        Settings,
+        sounds::{Preset, Scenario, Sounds, TestNotification},
+    },
+};
 use gpui::{App, Context, SharedString, SystemNotification, Window};
 use std::{
     collections::{HashMap, HashSet},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 const APP_IDENTITY_ID: &str = "sh.kettu.gpui";
 const APP_IDENTITY_NAME: &str = "Kettu";
 const TEST_NOTIFICATION_TAG: &str = "kettu.test";
-const SESSION_TAG_PREFIX: &str = "kettu.session.";
-const MUTED_SOUND_PRESET: usize = 5;
+// Tags identify only a live notification. Slot indices and device identifiers
+// can be reused after a reconnect and must never identify a new destination.
+static NEXT_NOTIFICATION: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(fastrand::u64(..)));
 const MAX_SEEN_PENDING_PER_SESSION: usize = 256;
 
 static APP_IDENTITY_READY: AtomicBool = AtomicBool::new(false);
@@ -26,6 +39,16 @@ enum Kind {
     Failure,
 }
 
+impl Kind {
+    fn scenario(self) -> Scenario {
+        match self {
+            Self::Permission => Scenario::Approval,
+            Self::TurnDone => Scenario::TurnEnded,
+            Self::Failure => Scenario::Error,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Preferences {
     permission: bool,
@@ -33,7 +56,7 @@ struct Preferences {
     failure: bool,
     sound: bool,
     sound_always: bool,
-    sound_muted: bool,
+    sounds: Sounds,
 }
 
 impl Preferences {
@@ -44,7 +67,7 @@ impl Preferences {
             failure: settings.notify_failure,
             sound: settings.notify_sound,
             sound_always: settings.notify_sound_always,
-            sound_muted: settings.notify_sound_preset >= MUTED_SOUND_PRESET,
+            sounds: settings.notify_sounds,
         }
     }
 
@@ -54,6 +77,17 @@ impl Preferences {
             Kind::TurnDone => self.turn_done,
             Kind::Failure => self.failure,
         }
+    }
+
+    fn tone(self, scenario: Scenario, focused: bool) -> Option<Preset> {
+        let tone = self.sounds[scenario];
+        (self.sound && (!focused || self.sound_always) && tone != Preset::None).then_some(tone)
+    }
+
+    fn test_tone(self) -> Option<(Scenario, Preset)> {
+        Scenario::ALL
+            .into_iter()
+            .find_map(|scenario| self.tone(scenario, false).map(|preset| (scenario, preset)))
     }
 }
 
@@ -76,22 +110,15 @@ fn plan_delivery(
     if !prefs.allows(kind) {
         return None;
     }
-    if window_active && session_visible {
+    let play_sound = prefs.tone(kind.scenario(), window_active).is_some();
+    if window_active && session_visible && !play_sound {
         return None;
     }
-    if !window_active {
-        return Some(Delivery {
-            system_notification: true,
-            request_attention: true,
-            in_app_notice: false,
-            play_sound: prefs.sound && !prefs.sound_muted,
-        });
-    }
     Some(Delivery {
-        system_notification: false,
-        request_attention: false,
-        in_app_notice: true,
-        play_sound: prefs.sound && prefs.sound_always && !prefs.sound_muted,
+        system_notification: !window_active,
+        request_attention: !window_active,
+        in_app_notice: window_active && !session_visible,
+        play_sound,
     })
 }
 
@@ -107,11 +134,26 @@ fn copy(kind: Kind, zh: bool) -> (&'static str, &'static str) {
     }
 }
 
+// The OS receives a navigation action only. An approval always requires
+// inspecting the current request and choosing an option in the workbench.
+fn review_actions(permission: bool, zh: bool) -> Vec<gpui::SystemNotificationAction> {
+    if !permission {
+        return Vec::new();
+    }
+    vec![gpui::SystemNotificationAction {
+        id: "review".into(),
+        label: if zh { "打开" } else { "Open" }.into(),
+    }]
+}
+
 fn test_copy(zh: bool) -> (&'static str, &'static str) {
     if zh {
-        ("Kettu", "来自 Kettu 的系统测试通知。")
+        ("Kettu", "通知已开启。智能体需要你时，会这样提醒你。")
     } else {
-        ("Kettu", "Test notification from Kettu.")
+        (
+            "Kettu",
+            "Notifications are on. This is how an agent that needs you will reach you.",
+        )
     }
 }
 
@@ -174,16 +216,26 @@ impl SessionRecord {
     }
 }
 
+struct PostedSession {
+    key: String,
+    tag: String,
+}
+
 pub(super) struct Tracker {
     allow_os: bool,
+    // Set only by an adapter that forwards the host's canonical attention stream.
+    badge: Option<u32>,
+    other_targets: events::Targets,
     sessions: HashMap<String, SessionRecord>,
-    posted_tags: HashMap<usize, String>,
+    posted_tags: HashMap<usize, PostedSession>,
 }
 
 impl Tracker {
     pub(super) fn enabled() -> Self {
         Self {
             allow_os: true,
+            badge: None,
+            other_targets: events::Targets::default(),
             sessions: HashMap::new(),
             posted_tags: HashMap::new(),
         }
@@ -192,6 +244,8 @@ impl Tracker {
     pub(super) fn disabled() -> Self {
         Self {
             allow_os: false,
+            badge: None,
+            other_targets: events::Targets::default(),
             sessions: HashMap::new(),
             posted_tags: HashMap::new(),
         }
@@ -208,7 +262,8 @@ impl Tracker {
             self.seed_session(key, snapshot, &[]);
         }
         self.sessions.retain(|key, _| present.contains(key));
-        self.posted_tags.retain(|_, key| present.contains(key));
+        self.posted_tags
+            .retain(|_, entry| present.contains(&entry.key));
     }
 
     fn seed_session(&mut self, key: &str, snapshot: SessionSnapshot, pending_keys: &[String]) {
@@ -234,6 +289,9 @@ impl Tracker {
         next: SessionSnapshot,
         pending_keys: &[String],
     ) -> Option<Kind> {
+        if self.badge.is_some() {
+            return None;
+        }
         let Some(record) = self.sessions.get_mut(key) else {
             self.seed_session(key, next, pending_keys);
             return None;
@@ -268,6 +326,9 @@ impl Tracker {
     }
 
     fn observe_summary(&mut self, key: &str, next: SessionSnapshot) -> Option<Kind> {
+        if self.badge.is_some() {
+            return None;
+        }
         let Some(record) = self.sessions.get_mut(key) else {
             self.seed_session(key, next, &[]);
             return None;
@@ -310,18 +371,30 @@ impl Tracker {
     }
 
     fn record_posted(&mut self, id: usize, key: &str) -> String {
-        self.posted_tags.insert(id, key.to_owned());
-        session_tag(id)
+        if let Some(previous) = self.posted_tags.get(&id)
+            && previous.key == key
+        {
+            return previous.tag.clone();
+        }
+        let tag = notification_tag();
+        self.posted_tags.insert(
+            id,
+            PostedSession {
+                key: key.to_owned(),
+                tag: tag.clone(),
+            },
+        );
+        tag
     }
 
     fn take_posted(&mut self, id: usize) -> Option<String> {
-        self.posted_tags.remove(&id).map(|_| session_tag(id))
+        self.posted_tags.remove(&id).map(|entry| entry.tag)
     }
 
     fn resolve_target(&self, tag: &str) -> Option<(usize, &str)> {
-        let id = parse_session_tag(tag)?;
-        let key = self.posted_tags.get(&id)?;
-        Some((id, key.as_str()))
+        self.posted_tags
+            .iter()
+            .find_map(|(id, entry)| (entry.tag == tag).then_some((*id, entry.key.as_str())))
     }
 }
 
@@ -332,12 +405,15 @@ fn is_error_status(status: Option<live::Status>) -> bool {
     )
 }
 
-fn session_tag(id: usize) -> String {
-    format!("{SESSION_TAG_PREFIX}{id}")
+fn notification_tag() -> String {
+    format!("{:016x}", NEXT_NOTIFICATION.fetch_add(1, Ordering::Relaxed))
 }
 
-fn parse_session_tag(tag: &str) -> Option<usize> {
-    tag.strip_prefix(SESSION_TAG_PREFIX)?.parse().ok()
+fn activate_notification_window(window: &mut Window, cx: &mut Context<Workbench>) {
+    #[cfg(windows)]
+    crate::settings_live::show_native_window(window);
+    cx.activate(true);
+    window.activate_window();
 }
 
 pub(super) fn pending_keys(state: &RemoteSession) -> Vec<String> {
@@ -529,26 +605,23 @@ impl Workbench {
         let (title, body) = copy(kind, self.theme.zh);
         if delivery.system_notification {
             ensure_app_identity(cx);
-            let tag = self
-                .host
-                .as_mut()
-                .map(|host| host.notifications.record_posted(id, key))
-                .unwrap_or_else(|| session_tag(id));
+            let Some(host) = &mut self.host else { return };
+            let tag = host.notifications.record_posted(id, key);
             cx.show_system_notification(SystemNotification {
                 tag: SharedString::from(tag),
                 title: SharedString::from(title),
                 body: SharedString::from(body),
-                actions: Vec::new(),
+                actions: review_actions(kind == Kind::Permission, self.theme.zh),
             });
         }
         if delivery.request_attention {
             window.request_attention();
         }
         if delivery.in_app_notice {
-            self.notice(body, cx);
+            self.foreground_session_notice(id, key, kind, cx);
         }
         if delivery.play_sound {
-            window.play_system_bell();
+            self.play_notification_tone(kind.scenario(), prefs.sounds[kind.scenario()], cx);
         }
     }
 
@@ -561,9 +634,14 @@ impl Workbench {
         if !self.system_notifications_available() {
             return;
         }
+        if self.is_remote_workspace() {
+            return;
+        }
+        if self.open_notification_target(tag, window, cx) {
+            return;
+        }
         if tag == TEST_NOTIFICATION_TAG {
-            cx.activate(true);
-            window.activate_window();
+            activate_notification_window(window, cx);
             return;
         }
         let target = self.host.as_ref().and_then(|host| {
@@ -579,26 +657,16 @@ impl Workbench {
         let valid = self.sessions.get(id).is_some_and(|session| {
             session.session_available() && session.live.session_key() == Some(expected_key.as_str())
         });
-        cx.activate(true);
-        window.activate_window();
         if valid {
+            activate_notification_window(window, cx);
             self.open_session(id, window, cx);
         }
     }
 
-    /// Triggered only by an explicit click on Settings > Notifications > Send test.
-    pub(crate) fn send_test_notification(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.test_notifications_sent += 1;
-        let count = self.settings.test_notifications_sent;
+    /// The system API accepts a notification but cannot report OS Do Not Disturb.
+    pub(crate) fn send_test_notification(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if !self.system_notifications_available() {
-            let msg = if self.theme.zh {
-                format!("预览模式测试提示 #{count}：真实系统通知已隔离，仅在连接本机服务后发送。")
-            } else {
-                format!(
-                    "Preview notice #{count}: real OS notifications stay isolated outside local service mode."
-                )
-            };
-            self.notice(msg, cx);
+            self.settings.test_notification = Some(TestNotification::Unavailable);
             cx.notify();
             return;
         }
@@ -610,60 +678,20 @@ impl Workbench {
             body: SharedString::from(body),
             actions: Vec::new(),
         });
-        let prefs = Preferences::from_settings(&self.settings);
-        if prefs.sound && !prefs.sound_muted {
-            window.play_system_bell();
+        if let Some((scenario, preset)) = Preferences::from_settings(&self.settings).test_tone() {
+            self.play_test_tone(scenario, preset, cx);
         }
-        let msg = if cfg!(target_os = "macos") {
-            if self.theme.zh {
-                format!("已发送系统测试通知 #{count}（macOS 需在打包应用且开启通知权限时显示）。")
-            } else {
-                format!(
-                    "Sent system test notification #{count} (macOS requires an app bundle and notification permission)."
-                )
-            }
-        } else if self.theme.zh {
-            format!("已发送系统测试通知 #{count}。")
-        } else {
-            format!("Sent system test notification #{count}.")
-        };
-        self.notice(msg, cx);
+        let timer = cx.spawn(async |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings.test_notification = None;
+                cx.notify();
+            });
+        });
+        self.settings.test_notification = Some(TestNotification::Sent { _timer: timer });
         cx.notify();
-    }
-
-    /// Triggered only by an explicit click on Settings > Notifications > Preview.
-    pub(crate) fn preview_notification_sound(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let prefs = Preferences::from_settings(&self.settings);
-        if prefs.sound_muted {
-            self.notice(
-                self.theme
-                    .tr("Notification sound is set to muted.", "提示音已设为静音。"),
-                cx,
-            );
-            return;
-        }
-        if !self.system_notifications_available() {
-            self.notice(
-                self.theme.tr(
-                    "Preview mode: OS alert sound is isolated outside local service mode.",
-                    "预览模式：系统提示音已隔离，仅在连接本机服务后播放。",
-                ),
-                cx,
-            );
-            return;
-        }
-        window.play_system_bell();
-        self.notice(
-            self.theme.tr(
-                "Played the OS default alert sound (custom presets are not yet supported on GPUI).",
-                "已播放系统默认提示音（当前 GPUI 暂不支持自定义音色）。",
-            ),
-            cx,
-        );
     }
 }
 
@@ -671,6 +699,17 @@ impl Workbench {
 mod tests {
     use super::*;
     use live::Status;
+
+    #[test]
+    fn approval_action_is_only_a_local_review_link() {
+        for (zh, label) in [(false, "Open"), (true, "打开")] {
+            assert!(review_actions(false, zh).is_empty());
+            let actions = review_actions(true, zh);
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].id.as_ref(), "review");
+            assert_eq!(actions[0].label.as_ref(), label);
+        }
+    }
 
     fn snap(running: bool, waiting: bool, permissions: usize, status: Status) -> SessionSnapshot {
         SessionSnapshot {
@@ -689,7 +728,7 @@ mod tests {
             failure: true,
             sound: true,
             sound_always: false,
-            sound_muted: false,
+            sounds: Sounds::default(),
         }
     }
 
@@ -730,7 +769,7 @@ mod tests {
             plan_delivery(Kind::Failure, always, true, false).map(|d| d.play_sound),
             Some(true)
         );
-        always.sound_muted = true;
+        always.sounds[Scenario::Error] = Preset::None;
         assert_eq!(
             plan_delivery(Kind::Failure, always, false, false).map(|d| d.play_sound),
             Some(false)
@@ -907,12 +946,40 @@ mod tests {
 
         let mut tracker = Tracker::enabled();
         let tag = tracker.record_posted(4, "sess-4");
-        assert_eq!(tag, "kettu.session.4");
+        assert_eq!(tag.len(), 16);
+        assert!(tag.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(tag, tracker.record_posted(4, "sess-4"));
+        assert_eq!(tracker.resolve_target("kettu.session.4"), None);
         assert_eq!(tracker.resolve_target(&tag), Some((4, "sess-4")));
         assert_eq!(tracker.resolve_target("kettu.session.bad"), None);
         assert_eq!(tracker.resolve_target("kettu.test"), None);
-        assert_eq!(tracker.take_posted(4).as_deref(), Some("kettu.session.4"));
+        assert_eq!(tracker.take_posted(4).as_deref(), Some(tag.as_str()));
         assert_eq!(tracker.resolve_target(&tag), None);
+    }
+
+    #[test]
+    fn replaced_and_reconnected_session_slots_never_inherit_a_notification_click() {
+        let mut first = Tracker::enabled();
+        let mut reconnected = Tracker::enabled();
+        let previous = first.record_posted(4, "private-session");
+        let replaced = first.record_posted(4, "another-session");
+        let fresh = reconnected.record_posted(4, "private-session");
+        assert_ne!(previous, replaced);
+        assert_ne!(previous, fresh);
+        assert_eq!(first.resolve_target(&previous), None);
+        assert_eq!(reconnected.resolve_target(&previous), None);
+        assert_eq!(reconnected.resolve_target(&replaced), None);
+        assert_eq!(
+            first.resolve_target(&replaced),
+            Some((4, "another-session"))
+        );
+        assert_eq!(
+            reconnected.resolve_target(&fresh),
+            Some((4, "private-session"))
+        );
+        assert_eq!(reconnected.take_posted(4), Some(fresh.clone()));
+        assert_ne!(reconnected.record_posted(4, "private-session"), fresh);
+        assert_eq!(reconnected.resolve_target(&fresh), None);
     }
 
     #[test]

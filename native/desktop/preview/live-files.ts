@@ -22,6 +22,7 @@ import { isInside, samePath } from '../../../src/agent-host/paths'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import { workingPath } from './working'
+import { revealLocalPath } from './live-file-actions'
 
 export const IMAGE_PREVIEW_LIMIT = 4 * 1024 * 1024
 export const MAX_IMAGE_DIMENSION = 8_192
@@ -87,10 +88,10 @@ function listing(list: FileList) {
   }
 }
 
-const sensitiveFile =
+export const sensitiveFile =
   /(?:^|\/)(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|\.ssh\/.*|\.aws\/credentials|id_(?:rsa|dsa|ecdsa|ed25519)|credentials\.json|[^/]+\.(?:pem|key|p12|pfx))$/i
 
-function checkedText(value: unknown): string {
+export function checkedText(value: unknown): string {
   if (typeof value !== 'string' || /[\0\p{Cs}]/u.test(value))
     throw new PreviewError('invalid_request')
   if (Buffer.byteLength(value) > FILE_READ_LIMIT) throw new PreviewError('text_too_long')
@@ -647,11 +648,6 @@ export interface FilesServiceOptions {
   onUnwatchError?: (code: SafeErrorCode) => void
 }
 
-async function defaultRevealLocalPath(target: string, isDirectory: boolean): Promise<boolean> {
-  const { revealLocalPath } = await import('./live-file-actions')
-  return revealLocalPath(target, isDirectory)
-}
-
 function defaultReportUnwatchError(code: SafeErrorCode): void {
   stderr.write(`Files unwatch failed (${code}).\n`)
 }
@@ -673,7 +669,7 @@ export class FilesService {
   ) {
     this.readBytes = options.readBytes ?? readProjectPreviewBytes
     this.allowLocalFileActions = options.allowLocalFileActions === true
-    this.revealPath = options.revealPath ?? defaultRevealLocalPath
+    this.revealPath = options.revealPath ?? revealLocalPath
     this.reportUnwatchError = options.onUnwatchError ?? defaultReportUnwatchError
   }
 

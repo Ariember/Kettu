@@ -3,6 +3,7 @@
 // Never reads ~/.ssh, runs ssh commands, or opens real network connections.
 import assert from 'node:assert/strict'
 import console from 'node:console'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import { link, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -106,7 +107,18 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     assert.equal(mockHost.vaults[0].enabled, false)
     assert.equal(mockHost.secrets.length, 1)
 
-    const svc = new SshService(createCtx(profile), ssh)
+    const files = []
+    let editorAvailable = true
+    const svc = new SshService(createCtx(profile), ssh, {
+      edit: async (file) => {
+        files.push(['edit', file])
+        return editorAvailable
+      },
+      reveal: async (file) => {
+        files.push(['reveal', file])
+        return true
+      },
+    })
     const initial = await svc.handle(0, 1, { action: 'get' })
     assert.equal(initial.enabled, false)
     assert.equal(initial.encryptedSecrets, true)
@@ -158,11 +170,30 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     assert.equal(prodCand.gitOnly, false)
     assert.equal(gitCand.gitOnly, true)
 
+    for (const patch of [
+      { aliases: ['unknown', 'prod-api'] },
+      { group: 'illegal group' },
+      { aliases: ['prod-api', 'prod-api'] },
+    ]) {
+      await assert.rejects(
+        svc.handle(0, 6, {
+          action: 'importConfig',
+          importToken: discovered.importToken,
+          aliases: ['prod-api'],
+          tier: 'production',
+          confirmed: true,
+          expectedRevision: discovered.revision,
+          ...patch,
+        }),
+        { code: 'invalid_request' },
+      )
+    }
     const afterImport = await svc.handle(0, 6, {
       action: 'importConfig',
       importToken: discovered.importToken,
       aliases: ['prod-api'],
       tier: 'production',
+      group: 'Prod',
       confirmed: true,
       expectedRevision: discovered.revision,
     })
@@ -172,6 +203,60 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     assert.equal(afterImport.servers[0].tier, 'production')
     assert.equal(afterImport.servers[0].signIn, 'ssh_config')
     assert.equal(afterImport.servers[0].hasHostKey, false)
+    const imported = afterImport.servers[0]
+    assert.deepEqual(imported.groups, ['Prod'])
+    const openConfig = (patch = {}) =>
+      svc.handle(0, 9, {
+        action: 'openConfig',
+        serverId: imported.id,
+        expectedRevision: afterImport.revision,
+        confirmed: true,
+        ...patch,
+      })
+    await assert.rejects(openConfig({ confirmed: false }), { code: 'operation_restricted' })
+    await assert.rejects(openConfig({ path: fakeConfigFile }), { code: 'unexpected_field' })
+    await assert.rejects(openConfig({ expectedRevision: afterImport.revision - 1 }), {
+      code: 'conflict',
+    })
+    await assert.rejects(openConfig({ serverId: 'missing' }), { code: 'not_found' })
+    assert.deepEqual(files, [])
+    assert.deepEqual(await openConfig(), { result: 'opened' })
+    editorAvailable = false
+    assert.deepEqual(await openConfig(), { result: 'revealed' })
+    assert.deepEqual(files, [
+      ['edit', fakeConfigFile],
+      ['edit', fakeConfigFile],
+      ['reveal', fakeConfigFile],
+    ])
+    const configText = await readFile(fakeConfigFile)
+    await writeFile(fakeConfigFile, Buffer.concat([configText, Buffer.from([0])]))
+    await assert.rejects(openConfig(), { code: 'operation_restricted' })
+    await writeFile(fakeConfigFile, configText)
+    const secondLink = path.join(fakeSshDir, 'linked-config')
+    await link(fakeConfigFile, secondLink)
+    await assert.rejects(openConfig(), { code: 'operation_restricted' })
+    await rm(secondLink)
+    assert.equal(files.length, 3)
+    assert.equal((await svc.handle(0, 9, { action: 'get' })).revision, afterImport.revision)
+    const editImported = (changes) =>
+      svc.handle(0, 6, {
+        action: 'upsertServer',
+        id: imported.id,
+        alias: imported.alias,
+        host: imported.host,
+        username: imported.username,
+        port: imported.port,
+        tier: imported.tier,
+        signIn: imported.signIn,
+        confirmed: true,
+        expectedRevision: afterImport.revision,
+        ...changes,
+      })
+    await assert.rejects(editImported({ host: 'new.example' }), { code: 'operation_restricted' })
+    await assert.rejects(editImported({ jumpServerId: 'no' }), { code: 'operation_restricted' })
+    const annotated = await editImported({ note: 'Annotated' })
+    assert.deepEqual(annotated.servers[0].groups, ['Prod'])
+    assert.equal(annotated.servers[0].note, 'Annotated')
 
     // 4. Add SSH Agent credential + encrypted password credential, then add/edit/delete manual server.
     const withAgentCred = await svc.handle(0, 7, {
@@ -180,7 +265,7 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       authType: 'ssh_agent',
       agentProvider: 'system',
       confirmed: true,
-      expectedRevision: afterImport.revision,
+      expectedRevision: annotated.revision,
     })
     assert.equal(withAgentCred.credentials.length, 1)
     const agentCredId = withAgentCred.credentials[0].id
@@ -207,6 +292,8 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       username: 'alice',
       tier: 'standard',
       note: 'staging box',
+      group: 'Lab',
+      jumpServerId: imported.id,
       signIn: 'credential',
       credentialId: agentCredId,
       confirmed: true,
@@ -215,6 +302,27 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     const devServer = withManual.servers.find((s) => s.alias === 'dev-box')
     assert.ok(devServer)
     assert.equal(devServer.credentialName, 'System Agent')
+    assert.deepEqual(devServer.groups, ['Lab'])
+    assert.equal(devServer.jumpServerId, imported.id)
+    assert.equal(devServer.source, 'manual')
+    for (const jumpServerId of [devServer.id, 'unknown']) {
+      await assert.rejects(
+        svc.handle(0, 10, {
+          action: 'upsertServer',
+          id: devServer.id,
+          alias: 'dev-box',
+          host: '10.0.0.20',
+          port: 22,
+          username: 'alice',
+          tier: 'standard',
+          signIn: 'credential',
+          jumpServerId,
+          confirmed: true,
+          expectedRevision: withManual.revision,
+        }),
+        { code: 'invalid_request' },
+      )
+    }
 
     const afterEdit = await svc.handle(0, 10, {
       action: 'upsertServer',
@@ -225,12 +333,16 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       username: 'alice',
       tier: 'standard',
       note: 'updated',
+      group: '',
+      jumpServerId: null,
       signIn: 'credential',
       credentialId: agentCredId,
       confirmed: true,
       expectedRevision: withManual.revision,
     })
     assert.equal(afterEdit.servers.find((s) => s.id === devServer.id).port, 2200)
+    assert.deepEqual(afterEdit.servers.find((s) => s.id === devServer.id).groups, [])
+    assert.equal(afterEdit.servers.find((s) => s.id === devServer.id).jumpServerId, null)
 
     // 5. handleEvent handles ONLY host:ssh-audit & host:ssh-probe-results; audit projection omits command/path/summary.
     assert.equal(ssh.handleEvent({ type: 'host:ready' }), false)
@@ -296,6 +408,306 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       afterDelete.servers.some((s) => s.id === devServer.id),
       false,
     )
+    // Credentials are tested with a temporary, throwaway EC key only.
+    const { privateKey } = generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      privateKeyEncoding: {
+        type: 'sec1',
+        format: 'pem',
+        cipher: 'aes-256-cbc',
+        passphrase: SECRET_CANARY,
+      },
+    })
+    const keyFile = path.join(root, 'fixture-key')
+    await writeFile(keyFile, privateKey, { mode: 0o600 })
+    const command = (fields) =>
+      svc.handle(0, 30, {
+        action: 'upsertCredential',
+        name: 'My key',
+        authType: 'managed_key',
+        expectedRevision: afterDelete.revision,
+        confirmed: true,
+        ...fields,
+      })
+    const inspect = (fields) =>
+      svc.handle(0, 31, {
+        action: 'inspectKeyFile',
+        expectedRevision: afterDelete.revision,
+        confirmed: true,
+        keyFilePath: keyFile,
+        ...fields,
+      })
+    const input = { keyFilePath: keyFile, passphrase: SECRET_CANARY }
+    await assert.rejects(inspect({ confirmed: false }), { code: 'operation_restricted' })
+    await assert.rejects(inspect({ expectedRevision: afterDelete.revision + 1 }), {
+      code: 'conflict',
+    })
+    await assert.rejects(inspect({ keyFilePath: 'relative' }), { code: 'invalid_request' })
+    await assert.rejects(inspect({ keyFilePath: '//not-a-host/key' }), { code: 'invalid_request' })
+    assert.deepEqual(await inspect(), { format: 'pem', encrypted: true })
+    const hardlink = path.join(root, 'second-name')
+    await link(keyFile, hardlink)
+    await assert.rejects(command(input), { code: 'invalid_request' })
+    await rm(hardlink)
+    await assert.rejects(command({ ...input, confirmed: false }), { code: 'operation_restricted' })
+    await assert.rejects(command({ ...input, expectedRevision: afterDelete.revision + 1 }), {
+      code: 'conflict',
+    })
+    await assert.rejects(command({ ...input, passphrase: 'wrong' }), { code: 'invalid_request' })
+    await assert.rejects(command({ ...input, privateKey }), { code: 'invalid_request' })
+    await assert.rejects(command({ ...input, password: SECRET_CANARY }), {
+      code: 'unexpected_field',
+    })
+    await assert.rejects(command({ privateKey: 'x'.repeat(65537) }), { code: 'invalid_request' })
+    await assert.rejects(command({ authType: 'ssh_agent', agentPublicKey: privateKey }), {
+      code: 'invalid_request',
+    })
+    await assert.rejects(command({ authType: 'ssh_agent', agentProvider: 'custom' }), {
+      code: 'invalid_request',
+    })
+    await assert.rejects(command({ authType: 'ssh_agent', agentSocketPath: keyFile }), {
+      code: 'invalid_request',
+    })
+    const managed = await command(input)
+    assert.equal(managed.revision, afterDelete.revision + 1)
+    const created = managed.credentials.find((x) => x.authType === 'managed_key')
+    assert.equal(created.hasPassphrase, true)
+    assert.equal(created.hasKeyFile, false)
+    const edited = await command({
+      id: created.id,
+      name: 'Renamed',
+      expectedRevision: managed.revision,
+    })
+    assert.equal(edited.credentials.find((x) => x.id === created.id).name, 'Renamed')
+    assert.equal(edited.credentials.length, managed.credentials.length)
+    const pasted = await command({
+      id: created.id,
+      name: 'Replaced',
+      privateKey,
+      passphrase: SECRET_CANARY,
+      expectedRevision: edited.revision,
+    })
+    const local = await command({
+      ...input,
+      authType: 'key_file',
+      name: 'Local file',
+      expectedRevision: pasted.revision,
+    })
+    const reference = local.credentials.find((x) => x.authType === 'key_file')
+    assert.equal(reference.hasPassphrase, true)
+    assert.equal(reference.hasKeyFile, true)
+    const kept = await command({
+      id: reference.id,
+      authType: 'key_file',
+      name: 'Local renamed',
+      expectedRevision: local.revision,
+    })
+    assert.equal(kept.credentials.find((x) => x.id === reference.id).hasPassphrase, true)
+    const agentSocketPath =
+      process.platform === 'win32' ? '\\\\.\\pipe\\fixture-agent' : '/tmp/fixture-agent'
+    const agentPublicKey = 'SHA256:' + Buffer.alloc(32, 7).toString('base64')
+    const custom = await command({
+      name: 'Custom',
+      authType: 'ssh_agent',
+      agentProvider: 'custom',
+      agentSocketPath,
+      agentPublicKey,
+      expectedRevision: kept.revision,
+    })
+    const row = custom.credentials.find((x) => x.agentProvider === 'custom')
+    assert.equal(row.hasAgentKeyFilter, true)
+    const retained = await command({
+      id: row.id,
+      name: 'Custom renamed',
+      authType: 'ssh_agent',
+      agentProvider: 'custom',
+      expectedRevision: custom.revision,
+    })
+    assert.equal(retained.credentials.find((x) => x.id === row.id).hasAgentKeyFilter, true)
+    for (const response of [managed, edited, pasted, local, kept, custom, retained]) {
+      const projected = JSON.stringify(response)
+      for (const hidden of [
+        SECRET_CANARY,
+        'PRIVATE KEY',
+        'fixture-key',
+        'fixture-agent',
+        'SHA256:',
+      ]) {
+        assert.equal(projected.includes(hidden), false)
+      }
+    }
+    const encryptedDisk = await readFile(path.join(profile, 'ssh-secrets.json'), 'utf8')
+    assert.equal(JSON.parse(encryptedDisk).encrypted, true)
+    assert(!encryptedDisk.includes(SECRET_CANARY))
+    assert(!encryptedDisk.includes('PRIVATE KEY'))
+
+    // Pasted lists are parsed by the same code as Electron. Only the current
+    // reviewed batch may be added, without resolving any local SSH config.
+    const callsBeforeCsv = resolveCalls
+    const csv = (text) => svc.handle(0, 21, { action: 'previewCsv', text })
+    const first = await csv('abandoned, john@abandoned.example')
+    const selected = await csv(
+      [
+        '# ignored',
+        'worker, alex@batch.example:2020, Team|Lab, prod',
+        'ana@extra.example',
+        'WORKER, bob@duplicate.example',
+        'prod-api, sam@existing.example',
+        'bad, sam:' + SECRET_CANARY + '@bad.example',
+        'invalid, bob@invalid.example:notaport',
+      ].join('\n'),
+    )
+    assert.equal(selected.ready, 2)
+    assert.equal(selected.skipped, 1)
+    assert.deepEqual(selected.errors, [
+      { line: 4, code: 'duplicate' },
+      { line: 6, code: 'user' },
+      { line: 7, code: 'port' },
+    ])
+    assert.equal(selected.revision, retained.revision)
+    assert(!JSON.stringify(selected).includes(SECRET_CANARY))
+    assert(!JSON.stringify(selected).includes('.example'))
+    assert.equal(
+      (await svc.handle(0, 22, { action: 'get' })).servers.length,
+      retained.servers.length,
+    )
+    const accept = (overrides) =>
+      svc.handle(0, 23, {
+        action: 'importCsv',
+        credentialId: agentCredId,
+        confirmed: true,
+        expectedRevision: selected.revision,
+        importToken: selected.importToken,
+        ...overrides,
+      })
+    await assert.rejects(accept({ confirmed: false }), { code: 'operation_restricted' })
+    await assert.rejects(accept({ importToken: first.importToken }), { code: 'conflict' })
+    await assert.rejects(accept({ credentialId: 'missing' }), { code: 'invalid_request' })
+    await assert.rejects(accept({ importToken: discovered.importToken }), {
+      code: 'invalid_request',
+    })
+    await assert.rejects(accept({ configFile: fakeConfigFile }), { code: 'unexpected_field' })
+    const added = await accept()
+    assert.equal(added.importedCount, 2)
+    assert.equal(added.skippedCount, 0)
+    const worker = added.servers.find((s) => s.alias === 'worker')
+    assert.equal(worker.credentialId, agentCredId)
+    assert.equal(worker.source, 'manual')
+    await assert.rejects(openConfig({ serverId: worker.id, expectedRevision: added.revision }), {
+      code: 'operation_restricted',
+    })
+    assert.equal(files.length, 3)
+    assert.deepEqual(worker.groups, ['Team', 'Lab'])
+    assert.equal(worker.tier, 'production')
+    assert.equal(worker.port, 2020)
+    assert(!JSON.stringify(added).includes(SECRET_CANARY))
+    await assert.rejects(accept(), { code: 'conflict' })
+    await assert.rejects(accept({ expectedRevision: added.revision }), { code: 'conflict' })
+    await assert.rejects(csv('a'.repeat(65537)), { code: 'invalid_request' })
+    await assert.rejects(csv('a@a\0'), { code: 'invalid_request' })
+    assert.equal(resolveCalls, callsBeforeCsv)
+
+    // Simulated, persisted host-key results only. No SSH processes or network.
+    const eventFor = (server, patch) => ({
+      type: 'host:ssh-probe-results',
+      results: [
+        {
+          serverId: server.id,
+          alias: server.alias,
+          host: server.host,
+          port: server.port,
+          username: server.username,
+          status: 'new_fingerprint',
+          algorithm: 'ssh-ed25519',
+          trustedFile: SECRET_CANARY,
+          ...patch,
+        },
+      ],
+    })
+    const fresh = () => svc.handle(0, 24, { action: 'refresh' })
+    const syntheticKey = (byte) => {
+      const publicKey = Buffer.concat([
+        Buffer.from([0, 0, 0, 11]),
+        Buffer.from('ssh-ed25519'),
+        Buffer.from([0, 0, 0, 32]),
+        Buffer.alloc(32, byte),
+      ])
+      return {
+        fingerprint:
+          'SHA256:' + createHash('sha256').update(publicKey).digest('base64').replace(/=+$/, ''),
+        publicKeyBase64: publicKey.toString('base64'),
+      }
+    }
+    const firstKey = syntheticKey(1)
+    const newKey = syntheticKey(2)
+    ssh.handleEvent(eventFor(worker, { host: 'prior-address.example', ...firstKey }))
+    assert.equal((await fresh()).revision, added.revision)
+    ssh.handleEvent(eventFor(worker, firstKey))
+    const offered = await fresh()
+    const offeredKey = offered.servers.find((s) => s.id === worker.id).keyReview
+    assert.deepEqual(offeredKey, {
+      algorithm: 'ssh-ed25519',
+      fingerprint: firstKey.fingerprint,
+      expected: null,
+    })
+    assert(!JSON.stringify(offered).includes(SECRET_CANARY))
+    assert(!JSON.stringify(offered).includes(firstKey.publicKeyBase64))
+    const trust = (server, snapshot, review, patch) =>
+      svc.handle(0, 25, {
+        action: 'trustKey',
+        serverId: server.id,
+        ...review,
+        confirmed: true,
+        expectedRevision: snapshot.revision,
+        ...patch,
+      })
+    await assert.rejects(trust(worker, offered, offeredKey, { confirmed: false }), {
+      code: 'operation_restricted',
+    })
+    await assert.rejects(trust(worker, offered, offeredKey, { hostPattern: '*' }), {
+      code: 'unexpected_field',
+    })
+    await assert.rejects(trust(worker, offered, offeredKey, { fingerprint: newKey.fingerprint }), {
+      code: 'conflict',
+    })
+    assert.equal((await fresh()).servers.find((s) => s.id === worker.id).hasHostKey, false)
+    const trusted = await trust(worker, offered, offeredKey)
+    assert.equal(trusted.servers.find((s) => s.id === worker.id).hasHostKey, true)
+    assert.equal(trusted.servers.find((s) => s.id === worker.id).keyReview, null)
+    assert.deepEqual(trusted.servers.find((s) => s.id === worker.id).trustedKey, {
+      algorithm: 'ssh-ed25519',
+      fingerprint: firstKey.fingerprint,
+      source: 'vault',
+    })
+    assert.equal(JSON.stringify(trusted).includes(firstKey.publicKeyBase64), false)
+    assert.equal(JSON.stringify(trusted).includes(SECRET_CANARY), false)
+    ssh.handleEvent(
+      eventFor(worker, {
+        status: 'mismatch',
+        ...newKey,
+        expectedFingerprint: firstKey.fingerprint,
+      }),
+    )
+    const changed = await fresh()
+    const changedKey = changed.servers.find((s) => s.id === worker.id).keyReview
+    assert.equal(changedKey.expected, firstKey.fingerprint)
+    await assert.rejects(trust(worker, offered, offeredKey), { code: 'conflict' })
+    await assert.rejects(trust(worker, changed, changedKey, { expected: null }), {
+      code: 'conflict',
+    })
+    await trust(worker, changed, changedKey)
+    ssh.handleEvent(eventFor(imported, { ...newKey, hostPattern: '*' }))
+    assert.equal((await fresh()).servers.find((s) => s.id === imported.id).keyReview, null)
+    ssh.handleEvent(eventFor(imported, { ...newKey, publicKeyBase64: firstKey.publicKeyBase64 }))
+    assert.equal((await fresh()).servers.find((s) => s.id === imported.id).keyReview, null)
+    ssh.handleEvent(eventFor(imported, newKey))
+    const incoming = await fresh()
+    const configKey = incoming.servers.find((s) => s.id === imported.id).keyReview
+    assert.equal(configKey.fingerprint, newKey.fingerprint)
+    await trust(imported, incoming, configKey)
+    const knownHosts = await readFile(path.join(profile, 'ssh-known-hosts'), 'utf8')
+    assert.equal(knownHosts.trim(), '[10.0.0.10]:2222 ssh-ed25519 ' + newKey.publicKeyBase64)
+    assert.equal(resolveCalls, callsBeforeCsv)
     await ssh.close()
 
     // 6. Without OS encryption: ssh_config & ssh_agent work, managed_password is strictly refused (no plaintext fallback).
@@ -317,6 +729,19 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
         }),
       { name: 'PreviewError', code: 'operation_restricted' },
     )
+    for (const authType of ['managed_key', 'key_file']) {
+      await assert.rejects(
+        noEncSvc.handle(0, 2, {
+          action: 'upsertCredential',
+          name: 'Blocked',
+          authType,
+          ...input,
+          confirmed: true,
+          expectedRevision: noEncSnap.revision,
+        }),
+        { code: 'operation_restricted' },
+      )
+    }
     const okAgent = await noEncSvc.handle(0, 3, {
       action: 'upsertCredential',
       name: 'Agent Only',

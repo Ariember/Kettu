@@ -18,9 +18,11 @@ import {
   usableWorkflow,
   type ApprovedWorkflow,
   type AutoModelCandidate,
+  type GithubWorkflowReview,
   type Workflow,
   type WorkflowAddSource,
   type WorkflowEntry,
+  type WorkflowListingReview,
   type WorkflowOrigin,
   type WorkflowProblem,
   type WorkflowSaveParams,
@@ -631,6 +633,7 @@ export class WorkflowLibrary {
   async installListing(
     text: string,
     origin: CommunityOrigin,
+    reviewed?: WorkflowListingReview,
   ): Promise<{ entry: WorkflowEntry; updated: boolean }> {
     if (Buffer.byteLength(text, 'utf8') > WORKFLOW_FILE_BYTES)
       throw invalidParams(t('workflow.tooLarge'))
@@ -647,11 +650,31 @@ export class WorkflowLibrary {
       ([, record]) =>
         record.origin?.kind === 'community' && record.origin.listingId === origin.listingId,
     )?.[0]
-    if (id === undefined)
+    if (id === undefined) {
+      // An update cannot recreate a workflow removed while the download was in flight.
+      if (reviewed) throw new HostError('conflict', t('workflow.changedSinceShown'))
       return { entry: await this.write(text, 'community', origin), updated: false }
-    await mkdir(this.deps.dir, { recursive: true })
-    await writeFileAtomic(this.fileOf(id), text)
+    }
     const record = this.data.entries[id]!
+    if (reviewed) {
+      const current = await this.readOne(id)
+      if (
+        id !== reviewed.workflowId ||
+        this.data.entries[id] !== record ||
+        record.origin?.kind !== 'community' ||
+        record.origin.listingId !== origin.listingId ||
+        record.origin.version !== reviewed.fromVersion ||
+        origin.version !== reviewed.toVersion ||
+        reviewed.fromVersion === reviewed.toVersion ||
+        current.text === null ||
+        current.hash !== reviewed.hash
+      ) {
+        throw new HostError('conflict', t('workflow.changedSinceShown'))
+      }
+    } else {
+      await mkdir(this.deps.dir, { recursive: true })
+    }
+    await writeFileAtomic(this.fileOf(id), text)
     record.origin = { ...origin }
     this.markReplaced(record, text)
     this.save()
@@ -744,13 +767,29 @@ export class WorkflowLibrary {
    * Reads a GitHub workflow again; a changed file replaces it and waits for approval again. Resolves
    * to whether it changed.
    */
-  async update(workflowId: string): Promise<{ entry: WorkflowEntry; changed: boolean }> {
+  async update(
+    workflowId: string,
+    reviewed?: GithubWorkflowReview,
+  ): Promise<{ entry: WorkflowEntry; changed: boolean }> {
     const record = this.data.entries[workflowId]
     if (record?.origin?.kind !== 'github') throw invalidParams(t('workflow.notFromGithub'))
+    if (reviewed && workflowHash(record.origin.url) !== reviewed.sourceHash) {
+      throw new HostError('conflict', t('workflow.changedSinceShown'))
+    }
     const raw = githubRawUrl(record.origin.url)
     if (raw === null) throw invalidParams(t('workflow.notGithub'))
     const text = await this.download(raw)
     const current = await this.readOne(workflowId)
+    if (
+      reviewed &&
+      (this.data.entries[workflowId] !== record ||
+        record.origin.kind !== 'github' ||
+        workflowHash(record.origin.url) !== reviewed.sourceHash ||
+        current.text === null ||
+        current.hash !== reviewed.hash)
+    ) {
+      throw new HostError('conflict', t('workflow.changedSinceShown'))
+    }
     if (current.text === text)
       return { entry: this.entryOf(current, record.source), changed: false }
     if (Buffer.byteLength(text, 'utf8') > WORKFLOW_FILE_BYTES)

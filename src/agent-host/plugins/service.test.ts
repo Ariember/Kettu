@@ -16,6 +16,7 @@ import { claudePluginFiles } from './claude-plugin-fixture'
 import { convertFolder } from './convert'
 import { addedAccess, pluginId, PluginsService, type PluginSettings } from './service'
 import { emptyPluginsFile, parsePluginsFile, type PluginsFile } from './store'
+import { pluginUpdateReview } from './update-review'
 
 const SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json'
 const MCP_SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json'
@@ -795,6 +796,45 @@ describe('updating a plugin', () => {
         servers: [{ name: 'local', type: 'stdio', change: 'changed' }],
       },
     })
+  })
+
+  it('binds reviewed updates, declines and rollbacks to the version seen before queuing', async () => {
+    const h = await host(emptyPluginsFile(), { autoUpdateSafeExtensions: false })
+    h.market.files = packageFiles()
+    const { id } = await h.plugins.install((await h.plugins.inspect(fromMarket)).token)
+    next(h, '1.1.0', packageFiles())
+    await h.plugins.checkUpdates(id)
+    const review = pluginUpdateReview(await h.plugins.view(id))
+    // The registry moves after review, before the next background check.
+    next(h, '1.2.0', packageFiles())
+    await expect(h.plugins.applyUpdate(id, review)).rejects.toMatchObject({ code: 'conflict' })
+    expect((await h.plugins.view(id)).revision).toBe('1.0.0')
+    await h.plugins.checkUpdates(id)
+    await expect(h.plugins.declineUpdate(id, review)).rejects.toMatchObject({ code: 'conflict' })
+    await expect(h.plugins.applyUpdate(id, review)).rejects.toMatchObject({ code: 'conflict' })
+    const latest = pluginUpdateReview(await h.plugins.view(id))
+    const applied = await h.plugins.applyUpdate(id, latest)
+    expect(applied.revision).toBe('1.2.0')
+    await expect(h.plugins.rollBack(id, latest)).rejects.toMatchObject({ code: 'conflict' })
+    const rolledBack = await h.plugins.rollBack(id, pluginUpdateReview(applied))
+    expect(rolledBack.revision).toBe('1.0.0')
+    next(h, '1.3.0', packageFiles())
+    await h.plugins.checkUpdates(id)
+    const declined = await h.plugins.declineUpdate(id, pluginUpdateReview(await h.plugins.view(id)))
+    expect(declined.availableUpdate).toBeNull()
+  })
+
+  it('does not grant changed access on a reviewed rollback', async () => {
+    const h = await host(emptyPluginsFile(), { autoUpdateSafeExtensions: false })
+    h.market.files = packageFiles(main, { ...script, permissions: ['tools', 'sessions.content'] })
+    const { id } = await h.plugins.install((await h.plugins.inspect(fromMarket)).token)
+    next(h, '1.1.0', packageFiles(main, { ...script, permissions: ['tools'] }))
+    await h.plugins.checkUpdates(id)
+    const installed = await h.plugins.applyUpdate(id, pluginUpdateReview(await h.plugins.view(id)))
+    await expect(h.plugins.rollBack(id, pluginUpdateReview(installed))).rejects.toMatchObject({
+      code: 'conflict',
+    })
+    expect((await h.plugins.view(id)).contents.permissions).toEqual(['tools'])
   })
 
   it('holds an update that asks for more permissions, with what it adds', async () => {

@@ -22,6 +22,7 @@ const REAP_INTERVAL: Duration = Duration::from_millis(20);
 pub(super) enum Target {
     Test,
     Live { zh: bool },
+    LiveWithLanguage { system_zh: bool, launch_zh: bool },
 }
 
 impl Target {
@@ -34,7 +35,9 @@ impl Target {
             node.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
             node.arg(match self {
                 Self::Test => "native/desktop/preview/run.mjs",
-                Self::Live { .. } => "native/desktop/preview/run-live.mjs",
+                Self::Live { .. } | Self::LiveWithLanguage { .. } => {
+                    "native/desktop/preview/run-live.mjs"
+                }
             });
             node
         };
@@ -44,9 +47,18 @@ impl Target {
             node.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
         node.stdin(Stdio::piped()).stdout(Stdio::piped());
-        if let Self::Live { zh } = self {
+        node.env_remove("KETTU_GPUI_DEBUG_RUN");
+        if let Self::Live { zh } | Self::LiveWithLanguage { system_zh: zh, .. } = self {
+            // The host additionally consumes a short-lived profile marker
+            // written by an explicit native confirmation. Neither suffices alone.
+            if std::env::args_os().any(|arg| arg == "--debug-run") {
+                node.env("KETTU_GPUI_DEBUG_RUN", "1");
+            }
             node.arg(if zh { "zh-CN" } else { "en" })
                 .stderr(Stdio::null());
+            if let Self::LiveWithLanguage { launch_zh, .. } = self {
+                node.arg(if launch_zh { "zh-CN" } else { "en" });
+            }
         }
         Ok(node)
     }
@@ -75,7 +87,7 @@ impl Target {
         // The persistent host must also flush its thread store and stop real agents.
         match self {
             Self::Test => Duration::from_secs(3),
-            Self::Live { .. } => LIVE_SHUTDOWN,
+            Self::Live { .. } | Self::LiveWithLanguage { .. } => LIVE_SHUTDOWN,
         }
     }
 }
@@ -454,6 +466,20 @@ mod tests {
     fn only_live_launches_the_real_host_with_a_known_locale() {
         for (target, args) in [
             (Target::Test, vec!["native/desktop/preview/run.mjs"]),
+            (
+                Target::LiveWithLanguage {
+                    system_zh: false,
+                    launch_zh: true,
+                },
+                vec!["native/desktop/preview/run-live.mjs", "en", "zh-CN"],
+            ),
+            (
+                Target::LiveWithLanguage {
+                    system_zh: true,
+                    launch_zh: false,
+                },
+                vec!["native/desktop/preview/run-live.mjs", "zh-CN", "en"],
+            ),
             (
                 Target::Live { zh: true },
                 vec!["native/desktop/preview/run-live.mjs", "zh-CN"],

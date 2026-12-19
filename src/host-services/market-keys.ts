@@ -9,6 +9,7 @@ import type { McpInstallEntry } from '@shared/mcp-discovery'
 import { randomBytes } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { BOT_CHANNEL_CONNECTION_ID } from '@shared/plugin-bot-channels'
 import { PLUGIN_ID } from '@shared/plugins'
 import { PROVIDER_ID_RE, PROVIDER_MAX_COUNT } from '@shared/providers'
@@ -840,17 +841,26 @@ export class MarketKeys {
     return this.readOnly !== null
   }
 
+  canSyncEncrypted(): boolean {
+    return !this.readOnly && !this.storedPlainText
+  }
+
   /** Applies E2EE synced secrets (upserts & deletes) atomically without ever touching `backupKey`. */
-  async applySyncSecrets(patch: {
-    providerKeys?: Record<string, string | null>
-    mcpValues?: Record<string, Record<string, string> | null>
-    mcpOauth?: Record<string, string | null>
-    agentEnv?: Record<string, Record<string, string> | null>
-    pluginSecrets?: Record<string, Record<string, string> | null>
-    botWebhookSecrets?: Record<string, string | null>
-    botChannelSecrets?: Record<string, Record<string, string> | null>
-  }): Promise<void> {
+  async applySyncSecrets(
+    patch: {
+      providerKeys?: Record<string, string | null>
+      mcpValues?: Record<string, Record<string, string> | null>
+      mcpOauth?: Record<string, string | null>
+      agentEnv?: Record<string, Record<string, string> | null>
+      pluginSecrets?: Record<string, Record<string, string> | null>
+      botWebhookSecrets?: Record<string, string | null>
+      botChannelSecrets?: Record<string, Record<string, string> | null>
+    },
+    options?: { requireEncryption: true },
+  ): Promise<void> {
     await this.run(async () => {
+      if (options?.requireEncryption && !this.canSyncEncrypted())
+        throw new MarketKeysError('unavailable', 'Encrypted storage unavailable')
       if (this.readOnly) return
       const keys: Keys = new Map(Array.from(this.contents.keys, ([k, v]) => [k, new Map(v)]))
       const oauth = new Map(this.contents.oauth)
@@ -1013,8 +1023,21 @@ export class MarketKeys {
         backupKey: this.contents.backupKey,
         providerKeys,
       }
+      if (options?.requireEncryption) {
+        // A rejected or truncated sync write must not advance the reviewed version.
+        const staged = contentsObject(next)
+        for (const [name, changes] of Object.entries(patch)) {
+          const field = name === 'mcpValues' ? 'values' : name === 'mcpOauth' ? 'oauth' : name
+          const values = staged[field as keyof MarketKeysPush]
+          for (const [id, expected] of Object.entries(changes)) {
+            const actual =
+              typeof values === 'object' && Object.hasOwn(values, id) ? values[id] : null
+            if (!isDeepStrictEqual(actual, expected)) throw invalid('Invalid sync entry')
+          }
+        }
+      }
       if (!sameContents(next, this.contents)) {
-        await this.commit(next, true)
+        await this.commit(next, true, options?.requireEncryption)
       }
     })
   }
@@ -1052,8 +1075,12 @@ export class MarketKeys {
    * Takes `next`. A change the user made is kept only once written; a removal is used at once, so
    * the agent host never keeps the keys of a server that is gone.
    */
-  private async commit(next: Contents, writeFirst: boolean): Promise<void> {
-    if (writeFirst) await this.save(next)
+  private async commit(
+    next: Contents,
+    writeFirst: boolean,
+    requireEncryption = false,
+  ): Promise<void> {
+    if (writeFirst) await this.save(next, requireEncryption)
     this.contents = next
     this.options.changed(this.contentsForHost())
     if (!writeFirst && !this.readOnly) await this.save(next)
@@ -1075,7 +1102,10 @@ export class MarketKeys {
       return
     }
     const encrypted = await cipher.available()
-    if (!encrypted && (requireEncryption || !plainTextAllowed)) {
+    if (
+      (!encrypted && (requireEncryption || !plainTextAllowed)) ||
+      (requireEncryption && cipher.plainText())
+    ) {
       throw new MarketKeysError('unavailable', t('marketKeys.cannotEncrypt'))
     }
     this.storedPlainText = !encrypted

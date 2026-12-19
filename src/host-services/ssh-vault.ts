@@ -501,7 +501,7 @@ export class SshVault {
 
   async upsertServer(
     input: SshServerUpsertInput,
-    options?: { preserveId?: boolean; hostKey?: SshHostKey },
+    options?: { preserveId?: boolean; hostKey?: SshHostKey; preserveEnabled?: boolean },
   ): Promise<ManagedSshServer> {
     const alias = input.alias.trim()
     const host = input.host.trim()
@@ -584,7 +584,8 @@ export class SshVault {
     const authChanged =
       existing && (serverSignInMode(existing) !== signIn || existing.credentialId !== credentialId)
     const now = Date.now()
-    const firstServer = !existing && this.activeServerCount() === 0
+    // A metadata import cannot opt the device into SSH tool access.
+    const firstServer = !options?.preserveEnabled && !existing && this.activeServerCount() === 0
 
     // Preserve remote stable id during cross-machine sync (including reviving a soft-deleted id).
     const preservedId =

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { platform } from 'node:process'
 import type { AgentOptions, AgentStatus, HostParams } from '@shared/agent-host'
+import { decodeProviderModelChoice, supportsModelProviders } from '@shared/agent-providers'
 import type { Platform } from '@shared/platform'
 import {
   harnessOf,
@@ -18,6 +19,7 @@ import { isValidAgyModelId } from '../../../src/agent-host/acp/agy-model'
 import { modeOf } from '../../../src/agent-host/codex/config'
 import { t } from '../../../src/agent-host/i18n'
 import { pathKey } from '../../../src/agent-host/paths'
+import { workflowAgents } from '../../../src/agent-host/workflow/host-agents'
 import { parseEntryId, PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
@@ -32,6 +34,8 @@ export interface LiveAgent {
   name: string
   state: 'available' | 'unchecked' | 'missing' | 'auth_required' | 'unavailable'
   models: Choice[]
+  /** Index of the local custom models, absent for remote or provider-only agents. */
+  customModelStart?: number
   modes: Choice[]
   model?: string
   mode?: string
@@ -57,6 +61,7 @@ interface CheckedAgent {
   agentId: AgentId
   project: string | null
   model?: Selection
+  customModelStart?: number
   mode?: Selection
   efforts: Map<string | undefined, Selection & { revision: string; picked?: string }>
 }
@@ -380,7 +385,107 @@ export class LiveAgents {
     private readonly port: HostRequester,
     private readonly catalog?: LiveAgentCatalog,
     private readonly hostPlatform: Platform = platform,
+    private readonly savedModels?: (agent: AgentId) => readonly string[],
   ) {}
+
+  private async modelSources(
+    status: AgentStatus,
+    entry: AgentOptions | undefined,
+    model: Selection | undefined,
+  ): Promise<Pick<CheckedAgent, 'model' | 'customModelStart'>> {
+    // Remote hosts never read the local profile. Their advertised choices remain authoritative.
+    if (!this.savedModels) return { model }
+    const harnessId = harnessOf(status.id)
+    const config = supportsModelProviders(harnessId)
+      ? await this.port.request('agentProviders.get', { agentId: status.id })
+      : undefined
+    const disabled = config?.officialDisabled === true
+    const choices = disabled
+      ? []
+      : (model?.choices ?? []).filter(
+          (c) => !c.id.startsWith('kettu_') && !decodeProviderModelChoice(c.id),
+        )
+    let value = disabled ? undefined : model?.value
+    if (config?.bindings.length) {
+      // Share route compatibility, default selection and enabled-model semantics with workflows.
+      // Only the bound provider choices are needed here, never any provider credentials.
+      const [bound] = workflowAgents({
+        statuses: [{ ...status, harnessId }],
+        catalog: [],
+        marketplace: { mcp: [], skills: [] },
+        options: () => null,
+        providers: await this.port.request('providers.list', undefined),
+        agentProviders: () => config,
+      })
+      for (const { value: id, name } of bound?.models ?? []) {
+        if (validId(id) && decodeProviderModelChoice(id) && validId(name)) {
+          choices.push({ id, name })
+        }
+      }
+      if (disabled || config.defaultSelection?.kind === 'provider') {
+        value = choices.find((c) => c.id === bound?.defaultModel)?.id ?? value
+      }
+    }
+    if (disabled && !choices.length) throw new PreviewError('agent_unavailable')
+    // Only synthesize the canonical model option for upstream provider-only agents.
+    // An existing non-model option must never be overridden by a model selection.
+    if (!model && (!choices.length || entry?.config.some((o) => o.id === 'model'))) {
+      if (disabled) throw new PreviewError('agent_unavailable')
+      return {}
+    }
+    return {
+      model: {
+        optionId: model?.optionId ?? 'model',
+        choices,
+        value: choices.some((c) => c.id === value) ? value : undefined,
+      },
+      ...(!disabled && { customModelStart: choices.length }),
+    }
+  }
+
+  private currentModel(checked: CheckedAgent): Selection | undefined {
+    const { agentId, model, customModelStart } = checked
+    if (!model || customModelStart === undefined || !this.savedModels) return model
+    // Re-read the *persisted* list at the point of use. An untrusted draft cannot introduce an
+    // arbitrary id, retain a removed custom model, or manufacture a provider choice.
+    model.choices.length = customModelStart
+    const ids = new Set(model.choices.map((c) => c.id))
+    for (const raw of this.savedModels(agentId)) {
+      const id = raw.trim()
+      if (
+        !validId(id) ||
+        id.length > 200 ||
+        ids.has(id) ||
+        id.startsWith('kettu_') ||
+        id.startsWith('kettu-provider:') ||
+        (harnessOf(agentId) === 'antigravity' && !isValidAgyModelId(id))
+      )
+        continue
+      ids.add(id)
+      model.choices.push({ id, name: `Custom/${id}` })
+    }
+    return model
+  }
+
+  /** An agent preview or draft can outlive edits made in Settings. The host must still offer
+   * the selected provider model and allow the official source at the point of use. */
+  async validateModelSource(agent: string, project: string | null, model?: string): Promise<void> {
+    const checked = this.checked
+    if (!checked || checked.agentId !== agent || checked.project !== project)
+      throw new PreviewError('agent_unavailable')
+    if (!this.savedModels || !supportsModelProviders(harnessOf(checked.agentId))) return
+    const status = requireStatusInstalled(await this.resolveStatus(checked.agentId))
+    const refreshed = await this.modelSources(status, undefined, this.currentModel(checked))
+    if (checked !== this.checked) throw new PreviewError('agent_unavailable')
+    if (model !== undefined && !refreshed.model?.choices.some((choice) => choice.id === model))
+      throw new PreviewError('agent_unavailable')
+    if (model === undefined && refreshed.model?.value !== checked.model?.value)
+      throw new PreviewError('agent_unavailable')
+  }
+
+  modelChoices(): Choice[] {
+    return structuredClone((this.checked && this.currentModel(this.checked)?.choices) ?? [])
+  }
 
   private needsRetry(agent: AgentId): boolean {
     return this.catalog ? this.catalog.needsRetry(agent) : this.failed.has(agent)
@@ -478,15 +583,28 @@ export class LiveAgents {
       // Both option reads can resolve after marking the agent as requiring sign-in.
       const status = requireStatusInstalled(await this.resolveStatus(agent))
       if (stale()) throw new PreviewError('agent_unavailable')
-      const model = selection(entry, project, 'model', this.hostPlatform)
+      const sources = await this.modelSources(
+        status,
+        entry,
+        selection(entry, project, 'model', this.hostPlatform),
+      )
+      if (stale()) throw new PreviewError('agent_unavailable')
+      const { model, customModelStart } = sources
       const mode = selection(entry, project, 'mode', this.hostPlatform)
       this.clearFailed(agent)
-      this.checked = { agentId: agent, project, model, mode, efforts: draftLevels(entry, model) }
+      this.checked = {
+        agentId: agent,
+        project,
+        ...sources,
+        mode,
+        efforts: draftLevels(entry, model),
+      }
       return {
         id: agent,
         name: status.name,
         state: 'available',
-        models: structuredClone(model?.choices ?? []),
+        models: this.modelChoices(),
+        ...(customModelStart !== undefined && { customModelStart }),
         modes: structuredClone(mode?.choices ?? []),
         ...(model?.value && { model: model.value }),
         ...(mode?.value && { mode: mode.value }),
@@ -501,7 +619,10 @@ export class LiveAgents {
     const checked = this.checked
     if (!checked) throw new PreviewError('agent_unavailable')
     this.catalog?.assertUsable(checked.agentId)
-    if (model !== undefined && !checked.model?.choices.some((choice) => choice.id === model))
+    if (
+      model !== undefined &&
+      !this.currentModel(checked)?.choices.some((choice) => choice.id === model)
+    )
       throw new PreviewError('invalid_request')
     return checked.efforts.get(model)
   }
@@ -519,8 +640,8 @@ export class LiveAgents {
     this.catalog?.assertUsable(checked.agentId)
     // Only user picks override the host's current defaults, especially its permission mode.
     const options: Record<string, string> = {}
-    setChoice(options, checked.model, model)
     const effort = this.draftEffort(model)
+    setChoice(options, checked.model, model)
     setChoice(options, effort, effort?.picked)
     setChoice(options, checked.mode, mode)
     return {

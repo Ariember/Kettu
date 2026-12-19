@@ -25,6 +25,8 @@ pub(crate) struct HostInfo {
     pub(crate) usage: Option<SessionUsage>,
     pub(crate) plan: Option<UsagePlan>,
     #[serde(default)]
+    pub(crate) cache_expiry: Option<PromptCacheExpiry>,
+    #[serde(default)]
     pub(crate) cache_drop: Option<PromptCacheDrop>,
     #[serde(default)]
     pub(crate) interruption: Option<crate::recovery_live::Interruption>,
@@ -34,6 +36,15 @@ pub(crate) struct HostInfo {
     pub(crate) swarm: Option<SwarmSnapshot>,
     #[serde(default)]
     pub(crate) background_digest: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PromptCacheExpiry {
+    pub(crate) used: u64,
+    pub(crate) last_request_at: i64,
+    pub(crate) expires_at: i64,
+    pub(crate) estimate: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

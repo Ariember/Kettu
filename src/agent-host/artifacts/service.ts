@@ -219,12 +219,19 @@ import {
 import { COMPUTER_AUTO_MODE_TOOLS, COMPUTER_READ_TOOLS, COMPUTER_TOOLS } from '../computer/tools'
 import {
   ENTRY_MEMORY_TOOLS,
+  FORGET_MEMORY_TOOL,
   isMemoryToolName,
+  LIST_MEMORIES_TOOL,
   MEMORY_TOOL_NAMES,
   MEMORY_TOOLS,
+  memoryToolsFor,
   MemoryTools,
+  READ_MEMORY_TOOL,
+  REMEMBER_TOOL,
+  UPDATE_MEMORY_TOOL,
   type MemoryToolsDeps,
 } from '../memory/tools'
+import type { MemoryToolAccess } from '../memory/index-text'
 import {
   isSkillToolName,
   SKILL_TOOL_NAMES,
@@ -1090,6 +1097,15 @@ export class ArtifactService {
     await this.notifyToolsChanged()
   }
 
+  /** Refreshes grant tool revisions and cached memory-empty checks after memory switches change. */
+  async notifyMemoryConfigChanged(): Promise<void> {
+    for (const grant of this.grants.values()) {
+      grant.toolsRevision++
+      if ('sessionId' in grant) delete grant.memoryEmpty
+    }
+    await this.notifyToolsChanged()
+  }
+
   /**
    * 通知指定 Kettu 会话所关联授权下的所有活跃有状态 MCP 会话刷新工具列表（例如工作流步骤绑定或状态切换时）。
    */
@@ -1156,9 +1172,49 @@ export class ArtifactService {
     return this.startError
   }
 
-  /** Whether Kettu's memory is on, which lists its tools and their instructions. */
+  /** Whether Kettu's global/project memory is on. */
   private get memoryOn(): boolean {
     return this.memoryTools !== null && this.deps.memory?.service.enabled === true
+  }
+
+  /** Whether Kettu's Bot memory layer is enabled independently (defaults to `enabled` on stubs). */
+  private get botMemoryOn(): boolean {
+    const service = this.deps.memory?.service
+    if (this.memoryTools === null || !service) return false
+    return (service.botEnabled ?? service.enabled) === true
+  }
+
+  /** Whether `sessionId` belongs to a Bot (main/sibling/channel chat, work session, or Bot routine). */
+  private isBotSession(sessionId: string | null): boolean {
+    if (sessionId === null) return false
+    const role = this.sessionRoleOf(sessionId)
+    if (role.origin === 'bot_main' || role.origin === 'bot_work' || role.isBotRoutine === true) {
+      return true
+    }
+    const key = this.sessions.get(sessionId)
+    const grant = key === undefined ? undefined : this.grants.get(key)
+    const project = grant && 'project' in grant ? grant.project : ''
+    return Boolean(this.deps.memory?.botOf?.({ sessionId, project }))
+  }
+
+  /** Whether Kettu memory tools and guide hints are active for `sessionId`. */
+  private memoryEnabledFor(sessionId: string | null): boolean {
+    if (this.memoryOn) return true
+    if (!this.botMemoryOn) return false
+    return this.isBotSession(sessionId)
+  }
+
+  /** Whether any session attached to `grant` has Kettu memory active. */
+  private memoryEnabledForGrant(grant: Grant, sessionId: string | null): boolean {
+    if (sessionId !== null) return this.memoryEnabledFor(sessionId)
+    if (this.memoryOn) return true
+    if (!this.botMemoryOn) return false
+    if ('sessions' in grant) {
+      for (const id of grant.sessions) {
+        if (this.isBotSession(id)) return true
+      }
+    }
+    return false
   }
 
   /** Whether the host's Kettu account is signed in with Kettu's services on, for the Marketplace. */
@@ -1222,18 +1278,42 @@ export class ArtifactService {
     return KETTU_BUILTIN_GROUPS.filter((group) => explicit.has(group))
   }
 
+  /** 判断内置 MCP 的 `memory` 能力组是否已整体关闭（显式整组关闭或全部记忆工具已单关）。 */
+  isMemoryGroupDisabled(): boolean {
+    return this.effectiveDisabledGroups().includes('memory')
+  }
+
+  /** 返回指定会话当前有效的记忆 MCP 工具集合；记忆总开关关闭或全部记忆工具禁用时返回 null。 */
+  memoryAccessFor(sessionId: string | null = null): MemoryToolAccess | null {
+    if (!this.memoryEnabledFor(sessionId)) return null
+    const access: MemoryToolAccess = {
+      read: !this.isToolDisabledForSession(READ_MEMORY_TOOL, sessionId),
+      list: !this.isToolDisabledForSession(LIST_MEMORIES_TOOL, sessionId),
+      write: !this.isToolDisabledForSession(REMEMBER_TOOL, sessionId),
+      update: !this.isToolDisabledForSession(UPDATE_MEMORY_TOOL, sessionId),
+      forget: !this.isToolDisabledForSession(FORGET_MEMORY_TOOL, sessionId),
+    }
+    return access.read || access.list || access.write || access.update || access.forget
+      ? access
+      : null
+  }
+
   /** The features that are on, which decide what agents are told and which skills they get. */
   get guideFlags(): GuideFlags {
+    return this.guideFlagsFor(null)
+  }
+
+  private guideFlagsFor(sessionId: string | null): GuideFlags {
     const disabledGroups = this.effectiveDisabledGroups()
     const disabledSkills = this.deps.disabledBuiltinSkills?.()
-    const browserNavigateOff = this.isToolDisabledForSession('browser_navigate', null)
+    const browserNavigateOff = this.isToolDisabledForSession('browser_navigate', sessionId)
     return {
       computer: this.computerOn,
       market: this.marketOn,
       ...(this.deps.extensions !== undefined ? { extensions: true } : {}),
       suggest: this.workflowTools?.suggests ?? false,
       workflows: this.workflowTools?.enabled ?? true,
-      memory: this.memoryOn,
+      memory: this.memoryEnabledFor(sessionId),
       passwords: this.deps.terminals?.passwords?.() === true,
       ssh: (this.deps.ssh?.listed().length ?? 0) > 0,
       devices: this.devicesOn,
@@ -1262,11 +1342,12 @@ export class ArtifactService {
     listing: ToolListing = 'all',
     suggests: ServiceSuggestMode = false,
     plan = true,
+    sessionId?: string,
   ): string {
-    const flags = this.guideFlags
+    const flags = this.guideFlagsFor(sessionId ?? null)
     const text = guidePrompt(flags, skills, listing)
     // set_plan 的描述不再携带规则，所以凡是列出它的会话都在这里收到完整的 plan 规则（plan 组或 set_plan 关闭时同步省略）。
-    const planActive = plan && !this.isToolDisabledForSession(PLAN_TOOL, null)
+    const planActive = plan && !this.isToolDisabledForSession(PLAN_TOOL, sessionId ?? null)
     const withPlan = planActive ? `${text}\n\n${PLAN_PROMPT}` : text
     const mode = normalizeSuggestMode(suggests)
     if (mode === 'tool') return this.suggestTools ? `${withPlan}\n\n${SUGGEST_PROMPT}` : withPlan
@@ -1292,7 +1373,7 @@ export class ArtifactService {
   private async answeredTools(grant: Grant): Promise<Tool[]> {
     const listed = this.listedTools(grant)
     const tools =
-      'sessionId' in grant && (await grant.memoryEmpty)
+      'sessionId' in grant && (await (grant.memoryEmpty ??= this.memoryListsNothing(grant)))
         ? listed.map((tool) => {
             if (!ENTRY_MEMORY_TOOLS.has(tool.name)) return tool
             // 这几个工具的 _meta 只用来标记预先加载。
@@ -1329,11 +1410,16 @@ export class ArtifactService {
    */
   private async memoryListsNothing(grant: SessionGrant): Promise<boolean> {
     const memory = this.deps.memory
-    if (!memory || !this.memoryOn) return false
+    if (!memory || !this.memoryEnabledFor(grant.sessionId)) return false
     try {
       const caller = { sessionId: grant.sessionId, project: grant.project }
-      const { origin } = this.sessionRoleOf(grant.sessionId)
-      if (origin === 'bot_main' || origin === 'bot_work' || memory.botOf?.(caller)) return false
+      if (
+        (memory.service.botEnabled ?? memory.service.enabled) &&
+        this.isBotSession(grant.sessionId)
+      ) {
+        return false
+      }
+      if (!memory.service.enabled) return false
       return await memory.service.listsNothing(memory.projectOf(caller))
     } catch {
       return false
@@ -1435,14 +1521,32 @@ export class ArtifactService {
       folderSessions !== null
         ? (this.workflowTools?.listedForSessions(folderSessions) ?? [])
         : (this.workflowTools?.listed(sessionId) ?? [])
-    const guide = includeGuide ? [guideTool(this.guideFlags)] : []
+    const memoryTools =
+      grant === undefined && callerSessionId === undefined
+        ? this.memoryOn || this.botMemoryOn
+          ? MEMORY_TOOLS
+          : []
+        : sessionId !== null
+          ? memoryToolsFor({
+              globalProject: this.memoryOn,
+              bot: this.botMemoryOn && this.isBotSession(sessionId),
+            })
+          : folderSessions !== null
+            ? memoryToolsFor({
+                globalProject: this.memoryOn,
+                bot: this.botMemoryOn && [...folderSessions].some((id) => this.isBotSession(id)),
+              })
+            : this.memoryOn
+              ? MEMORY_TOOLS
+              : []
+    const guide = includeGuide ? [guideTool(this.guideFlagsFor(sessionId))] : []
     return [
       ...guide,
       ...(skills ? SKILL_TOOLS : []),
       ...serviceTools,
       // Without a session, as for the Marketplace's page, while some agent may get it.
       ...(this.suggestTools && (grant ? grant.suggests : true) ? SUGGEST_TOOLS : []),
-      ...(this.memoryOn ? MEMORY_TOOLS : []),
+      ...memoryTools,
       ...(this.marketOn ? MARKET_TOOLS : []),
       ...(this.deps.extensions ? EXTENSION_TOOLS : []),
       ...workflowTools,
@@ -1473,9 +1577,17 @@ export class ArtifactService {
           : null
     const folderSessions =
       callerSessionId === undefined && grant && 'sessions' in grant ? grant.sessions : null
-    const flags = this.guideFlags
-    const hasGuideTopics = guideTopics(flags).length > 0
-    return this.availableTools(grant, callerSessionId, !grant || hasGuideTopics).filter((tool) => {
+    const flags = this.guideFlagsFor(sessionId)
+    let hasGuideTopics = guideTopics(flags).length > 0
+    if (!hasGuideTopics && folderSessions !== null) {
+      for (const id of folderSessions) {
+        if (guideTopics(this.guideFlagsFor(id)).length > 0) {
+          hasGuideTopics = true
+          break
+        }
+      }
+    }
+    return this.availableTools(grant, callerSessionId, hasGuideTopics).filter((tool) => {
       if (folderSessions !== null) {
         // 共享目录授权下只要目录内任一活跃会话对该工具受保护（或全局未禁用），就保留在清单中，调用阶段再按具体会话把关。
         if (!this.isToolDisabledForSession(tool.name, null)) return true
@@ -1574,13 +1686,16 @@ export class ArtifactService {
     return entry(
       serverUrl,
       grant.token,
-      this.guidePrompt(true, listing, mode, effectivePlan),
+      this.guidePrompt(true, listing, mode, effectivePlan, grantSessionId ?? undefined),
       effectivePlan,
       mode,
       hasTieredHeld,
       revision,
       (name) =>
         (this.deps.computer?.enabled?.() === false && isComputerToolName(name)) ||
+        (this.memoryTools !== null &&
+          !this.memoryEnabledForGrant(grant, grantSessionId) &&
+          isMemoryToolName(name)) ||
         (grantSessionId !== null
           ? this.isToolDisabledForSession(name, grantSessionId)
           : !STEP_TOOL_NAMES.includes(name) && this.isToolDisabledForSession(name, null)),
@@ -1720,6 +1835,10 @@ export class ArtifactService {
     }
     const folderGrant = grant as FolderGrant
     const prevExposure = folderGrant.workflowExposure
+    const prevBotMemory =
+      !this.memoryOn &&
+      this.botMemoryOn &&
+      [...folderGrant.sessions].some((id) => this.isBotSession(id))
     if (this.sessions.get(sessionId) !== key) {
       this.leave(sessionId)
       folderGrant.sessions.add(sessionId)
@@ -1727,8 +1846,12 @@ export class ArtifactService {
     }
     if (own) folderGrant.own = true
     const nextExposure = this.workflowExposureOf(folderGrant)
+    const nextBotMemory =
+      !this.memoryOn &&
+      this.botMemoryOn &&
+      [...folderGrant.sessions].some((id) => this.isBotSession(id))
     folderGrant.workflowExposure = nextExposure
-    if (!created && nextExposure !== prevExposure) {
+    if (!created && (nextExposure !== prevExposure || nextBotMemory !== prevBotMemory)) {
       folderGrant.toolsRevision++
       void this.notifyGrantToolsChanged(key!)
     }
@@ -1768,9 +1891,13 @@ export class ArtifactService {
       this.deps.router?.forget(key)
       return
     }
+    const prevBotMemory =
+      !this.memoryOn && this.botMemoryOn && [...grant.sessions].some((id) => this.isBotSession(id))
     grant.sessions.delete(sessionId)
     const nextExposure = this.workflowExposureOf(grant)
-    if (nextExposure !== grant.workflowExposure) {
+    const nextBotMemory =
+      !this.memoryOn && this.botMemoryOn && [...grant.sessions].some((id) => this.isBotSession(id))
+    if (nextExposure !== grant.workflowExposure || nextBotMemory !== prevBotMemory) {
       grant.workflowExposure = nextExposure
       grant.toolsRevision++
       void this.notifyGrantToolsChanged(key)
@@ -2525,7 +2652,7 @@ export class ArtifactService {
     const grantSessionId = 'sessionId' in grant ? grant.sessionId : null
     const effectivePlan = grant.plan && !this.isToolDisabledForSession(PLAN_TOOL, grantSessionId)
     const sessionScopeNote = sessionRoleRestrictionNote(this.sessionRoleOf(grantSessionId))
-    const instructions = serviceInstructions(this.guideFlags, effectivePlan, {
+    const instructions = serviceInstructions(this.guideFlagsFor(grantSessionId), effectivePlan, {
       skills: grant.skills,
       tiered: grant.tiered,
       sessionScopeNote,
@@ -2538,7 +2665,6 @@ export class ArtifactService {
       tools: await this.answeredTools(grant),
     }))
     server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-      const flags = this.guideFlags
       const { name, arguments: input, _meta: meta } = request.params
       const caller = this.callerOf(grant, meta)
       if (!caller) {
@@ -2547,6 +2673,7 @@ export class ArtifactService {
           'The call names no session of this agent in this folder',
         )
       }
+      const flags = this.guideFlagsFor(caller.sessionId)
       const signal = this.combineRequestSignal(extra.signal)
       if (name === GATEWAY_TOOL && (grant.gateway || grant.tiered)) {
         return withTextFallback(await this.callGateway(sdk, grant, caller, input, flags, signal))

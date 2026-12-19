@@ -6,9 +6,10 @@ import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path, { dirname } from 'node:path'
+import { execPath } from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
 
-export async function verifyLiveTerminal(TerminalService) {
+export async function verifyLiveTerminal(TerminalService, signInMethods) {
   const scratchRoot = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-term-ws-')))
   const project = path.join(scratchRoot, 'main-repo')
   const otherProject = path.join(scratchRoot, 'other-repo')
@@ -36,6 +37,14 @@ export async function verifyLiveTerminal(TerminalService) {
     ['removed-during-open', { id: 'removed-during-open', projectPath: project, archivedAt: null }],
   ])
   const hidden = 'private-spawn-error'
+  const login = {
+    id: 'trae~testing',
+    name: 'Testing',
+    registered: true,
+    authMethods: [
+      { type: 'terminal', id: 'personal', name: 'Personal', command: 'traecli login --personal' },
+    ],
+  }
   let broken = false
   let delaySummary = null
   class TestService extends TerminalService {
@@ -61,9 +70,10 @@ export async function verifyLiveTerminal(TerminalService) {
 
     async loadPty() {
       if (broken) throw new Error(hidden)
-      return (_file, _args, { cols, rows, cwd }) => {
+      return (file, _args, { cols, rows, cwd }) => {
         if (broken) throw new Error(hidden)
         const pty = {
+          file,
           pid: 0,
           process: 'shell',
           cols,
@@ -101,35 +111,40 @@ export async function verifyLiveTerminal(TerminalService) {
       }
     }
   }
-  const service = new TestService({
-    port: {
-      async request(method, params) {
-        assert.equal(method, 'sessions.summary')
-        if (delaySummary) {
-          const wait = delaySummary
-          delaySummary = null
-          await wait
+  let selectedShell = execPath
+  const service = new TestService(
+    {
+      port: {
+        async request(method, params) {
+          if (method === 'agents.list') return [login]
+          assert.equal(method, 'sessions.summary')
+          if (delaySummary) {
+            const wait = delaySummary
+            delaySummary = null
+            await wait
+          }
+          return { summary: summaries.get(params.sessionId) ?? null }
+        },
+      },
+      project() {
+        assert.fail('TerminalService must use ctx.workspace, never ctx.project')
+      },
+      workspace(id, candidate) {
+        const expected = rowWorkspaces.get(id)
+        if (!expected || candidate !== expected) {
+          throw new Error(hidden)
         }
-        return { summary: summaries.get(params.sessionId) ?? null }
+        return expected
+      },
+      session(id) {
+        return bindings.get(id)
+      },
+      emit(id, data) {
+        frames.push({ id, ...data })
       },
     },
-    project() {
-      assert.fail('TerminalService must use ctx.workspace, never ctx.project')
-    },
-    workspace(id, candidate) {
-      const expected = rowWorkspaces.get(id)
-      if (!expected || candidate !== expected) {
-        throw new Error(hidden)
-      }
-      return expected
-    },
-    session(id) {
-      return bindings.get(id)
-    },
-    emit(id, data) {
-      frames.push({ id, ...data })
-    },
-  })
+    () => selectedShell,
+  )
   let token = 0
   const send = (id, data) => service.handle(id, ++token, { project, ...data })
   const create = { action: 'create', cols: 60, rows: 8 }
@@ -158,6 +173,8 @@ export async function verifyLiveTerminal(TerminalService) {
       tab: { terminal },
     } = await send(0, create)
     const first = ptys[0]
+    assert.equal(first.file, execPath)
+    selectedShell = null
     assert.equal(first.cwd, project)
     assert.deepEqual(first.input, [])
     await assert.rejects(send(0, { ...create, project: other }), { code: 'request_failed' })
@@ -367,6 +384,7 @@ export async function verifyLiveTerminal(TerminalService) {
     await assert.rejects(send(0, create), { code: 'create_failed', message: 'create_failed' })
     broken = false
     const second = await send(1, create)
+    assert.notEqual(ptys[1].file, execPath)
     await send(1, { action: 'rename', terminal: second.tab.terminal, name: 'runner' })
     // Active (non-exited) terminal must NEVER be restarted.
     const ptysBeforeActiveRestart = ptys.length
@@ -406,6 +424,7 @@ export async function verifyLiveTerminal(TerminalService) {
     delaySummary = new Promise((resolve) => {
       releaseRestart = resolve
     })
+    selectedShell = execPath
     const firstRestart = send(1, { action: 'restart', terminal: second.tab.terminal })
     await assert.rejects(send(1, { action: 'restart', terminal: second.tab.terminal }), {
       code: 'operation_restricted',
@@ -417,6 +436,8 @@ export async function verifyLiveTerminal(TerminalService) {
     assert.equal(restarted.tab.name, 'runner')
     assert.equal(restarted.tab.exitCode, null)
     const restartedPty = ptys.at(-1)
+    assert.equal(restartedPty.file, execPath)
+    selectedShell = null
     assert.equal(restartedPty.cwd, project)
     assert.deepEqual(restartedPty.input, [])
     const clearedScreen = await waitFor(
@@ -903,6 +924,32 @@ export async function verifyLiveTerminal(TerminalService) {
 
     await send(1, create)
     assert(!JSON.stringify(frames).includes(hidden))
+
+    const selected = {
+      agentId: login.id,
+      key: signInMethods(login)[0].key,
+      confirmed: true,
+    }
+    const beforeLogin = ptys.length
+    for (const signIn of [
+      { ...selected, command: 'echo forged' },
+      { ...selected, confirmed: false },
+      { ...selected, key: '0'.repeat(64) },
+      { ...selected, agentId: 'trae~other' },
+    ]) {
+      await assert.rejects(send(1, { ...create, signIn }), { code: 'create_failed' })
+    }
+    login.authMethods[0].command = 'traecli login --from-app'
+    await assert.rejects(send(1, { ...create, signIn: selected }), { code: 'create_failed' })
+    assert.equal(ptys.length, beforeLogin)
+    const fresh = { ...selected, key: signInMethods(login)[0].key }
+    const loginTab = await send(1, { ...create, signIn: fresh })
+    assert.equal(ptys.length, beforeLogin + 1)
+    const pty = ptys.at(-1)
+    pty.data('$ ')
+    for (let i = 0; i < 200 && pty.input.length === 0; i++) await delay(10)
+    assert.equal(pty.input.join('').trim(), 'traecli login --from-app')
+    assert(!JSON.stringify(loginTab).includes('traecli login'))
   } finally {
     await service.close()
     await rm(scratchRoot, { recursive: true, force: true })
@@ -1733,7 +1780,10 @@ if (import.meta.main) {
         emptyOutDir: true,
         minify: false,
         rolldownOptions: {
-          input: { 'live-terminal': path.join(import.meta.dirname, 'live-terminal.ts') },
+          input: {
+            'live-terminal': path.join(import.meta.dirname, 'live-terminal.ts'),
+            'live-agent-signin': path.join(import.meta.dirname, 'live-agent-signin.ts'),
+          },
           external: [/^node:/, 'node-pty'],
           output: { format: 'cjs', entryFileNames: '[name].cjs' },
         },
@@ -1741,7 +1791,8 @@ if (import.meta.main) {
     })
     const require = createRequire(import.meta.url)
     const { TerminalService } = require(path.join(outDir, 'live-terminal.cjs'))
-    await verifyLiveTerminal(TerminalService)
+    const { signInMethods } = require(path.join(outDir, 'live-agent-signin.cjs'))
+    await verifyLiveTerminal(TerminalService, signInMethods)
     console.log('Live terminal checks passed.')
   } finally {
     await rm(outDir, { recursive: true, force: true })

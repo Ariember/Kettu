@@ -2,7 +2,9 @@
 //! Drives the `hosts` service over the shared live pipe with strict known-ID checks,
 //! pairing link secrecy (cleared immediately on submit, never echoed), explicit SSH
 //! deployment confirmation, and snapshot-bound two-step host removal.
+mod files;
 pub(super) mod incoming;
+mod routes;
 mod view;
 
 use gpui::{AppContext as _, Context, Entity, Subscription, Window};
@@ -69,11 +71,33 @@ pub(crate) struct HostItem {
     pub(crate) is_ssh: bool,
     #[serde(default)]
     pub(crate) ssh_target: Option<String>,
+    #[serde(default)]
+    pub(crate) ssh_port: Option<u16>,
+    #[serde(default)]
+    pub(crate) direct_addresses: Vec<String>,
+    #[serde(default)]
+    routes: Option<routes::Routes>,
+    #[serde(default)]
+    pub(crate) device_name: Option<String>,
+    #[serde(default)]
+    pub(crate) generation: Option<u64>,
+    #[serde(default)]
+    pub(crate) added_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) last_online_at: Option<i64>,
 }
 
 impl HostItem {
     pub(crate) fn is_removed(&self) -> bool {
         self.state == HostConnState::Stopped && self.stop_reason == Some(StopReason::Removed)
+    }
+
+    fn can_update_relay(&self) -> bool {
+        !self.is_ssh
+            && !matches!(
+                self.stop_reason,
+                Some(StopReason::Removed | StopReason::OtherAccount)
+            )
     }
 }
 
@@ -201,6 +225,12 @@ impl RelayDiscovery {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
     pub(crate) revision: u64,
+    #[serde(default)]
+    pub(crate) auto_update_ssh_daemons: Option<bool>,
+    #[serde(default)]
+    pub(crate) relay_nodes: Vec<routes::Node>,
+    #[serde(default)]
+    pub(crate) relay_preference_unavailable: bool,
     #[serde(default)]
     pub(crate) hosts: Vec<HostItem>,
     #[serde(default)]
@@ -353,10 +383,7 @@ pub(crate) enum FormError {
 impl FormError {
     pub(crate) fn message(self, t: Theme) -> &'static str {
         match self {
-            Self::InvalidLink => t.tr(
-                "Paste a valid Kettu pairing link (https://kettu.sh/pair#…).",
-                "请粘贴完整的 Kettu 配对链接（https://kettu.sh/pair#…）。",
-            ),
+            Self::InvalidLink => t.setting("hosts.add.invalid"),
             Self::MissingSshTarget => t.tr(
                 "Enter an SSH address or config alias (for example, lin@dev-box).",
                 "请输入 SSH 地址或配置别名（例如 lin@dev-box）。",
@@ -381,6 +408,7 @@ impl FormError {
 enum PendingKind {
     Load,
     Mutation(Option<ActionNotice>),
+    Pairing { close_on_reply: bool },
 }
 
 struct Pending {
@@ -391,16 +419,22 @@ struct Pending {
 
 #[derive(Default)]
 pub(crate) struct State {
+    files: files::State,
+    route_dialog: Option<routes::Dialog>,
     pub(crate) snapshot: Option<Snapshot>,
     pending: Option<Pending>,
     pub(crate) failed: bool,
     pub(crate) last_error: Option<String>,
     pub(crate) last_notice: Option<ActionNotice>,
     pub(crate) add_open: bool,
+    pub(crate) add_focus: Option<gpui::FocusHandle>,
+    add_previous: Option<gpui::FocusHandle>,
+    update_target: Option<String>,
     pub(crate) add_mode: AddMode,
     pub(crate) form_error: Option<FormError>,
     pub(crate) confirm_ssh: Option<ValidatedSsh>,
     pub(crate) confirm_remove: Option<PendingRemove>,
+    edit_name: Option<view::detail::NameEditor>,
     pub(crate) confirm_relay: Option<PendingRelayConfirm>,
     pub(crate) link_input: Option<Entity<InputState>>,
     pub(crate) ssh_target_input: Option<Entity<InputState>>,
@@ -419,7 +453,28 @@ impl State {
     pub(crate) fn is_mutating(&self) -> bool {
         self.pending
             .as_ref()
-            .is_some_and(|p| matches!(p.kind, PendingKind::Mutation(_)))
+            .is_some_and(|p| !matches!(p.kind, PendingKind::Load))
+    }
+
+    fn link_request(&self, link: String) -> Option<Value> {
+        let Some(id) = self.update_target.as_ref() else {
+            return Some(json!({"action":"pair","link":link}));
+        };
+        let snapshot = self.snapshot.as_ref()?;
+        let host = snapshot.host(id).filter(|h| h.can_update_relay())?;
+        Some(
+            json!({"action":"updateRelay","link":link,"hostId":host.id,"expectedRevision":snapshot.revision}),
+        )
+    }
+
+    fn update_name(&self) -> Option<&str> {
+        let id = self.update_target.as_ref()?;
+        Some(
+            self.snapshot
+                .as_ref()
+                .and_then(|s| s.host(id))
+                .map_or("", |host| host.name.as_str()),
+        )
     }
 
     pub(crate) fn needs_load(&self) -> bool {
@@ -444,7 +499,7 @@ impl State {
                 return false;
             };
             match pending.kind {
-                PendingKind::Load => None,
+                PendingKind::Load | PendingKind::Pairing { .. } => None,
                 PendingKind::Mutation(notice) => notice,
             }
         };
@@ -529,6 +584,31 @@ impl State {
     }
 }
 
+// Only outbound pairing accepts a short code. A QR invitation received from
+// the hosting service must remain a complete Kettu URL.
+fn pairing_input(raw: &str) -> Result<String, FormError> {
+    if raw.len() > MAX_LINK_CHARS || raw.chars().any(char::is_control) {
+        return Err(FormError::InvalidLink);
+    }
+    let trimmed = raw.trim();
+    if trimmed.starts_with(PAIRING_URL_PREFIX) {
+        return validate_pairing_link(trimmed);
+    }
+    let value: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '\u{2010}'..='\u{2015}'))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if value.len() != 8
+        || !value
+            .chars()
+            .all(|c| "23456789ABCDEFGHJKMNPQRSTUVWXYZ".contains(c))
+    {
+        return Err(FormError::InvalidLink);
+    }
+    Ok(format!("{}-{}", &value[..4], &value[4..]))
+}
+
 /// Validates a pairing link before submit without echoing or retaining its secret fragment.
 pub(crate) fn validate_pairing_link(raw: &str) -> Result<String, FormError> {
     let trimmed = raw.trim();
@@ -539,15 +619,18 @@ pub(crate) fn validate_pairing_link(raw: &str) -> Result<String, FormError> {
     let Some(fragment) = trimmed.strip_prefix(PAIRING_URL_PREFIX) else {
         return Err(FormError::InvalidLink);
     };
-    if fragment.len() < MIN_PAIRING_FRAGMENT_CHARS
-        || fragment.len() % 4 == 1
-        || !fragment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !valid_pairing_fragment(fragment) {
         return Err(FormError::InvalidLink);
     }
     Ok(trimmed.to_owned())
+}
+
+fn valid_pairing_fragment(value: &str) -> bool {
+    value.len() >= MIN_PAIRING_FRAGMENT_CHARS
+        && value.len() % 4 != 1
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn is_absolute_key_path(value: &str) -> bool {
@@ -687,6 +770,10 @@ pub(crate) fn safe_error_message(t: Theme, code: &str) -> &'static str {
 
 pub(crate) fn pairing_failure_message(t: Theme, reason: &str) -> &'static str {
     match reason {
+        "code_not_found" => t.setting("hosts.add.code_not_found"),
+        "code_rate_limited" => t.setting("hosts.add.code_rate_limited"),
+        "code_unavailable" => t.tr("Could not retrieve the pairing link. Check your connection.", "未能获取配对链接，请检查网络连接。"),
+        "cloud_disabled" => t.tr("Use a full pairing link while Kettu cloud is off.", "关闭 Kettu 云服务时，请使用完整的配对链接。"),
         "void" => t.tr(
             "This pairing link expired, was already used, or was replaced. Create a new link on that computer.",
             "此配对链接已失效、已使用或已被替换，请在对方电脑重新生成链接。",
@@ -849,7 +936,7 @@ impl Workbench {
         let locale_changed = self.live_hosts.inputs_locale_zh != Some(t.zh);
         if locale_changed {
             self.live_hosts.inputs_locale_zh = Some(t.zh);
-            let link_ph = t.tr("https://kettu.sh/pair#…", "https://kettu.sh/pair#…");
+            let link_ph = t.setting("hosts.add.placeholder");
             let target_ph = t.tr("lin@dev-box or SSH alias", "lin@dev-box 或 SSH 别名");
             let port_ph = t.tr("Optional (22)", "选填（默认 22）");
             let key_ph = t.tr(
@@ -871,7 +958,7 @@ impl Workbench {
         }
 
         if self.live_hosts.link_input.is_none() {
-            let ph = t.tr("https://kettu.sh/pair#…", "https://kettu.sh/pair#…");
+            let ph = t.setting("hosts.add.placeholder");
             let ent = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(ph));
             let sub = cx.subscribe_in(
                 &ent,
@@ -971,12 +1058,118 @@ impl Workbench {
 
     pub(crate) fn toggle_live_hosts_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.live_hosts.add_open {
+            self.live_hosts.update_target = None;
+            self.close_dialog_pairing(cx);
             self.clear_link_input(window, cx);
+            if let Some(previous) = self.live_hosts.add_previous.take() {
+                previous.focus(window, cx);
+            }
+            self.live_hosts.add_focus = None;
+        } else {
+            self.live_hosts.add_previous = window.focused(cx);
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            self.live_hosts.add_focus = Some(focus);
         }
         self.live_hosts.add_open = !self.live_hosts.add_open;
         self.live_hosts.form_error = None;
         self.live_hosts.confirm_ssh = None;
         cx.notify();
+    }
+
+    pub(crate) fn open_add_computer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live_hosts.add_open
+            || self.is_remote_workspace()
+            || self
+                .live_hosts
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.identity.key_failed)
+        {
+            return;
+        }
+        if self.live.is_some() {
+            self.load_live_hosts(cx);
+        }
+        self.ensure_live_hosts_inputs(window, cx);
+        self.toggle_live_hosts_add(window, cx);
+        self.dismiss_host_pairing(cx);
+        if self.live_hosts.add_mode == AddMode::Link
+            && let Some(input) = &self.live_hosts.link_input
+        {
+            input.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    fn open_host_relay_update(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live_hosts.add_open
+            || self.live_hosts.is_busy()
+            || self.live_hosts.pairing_in_flight()
+            || !self
+                .live_hosts
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.host(id))
+                .is_some_and(HostItem::can_update_relay)
+        {
+            return;
+        }
+        self.live_hosts.add_mode = AddMode::Link;
+        self.open_add_computer(window, cx);
+        if self.live_hosts.add_open {
+            self.live_hosts.update_target = Some(id.to_owned());
+        }
+    }
+
+    // A close can arrive before the host has assigned a pair ID. Cancel as soon
+    // as we know it, then dismiss the terminal state for this dialog only.
+    fn close_dialog_pairing(&mut self, cx: &mut Context<Self>) {
+        if let Some(Pending {
+            kind: PendingKind::Pairing { close_on_reply },
+            ..
+        }) = &mut self.live_hosts.pending
+        {
+            *close_on_reply = true;
+        } else if self.live_hosts.pairing_in_flight() {
+            self.cancel_host_pairing(cx);
+            if let Some(Pending {
+                kind: PendingKind::Pairing { close_on_reply },
+                ..
+            }) = &mut self.live_hosts.pending
+            {
+                *close_on_reply = true;
+            }
+        } else {
+            self.dismiss_host_pairing(cx);
+        }
+    }
+
+    pub(crate) fn close_add_computer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.live_hosts.add_open {
+            return false;
+        }
+        if [
+            &self.live_hosts.link_input,
+            &self.live_hosts.ssh_target_input,
+            &self.live_hosts.ssh_key_input,
+            &self.live_hosts.ssh_port_input,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|input| input.read(cx).is_composing())
+        {
+            return true;
+        }
+        if self.live_hosts.confirm_ssh.is_some() {
+            self.cancel_ssh_host_confirm(cx);
+        } else {
+            self.toggle_live_hosts_add(window, cx);
+        }
+        true
     }
 
     pub(crate) fn set_live_hosts_add_mode(
@@ -985,7 +1178,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.live_hosts.add_mode != mode {
+        if self.live_hosts.update_target.is_none() && self.live_hosts.add_mode != mode {
             if self.live_hosts.add_mode == AddMode::Link {
                 self.clear_link_input(window, cx);
             }
@@ -1009,13 +1202,20 @@ impl Workbench {
         let raw = input.read(cx).value().to_string();
         // Always clear the pairing link input on submit so secrets never linger on screen.
         input.update(cx, |s, cx| s.clean(window, cx));
-        match validate_pairing_link(&raw) {
+        match pairing_input(&raw) {
             Ok(link) => {
                 self.live_hosts.form_error = None;
                 self.live_hosts.last_notice = None;
+                let Some(request) = self.live_hosts.link_request(link) else {
+                    self.live_hosts.record_error("conflict".to_owned());
+                    cx.notify();
+                    return;
+                };
                 self.request_hosts(
-                    json!({ "action": "pair", "link": link }),
-                    PendingKind::Mutation(None),
+                    request,
+                    PendingKind::Pairing {
+                        close_on_reply: false,
+                    },
                     cx,
                 );
             }
@@ -1097,7 +1297,13 @@ impl Workbench {
         }
         self.live_hosts.form_error = None;
         self.live_hosts.last_notice = None;
-        self.request_hosts(validated.payload(), PendingKind::Mutation(None), cx);
+        self.request_hosts(
+            validated.payload(),
+            PendingKind::Pairing {
+                close_on_reply: false,
+            },
+            cx,
+        );
     }
 
     pub(crate) fn cancel_host_pairing(&mut self, cx: &mut Context<Self>) {
@@ -1116,7 +1322,9 @@ impl Workbench {
         };
         self.request_hosts(
             json!({ "action": "cancelPairing", "pairId": pair_id }),
-            PendingKind::Mutation(None),
+            PendingKind::Pairing {
+                close_on_reply: false,
+            },
             cx,
         );
     }
@@ -1392,10 +1600,45 @@ impl Workbench {
         id: usize,
         token: u32,
         result: Result<Value, String>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if id == 0 && self.receive_host_files(token, &result, window, cx) {
+            return;
+        }
+        if id == 0 && self.receive_fleet_update(token, &result, cx) {
+            return;
+        }
+        if id == 0
+            && let Some(scope) = self.settings.host_scope.as_mut()
+            && scope.pending(token)
+        {
+            scope.receive(result);
+            self.confirm_remote_agent_disable(window, cx);
+            cx.notify();
+            return;
+        }
+        let close_on_reply = self.live_hosts.pending.as_ref().is_some_and(|p| {
+            p.id == id
+                && p.token == token
+                && matches!(
+                    p.kind,
+                    PendingKind::Pairing {
+                        close_on_reply: true
+                    }
+                )
+        });
         if self.live_hosts.receive(id, token, result) {
+            if close_on_reply && self.live_hosts.last_error.is_none() {
+                self.close_dialog_pairing(cx);
+            }
+            self.sync_route_dialog(token, window, cx);
+            if let Some(scope) = self.settings.host_scope.as_mut()
+                && let Some(snapshot) = &self.live_hosts.snapshot
+                && scope.sync_host(&snapshot.hosts)
+            {
+                self.settings.open_menu = None;
+            }
             cx.notify();
         }
     }
@@ -1436,6 +1679,54 @@ mod tests {
             ],
             "pairing": null
         })
+    }
+
+    #[test]
+    fn relay_update_never_falls_back_to_pairing_a_new_or_ineligible_computer() {
+        let mut state = State::default();
+        let snapshot: Snapshot = serde_json::from_value(sample_snapshot(7)).unwrap();
+        let id = snapshot.hosts[0].id.clone();
+        state.update_target = Some(id.clone());
+        let request = |state: &State| state.link_request("K7M9-P4X2".to_owned());
+        assert!(request(&state).is_none());
+        state.apply_snapshot(snapshot.clone(), None);
+        assert_eq!(
+            request(&state),
+            Some(
+                json!({"action":"updateRelay","hostId":id,"expectedRevision":7,"link":"K7M9-P4X2"})
+            )
+        );
+        for stop in [StopReason::Removed, StopReason::OtherAccount] {
+            let mut changed = snapshot.clone();
+            changed.hosts[0].stop_reason = Some(stop);
+            state.apply_snapshot(changed, None);
+            assert!(request(&state).is_none());
+        }
+        state.update_target = Some(snapshot.hosts[1].id.clone());
+        assert!(request(&state).is_none());
+        state.update_target = None;
+        assert_eq!(
+            request(&state),
+            Some(json!({"action":"pair","link":"K7M9-P4X2"}))
+        );
+    }
+
+    #[test]
+    fn outbound_pairing_codes_do_not_relax_the_incoming_link_boundary() {
+        for input in ["k7m9p4x2", "K7M9-P4X2", " k7m9  p4x2 ", "K7M9\u{2014}P4X2"] {
+            assert_eq!(pairing_input(input).unwrap(), "K7M9-P4X2");
+            assert!(validate_pairing_link(input).is_err());
+        }
+        for bad in [
+            "K7M9-P4X",
+            "K7M9-P4X20",
+            "K7M9\nP4X2",
+            "K7M9-P4XI",
+            "K7M9-04X2",
+            "K7M9-P4XL",
+        ] {
+            assert!(pairing_input(bad).is_err());
+        }
     }
 
     #[test]

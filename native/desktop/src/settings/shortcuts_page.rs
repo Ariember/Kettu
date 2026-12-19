@@ -1,13 +1,16 @@
 use gpui::{Context, Div, FocusHandle, Keystroke, Role, Subscription, Window, div, prelude::*, px};
 
+use gpui_component::tooltip::Tooltip;
+
 use crate::{
     Workbench,
+    settings_live::hotkeys::{self, Status},
     ui::{Theme, col, row},
 };
 
 use super::controls::{
-    PillTone, card, first_group_head, ghost_btn, group_head, kbd_combo, page_header, setting_row,
-    status_pill,
+    PillTone, card, first_group_head, ghost_btn_small, group_head, kbd_combo, page_header,
+    setting_row, status_pill,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -28,10 +31,10 @@ impl ShortcutGroup {
 
     fn title(self, t: Theme) -> &'static str {
         match self {
-            Self::General => t.tr("General", "通用"),
-            Self::Sessions => t.tr("Sessions", "会话"),
-            Self::Composer => t.tr("Composer", "输入框"),
-            Self::Terminal => t.tr("Terminal", "终端"),
+            Self::General => t.setting("shortcuts.groups.general"),
+            Self::Sessions => t.setting("shortcuts.groups.sessions"),
+            Self::Composer => t.setting("shortcuts.groups.composer"),
+            Self::Terminal => t.setting("shortcuts.groups.terminal"),
         }
     }
 }
@@ -66,6 +69,7 @@ enum Conflict {
     Custom(usize),
     Builtin(&'static str),
     Global,
+    Stop,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,6 +82,7 @@ enum ShortcutError {
 
 pub(crate) struct ShortcutsState {
     global_toggle: Option<String>,
+    stop: Option<global_hotkey::hotkey::HotKey>,
     pub(crate) bindings: [String; SHORTCUT_COUNT],
     pub(crate) recording: Option<RecordingTarget>,
     error: Option<ShortcutError>,
@@ -88,6 +93,7 @@ impl Default for ShortcutsState {
     fn default() -> Self {
         Self {
             global_toggle: None,
+            stop: None,
             bindings: SHORTCUT_DEFS.map(|def| def.default_combo.to_owned()),
             recording: None,
             error: None,
@@ -101,6 +107,10 @@ impl ShortcutsState {
         self.global_toggle.as_deref()
     }
 
+    pub(crate) fn set_global_toggle(&mut self, value: &str) {
+        self.global_toggle = (!value.is_empty()).then(|| value.to_owned());
+    }
+
     pub(crate) fn binding(&self, id: &str) -> &str {
         let index = SHORTCUT_DEFS
             .iter()
@@ -110,7 +120,7 @@ impl ShortcutsState {
     }
 
     pub(crate) fn label(&self, id: &str) -> String {
-        combo_to_caps(self.binding(id)).join(if cfg!(target_os = "macos") { "" } else { "+" })
+        formatted_combo(self.binding(id))
     }
 
     #[cfg(feature = "visual-tests")]
@@ -189,6 +199,12 @@ impl ShortcutsState {
             .find(|(_, keys)| combos_equivalent(keys, candidate))
         {
             return Some(Conflict::Builtin(action));
+        }
+        if self
+            .stop
+            .is_some_and(|stop| hotkeys::key(candidate) == Some(stop))
+        {
+            return Some(Conflict::Stop);
         }
         if target != RecordingTarget::GlobalToggle
             && self
@@ -269,48 +285,46 @@ fn combos_equivalent(a: &str, b: &str) -> bool {
 }
 
 pub(crate) fn combo_to_caps(combo: &str) -> Vec<String> {
-    let mac = cfg!(target_os = "macos");
-    let mut out = Vec::new();
-    for token in split_combo_tokens(combo) {
+    platform_caps(combo, cfg!(target_os = "macos"))
+}
+
+fn formatted_combo(combo: &str) -> String {
+    combo_to_caps(combo).join(if cfg!(target_os = "macos") { "" } else { "+" })
+}
+
+// The persisted form is platform-independent. Mirror shortcutKeyCapsForPlatform
+// for both the recorder and its default-key tooltip.
+fn platform_caps(combo: &str, mac: bool) -> Vec<String> {
+    let mut tokens = split_combo_tokens(combo);
+    if mac {
+        tokens.sort_by_key(|token| match *token {
+            "Ctrl" => 0,
+            "Alt" => 1,
+            "Shift" => 2,
+            "Mod" | "Super" => 3,
+            _ => 4,
+        });
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    for token in tokens {
         let cap = match token {
-            "Mod" => {
-                if mac {
-                    "⌘"
-                } else {
-                    "Ctrl"
-                }
-            }
-            "Ctrl" => {
-                if mac {
-                    "⌃"
-                } else {
-                    "Ctrl"
-                }
-            }
-            "Alt" => {
-                if mac {
-                    "⌥"
-                } else {
-                    "Alt"
-                }
-            }
-            "Shift" => {
-                if mac {
-                    "⇧"
-                } else {
-                    "Shift"
-                }
-            }
-            "Super" => {
-                if mac {
-                    "⌘"
-                } else {
-                    "Win"
-                }
-            }
+            "Mod" | "Super" if mac => "⌘",
+            "Ctrl" if mac => "⌃",
+            "Alt" if mac => "⌥",
+            "Shift" if mac => "⇧",
+            "Enter" if mac => "↩",
+            "Backspace" if mac => "⌫",
+            "Delete" if mac => "⌦",
+            "Tab" if mac => "⇥",
+            "Mod" => "Ctrl",
+            "Super" => "Win",
+            "Up" => "↑",
+            "Down" => "↓",
+            "Left" => "←",
+            "Right" => "→",
             other => other,
         };
-        if !out.iter().any(|existing: &String| existing == cap) || token == cap {
+        if !matches!(cap, "Ctrl" | "⌘") || !out.iter().any(|existing: &String| existing == cap) {
             out.push(cap.to_owned());
         }
     }
@@ -321,7 +335,8 @@ fn recorded_combo(
     stroke: &Keystroke,
     target: RecordingTarget,
 ) -> Result<Option<String>, ShortcutError> {
-    let lower = stroke.key.to_ascii_lowercase();
+    let (mods, key) = crate::keys::shortcut_parts(stroke);
+    let lower = key.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
         "shift"
@@ -342,9 +357,8 @@ fn recorded_combo(
         return Ok(None);
     }
 
-    let mods = stroke.modifiers;
     let mac = cfg!(target_os = "macos");
-    if stroke.is_ime_in_progress() || (!mac && mods.platform) {
+    if crate::keys::is_ime_preedit(stroke) || (!mac && mods.platform) {
         return Err(ShortcutError::Unsupported);
     }
     let key = normalize_key_label(&lower).ok_or(ShortcutError::Unsupported)?;
@@ -444,13 +458,14 @@ pub(crate) fn render_shortcuts_page(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = this.theme;
+    this.settings.shortcuts.stop = hotkeys::key(this.configured_stop_shortcut());
     let state = &this.settings.shortcuts;
     let handles = window.use_state(cx, |_, cx| {
         std::array::from_fn::<_, { SHORTCUT_COUNT + 1 }, _>(|_| cx.focus_handle().tab_stop(true))
     });
     let handles = handles.read(cx).clone();
     let mut flashed = this.settings.row_state();
-    if flashed.reveal_scroll.is_some() && flashed.flashed.is_none() {
+    if flashed.reveal_scroll.borrow().is_some() && flashed.flashed.is_none() {
         flashed.focused = handles
             .iter()
             .position(|handle| handle.is_focused(window))
@@ -464,21 +479,11 @@ pub(crate) fn render_shortcuts_page(
     }
     let live = this.live.is_some();
     let count = state.customized_count(live);
-    let reset_label = t.tr("Reset all", "全部恢复默认");
+    let reset_label = t.setting("shortcuts.resetAll");
     let reset = if count == 0 {
-        row()
-            .h(px(30.))
-            .px(px(11.))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(t.c("border-default"))
-            .text_size(px(t.ui - 0.5))
-            .text_color(t.c("shell-muted"))
-            .opacity(0.5)
-            .child(reset_label)
-            .into_any_element()
+        super::controls::disabled_secondary_btn_small(t, "shortcuts-reset-all", reset_label)
     } else {
-        super::controls::secondary_btn(
+        super::controls::secondary_btn_small(
             t,
             "shortcuts-reset-all",
             reset_label,
@@ -489,69 +494,82 @@ pub(crate) fn render_shortcuts_page(
                 cx.notify();
             },
         )
-        .into_any_element()
     };
     let guide = match count {
-        0 => t
-            .tr(
-                "Click any shortcut to record a new key combination. Press Esc to cancel.",
-                "点击右侧键位即可录制新快捷键，按 Esc 取消。",
-            )
-            .to_owned(),
-        n if t.zh => format!("已自定义 {n} 项快捷键。点击右侧键位即可录制新快捷键。"),
-        n => format!(
-            "{n} customized shortcut{}. Click any shortcut to record a new key combination.",
-            if n == 1 { "" } else { "s" }
-        ),
+        0 => t.setting("shortcuts.recordGuide").to_owned(),
+        1 => t
+            .setting("shortcuts.customizedCount_one")
+            .replace("{{count}}", "1"),
+        n => t
+            .setting("shortcuts.customizedCount_other")
+            .replace("{{count}}", &n.to_string()),
     };
 
-    let mut root = col().child(page_header(
+    let (global, warning) = recorder(
         t,
-        t.tr("Shortcuts", "快捷键"),
-        t.tr(
-            "Customize keyboard shortcuts for frequent actions.",
-            "自定义高频核心操作的快捷键。",
-        ),
-    ));
-    if !live {
-        let (global, warning) = recorder(
+        state,
+        RecordingTarget::GlobalToggle,
+        &handles[SHORTCUT_COUNT],
+        this.live_settings.hotkeys.window_status(),
+        cx,
+    );
+    let mut root = col()
+        .child(page_header(
             t,
-            state,
-            RecordingTarget::GlobalToggle,
-            &handles[SHORTCUT_COUNT],
-            cx,
-        );
-        root = root
+            t.setting("sections.shortcuts"),
+            t.setting("pages.shortcuts"),
+        ))
         .child(first_group_head(
             t,
-            t.tr("Global", "全局"),
+            t.setting("shortcuts.groups.global"),
             None,
             None,
-            Some(t.tr(
-                "Off by default. This preview keeps the shortcut in memory without registering it with the system.",
-                "默认关闭。本地预览仅在当前窗口中保存该组合键，不向系统注册全局热键。",
-            )),
+            Some(t.setting("shortcuts.global.groupDescription")),
         ))
-        .child(card(t, false).child(setting_row(
-            t,
-            "shortcut-global-toggle",
-            flashed,
-            true,
-            global_title(t),
-            Some(t.tr(
-                "Bring Kettu’s main window to the front from any app, or hide it when already focused.",
-                "在任意应用中将 Kettu 主窗口呼出到最前，窗口已聚焦时再次按下可快速隐藏。",
-            )),
-            global,
-        )).children(warning));
-    }
-    root = root.child(group_head(
-        t,
-        ShortcutGroup::General.title(t),
-        None,
-        Some(reset),
-        Some(&guide),
-    ));
+        .child(
+            card(t, false)
+                .child(setting_row(
+                    t,
+                    "shortcut-global-toggle",
+                    flashed,
+                    true,
+                    global_title(t),
+                    Some(t.setting("shortcuts.items.toggleWindow.description")),
+                    global,
+                ))
+                .children(warning),
+        )
+        .when(hotkeys::wayland() && state.global_toggle.is_none(), |el| {
+            el.child(
+                div()
+                    .mt(px(8.))
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("shell-muted"))
+                    .child(t.setting("shortcuts.global.waylandHint")),
+            )
+        });
+    // The section action aligns to the bottom of the guide and stacks below it
+    // when the main settings container is at most 600px wide.
+    let header = if flashed.narrow {
+        col().items_start().gap(px(10.))
+    } else {
+        row().items_end().justify_between().gap(px(24.))
+    };
+    root = root.child(
+        header
+            .mt(px(36.))
+            .child(
+                group_head(t, ShortcutGroup::General.title(t), None, None, Some(&guide))
+                    .mt(px(0.))
+                    .min_w_0()
+                    .max_w_full(),
+            )
+            .child(
+                crate::ui::test_target(div(), "shortcut-all")
+                    .flex_shrink_0()
+                    .child(reset),
+            ),
+    );
 
     for &group in ShortcutGroup::ALL {
         if group != ShortcutGroup::General {
@@ -565,7 +583,7 @@ pub(crate) fn render_shortcuts_page(
             .filter(|(_, def)| def.group == group && (!live || super::live_shortcut(def.row_id)))
         {
             let target = RecordingTarget::Item(index);
-            let (control, warning) = recorder(t, state, target, &handles[index], cx);
+            let (control, warning) = recorder(t, state, target, &handles[index], Status::Off, cx);
             rows = rows
                 .child(setting_row(
                     t,
@@ -585,7 +603,7 @@ pub(crate) fn render_shortcuts_page(
 }
 
 fn global_title(t: Theme) -> &'static str {
-    t.tr("Show or hide Kettu", "呼出或隐藏 Kettu")
+    t.setting("shortcuts.items.toggleWindow.name")
 }
 
 fn recorder(
@@ -593,6 +611,7 @@ fn recorder(
     state: &ShortcutsState,
     target: RecordingTarget,
     focus: &FocusHandle,
+    status: Status,
     cx: &mut Context<Workbench>,
 ) -> (Div, Option<gpui::Stateful<Div>>) {
     let recording = state.recording == Some(target);
@@ -601,7 +620,10 @@ fn recorder(
             "rec-global",
             global_title(t),
             state.global_toggle.as_deref(),
-            state.global_toggle.as_ref().map(|_| t.tr("Clear", "清除")),
+            state
+                .global_toggle
+                .as_ref()
+                .map(|_| t.setting("shortcuts.global.clear")),
         ),
         RecordingTarget::Item(index) => {
             let def = &SHORTCUT_DEFS[index];
@@ -610,7 +632,8 @@ fn recorder(
                 def.row_id,
                 t.tr(def.en_title, def.zh_title),
                 Some(combo),
-                (!combos_equivalent(combo, def.default_combo)).then_some(t.tr("Reset", "恢复默认")),
+                (!combos_equivalent(combo, def.default_combo))
+                    .then_some(t.setting("shortcuts.resetOne")),
             )
         }
     };
@@ -618,16 +641,19 @@ fn recorder(
     let existing_conflict = combo.and_then(|binding| state.find_conflict(target, binding));
     let warning = if recording { state.error } else { None }
         .or_else(|| existing_conflict.map(ShortcutError::Conflict));
-    let aria = if t.zh {
-        format!("修改“{title}”的快捷键")
+    let aria = t.setting("shortcuts.change").replace("{{name}}", title);
+    let hint = if recording {
+        t.setting("shortcuts.recordingHint")
     } else {
-        format!("Change shortcut for {title}")
+        t.setting("shortcuts.clickToRecord")
     };
     let handle = focus.clone();
     let button = crate::ui::test_target(row(), id)
         .id((id, 1usize))
         .role(Role::Button)
         .aria_label(aria)
+        .aria_description(hint)
+        .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
         .track_focus(focus)
         .cursor_pointer()
         .h(px(28.))
@@ -663,49 +689,113 @@ fn recorder(
                 .toggle_recording(target, &handle, window, cx);
         }))
         .child(if recording {
-            div()
-                .px(px(4.))
-                .child(t.tr("Press keys… (Esc to cancel)", "按下快捷键…（Esc 取消）"))
+            div().px(px(4.)).child(t.setting("shortcuts.recording"))
         } else if let Some(binding) = combo {
             kbd_combo(t, &combo_to_caps(binding))
         } else {
-            div().px(px(4.)).child(t.tr("Not set", "未设置"))
+            div().px(px(4.)).child(t.setting("shortcuts.global.notSet"))
         });
 
     let control = row()
         .flex_wrap()
         .gap(px(8.))
         .when(!recording && existing_conflict.is_some(), |s| {
-            s.child(status_pill(t, PillTone::Warning, t.tr("Conflict", "冲突")))
-        })
-        .when_some(reset.filter(|_| !recording), |s, label| {
-            let focus = focus.clone();
-            s.child(ghost_btn(
+            s.child(status_pill(
                 t,
-                (id, 2usize),
-                label,
-                cx,
-                move |this, window, cx| {
-                    this.settings.shortcuts.reset_one(target);
-                    focus.focus(window, cx);
-                    cx.notify();
-                },
+                PillTone::Warning,
+                t.setting("shortcuts.conflictBadge"),
             ))
         })
+        .when(
+            !recording && existing_conflict.is_none() && status != Status::Off,
+            |s| {
+                if status.error(t).is_some() {
+                    let badge = if status == Status::Conflict {
+                        t.setting("shortcuts.global.conflictBadge")
+                    } else {
+                        t.setting("shortcuts.global.unavailableBadge")
+                    };
+                    s.child(status_pill(t, PillTone::Warning, badge))
+                        .child(ghost_btn_small(
+                            t,
+                            "shortcut-retry",
+                            t.setting("shortcuts.global.retry"),
+                            cx,
+                            |this, _, cx| this.retry_window_shortcut(cx),
+                        ))
+                } else if hotkeys::wayland() {
+                    s.child(status_pill(
+                        t,
+                        PillTone::Accent,
+                        t.setting("shortcuts.global.waylandBadge"),
+                    ))
+                } else {
+                    s
+                }
+            },
+        )
+        .when_some(reset.filter(|_| !recording), |s, label| {
+            let focus = focus.clone();
+            let hint = match target {
+                RecordingTarget::GlobalToggle => {
+                    t.setting("shortcuts.global.clearTitle").to_owned()
+                }
+                RecordingTarget::Item(index) => t.setting("shortcuts.resetOneTitle").replace(
+                    "{{shortcut}}",
+                    &formatted_combo(SHORTCUT_DEFS[index].default_combo),
+                ),
+            };
+            let reset = ghost_btn_small(t, (id, 2usize), label, cx, move |this, window, cx| {
+                this.settings.shortcuts.reset_one(target);
+                focus.focus(window, cx);
+                cx.notify();
+            })
+            .aria_description(hint.clone())
+            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx));
+            #[cfg(feature = "visual-tests")]
+            let reset = reset.when(id == "newSession", |button| {
+                button.relative().child(
+                    gpui::canvas(
+                        |bounds, _, _| {
+                            crate::visual_tests::record_target("shortcut-reset-new", bounds)
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            });
+            s.child(reset)
+        })
         .child(button);
-    let message = warning.map(|error| {
-        let text = error.message(t, target);
-        div()
-            .id((id, 3usize))
-            .role(Role::Alert)
-            .aria_label(text.clone())
-            .px(px(16.))
-            .pb(px(11.))
-            .text_size(px(t.ui - 1.))
-            .line_height(px(17.))
-            .text_color(t.c("danger"))
-            .child(text)
-    });
+    let failure = warning.is_some() || status.error(t).is_some();
+    let message = warning
+        .map(|error| error.message(t, target))
+        .or_else(|| {
+            (!recording)
+                .then(|| status.error(t).map(str::to_owned))
+                .flatten()
+        })
+        .or_else(|| {
+            (!recording && status == Status::Registered && hotkeys::wayland())
+                .then(|| t.setting("shortcuts.global.waylandLimited").to_owned())
+        })
+        .map(|text| {
+            div()
+                .id((id, 3usize))
+                .role(Role::Alert)
+                .aria_label(text.clone())
+                .px(px(16.))
+                .pb(px(11.))
+                .text_size(px(t.ui - 1.))
+                .line_height(px(17.))
+                .text_color(if failure {
+                    t.c("danger")
+                } else {
+                    t.c("shell-muted")
+                })
+                .child(text)
+        });
     (control, message)
 }
 
@@ -723,65 +813,59 @@ impl ShortcutError {
         match self {
             Self::Conflict(Conflict::Custom(index)) => {
                 let def = &SHORTCUT_DEFS[index];
-                let name = t.tr(def.en_title, def.zh_title);
-                if t.zh {
-                    format!("与“{name}”冲突，请先修改该项或改用其他按键。")
-                } else {
-                    format!("Conflicts with “{name}”. Change it first or pick another shortcut.")
-                }
+                return t
+                    .setting("shortcuts.errors.conflictCustom")
+                    .replace("{{name}}", t.tr(def.en_title, def.zh_title));
             }
             Self::Conflict(Conflict::Builtin(action)) => {
-                let name = builtin_title(t, action);
-                if t.zh {
-                    format!("与内置快捷键“{name}”冲突，请改用其他按键。")
-                } else {
-                    format!("Conflicts with built-in shortcut “{name}”. Pick another shortcut.")
-                }
+                return t
+                    .setting("shortcuts.errors.conflictBuiltin")
+                    .replace("{{name}}", builtin_title(t, action));
             }
-            Self::Conflict(Conflict::Global) => t
-                .tr(
-                    "Conflicts with the global “Show or hide Kettu” shortcut.",
-                    "与全局“呼出或隐藏 Kettu”快捷键冲突，请改用其他按键。",
-                )
-                .to_owned(),
-            Self::ReservedSystem => t
-                .tr(
-                    "System shortcuts cannot be overwritten. Choose another combination.",
-                    "系统保留快捷键不可覆盖，请改用其他按键组合。",
-                )
-                .to_owned(),
-            Self::Unsupported => if cfg!(target_os = "macos") {
-                t.tr(
-                    "That key is not supported here. Finish IME input before recording.",
-                    "当前不支持该按键，请先结束输入法组合态后再录制。",
-                )
-            } else {
-                t.tr(
-                    "That key is not supported here. Avoid the Windows/Super key or IME input.",
-                    "当前不支持该按键，请勿使用 Win/Super 键或输入法候选态。",
-                )
+            Self::Conflict(Conflict::Global) => t.setting("shortcuts.errors.conflictToggleWindow"),
+            Self::Conflict(Conflict::Stop) => t.setting("shortcuts.errors.conflictStopShortcut"),
+            Self::ReservedSystem => t.setting("shortcuts.errors.reservedSystem"),
+            Self::Unsupported if cfg!(target_os = "macos") => {
+                t.setting("shortcuts.errors.unsupportedMac")
             }
-            .to_owned(),
+            Self::Unsupported => t.setting("shortcuts.errors.unsupported"),
             Self::MissingModifier => match (target, cfg!(target_os = "macos")) {
-                (RecordingTarget::GlobalToggle, true) => t.tr(
-                    "Include at least one modifier key (⌘, ⌃ or ⌥) with a key.",
-                    "请至少包含一个修饰键（⌘、⌃ 或 ⌥）。",
-                ),
-                (RecordingTarget::GlobalToggle, false) => t.tr(
-                    "Include at least one modifier key (Ctrl or Alt) with a key.",
-                    "请至少包含一个修饰键（Ctrl 或 Alt）。",
-                ),
-                (_, true) => t.tr(
-                    "Include ⌘, ⌃ or ⌥ with a key, or use a function key (F1–F12).",
-                    "请配合 ⌘、⌃ 或 ⌥ 使用，或直接使用功能键（F1–F12）。",
-                ),
-                (_, false) => t.tr(
-                    "Include Ctrl or Alt with a key, or use a function key (F1–F12).",
-                    "请配合 Ctrl 或 Alt 使用，或直接使用功能键（F1–F12）。",
-                ),
-            }
-            .to_owned(),
+                (RecordingTarget::GlobalToggle, true) => {
+                    t.setting("shortcuts.errors.globalMissingModifierMac")
+                }
+                (RecordingTarget::GlobalToggle, false) => {
+                    t.setting("shortcuts.errors.globalMissingModifier")
+                }
+                (_, true) => t.setting("shortcuts.errors.missingModifierMac"),
+                (_, false) => t.setting("shortcuts.errors.missingModifier"),
+            },
         }
+        .to_owned()
+    }
+}
+
+impl Workbench {
+    pub(crate) fn computer_stop_conflict(&self, accelerator: &str) -> Option<String> {
+        let t = self.theme;
+        let Some(key) = hotkeys::key(accelerator) else {
+            return Some(t.setting("shortcuts.errors.invalid").to_owned());
+        };
+        let same = |candidate: &str| hotkeys::key(candidate) == Some(key);
+        let state = &self.settings.shortcuts;
+        let conflict = if state.global_toggle().is_some_and(same) {
+            Conflict::Global
+        } else if let Some(i) = state.bindings.iter().position(|s| same(s)) {
+            Conflict::Custom(i)
+        } else if let Some((action, _)) = RESERVED_SHORTCUTS.iter().find(|(_, combo)| same(combo)) {
+            Conflict::Builtin(action)
+        } else if ["Mod+Shift+Z", "Alt+F4"].iter().any(|s| same(s))
+            || (cfg!(target_os = "macos") && same("Mod+Alt+H"))
+        {
+            return Some(t.setting("shortcuts.errors.reservedSystem").to_owned());
+        } else {
+            return None;
+        };
+        Some(ShortcutError::Conflict(conflict).message(t, RecordingTarget::GlobalToggle))
     }
 }
 
@@ -911,6 +995,30 @@ mod tests {
     }
 
     #[test]
+    fn emergency_accelerator_blocks_both_local_and_global_recordings() {
+        let mut state = ShortcutsState {
+            stop: hotkeys::key("Control+Alt+Shift+."),
+            ..Default::default()
+        };
+        for target in [
+            RecordingTarget::GlobalToggle,
+            RecordingTarget::Item(item("newSession")),
+        ] {
+            state.recording = Some(target);
+            state.record(
+                &Keystroke::parse("ctrl-alt-shift-.")
+                    .unwrap()
+                    .with_simulated_ime(),
+            );
+            assert_eq!(state.error, Some(ShortcutError::Conflict(Conflict::Stop)));
+            assert_eq!(state.recording, Some(target));
+            state.cancel_recording();
+        }
+        assert_eq!(state.global_toggle(), None);
+        assert_eq!(state.binding("newSession"), "Mod+N");
+    }
+
+    #[test]
     fn recording_rejects_ime_and_unsupported_keys_without_losing_the_previous_value() {
         let index = item("newSession");
         let mut state = ShortcutsState {
@@ -974,6 +1082,35 @@ mod tests {
         assert_eq!(state.global_toggle(), Some("Mod+F8"));
         state.reset_one(RecordingTarget::GlobalToggle);
         assert_eq!(state.global_toggle, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_recordings_keep_shift_for_folded_punctuation_and_digits() {
+        let mut stroke = Keystroke::parse("ctrl-a").unwrap();
+        for (symbol, base) in [("?", "/"), ("!", "1"), ("|", "\\"), ("+", "=")] {
+            stroke.key = symbol.into();
+            stroke.key_char = None;
+            for target in [RecordingTarget::Item(0), RecordingTarget::GlobalToggle] {
+                let recorded = recorded_combo(&stroke, target).unwrap().unwrap();
+                assert_eq!(recorded, format!("Mod+Shift+{base}"));
+                assert!(matches_binding(&stroke, &recorded));
+                assert!(hotkeys::key(&recorded).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn recorder_and_reset_tooltips_use_platform_caps_without_changing_bindings() {
+        let binding = "Mod+Ctrl+Alt+Shift+Left";
+        assert_eq!(platform_caps(binding, false), ["Ctrl", "Alt", "Shift", "←"]);
+        assert_eq!(platform_caps(binding, true), ["⌃", "⌥", "⇧", "⌘", "←"]);
+        assert_eq!(platform_caps("Mod+Enter", true), ["⌘", "↩"]);
+        assert_eq!(platform_caps("Mod+Enter", false), ["Ctrl", "Enter"]);
+        assert_eq!(platform_caps("Shift+Tab", true), ["⇧", "⇥"]);
+        assert_eq!(platform_caps("Ctrl+Delete", true), ["⌃", "⌦"]);
+        assert_eq!(platform_caps("Alt+Backspace", true), ["⌥", "⌫"]);
+        assert_eq!(platform_caps("Mod++", false), ["Ctrl", "+"]);
     }
 
     #[test]

@@ -20,6 +20,27 @@ pub(crate) enum Mode {
     Outline,
 }
 
+/// A selected host-issued read-only result. No Session, normal session
+/// handle, entry id, project path, restore or delete authority crosses here.
+pub(crate) struct ArchivedSearchLink {
+    pub(crate) revision: u64,
+    pub(crate) key: usize,
+    pub(crate) title: String,
+    pub(crate) project_name: String,
+    query: String,
+    scope: global::GlobalScope,
+}
+
+pub(crate) fn archive_highlight(text: &str, query: &str, t: crate::Theme) -> AnyElement {
+    index::marked_text(
+        text,
+        &index::query_words(query),
+        t.c("comment-mark"),
+        None,
+        None,
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct Search {
     global_input: Option<Entity<InputState>>,
@@ -120,6 +141,52 @@ impl Workbench {
             Mode::Find => self.finder.find_input.clone(),
             Mode::Outline => self.finder.outline_input.clone(),
         }
+    }
+
+    pub(crate) fn search_archived_conversations(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_with_archives(query, global::GlobalScope::Conversations, window, cx);
+    }
+
+    pub(crate) fn return_to_archive_search(
+        &mut self,
+        link: ArchivedSearchLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_with_archives(link.query, link.scope, window, cx);
+    }
+
+    fn search_with_archives(
+        &mut self,
+        query: String,
+        scope: global::GlobalScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_remote_workspace() || self.live.is_none() {
+            return;
+        }
+        if self.overlay == Some(Overlay::Settings) {
+            self.close_settings(window, cx);
+            if self.overlay == Some(Overlay::Settings) {
+                return;
+            }
+        }
+        self.begin_search(Mode::Global, window, cx);
+        self.finder.global.include_archived = true;
+        self.finder.global.set_scope(scope, true);
+        if let Some(input) = self.finder.global_input.clone() {
+            input.update(cx, |state, cx| {
+                state.set_value(query, window, cx);
+                state.focus(window, cx);
+            });
+        }
+        cx.notify();
     }
 
     pub(crate) fn begin_search(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {

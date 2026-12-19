@@ -1,26 +1,213 @@
 //! Live Settings > Roles view backed by the real host `roles` service.
 //! Never falls back to demo roles when loading, empty, or disconnected.
 use gpui::{
-    AnyElement, BoxShadow, Context, Div, Entity, FontWeight, MouseButton, SharedString, Window,
-    div, prelude::*, px,
+    AnyElement, Context, Div, Entity, FontWeight, MouseButton, SharedString, Window, div,
+    prelude::*, px,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 
 use super::controls::{
-    PillTone, card, danger_btn, empty_state_card, first_group_head, ghost_btn, group_head,
-    page_header, primary_btn, secondary_btn, status_pill, subpage_header,
+    PillTone, card, danger_btn, empty_state_card, first_group_head, group_head, inline_select_menu,
+    page_header, primary_btn, secondary_btn, select_trigger, status_pill, subpage_header,
 };
 use crate::{
     Workbench,
     roles_live::{
         DraftValidationError, EFFORT_CHOICES, EditorContext, EditorKind, LiveRole, ROLE_FILE_BYTES,
-        RolePicker, RolesViewMode, STARTER_TEMPLATES, build_preview_markdown, is_valid_role_slug,
+        RolesViewMode, STARTER_TEMPLATES, build_preview_markdown, is_valid_role_slug,
         roles_error_label, validate_role_draft,
     },
     ui::{Theme, col, icon, row},
 };
 
 impl Workbench {
+    pub(crate) fn close_catalog_editors(
+        &mut self,
+        current: Option<super::SectionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.agent_dialog.is_some()
+            && (current != Some(super::SectionId::Agents)
+                || !self.settings.add_agent_open
+                || self.settings.host_scope.is_some()
+                || !self.settings.search_text.is_empty()
+                || self.settings.subpage.is_some())
+        {
+            self.close_add_agent(window, cx);
+        }
+        if self.settings.agent_key.as_ref().is_some_and(|state| {
+            current != Some(super::SectionId::Agents) || self.settings.host_scope.is_some()
+                || !self.settings.search_text.is_empty()
+                || !matches!(&self.settings.subpage, Some(super::SubPage::AgentDetail(agent)) if agent == &state.agent_id)
+                || !self.live_settings.agents_overview.as_ref().is_some_and(|overview|
+                    overview.agents.iter().any(|agent| agent.id==state.agent_id && agent.api_key_set.is_some()))
+        }) {
+            self.close_agent_key(window,cx);
+        }
+        if self.settings.agent_proxy.as_ref().is_some_and(|editor| {
+            current != Some(super::SectionId::Agents) || self.settings.host_scope.is_some()
+                || !self.settings.search_text.is_empty()
+                || match &editor.agent_id {
+                    Some(id) => !matches!(&self.settings.subpage, Some(super::SubPage::AgentDetail(agent)) if agent == id),
+                    None => self.settings.agent_dialog.is_none(),
+                }
+        }) {
+            self.settings.agent_proxy = None;
+        }
+        if self.live_settings.agents_extra.google.as_ref().is_some_and(|state| {
+            current != Some(super::SectionId::Agents)
+                || self.settings.host_scope.is_some()
+                || !self.settings.search_text.is_empty()
+                || !matches!(&self.settings.subpage, Some(super::SubPage::AgentDetail(agent)) if agent == &state.agent_id)
+        }) {
+            self.close_google_login(true, window, cx);
+        }
+        if current != Some(super::SectionId::Memory) {
+            self.live_memory.leave_page();
+        }
+        if current != Some(super::SectionId::Roles) && self.live_roles.title_input.is_some() {
+            self.live_roles.leave_editor();
+        }
+        if current != Some(super::SectionId::Agents) {
+            let extra = &mut self.live_settings.agents_extra;
+            extra.light = Default::default();
+            extra.commands = None;
+            extra.commands_error = None;
+            extra.commands_expanded = false;
+        }
+        let agent_confirmation = current == Some(super::SectionId::Agents)
+            && self.live_providers.confirm.as_ref().and_then(crate::providers_live::Mutation::agent_id)
+                .is_some_and(|id| matches!(&self.settings.subpage, Some(super::SubPage::AgentDetail(agent)) if agent==id));
+        if current != Some(super::SectionId::Providers)
+            && (self.live_providers.editor.is_some()
+                || self.live_providers.browsing
+                || self.live_providers.selected_provider_id.is_some()
+                || self.live_providers.inputs.name.is_some()
+                || self.live_providers.inputs.search.is_some()
+                || (self.live_providers.confirm.is_some() && !agent_confirmation))
+        {
+            self.clear_provider_secret_input(window, cx);
+            if !agent_confirmation {
+                self.live_providers.confirm = None;
+            }
+            self.live_providers.editor = None;
+            self.live_providers.browsing = false;
+            self.live_providers.preset = None;
+            self.live_providers.selected_provider_id = None;
+            self.live_providers.inputs = Default::default();
+        }
+        if current == Some(super::SectionId::Providers)
+            && self
+                .live_providers
+                .confirm
+                .as_ref()
+                .is_some_and(|m| m.agent_id().is_some())
+        {
+            self.live_providers.confirm = None;
+        }
+    }
+
+    pub(crate) fn handle_catalog_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(dialog) = &self.settings.agent_key {
+            if !dialog.field.input.read(cx).is_composing() {
+                self.close_agent_key(window, cx);
+            }
+            return true;
+        }
+        if self.settings.agent_dialog.is_some() && self.settings.open_menu.is_none() {
+            if !self.settings.is_composing(window, cx) {
+                self.close_add_agent(window, cx);
+            }
+            return true;
+        }
+        if matches!(
+            self.settings.open_menu,
+            Some("menu-light-model" | "menu-thinking-model")
+        ) && self.dismiss_model_panel(window, cx)
+        {
+            return true;
+        }
+        if let Some(dialog) = &self.live_settings.agents_extra.google {
+            if !dialog.input.read(cx).is_composing() {
+                self.close_google_login(true, window, cx);
+            }
+            return true;
+        }
+        if self.settings.confirmation.is_some()
+            || self.settings.host_picker_open
+            || self.settings.open_menu.is_some()
+            || !self.settings.search_text.is_empty()
+        {
+            return false;
+        }
+        match self.settings.section {
+            super::SectionId::Memory => return self.escape_memory_page(window, cx),
+            super::SectionId::Roles if matches!(self.live_roles.mode, RolesViewMode::Editor(_)) => {
+                let roles = &self.live_roles;
+                if !roles.is_mutating()
+                    && ![
+                        &roles.title_input,
+                        &roles.slug_input,
+                        &roles.description_input,
+                        &roles.model_input,
+                        &roles.skills_input,
+                        &roles.mcp_input,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|input| input.read(cx).is_composing())
+                    && !roles
+                        .instructions_input
+                        .as_ref()
+                        .is_some_and(|input| input.read(cx).is_composing())
+                {
+                    self.close_live_role_editor(cx);
+                }
+            }
+            super::SectionId::Agents if self.live_providers.confirm.is_some() => {
+                self.cancel_provider_mutation(window, cx);
+            }
+            super::SectionId::Providers => {
+                let inputs = &self.live_providers.inputs;
+                if [
+                    &inputs.name,
+                    &inputs.search,
+                    &inputs.secret_key,
+                    &inputs.url_anthropic,
+                    &inputs.url_chat,
+                    &inputs.url_gemini,
+                    &inputs.url_responses,
+                    &inputs.initial_models,
+                    &inputs.model_id,
+                    &inputs.model_name,
+                    &inputs.model_context,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|input| input.read(cx).is_composing())
+                {
+                    return true;
+                }
+                if self.live_providers.confirm.is_some() {
+                    self.cancel_provider_mutation(window, cx);
+                } else if self.live_providers.editor.is_some() || self.live_providers.browsing {
+                    self.close_provider_editor(window, cx);
+                } else if let Some(selected) = self.live_providers.selected_provider_id.clone() {
+                    self.select_live_provider(selected, cx);
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(crate) fn render_live_roles_settings(
         &mut self,
         window: &mut Window,
@@ -31,15 +218,12 @@ impl Workbench {
         let t = self.theme;
         let narrow = self.settings.narrow_page;
 
-        if self.live.is_none() || !self.services_ready() {
+        if self.live.is_some() && !self.services_ready() {
             return col()
                 .child(page_header(
                     t,
-                    t.tr("Roles", "角色"),
-                    t.tr(
-                        "Reusable role personas with custom instructions, suggested agent/model defaults, and optional Skills or MCP tools.",
-                        "可复用的角色身份配置，包含专属指令、推荐智能体/模型以及可选依赖的 Skills 与 MCP。",
-                    ),
+                    t.setting("sections.roles"),
+                    t.setting("pages.roles"),
                 ))
                 .child(empty_state_card(
                     t,
@@ -78,71 +262,56 @@ impl Workbench {
 
     fn render_live_roles_list(&mut self, narrow: bool, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let loaded = self.live_roles.is_loaded_for(self.active);
+        let loaded = self.live.is_none() || self.live_roles.is_loaded_for(self.active);
         let loading = self.live_roles.is_loading() || (!loaded && self.live_roles.error.is_none());
         let load_error = (!loaded).then(|| self.live_roles.error.clone()).flatten();
         let has_load_error = load_error.is_some();
         let action_error = self.live_roles.action_error.clone();
         let refresh_warning = self.live_roles.refresh_warning.clone();
-        let confirm_delete = self.live_roles.confirm_delete.clone();
-        let deleting = self.live_roles.is_deleting();
+
         let busy = self.live_roles.is_mutating();
 
         let header_actions = row()
             .gap(px(8.))
             .flex_wrap()
             .flex_shrink_0()
-            .child(secondary_btn(
-                t,
-                "btn-live-roles-refresh",
-                t.tr("Refresh", "刷新"),
-                Some("RefreshIcon"),
-                cx,
-                |this, _, cx| this.refresh_live_roles(cx),
-            ))
-            .child(primary_btn(
-                t,
-                "btn-live-roles-new",
-                t.tr("New role", "新建角色"),
-                Some("Add01Icon"),
-                cx,
-                move |this, window, cx| {
-                    if !loading && !has_load_error && !busy {
-                        this.open_live_role_create(window, cx);
-                    }
-                },
-            ));
-
-        let header = if narrow {
-            col()
-                .gap(px(12.))
-                .child(page_header(
+            .when(self.live.is_some() && loaded, |d| {
+                d.child(secondary_btn(
                     t,
-                    t.tr("Roles", "角色"),
-                    t.tr(
-                        "Reusable role personas with custom instructions, suggested agent/model defaults, and optional Skills or MCP tools.",
-                        "可复用的角色身份配置，包含专属指令、推荐智能体/模型以及可选依赖的 Skills 与 MCP。",
-                    ),
+                    "btn-live-roles-folder",
+                    t.setting("roles.actions.openFolder"),
+                    Some("Folder01Icon"),
+                    cx,
+                    |this, _, cx| this.show_role_path(None, cx),
                 ))
-                .child(header_actions)
+            })
+            .child(
+                primary_btn(
+                    t,
+                    "btn-live-roles-new",
+                    t.setting("roles.actions.new"),
+                    Some("Add01Icon"),
+                    cx,
+                    move |this, window, cx| {
+                        if !loading && !has_load_error && !busy {
+                            this.open_live_role_create(window, cx);
+                        }
+                    },
+                )
+                .when(loading || has_load_error || busy, |d| {
+                    d.opacity(0.5).cursor_default()
+                }),
+            );
+        let heading = page_header(t, t.setting("sections.roles"), t.setting("pages.roles"))
+            .when(narrow, |el| el.pr(px(24.)));
+        let header = if narrow {
+            col().gap(px(12.)).child(heading).child(header_actions)
         } else {
             row()
                 .justify_between()
                 .items_start()
                 .gap(px(12.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(page_header(
-                            t,
-                            t.tr("Roles", "角色"),
-                            t.tr(
-                                "Reusable role personas with custom instructions, suggested agent/model defaults, and optional Skills or MCP tools.",
-                                "可复用的角色身份配置，包含专属指令、推荐智能体/模型以及可选依赖的 Skills 与 MCP。",
-                            ),
-                        )),
-                )
+                .child(div().flex_1().min_w_0().child(heading))
                 .child(header_actions)
         };
 
@@ -189,102 +358,72 @@ impl Workbench {
         let user_count = user_roles.len();
         let plugin_count = plugin_roles.len();
 
-        let custom_section: AnyElement = if user_roles.is_empty() {
-            let mut tpl_buttons = row().flex_wrap().justify_center().gap(px(8.));
+        let state = self.settings.row_state();
+        let mut custom_section = state.apply(
+            card(t, false).id("roles-custom"),
+            "roles-custom",
+            t,
+            true,
+            t.setting("roles.groups.custom"),
+        );
+        if user_roles.is_empty() {
+            let mut buttons = row().flex_wrap().gap(px(8.)).child(
+                div()
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("shell-muted"))
+                    .child(t.setting("roles.custom.templates")),
+            );
             for (idx, tpl) in STARTER_TEMPLATES.iter().copied().enumerate() {
-                tpl_buttons = tpl_buttons.child(secondary_btn(
+                buttons = buttons.child(secondary_btn(
                     t,
                     ("btn-live-role-empty-tpl", idx),
-                    t.tr(tpl.title_en, tpl.title_zh),
+                    t.setting(tpl.title),
                     Some("Add01Icon"),
                     cx,
                     move |this, window, cx| this.open_live_role_template(tpl, window, cx),
                 ));
             }
-            empty_state_card(
-                t,
-                "UserStar01Icon",
-                t.tr("No custom roles yet", "还没有自定义角色"),
-                t.tr(
-                    "You haven’t created any custom roles yet. Create one from scratch or start from a template below.",
-                    "还没有自定义角色。你可以点击右上角新建，或从下方常用模板快速开始。",
-                ),
-                Some(tpl_buttons.into_any_element()),
-            )
-            .into_any_element()
+            custom_section = custom_section.child(
+                col()
+                    .px(px(16.))
+                    .py(px(14.))
+                    .gap(px(10.))
+                    .child(empty_role_text(t, "roles.custom.empty"))
+                    .child(buttons),
+            );
         } else {
-            let mut list_card = card(t, false);
             for (idx, role) in user_roles.into_iter().enumerate() {
                 let agent_label = self.resolve_role_agent_label(&role);
-                list_card = list_card.child(render_user_role_row(
+                custom_section = custom_section.child(render_user_role_row(
                     t,
                     idx,
                     role,
                     agent_label,
                     narrow,
                     busy,
+                    self.live.is_some(),
                     cx,
                 ));
             }
-            list_card.into_any_element()
-        };
-
-        let mut tpl_card = card(t, false);
-        for (idx, tpl) in STARTER_TEMPLATES.iter().copied().enumerate() {
-            let desc = t.tr(tpl.desc_en, tpl.desc_zh);
-            let title = t.tr(tpl.title_en, tpl.title_zh);
-            let btn = secondary_btn(
-                t,
-                ("btn-live-role-tpl", idx),
-                t.tr("Use template", "使用模板"),
-                Some("Add01Icon"),
-                cx,
-                move |this, window, cx| {
-                    if !busy {
-                        this.open_live_role_template(tpl, window, cx);
-                    }
-                },
-            );
-            let row_content = if narrow {
-                col()
-                    .py(px(12.))
-                    .px(px(14.))
-                    .gap(px(10.))
-                    .child(template_text(t, title, desc))
-                    .child(row().child(btn))
-            } else {
-                row()
-                    .min_h(px(56.))
-                    .py(px(10.))
-                    .pl(px(16.))
-                    .pr(px(12.))
-                    .gap(px(12.))
-                    .justify_between()
-                    .child(template_text(t, title, desc))
-                    .child(div().flex_shrink_0().child(btn))
-            };
-            tpl_card = tpl_card.child(row_content.when(idx > 0, |el| {
-                el.border_t(px(0.5)).border_color(t.c("border-subtle"))
-            }));
         }
-
-        let plugin_section: AnyElement = if plugin_roles.is_empty() {
-            empty_state_card(
-                t,
-                "PackageIcon",
-                t.tr("No plugin roles installed", "当前没有来自已安装插件的角色"),
-                t.tr(
-                    "Read-only roles bundled by installed Marketplace plugins appear here. Copy any role to customize it locally.",
-                    "由已安装的市场插件提供的只读角色将显示在这里。点击「复制为自定义」即可基于它创建可编辑副本。",
-                ),
-                None,
-            )
-            .into_any_element()
+        let mut plugin_section = state.apply(
+            card(t, false).id("roles-plugins"),
+            "roles-plugins",
+            t,
+            true,
+            t.setting("roles.groups.plugins"),
+        );
+        if plugin_roles.is_empty() {
+            plugin_section = plugin_section.child(
+                div()
+                    .px(px(16.))
+                    .py(px(14.))
+                    .child(empty_role_text(t, "roles.plugins.empty")),
+            );
         } else {
-            let mut list_card = card(t, false);
             for (idx, role) in plugin_roles.into_iter().enumerate() {
                 let agent_label = self.resolve_role_agent_label(&role);
-                list_card = list_card.child(render_plugin_role_row(
+                plugin_section = plugin_section.child(render_plugin_role_row(
                     t,
                     idx,
                     role,
@@ -294,18 +433,11 @@ impl Workbench {
                     cx,
                 ));
             }
-            list_card.into_any_element()
-        };
-
+        }
         col()
             .child(header)
             .when_some(action_error, |el, code| {
-                el.child(notice_banner(
-                    t,
-                    true,
-                    roles_error_label(&code, t),
-                    None,
-                ))
+                el.child(notice_banner(t, true, roles_error_label(&code, t), None))
             })
             .when_some(refresh_warning, |el, code| {
                 el.child(notice_banner(
@@ -325,40 +457,20 @@ impl Workbench {
                     ),
                 ))
             })
-            .when_some(confirm_delete, |el, target| {
-                el.child(render_delete_confirm_card(t, &target.title, deleting, narrow, cx))
-            })
             .child(first_group_head(
                 t,
-                t.tr("Custom roles", "自定义角色"),
+                t.setting("roles.groups.custom"),
                 Some(user_count),
                 None,
-                Some(t.tr(
-                    "Stored as Markdown files in marketplace/roles/*.md on this host and synced with Cloud Sync.",
-                    "以 Markdown 文件保存在本机 marketplace/roles/*.md 中，支持通过云同步在多设备间同步。",
-                )),
+                Some(t.setting("roles.custom.description")),
             ))
             .child(custom_section)
             .child(group_head(
                 t,
-                t.tr("Starter templates", "常用模板"),
-                None,
-                None,
-                Some(t.tr(
-                    "Prefill a new custom role from a ready-made template.",
-                    "基于预设模板快速预填并创建新的自定义角色。",
-                )),
-            ))
-            .child(tpl_card)
-            .child(group_head(
-                t,
-                t.tr("Roles from plugins", "来自插件的角色"),
+                t.setting("roles.groups.plugins"),
                 Some(plugin_count),
                 None,
-                Some(t.tr(
-                    "Read-only roles bundled by installed Marketplace plugins. Copy any role to customize it locally.",
-                    "由已安装的市场插件提供的只读角色。点击「复制为自定义」即可基于它创建可编辑副本。",
-                )),
+                Some(t.setting("roles.plugins.description")),
             ))
             .child(plugin_section)
     }
@@ -396,68 +508,79 @@ impl Workbench {
         };
         let too_large = preview_bytes > ROLE_FILE_BYTES;
         let saving = self.live_roles.is_saving();
-        let deleting = self.live_roles.is_deleting();
+
         let busy = self.live_roles.is_mutating();
         let action_error = self.live_roles.action_error.clone();
-        let confirm_delete = self.live_roles.confirm_delete.clone();
 
-        let page_title = match &editor.kind {
-            EditorKind::Edit { .. } => t.tr("Edit role", "编辑角色"),
-            EditorKind::Copy { .. } => t.tr("Copy role as custom", "复制为自定义角色"),
-            EditorKind::Create => t.tr("New role", "新建角色"),
-        };
+        let page_title = t.setting(match &editor.kind {
+            EditorKind::Edit { .. } => "roles.editor.editTitle",
+            EditorKind::Copy { .. } => "roles.editor.copyTitle",
+            EditorKind::Create => "roles.editor.newTitle",
+        });
         let page_subtitle = match &editor.kind {
             EditorKind::Copy {
                 source_plugin: Some(plugin),
-            } => {
-                if t.zh {
-                    format!("已从插件「{plugin}」预填内容，保存后将创建独立的自定义角色。")
-                } else {
-                    format!(
-                        "Prefilled from plugin “{plugin}”. Saving creates an editable custom copy."
-                    )
-                }
-            }
-            _ => t
-                .tr(
-                    "Saved as a Markdown file with YAML frontmatter in marketplace/roles/.",
-                    "将以带 YAML frontmatter 的 Markdown 文件保存至 marketplace/roles/。",
-                )
-                .to_string(),
+            } => t
+                .setting("roles.editor.copySubtitle")
+                .replace("{{plugin}}", plugin),
+            _ => t.setting("roles.editor.subtitle").to_owned(),
         };
 
-        let mut agent_options: Vec<(String, String)> = vec![(
+        let mut agent_options = vec![(
             String::new(),
-            t.tr("Follow current session", "跟随当前会话").to_string(),
+            t.setting("roles.editor.followSession").to_owned(),
         )];
+        let mut model_options = Vec::new();
+        let mut efforts = Vec::new();
         if let Some(live) = self.live.as_ref() {
-            for agent in live.agents() {
-                if agent.id != "fake-agent" {
-                    agent_options.push((agent.id.clone(), agent.name.clone()));
+            agent_options.extend(
+                live.agents()
+                    .iter()
+                    .filter(|a| a.id != "fake-agent")
+                    .map(|a| (a.id.clone(), a.name.clone())),
+            );
+            if let Some(agent) = self
+                .live_settings
+                .agents_overview
+                .as_ref()
+                .and_then(|all| all.agents.iter().find(|a| a.id == editor.agent))
+            {
+                model_options.extend(agent.models.iter().map(|m| (m.id.clone(), m.name.clone())));
+                if let Some(levels) = agent
+                    .role_efforts
+                    .get(&draft.model)
+                    .or_else(|| agent.role_efforts.get(""))
+                {
+                    efforts.extend(levels.iter().map(|m| (m.id.clone(), m.name.clone())));
+                }
+            }
+        } else {
+            for agent in self.settings.preview_agents.iter().filter(|a| !a.disabled) {
+                agent_options.push((agent.id.clone(), agent.name.clone()));
+                if agent.id == editor.agent {
+                    model_options.extend(
+                        super::agents_page::preview_models_for(agent.harness_id)
+                            .into_iter()
+                            .map(|m| (m.id, m.name)),
+                    );
                 }
             }
         }
-        if !editor.agent.is_empty() && !agent_options.iter().any(|(id, _)| id == &editor.agent) {
-            agent_options.push((editor.agent.clone(), editor.agent.clone()));
+        if efforts.is_empty() {
+            efforts.extend(
+                EFFORT_CHOICES
+                    .iter()
+                    .skip(1)
+                    .map(|(v, en, zh)| ((*v).to_string(), t.tr(en, zh).to_string())),
+            );
         }
-        let current_agent_label = agent_options
-            .iter()
-            .find(|(id, _)| id == &editor.agent)
-            .map(|(_, label)| label.clone())
-            .unwrap_or_else(|| editor.agent.clone());
-
-        let mut effort_options: Vec<(String, String)> = EFFORT_CHOICES
-            .iter()
-            .map(|(val, en, zh)| ((*val).to_string(), t.tr(en, zh).to_string()))
-            .collect();
-        if !editor.effort.is_empty() && !effort_options.iter().any(|(v, _)| v == &editor.effort) {
-            effort_options.push((editor.effort.clone(), editor.effort.clone()));
-        }
-        let current_effort_label = effort_options
-            .iter()
-            .find(|(val, _)| val == &editor.effort)
-            .map(|(_, label)| label.clone())
-            .unwrap_or_else(|| editor.effort.clone());
+        efforts.insert(
+            0,
+            (
+                String::new(),
+                t.setting("roles.editor.followModelDefault").to_owned(),
+            ),
+        );
 
         let title_input = self.live_roles.title_input.clone();
         let slug_input = self.live_roles.slug_input.clone();
@@ -472,28 +595,34 @@ impl Workbench {
         } else {
             format!("{slug_trimmed}.md")
         };
-        let slug_hint = if t.zh {
-            format!("保存路径：marketplace/roles/{slug_file_name}")
-        } else {
-            format!("File: marketplace/roles/{slug_file_name}")
-        };
+        let slug_hint = t
+            .setting("roles.editor.slugHint")
+            .replace("{{file}}", &slug_file_name);
 
         let title_field = field_block(
             t,
-            t.tr("Name", "角色名称"),
+            t.setting("roles.editor.titleLabel"),
             title_input
                 .as_ref()
-                .map(|inp| styled_input(t, inp, false, false).into_any_element())
+                .map(|inp| styled_input(t, inp, None, false).into_any_element())
                 .unwrap_or_else(|| div().into_any_element()),
             None,
             None,
         );
         let slug_field = field_block(
             t,
-            t.tr("Slug", "标识（slug）"),
+            t.setting("roles.editor.slugLabel"),
             slug_input
                 .as_ref()
-                .map(|inp| styled_input(t, inp, true, slug_error.is_some()).into_any_element())
+                .map(|inp| {
+                    styled_input(
+                        t,
+                        inp,
+                        Some(self.settings.code_font()),
+                        slug_error.is_some(),
+                    )
+                    .into_any_element()
+                })
                 .unwrap_or_else(|| div().into_any_element()),
             if slug_error.is_none() {
                 Some(slug_hint)
@@ -506,114 +635,74 @@ impl Workbench {
 
         let desc_field = field_block(
             t,
-            t.tr("Short description", "简介"),
+            t.setting("roles.editor.descriptionLabel"),
             description_input
                 .as_ref()
-                .map(|inp| styled_input(t, inp, false, false).into_any_element())
+                .map(|inp| styled_input(t, inp, None, false).into_any_element())
                 .unwrap_or_else(|| div().into_any_element()),
             None,
             None,
         );
 
-        let agent_picker_open = editor.open_picker == Some(RolePicker::Agent);
-        let agent_field = field_block(
-            t,
-            t.tr("Suggested agent", "推荐智能体"),
-            col()
-                .gap(px(6.))
-                .child(picker_trigger(
-                    t,
-                    "btn-live-role-agent-picker",
-                    &current_agent_label,
-                    agent_picker_open,
-                    cx,
-                    |this, _, cx| {
-                        if let RolesViewMode::Editor(ref mut ed) = this.live_roles.mode {
-                            ed.open_picker = if ed.open_picker == Some(RolePicker::Agent) {
-                                None
-                            } else {
-                                Some(RolePicker::Agent)
-                            };
-                            cx.notify();
-                        }
-                    },
-                ))
-                .when(agent_picker_open, |el| {
-                    el.child(render_string_picker_menu(
-                        t,
-                        "live-role-agent-opt",
-                        &editor.agent,
-                        &agent_options,
-                        cx,
-                        |this, value, cx| {
-                            if let RolesViewMode::Editor(ref mut ed) = this.live_roles.mode {
-                                ed.agent = value;
-                                ed.open_picker = None;
-                                this.live_roles.action_error = None;
-                                cx.notify();
-                            }
-                        },
-                    ))
-                })
-                .into_any_element(),
-            None,
-            None,
+        let agent_field = self.role_select(
+            "role-agent",
+            "roles.editor.agentLabel",
+            &editor.agent,
+            agent_options,
+            cx,
+            |this, value, window, cx| {
+                if let RolesViewMode::Editor(ref mut ed) = this.live_roles.mode {
+                    ed.agent = value;
+                    ed.effort.clear();
+                    if let Some(input) = &this.live_roles.model_input {
+                        input.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                }
+            },
         );
-
-        let model_field = field_block(
-            t,
-            t.tr("Suggested model", "推荐模型"),
-            model_input
-                .as_ref()
-                .map(|inp| styled_input(t, inp, false, false).into_any_element())
-                .unwrap_or_else(|| div().into_any_element()),
-            None,
-            None,
-        );
-
-        let effort_picker_open = editor.open_picker == Some(RolePicker::Effort);
-        let effort_field = field_block(
-            t,
-            t.tr("Reasoning effort", "推荐推理强度"),
-            col()
-                .gap(px(6.))
-                .child(picker_trigger(
-                    t,
-                    "btn-live-role-effort-picker",
-                    &current_effort_label,
-                    effort_picker_open,
-                    cx,
-                    |this, _, cx| {
-                        if let RolesViewMode::Editor(ref mut ed) = this.live_roles.mode {
-                            ed.open_picker = if ed.open_picker == Some(RolePicker::Effort) {
-                                None
-                            } else {
-                                Some(RolePicker::Effort)
-                            };
-                            cx.notify();
-                        }
-                    },
-                ))
-                .when(effort_picker_open, |el| {
-                    el.child(render_string_picker_menu(
-                        t,
-                        "live-role-effort-opt",
-                        &editor.effort,
-                        &effort_options,
-                        cx,
-                        |this, value, cx| {
-                            if let RolesViewMode::Editor(ref mut ed) = this.live_roles.mode {
-                                ed.effort = value;
-                                ed.open_picker = None;
-                                this.live_roles.action_error = None;
-                                cx.notify();
-                            }
-                        },
-                    ))
-                })
-                .into_any_element(),
-            None,
-            None,
+        let model_field = if model_options.is_empty() {
+            field_block(
+                t,
+                t.setting("roles.editor.modelLabel"),
+                model_input
+                    .as_ref()
+                    .map(|inp| styled_input(t, inp, None, false).into_any_element())
+                    .unwrap_or_else(|| div().into_any_element()),
+                None,
+                None,
+            )
+        } else {
+            model_options.insert(
+                0,
+                (
+                    String::new(),
+                    t.setting("roles.editor.followAgentDefault").to_string(),
+                ),
+            );
+            self.role_select(
+                "role-model",
+                "roles.editor.modelLabel",
+                &draft.model,
+                model_options,
+                cx,
+                |this, value, window, cx| {
+                    if let Some(input) = &this.live_roles.model_input {
+                        input.update(cx, |s, cx| s.set_value(value, window, cx));
+                    }
+                },
+            )
+        };
+        let effort_field = self.role_select(
+            "role-effort",
+            "roles.editor.effortLabel",
+            &editor.effort,
+            efforts,
+            cx,
+            |this, value, _, _| {
+                if let RolesViewMode::Editor(ref mut ed) = this.live_roles.mode {
+                    ed.effort = value;
+                }
+            },
         );
 
         let suggests_group = if narrow {
@@ -631,28 +720,27 @@ impl Workbench {
                 .child(effort_field.flex_1().min_w_0())
         };
 
-        let needs_hint = t
-            .tr(
-                "Comma-separated identifiers; verified before starting or switching to this role.",
-                "逗号分隔；启用或切换至该角色前会校验依赖是否已安装。",
-            )
-            .to_string();
+        let needs_hint = t.setting("roles.editor.needsHint").to_owned();
         let skills_field = field_block(
             t,
-            t.tr("Required skills (optional)", "依赖 Skills（可选）"),
+            t.setting("roles.editor.skillsLabel"),
             skills_input
                 .as_ref()
-                .map(|inp| styled_input(t, inp, true, false).into_any_element())
+                .map(|inp| {
+                    styled_input(t, inp, Some(self.settings.code_font()), false).into_any_element()
+                })
                 .unwrap_or_else(|| div().into_any_element()),
             Some(needs_hint.clone()),
             None,
         );
         let mcp_field = field_block(
             t,
-            t.tr("Required MCP servers (optional)", "依赖 MCP（可选）"),
+            t.setting("roles.editor.mcpLabel"),
             mcp_input
                 .as_ref()
-                .map(|inp| styled_input(t, inp, true, false).into_any_element())
+                .map(|inp| {
+                    styled_input(t, inp, Some(self.settings.code_font()), false).into_any_element()
+                })
                 .unwrap_or_else(|| div().into_any_element()),
             Some(needs_hint),
             None,
@@ -661,7 +749,10 @@ impl Workbench {
 
         let used_kib = (preview_bytes as f64) / 1024.0;
         let limit_kib = ROLE_FILE_BYTES / 1024;
-        let byte_label = format!("{used_kib:.1} / {limit_kib} KiB");
+        let byte_label = t
+            .setting("roles.editor.byteCount")
+            .replace("{{used}}", &format!("{used_kib:.1}"))
+            .replace("{{limit}}", &limit_kib.to_string());
         let instructions_field = col()
             .gap(px(6.))
             .child(
@@ -673,11 +764,11 @@ impl Workbench {
                             .text_size(px(t.ui - 0.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.c("shell-strong"))
-                            .child(t.tr("Role instructions", "角色说明（系统提示词）")),
+                            .child(t.setting("roles.editor.instructionsLabel")),
                     )
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font(self.settings.code_font())
                             .text_size(px(t.ui - 1.5))
                             .text_color(if too_large {
                                 t.c("danger")
@@ -714,9 +805,9 @@ impl Workbench {
             div()
                 .p(px(14.))
                 .bg(t.c("bg-code-block"))
-                .font_family("JetBrains Mono")
-                .text_size(px(12.))
-                .line_height(px(18.))
+                .font(self.settings.code_font())
+                .text_size(px(self.settings.code_px()))
+                .line_height(px(self.settings.code_px() * 1.5))
                 .text_color(t.c("shell-ink"))
                 .child(SharedString::from(if preview.is_empty() {
                     "---".to_string()
@@ -743,12 +834,17 @@ impl Workbench {
                 Some(danger_btn(
                     t,
                     "btn-live-role-editor-delete",
-                    t.tr("Delete role", "删除角色"),
+                    t.setting("roles.editor.delete"),
                     false,
                     cx,
-                    move |this, _, cx| {
+                    move |this, window, cx| {
                         if !busy {
-                            this.prompt_delete_live_role(del_slug.clone(), del_title.clone(), cx);
+                            this.prompt_delete_live_role(
+                                del_slug.clone(),
+                                del_title.clone(),
+                                window,
+                                cx,
+                            );
                         }
                     },
                 ))
@@ -757,9 +853,9 @@ impl Workbench {
         };
 
         let save_label = if saving {
-            t.tr("Saving…", "保存中…")
+            t.setting("roles.editor.saving")
         } else {
-            t.tr("Save role", "保存角色")
+            t.setting("roles.editor.save")
         };
         let footer_end = row()
             .gap(px(8.))
@@ -808,28 +904,16 @@ impl Workbench {
             .child(subpage_header(
                 t,
                 "btn-live-roles-back",
-                t.tr("Roles", "角色"),
+                t.setting("sections.roles"),
                 page_title,
                 &page_subtitle,
                 cx,
                 |this, _, cx| this.close_live_role_editor(cx),
             ))
-            .when_some(confirm_delete, |el, target| {
-                el.child(render_delete_confirm_card(
-                    t,
-                    &target.title,
-                    deleting,
-                    narrow,
-                    cx,
-                ))
-            })
             .child(form_card)
             .child(group_head(
                 t,
-                t.tr(
-                    "Markdown frontmatter preview",
-                    "Markdown frontmatter 实时预览",
-                ),
+                t.setting("roles.editor.previewTitle"),
                 None,
                 Some(code_badge(t, &slug_file_name).into_any_element()),
                 None,
@@ -842,6 +926,58 @@ impl Workbench {
             .child(footer)
     }
 
+    fn role_select(
+        &self,
+        menu: &'static str,
+        title: &'static str,
+        current: &str,
+        mut options: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+        on_pick: fn(&mut Workbench, String, &mut Window, &mut Context<Workbench>),
+    ) -> Div {
+        let t = self.theme;
+        let index = options
+            .iter()
+            .position(|(value, _)| value == current)
+            .unwrap_or_else(|| {
+                options.push((current.to_owned(), current.to_owned()));
+                options.len() - 1
+            });
+        let body = col()
+            .child(
+                select_trigger(
+                    t,
+                    menu,
+                    self.settings.open_menu,
+                    None,
+                    &options[index].1,
+                    cx,
+                )
+                .w_full(),
+            )
+            .when(self.settings.open_menu == Some(menu), |el| {
+                let values: Vec<_> = options.iter().map(|(id, _)| id.clone()).collect();
+                let items: Vec<_> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, label))| (i, label.as_str(), None))
+                    .collect();
+                el.child(inline_select_menu(
+                    t,
+                    menu,
+                    index,
+                    &items,
+                    cx,
+                    move |this, i, window, cx| {
+                        on_pick(this, values[i].clone(), window, cx);
+                        this.live_roles.action_error = None;
+                        cx.notify();
+                    },
+                ))
+            });
+        field_block(t, t.setting(title), body.into_any_element(), None, None)
+    }
+
     fn resolve_role_agent_label(&self, role: &LiveRole) -> Option<String> {
         let agent_id = role.suggests.agent.as_deref()?;
         if let Some(live) = self.live.as_ref()
@@ -849,10 +985,20 @@ impl Workbench {
         {
             return Some(found.name.clone());
         }
+        if self.live.is_none()
+            && let Some(agent) = self
+                .settings
+                .preview_agents
+                .iter()
+                .find(|a| a.id == agent_id)
+        {
+            return Some(agent.name.clone());
+        }
         Some(agent_id.to_string())
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_user_role_row(
     t: Theme,
     idx: usize,
@@ -860,6 +1006,7 @@ fn render_user_role_row(
     agent_label: Option<String>,
     narrow: bool,
     busy: bool,
+    local: bool,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let edit_slug = role.slug.clone();
@@ -867,34 +1014,66 @@ fn render_user_role_row(
     let del_title = role.title.clone();
 
     let info = render_role_info(t, &role, agent_label.as_deref(), None);
-    let actions = row()
-        .gap(px(6.))
-        .flex_wrap()
-        .flex_shrink_0()
-        .child(secondary_btn(
-            t,
-            ("btn-live-role-edit", idx),
-            t.tr("Edit", "编辑"),
-            Some("PencilEdit02Icon"),
-            cx,
-            move |this, window, cx| {
-                if !busy {
-                    this.open_live_role_edit(&edit_slug, window, cx);
-                }
-            },
-        ))
-        .child(danger_btn(
-            t,
-            ("btn-live-role-delete", idx),
-            t.tr("Delete", "删除"),
-            false,
-            cx,
-            move |this, _, cx| {
-                if !busy {
-                    this.prompt_delete_live_role(del_slug.clone(), del_title.clone(), cx);
-                }
-            },
-        ));
+    let show_slug = role.slug.clone();
+    let delete_name = t
+        .setting("roles.actions.deleteAria")
+        .replace("{{title}}", &role.title);
+    let actions =
+        row()
+            .gap(px(6.))
+            .flex_wrap()
+            .flex_shrink_0()
+            .child(secondary_btn(
+                t,
+                ("btn-live-role-edit", idx),
+                t.setting("roles.actions.edit"),
+                Some("PencilEdit02Icon"),
+                cx,
+                move |this, window, cx| {
+                    if !busy {
+                        this.open_live_role_edit(&edit_slug, window, cx);
+                    }
+                },
+            ))
+            .when(local, |d| {
+                d.child(
+                    row()
+                        .id(("role-reveal", idx))
+                        .role(gpui::Role::Button)
+                        .aria_label(t.setting("roles.actions.openFolder"))
+                        .size(px(28.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .justify_center()
+                        .hover(|s| s.bg(t.c("shell-hover")))
+                        .child(icon("Folder01Icon", 15., t.c("shell-muted")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_role_path(Some(&show_slug), cx)
+                        })),
+                )
+            })
+            .child(
+                row()
+                    .id(("btn-live-role-delete", idx))
+                    .role(gpui::Role::Button)
+                    .aria_label(delete_name)
+                    .size(px(28.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .justify_center()
+                    .hover(|s| s.bg(t.c("shell-hover")))
+                    .child(icon("Delete02Icon", 15., t.c("danger")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !busy {
+                            this.prompt_delete_live_role(
+                                del_slug.clone(),
+                                del_title.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                    })),
+            );
 
     let body = if narrow {
         col()
@@ -936,7 +1115,7 @@ fn render_plugin_role_row(
     let action = secondary_btn(
         t,
         ("btn-live-role-copy", idx),
-        t.tr("Copy as custom", "复制为自定义"),
+        t.setting("roles.actions.copyAsCustom"),
         Some("Copy01Icon"),
         cx,
         move |this, window, cx| {
@@ -988,8 +1167,7 @@ fn render_role_info(
         config_parts.push(e);
     }
     let config_pill = if config_parts.is_empty() {
-        t.tr("Follow current session model", "跟随当前会话模型")
-            .to_string()
+        t.setting("roles.followCurrent").to_string()
     } else {
         config_parts.join(" · ")
     };
@@ -1008,20 +1186,12 @@ fn render_role_info(
 
     if !role.needs.skills.is_empty() {
         let joined = role.needs.skills.join(", ");
-        let label = if t.zh {
-            format!("Skills：{joined}")
-        } else {
-            format!("Skills: {joined}")
-        };
+        let label = t.setting("roles.needsSkills").replace("{{items}}", &joined);
         pills = pills.child(status_pill(t, PillTone::Accent, &label));
     }
     if !role.needs.mcp.is_empty() {
         let joined = role.needs.mcp.join(", ");
-        let label = if t.zh {
-            format!("MCP：{joined}")
-        } else {
-            format!("MCP: {joined}")
-        };
+        let label = t.setting("roles.needsMcp").replace("{{items}}", &joined);
         pills = pills.child(status_pill(t, PillTone::Accent, &label));
     }
 
@@ -1069,90 +1239,6 @@ fn render_role_info(
         )
 }
 
-fn render_delete_confirm_card(
-    t: Theme,
-    title: &str,
-    deleting: bool,
-    narrow: bool,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let heading = if t.zh {
-        format!("删除角色「{title}」？")
-    } else {
-        format!("Delete role “{title}”?")
-    };
-    let desc = t.tr(
-        "This removes the Markdown file from this host. Existing sessions already using it keep their current title until switched.",
-        "将从本机移除该角色的 Markdown 文件。正在使用此角色的已有会话仍保留当前角色名，直到你手动切换或退出。",
-    );
-    let actions = row()
-        .gap(px(8.))
-        .flex_wrap()
-        .flex_shrink_0()
-        .child(ghost_btn(
-            t,
-            "btn-live-role-del-cancel",
-            t.tr("Cancel", "取消"),
-            cx,
-            |this, _, cx| this.cancel_delete_live_role(cx),
-        ))
-        .child(danger_btn(
-            t,
-            "btn-live-role-del-confirm",
-            if deleting {
-                t.tr("Deleting…", "删除中…")
-            } else {
-                t.tr("Delete", "删除")
-            },
-            true,
-            cx,
-            move |this, _, cx| {
-                if !deleting {
-                    this.confirm_delete_live_role(cx);
-                }
-            },
-        ));
-
-    let text = col()
-        .flex_1()
-        .min_w_0()
-        .gap(px(4.))
-        .child(
-            div()
-                .text_size(px(t.ui))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("danger"))
-                .child(SharedString::from(heading)),
-        )
-        .child(
-            div()
-                .text_size(px(t.ui - 1.))
-                .line_height(px(18.))
-                .text_color(t.c("shell-muted"))
-                .child(desc),
-        );
-
-    let inner = if narrow {
-        col().gap(px(10.)).child(text).child(actions)
-    } else {
-        row()
-            .justify_between()
-            .items_center()
-            .gap(px(12.))
-            .child(text)
-            .child(actions)
-    };
-
-    div()
-        .mt(px(12.))
-        .p(px(14.))
-        .rounded(px(12.))
-        .bg(t.c("danger-tint"))
-        .border_1()
-        .border_color(t.c("danger-border"))
-        .child(inner)
-}
-
 fn notice_banner(t: Theme, danger: bool, message: &str, action: Option<AnyElement>) -> Div {
     let (bg, border, fg, glyph) = if danger {
         (
@@ -1198,25 +1284,12 @@ fn notice_banner(t: Theme, danger: bool, message: &str, action: Option<AnyElemen
         .when_some(action, |el, act| el.child(div().flex_shrink_0().child(act)))
 }
 
-fn template_text(t: Theme, title: &str, desc: &str) -> Div {
-    col()
-        .flex_1()
-        .min_w_0()
-        .gap(px(2.))
-        .child(
-            div()
-                .text_size(px(t.ui))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("shell-strong"))
-                .child(SharedString::from(title.to_owned())),
-        )
-        .child(
-            div()
-                .text_size(px(t.ui - 1.))
-                .line_height(px(17.))
-                .text_color(t.c("shell-muted"))
-                .child(SharedString::from(desc.to_owned())),
-        )
+fn empty_role_text(t: Theme, key: &str) -> Div {
+    div()
+        .text_size(px(t.ui))
+        .line_height(px(20.))
+        .text_color(t.c("shell-muted"))
+        .child(t.setting(key))
 }
 
 fn code_badge(t: Theme, text: &str) -> Div {
@@ -1278,7 +1351,12 @@ fn field_block(
         })
 }
 
-fn styled_input(t: Theme, state: &Entity<InputState>, mono: bool, invalid: bool) -> Div {
+fn styled_input(
+    t: Theme,
+    state: &Entity<InputState>,
+    mono: Option<gpui::Font>,
+    invalid: bool,
+) -> Div {
     row()
         .h(px(34.))
         .px(px(10.))
@@ -1290,7 +1368,7 @@ fn styled_input(t: Theme, state: &Entity<InputState>, mono: bool, invalid: bool)
         } else {
             t.c("border-default")
         })
-        .when(mono, |el| el.font_family("JetBrains Mono"))
+        .when_some(mono, |el, font| el.font(font))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             Input::new(state)
@@ -1326,122 +1404,4 @@ fn styled_textarea(t: Theme, state: &Entity<TextareaState>, invalid: bool) -> Di
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(area)
-}
-
-fn picker_trigger(
-    t: Theme,
-    id: &'static str,
-    label: &str,
-    open: bool,
-    cx: &mut Context<Workbench>,
-    on_click: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
-) -> gpui::Stateful<Div> {
-    row()
-        .id(id)
-        .role(gpui::Role::Button)
-        .aria_label(SharedString::from(label.to_owned()))
-        .aria_expanded(open)
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(|s| {
-            s.shadow(vec![
-                BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
-                    .spread_radius(px(1.5))
-                    .inset(),
-            ])
-        })
-        .cursor_pointer()
-        .h(px(34.))
-        .w_full()
-        .px(px(10.))
-        .gap(px(8.))
-        .justify_between()
-        .rounded(px(8.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(if open {
-            t.c("border-strong")
-        } else {
-            t.c("border-default")
-        })
-        .hover(|s| s.border_color(t.c("border-strong")).bg(t.c("shell-hover")))
-        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(t.ui))
-                .text_color(t.c("shell-ink"))
-                .child(SharedString::from(label.to_owned())),
-        )
-        .child(icon("ArrowDown01Icon", 14., t.c("shell-faint")))
-}
-
-fn render_string_picker_menu(
-    t: Theme,
-    id_prefix: &'static str,
-    current: &str,
-    options: &[(String, String)],
-    cx: &mut Context<Workbench>,
-    on_pick: impl Fn(&mut Workbench, String, &mut Context<Workbench>) + Copy + 'static,
-) -> Div {
-    let mut list = col()
-        .p(px(4.))
-        .gap(px(2.))
-        .rounded(px(9.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(t.c("border-default"));
-
-    for (idx, (val, label)) in options.iter().enumerate() {
-        let active = val == current;
-        let pick_val = val.clone();
-        let item = row()
-            .id((id_prefix, idx))
-            .role(gpui::Role::Button)
-            .aria_label(SharedString::from(label.clone()))
-            .aria_selected(active)
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(|s| {
-                s.shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), t.c("focus-ring-color"))
-                        .spread_radius(px(1.5))
-                        .inset(),
-                ])
-            })
-            .cursor_pointer()
-            .min_h(px(30.))
-            .px(px(8.))
-            .py(px(4.))
-            .gap(px(8.))
-            .rounded(px(6.))
-            .justify_between()
-            .when(active, |s| s.bg(t.c("shell-select")))
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(move |this, _, _, cx| on_pick(this, pick_val.clone(), cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(t.ui - 0.5))
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(t.c("shell-ink"))
-                    .child(SharedString::from(label.clone())),
-            )
-            .child(if active {
-                icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-            } else {
-                div().w(px(14.)).h(px(14.)).into_any_element()
-            });
-        list = list.child(item);
-    }
-
-    list
 }

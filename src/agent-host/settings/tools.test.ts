@@ -362,7 +362,7 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
     expect(h.readFile().bots.maxConcurrent).toBe(10)
   })
 
-  it('refuses the retired web setting without prompting or applying a change', async () => {
+  it('requires the local web hosting action even with direct settings access', async () => {
     const h = makeBotSettingsTools({ directAccess: true, askDecision: 'change' })
     const res = await h.tools.call(caller, CHANGE_SETTINGS, {
       changes: [{ id: 'remote.direct-web', value: true }],
@@ -371,7 +371,9 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
     expect(res.content).toEqual([
       {
         type: 'text',
-        text: expect.stringContaining('remote.direct-web: there is no such setting'),
+        text: expect.stringContaining(
+          'remote.direct-web (sections.remote › remote.direct.group › remote.direct.web.name): an action the user takes on the page; open_settings takes them there.',
+        ),
       },
     ])
     expect(h.askSpy).not.toHaveBeenCalled()

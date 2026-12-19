@@ -1,0 +1,545 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
+
+// The actual sessions dispatcher and directory with a private fake port. All
+// mutation targets are in this Map, never on the user's host.
+export async function verifyArchivedSettings({
+  SessionsService,
+  SessionDirectory,
+  SearchService,
+  LiveServices,
+}) {
+  const profile = await mkdtemp(join(tmpdir(), 'archive-settings-'))
+  const project = join(profile, 'private-ancestor', 'Test')
+  const secret = 'private-host-canary'
+  const records = new Map()
+  const seed = (id, fields = {}) =>
+    records.set(id, {
+      id,
+      agentId: 'codex',
+      projectPath: project,
+      origin: 'user',
+      title: 'Test title ' + id,
+      status: 'closed',
+      scratch: false,
+      parentId: null,
+      permissionCount: 0,
+      createdAt: 1,
+      updatedAt: 9,
+      archivedAt: 10,
+      pinnedAt: null,
+      acpSessionId: secret,
+      error: secret,
+      ...fields,
+    })
+  const updates = []
+  const requests = []
+  const reads = []
+  let hits = []
+  let fail
+  let block
+  let family = []
+  let projectSaved = true
+  const removed = []
+  const context = {
+    profile,
+    listed: (id) => id === 'normal',
+    sessionDirectory: new SessionDirectory(() => false),
+    projectDirectory: {
+      forUnarchive: (handle) =>
+        handle === 'issued-project' && projectSaved ? { path: project, archivedAt: 42 } : undefined,
+      syncArchived: () => {},
+    },
+    port: {
+      async request(method, params) {
+        if (method === 'projects.list')
+          return projectSaved ? [{ name: 'Test', path: project, archivedAt: 42 }] : []
+        if (method === 'sessions.list') return [...records.values()]
+        if (method === 'bots.list')
+          return { bots: [{ id: 'work-owner', privateValue: secret }, { id: 'unrelated-owner' }] }
+        if (method === 'projects.remove') {
+          removed.push(params.path)
+          projectSaved = false
+          return
+        }
+        const { sessionId } = params
+        if (method === 'sessions.listArchived') {
+          requests.push(params)
+          let items = [...records.values()].filter((s) => s.archivedAt !== null)
+          const count = items.length
+          if (params.query) items = items.filter((s) => s.title.includes(params.query))
+          if ('projectPath' in params)
+            items = items.filter((s) => s.projectPath === params.projectPath)
+          if (params.agentId) items = items.filter((s) => s.agentId === params.agentId)
+          const cursor = params.cursor ? 2 : 0
+          return {
+            total: items.length,
+            totalArchived: count,
+            nextCursor: items.length > cursor + 2 ? 'opaque-cursor-' + secret : null,
+            items: items
+              .slice(cursor, cursor + 2)
+              .map((summary) => ({ summary, parentTitle: null, subSessionCount: 0 })),
+            projectFacets: [{ projectPath: project, count }],
+            agentFacets: [{ agentId: 'codex', count }],
+          }
+        }
+        if (method === 'sessions.search') {
+          assert.deepEqual(params, { query: 'Hello', includeArchived: true })
+          return { hits, indexing: { done: 1, total: 5 } }
+        }
+        if (method === 'sessions.snapshot') {
+          reads.push(sessionId)
+          const summary = records.get(sessionId)
+          const entries = [
+            { kind: 'user', id: 'turn', content: [{ type: 'text', text: 'Hello' }] },
+            { kind: 'agent', id: 'response', markdown: 'Answer' },
+            {
+              kind: 'tool',
+              id: 'private',
+              title: 'Search',
+              rawInput: secret,
+              output: secret,
+              status: 'completed',
+            },
+            {
+              kind: 'user',
+              id: 'secret',
+              content: [{ type: 'text', text: 'Authorization: Bearer ' + secret }],
+            },
+            {
+              kind: 'user',
+              id: 'injected',
+              kettu: true,
+              content: [{ type: 'text', text: secret }],
+            },
+          ]
+          return { session: summary, older: 5, entries }
+        }
+        if (method === 'sessions.page') {
+          assert.equal(params.before, 5)
+          return { entries: [{ kind: 'agent', id: 'older', markdown: 'Earlier' }], older: null }
+        }
+        if (method === 'sessions.summary') {
+          if (block) await block.promise
+          return { summary: records.get(sessionId) ?? null, related: family }
+        }
+        if (sessionId === fail) throw Error(secret)
+        updates.push([method, sessionId])
+        if (method === 'sessions.unarchive') {
+          records.get(sessionId).archivedAt = null
+        } else if (method === 'sessions.delete') {
+          records.delete(sessionId)
+        } else assert.fail(method)
+      },
+    },
+  }
+  let token = 0
+  const query = {
+    action: 'archives',
+    request: 'list',
+    query: '',
+    project: 0,
+    agent: 0,
+    revision: 0,
+    more: false,
+  }
+  const service = new SessionsService(context, profile)
+  const run = (request) => service.handle(0, ++token, { action: 'archives', ...request })
+  const bad = async (request, code) =>
+    assert.rejects(
+      () => run(request),
+      (err) => {
+        assert.equal(err.code, code)
+        assert(!String(err).includes(secret))
+        return true
+      },
+    )
+  try {
+    for (const local of [undefined, profile + '-other']) {
+      const restricted = new SessionsService(
+        { ...context, sessionDirectory: new SessionDirectory(() => false) },
+        local,
+      )
+      await assert.rejects(() => restricted.handle(0, 1, query), { code: 'operation_restricted' })
+      await restricted.close()
+    }
+    seed('first', { branch: 'docs-main' })
+    seed('second', { title: 'Authorization: Bearer ' + secret })
+    seed('third')
+    const first = await run(query)
+    assert.equal(first.more, true)
+    assert.equal(first.totalArchived, 3)
+    assert.equal(first.items[0].branch, 'docs-main')
+    assert.equal(first.items[1].title, '')
+    const raw = JSON.stringify(first)
+    assert(!raw.includes(secret) && !raw.includes('private-ancestor'))
+    assert.equal(first.projects[0].label, 'Test')
+    const open = (key, older = false) => ({ request: 'read', revision: first.revision, key, older })
+    await bad({ ...open(first.items[0].key), sessionId: 'guessed' }, 'unexpected_field')
+    await bad(open(99999999), 'operation_restricted')
+    const recent = await run(open(first.items[0].key))
+    assert.equal(recent.more, true)
+    assert.deepEqual(
+      recent.entries.slice(0, 3).map((entry) => entry.text),
+      ['Hello', 'Answer', 'Search'],
+    )
+    assert(!JSON.stringify(recent).includes(secret))
+    await bad(open(first.items[1].key, true), 'operation_restricted')
+    const earlier = await run(open(first.items[0].key, true))
+    assert.equal(earlier.more, false)
+    assert.equal(earlier.entries[0].text, 'Earlier')
+    const globalSearch = new SearchService(context, (query) => service.searchArchives(query))
+    const find = (overrides = {}) =>
+      globalSearch.handle(0, ++token, {
+        action: 'search',
+        query: 'Hello',
+        includeArchived: true,
+        ...overrides,
+      })
+    const search = async () => (await find()).archives
+    await assert.rejects(() => find({ includeArchived: 1 }), { code: 'invalid_request' })
+    await assert.rejects(() => find({ query: 'x' }), { code: 'invalid_request' })
+    await assert.rejects(() => find({ query: 'x'.repeat(201) }), { code: 'text_too_long' })
+    await assert.rejects(() => find({ sessionId: 'forged' }), { code: 'unexpected_field' })
+    records.get('third').title = 'Hello title'
+    seed('active-private-id', { archivedAt: null })
+    seed('child-private-id', { parentId: 'first', archivedAt: null, title: 'Child' })
+    seed('prepared-private-id', { prepared: true })
+    seed('other-private-id', { origin: 'subagent' })
+    seed('loop-private-id', { parentId: 'loop-private-id', archivedAt: null })
+    const hit = (id, extra = {}) => ({
+      sessionId: id,
+      archived: true,
+      summary: { ...records.get(id) },
+      role: 'user',
+      matches: 2,
+      snippet: 'Hello from archive',
+      ...extra,
+    })
+    hits = [
+      {
+        sessionId: 'normal',
+        entryId: 'message',
+        pos: 1,
+        role: 'agent',
+        snippet: 'Hello from active',
+      },
+      hit('active-private-id', { archived: false }),
+      hit('active-private-id'),
+      hit('third', { summary: records.get('second') }),
+      hit('third', { summary: { ...records.get('third'), updatedAt: 1 } }),
+      hit('prepared-private-id'),
+      hit('other-private-id'),
+      hit('loop-private-id'),
+      hit('first'),
+      hit('first'),
+      hit('child-private-id', { snippet: 'Authorization: Bearer ' + secret }),
+    ]
+    family = [records.get('first'), records.get('loop-private-id')]
+    const result = await find()
+    assert.equal(result.indexing, true)
+    assert.deepEqual(
+      result.hits.map((hit) => hit.sessionId),
+      ['normal'],
+    )
+    const found = result.archives
+    assert.equal(found.revision, first.revision)
+    assert.deepEqual(
+      found.items.map((item) => item.title),
+      ['Test title first', 'Child', 'Hello title'],
+    )
+    assert.equal(found.items[0].snippet, 'Hello from archive')
+    assert.equal(found.items[0].matches, 2)
+    assert(!found.items.some((item) => item.deletable))
+    assert(!JSON.stringify(found).includes('private-'))
+    assert.notEqual(found.items[0].key, first.items[0].key)
+    const readChild = open(found.items[1].key)
+    assert.equal((await run(readChild)).entries[0].text, 'Hello')
+    assert.equal((await run(open(found.items[2].key))).entries[0].text, 'Hello')
+    assert.equal(found.items[2].snippet, undefined)
+    const snapshotsBeforeChange = reads.length
+    records.get('first').archivedAt = null
+    await bad(readChild, 'conflict')
+    await bad(open(found.items[0].key), 'conflict')
+    assert.equal(reads.length, snapshotsBeforeChange)
+    records.get('first').archivedAt = 10
+    await bad(
+      { request: 'restore', keys: [found.items[0].key], revision: first.revision, confirmed: true },
+      'operation_restricted',
+    )
+    const secondSearch = await search()
+    await bad(
+      { request: 'review', keys: [secondSearch.items[0].key], revision: first.revision },
+      'operation_restricted',
+    )
+    const finalSearch = await search()
+    await bad(readChild, 'operation_restricted')
+    await run({ request: 'cancel', revision: first.revision })
+    await bad(open(finalSearch.items[0].key), 'operation_restricted')
+    const expiring = await search()
+    const started = Date.now
+    try {
+      Date.now = () => started() + 6 * 60_000
+      await bad(open(expiring.items[0].key), 'conflict')
+    } finally {
+      Date.now = started
+    }
+    block = Promise.withResolvers()
+    const searching = service.searchArchives('Hello')
+    await run({ request: 'cancel', revision: first.revision })
+    block.resolve()
+    await assert.rejects(searching, { code: 'session_closed' })
+    block = undefined
+    // Exercise the actual lanes as well. A cancellation must overtake a pending
+    // read, and a remote workspace must never gain the local projection bridge.
+    for (const remote of [true, false]) {
+      const frames = []
+      const services = new LiveServices(
+        { ...context, sessionDirectory: new SessionDirectory(() => false) },
+        (frame) => frames.push(frame),
+        { profile, settings: { locale: () => 'en' } },
+        remote,
+      )
+      const send = (service, token, data) => services.process({ id: 0, service, token, data })
+      try {
+        const before = requests.length
+        send('search', 1, { action: 'search', query: 'Hello', includeArchived: true })
+        await services.drain()
+        if (remote) {
+          assert.equal(frames[0].error, 'operation_restricted')
+          assert.equal(requests.length, before)
+          continue
+        }
+        const result = frames[0].data
+        assert.deepEqual(
+          result.hits.map((hit) => hit.sessionId),
+          ['normal'],
+        )
+        assert.deepEqual(
+          result.archives.items.map((hit) => hit.title),
+          ['Test title first', 'Child', 'Hello title'],
+        )
+        const { revision, items } = result.archives
+        const request = {
+          action: 'archives',
+          request: 'read',
+          revision,
+          older: false,
+          key: items[1].key,
+        }
+        send('sessions', 2, request)
+        await services.drain()
+        assert.equal(frames[1].data.entries[0].text, 'Hello')
+        const beforeRead = reads.length
+        block = Promise.withResolvers()
+        send('sessions', 3, request)
+        await setImmediate()
+        send('sessions', 4, { action: 'archives', request: 'cancel', revision })
+        await setImmediate()
+        assert.equal(frames.at(-1).token, 4)
+        assert.equal(frames.at(-1).data.request, 'cancel')
+        block.resolve()
+        await services.drain()
+        assert.equal(frames.at(-1).token, 3)
+        assert.equal(frames.at(-1).error, 'session_closed')
+        assert.equal(reads.length, beforeRead)
+        assert(!JSON.stringify(frames).includes('private-'))
+      } finally {
+        block?.resolve()
+        block = undefined
+        await services.close()
+      }
+    }
+    family = []
+    await globalSearch.close()
+    records.get('third').title = 'Test title third'
+    for (const id of [...records.keys()]) if (id.endsWith('-private-id')) records.delete(id)
+    assert.deepEqual(updates, [])
+    const projectPage = { request: 'project', revision: first.revision, handle: 'issued-project' }
+    await bad({ ...projectPage, handle: 'guessed-project' }, 'operation_restricted')
+    const expanded = await run(projectPage)
+    assert.equal(expanded.items.length, 3)
+    assert.equal(requests.at(-1).projectPath, project)
+    assert.equal(requests.at(-1).limit, 200)
+    assert(!JSON.stringify(expanded).includes(secret))
+    assert.equal((await run(open(expanded.items[2].key))).entries[0].text, 'Hello')
+    await bad(
+      {
+        request: 'restore',
+        revision: first.revision,
+        keys: [expanded.items[0].key],
+        confirmed: true,
+      },
+      'operation_restricted',
+    )
+    assert.deepEqual(updates, [])
+    await bad({ ...query, cursor: 'arbitrary' }, 'unexpected_field')
+    await bad({ ...query, project: 999 }, 'operation_restricted')
+    await bad({ ...query, more: true }, 'conflict')
+    const next = await run({ ...query, more: true, revision: first.revision })
+    assert.equal(requests.at(-1).cursor, 'opaque-cursor-' + secret)
+    assert.equal(next.items.length, 1)
+    assert.equal(next.more, false)
+    const filtered = await run({
+      ...query,
+      project: first.projects[0].key,
+      agent: first.agents[0].key,
+      query: 'third',
+    })
+    assert.equal(filtered.items.length, 1)
+    assert.equal(requests.at(-1).projectPath, project)
+    assert.equal(requests.at(-1).agentId, 'codex')
+    await run({ request: 'group', revision: filtered.revision, group: 'project' })
+    const reopened = new SessionsService(
+      { ...context, sessionDirectory: new SessionDirectory(() => false) },
+      profile,
+    )
+    assert.equal((await reopened.handle(0, 1, query)).group, 'project')
+    await reopened.close()
+    let page = await run(query)
+    const review = () =>
+      run({ request: 'review', revision: page.revision, keys: [page.items[0].key] })
+    const deletion = (nonce) => ({
+      request: 'delete',
+      confirmed: true,
+      nonce,
+      revision: page.revision,
+    })
+    await bad(
+      { request: 'review', revision: page.revision, keys: [first.items[0].key] },
+      'operation_restricted',
+    )
+    await bad(
+      { request: 'review', revision: page.revision, keys: [page.items[0].key, page.items[0].key] },
+      'invalid_request',
+    )
+    await bad({ ...deletion('not-reviewed'), sessionId: 'first' }, 'unexpected_field')
+    await bad(deletion('not-reviewed'), 'operation_restricted')
+    let check = await review()
+    await bad({ ...deletion(check.nonce), confirmed: false }, 'operation_restricted')
+    await bad(deletion(check.nonce), 'operation_restricted')
+    check = await review()
+    await run({ request: 'cancel', revision: page.revision })
+    await bad(deletion(check.nonce), 'operation_restricted')
+    check = await review()
+    const now = Date.now
+    try {
+      Date.now = () => now() + 90_000
+      await bad(deletion(check.nonce), 'operation_restricted')
+    } finally {
+      Date.now = now
+    }
+    check = await review()
+    records.get('first').updatedAt++
+    const stale = await run(deletion(check.nonce))
+    assert.equal(stale.done.length, 0)
+    page = await run(query)
+    check = await review()
+    family = [{ ...records.get('first'), id: 'unexpected-child', parentId: 'first' }]
+    const changed = await run(deletion(check.nonce))
+    assert.equal(changed.done.length, 0)
+    family = []
+    assert.deepEqual(updates, [])
+    page = await run(query)
+    check = await review()
+    const deleted = await run(deletion(check.nonce))
+    assert.deepEqual(deleted.done, [page.items[0].key])
+    await bad(deletion(check.nonce), 'conflict')
+    assert.deepEqual(updates, [['sessions.delete', 'first']])
+    records.get('second').title = 'normal'
+    page = await run(query)
+    fail = 'third'
+    const restored = await run({
+      request: 'restore',
+      revision: page.revision,
+      confirmed: true,
+      keys: page.items.map((item) => item.key),
+    })
+    assert.equal(restored.total, 2)
+    assert.equal(restored.done.length, 1)
+    assert.equal(restored.restored[0].archivedAt, null)
+    assert.equal(restored.restored[0].id, 'second')
+    assert(!JSON.stringify(restored).includes(secret))
+    assert.deepEqual(updates, [
+      ['sessions.delete', 'first'],
+      ['sessions.unarchive', 'second'],
+    ])
+    fail = undefined
+    seed('bot', {
+      origin: 'bot_work',
+      status: 'running',
+      bot: { botId: secret, botName: 'Test bot' },
+    })
+    page = await run(query)
+    assert.equal(page.items[1].deletable, false)
+    assert(!JSON.stringify(page).includes(secret))
+    await bad(
+      { request: 'review', revision: page.revision, keys: [page.items[1].key] },
+      'operation_restricted',
+    )
+    records.get('bot').status = 'closed'
+    records.get('bot').bot.botId = 'work-owner'
+    page = await run(query)
+    const ownerCheck = await run({
+      request: 'review',
+      revision: page.revision,
+      keys: [page.items[1].key],
+    })
+    assert.deepEqual(ownerCheck.bots, ['work-owner'])
+    assert(!JSON.stringify(ownerCheck).includes(secret))
+    await run({ request: 'cancel', revision: page.revision })
+    await bad(deletion(ownerCheck.nonce), 'operation_restricted')
+    records.get('bot').status = 'running'
+    page = await run(query)
+    block = Promise.withResolvers()
+    const reviewing = review()
+    await run({ request: 'cancel', revision: page.revision })
+    block.resolve()
+    await assert.rejects(reviewing, { code: 'session_closed' })
+    block = undefined
+    const projectReview = () =>
+      run({ request: 'reviewProject', handle: 'issued-project', revision: page.revision })
+    const projectRemove = (nonce) => ({
+      request: 'removeProject',
+      confirmed: true,
+      nonce,
+      revision: page.revision,
+    })
+    await bad(
+      { request: 'reviewProject', handle: 'guessed', revision: page.revision },
+      'operation_restricted',
+    )
+    let reviewProject = await projectReview()
+    assert.equal(reviewProject.running, 1)
+    assert.equal(reviewProject.sessions, 3)
+    assert(!JSON.stringify(reviewProject).includes(project))
+    await bad({ ...projectRemove(reviewProject.nonce), path: project }, 'unexpected_field')
+    await bad(projectRemove(reviewProject.nonce), 'operation_restricted')
+    reviewProject = await projectReview()
+    await run({ request: 'cancel', revision: page.revision })
+    await bad(projectRemove(reviewProject.nonce), 'operation_restricted')
+    reviewProject = await projectReview()
+    records.get('bot').status = 'closed'
+    await bad(projectRemove(reviewProject.nonce), 'conflict')
+    assert.deepEqual(removed, [])
+    reviewProject = await projectReview()
+    assert.equal(reviewProject.running, 0)
+    await run(projectRemove(reviewProject.nonce))
+    await bad(projectRemove(reviewProject.nonce), 'conflict')
+    assert.deepEqual(removed, [project])
+    page = await run(query)
+    check = await review()
+    block = Promise.withResolvers()
+    const pending = run(deletion(check.nonce))
+    await service.close()
+    block.resolve()
+    await assert.rejects(pending, { code: 'session_closed' })
+    assert(records.has('third'))
+  } finally {
+    await service.close()
+    await rm(profile, { recursive: true, force: true })
+  }
+}

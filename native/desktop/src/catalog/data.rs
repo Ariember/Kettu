@@ -79,7 +79,7 @@ pub(crate) struct MarketItem {
     pub(crate) theme_swatches: Option<([&'static str; 4], bool)>,
 }
 
-const REMOTE_DESKTOP_PLUGIN_ID: &str = "sh.kettu.remote-desktop";
+pub(crate) const REMOTE_DESKTOP_PLUGIN_ID: &str = "sh.kettu.remote-desktop";
 
 impl MarketItem {
     /// The built-in theme belongs to Installed. Community previews have no

@@ -543,6 +543,28 @@ export async function verifyLiveRemoteRelay(mods) {
       assert.equal(requests[1].headers.authorization, `Bearer ${relayToken}`)
       assert.equal(requests[2].headers.authorization, `Bearer ${relayToken}`)
 
+      assert.deepEqual(
+        hostClient
+          .relayNodes()
+          .official.map((node) => node.id)
+          .sort(),
+        ['main', 'us'],
+      )
+      const previous = requests.length
+      await hostClient.measureRelays()
+      assert.deepEqual([...new Set(requests.slice(previous).map((item) => item.url))].sort(), [
+        'https://relay.kettu.sh/v1/ping',
+        'https://us.kettu.sh/v1/ping',
+      ])
+      assert.ok(
+        requests
+          .slice(previous)
+          .every((entry) => entry.headers.authorization === undefined && entry.pin === undefined),
+      )
+      assert.ok(hostClient.relayNodes().official.every((node) => node.rtt !== null))
+      hostClient.setRelayPreference('official:us')
+      assert.equal(hostClient.relayNodes().preference, 'official:us')
+
       const opts = relay.clientOptions()
       // Background auto-heal / out-of-window fetchJson is strictly blocked.
       const beforeCount = requests.length
@@ -604,6 +626,8 @@ export async function verifyLiveRemoteRelay(mods) {
       })
       assert.equal(opts.relay.token(), null)
       assert.equal(ws.closed, true)
+      assert.deepEqual(hostClient.relayNodes().official, [])
+      await assert.rejects(() => hostClient.measureRelays(), { code: 'operation_restricted' })
 
       // Re-enabling when main relay lacks HOSTS_FEATURE fails with unsupported.
       hostsStatus = 200

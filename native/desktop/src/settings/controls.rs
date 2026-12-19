@@ -1,4 +1,14 @@
-use std::sync::{Arc, LazyLock};
+mod buttons;
+pub(crate) use buttons::{
+    danger_btn, disabled_secondary_btn_small, ghost_btn, ghost_btn_small, primary_btn,
+    primary_btn_small, secondary_btn, secondary_btn_small,
+};
+
+use gpui::{Animation, AnimationExt};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use gpui::{
     AnyElement, BoxShadow, Context, Div, ElementId, FontWeight, Hsla, Image, ImageFormat,
@@ -21,13 +31,48 @@ pub(crate) enum PillTone {
 #[derive(Copy, Clone)]
 pub(crate) struct RowState<'a> {
     pub flashed: Option<&'static str>,
+    pub flashed_item: Option<&'a str>,
     pub focused: Option<&'static str>,
-    pub reveal_scroll: Option<&'a gpui::ScrollHandle>,
+    pub reveal_scroll: &'a std::cell::RefCell<Option<gpui::ScrollHandle>>,
     pub narrow: bool,
+    pub scale: f32,
 }
 
 impl RowState<'_> {
     pub(crate) fn apply(
+        self,
+        row: Stateful<Div>,
+        id: &'static str,
+        t: Theme,
+        first: bool,
+        title: &str,
+    ) -> Stateful<Div> {
+        self.for_item(None).decorate(row, id, t, first, title)
+    }
+
+    pub(crate) fn apply_item(
+        self,
+        row: Stateful<Div>,
+        id: &'static str,
+        t: Theme,
+        first: bool,
+        title: &str,
+        item_id: &str,
+    ) -> Stateful<Div> {
+        self.for_item(Some(item_id))
+            .decorate(row, id, t, first, title)
+    }
+
+    fn for_item(mut self, item_id: Option<&str>) -> Self {
+        // A search result for a list member must not light up every peer
+        // or scroll to the first one before the actual target is painted.
+        if self.flashed_item != item_id {
+            self.flashed = None;
+        }
+        self
+    }
+
+    fn decorate(
         self,
         row: Stateful<Div>,
         id: &'static str,
@@ -47,10 +92,39 @@ impl RowState<'_> {
                         .border_color(t.c("border-subtle")),
                 )
             })
-            .when(self.flashed == Some(id), |el| el.bg(t.c("tone-amber-fill")))
+            .when(self.flashed == Some(id), |el| {
+                let mark = div()
+                    .absolute()
+                    .top(px(3.))
+                    .bottom(px(3.))
+                    .left(px(4.))
+                    .right(px(4.))
+                    .rounded(px(9.))
+                    .bg(t.c("mark"));
+                #[cfg(feature = "visual-tests")]
+                let mark = mark.child(
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            crate::visual_tests::record_target(&format!("flashed-{id}"), bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+                if t.reduce_motion {
+                    el.child(mark)
+                } else {
+                    el.child(mark.with_animation(
+                        "setting-highlight",
+                        Animation::new(Duration::from_millis(1800)),
+                        |el, progress| el.opacity((progress.min(1. - progress) * 3.).clamp(0., 1.)),
+                    ))
+                }
+            })
             .when(self.focused.or(self.flashed) == Some(id), |el| {
                 let only_if_hidden = self.focused.is_some();
-                el.when_some(self.reveal_scroll.cloned(), |el, scroll| {
+                el.when_some(self.reveal_scroll.take(), |el, scroll| {
                     el.child(
                         gpui::canvas(
                             move |bounds, window, _| {
@@ -79,24 +153,62 @@ impl RowState<'_> {
     }
 }
 
+// Chromium uses "text-wrap: pretty" on page subtitles and wrapping notes.
+// Keep a short pair of trailing words together without joining URLs, file
+// paths, Chinese runs or parts of different paragraphs.
+fn wrap_note(text: &str) -> SharedString {
+    let Some((start, last)) = text.rsplit_once(' ') else {
+        return text.to_owned().into();
+    };
+    let previous = start.rsplit(char::is_whitespace).next().unwrap_or_default();
+    let word = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphabetic() || b".,!?'-".contains(&c))
+    };
+    if word(last) && word(previous) && previous.len() + last.len() <= 18 {
+        format!("{start}\u{a0}{last}").into()
+    } else {
+        text.to_owned().into()
+    }
+}
+
+// GPUI counts the space after the last word when choosing wrap points.
+// Chromium discards that space. Allow the advance of one Inter space (9/32 em)
+// inside the existing page margin for prose with word boundaries.
+fn hanging_space(text: &str, size: f32) -> gpui::Pixels {
+    px(if text.contains(' ') {
+        -size * (9. / 32.)
+    } else {
+        0.
+    })
+}
+
 pub(crate) fn page_header(t: Theme, title: &str, subtitle: &str) -> Div {
     col()
         .gap(px(4.))
         .child(
             div()
+                .when_some(crate::settings::themes::heading(), |el, family| {
+                    el.font_family(family)
+                })
                 .text_size(px(24.))
                 .line_height(px(32.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.c("shell-strong"))
                 .child(SharedString::from(title.to_owned())),
         )
-        .child(
-            div()
-                .text_size(px(t.ui))
-                .line_height(px(20.))
-                .text_color(t.c("shell-text"))
-                .child(SharedString::from(subtitle.to_owned())),
-        )
+        .when(!subtitle.is_empty(), |el| {
+            el.child(
+                div()
+                    .mr(hanging_space(subtitle, t.ui))
+                    .text_size(px(t.ui))
+                    .line_height(px(20.))
+                    .text_color(t.c("shell-text"))
+                    .child(wrap_note(subtitle)),
+            )
+        })
 }
 
 pub(crate) fn subpage_header(
@@ -240,10 +352,19 @@ pub(super) fn card_shadows(t: Theme, focused: bool) -> Vec<BoxShadow> {
 pub(crate) fn card(t: Theme, first_without_group: bool) -> Div {
     col()
         .mt(px(if first_without_group { 24. } else { 12. }))
-        .rounded(px(12.))
+        .rounded(px(super::themes::radius("radius-card", 12.)))
         .bg(t.c("shell-card"))
         .shadow(card_shadows(t, false))
         .overflow_hidden()
+}
+
+// GPUI rounds each absolute length to a device pixel separately. At 125%
+// DPI two 10px insets would each round down to 12 physical pixels. Split
+// the snapped total so a wrapped label keeps its full height across rows.
+fn row_insets(scale: f32) -> (gpui::Pixels, gpui::Pixels) {
+    let total = (20. * scale).round();
+    let top = (total / 2.).floor();
+    (px(top / scale), px((total - top) / scale))
 }
 
 pub(crate) fn setting_row(
@@ -255,7 +376,18 @@ pub(crate) fn setting_row(
     desc: Option<&str>,
     control: impl IntoElement,
 ) -> Stateful<Div> {
-    let content = if state.narrow {
+    let content = setting_content(t, state, title, desc, control);
+    state.apply(content.id(row_id), row_id, t, first, title)
+}
+
+pub(super) fn setting_content(
+    t: Theme,
+    state: RowState<'_>,
+    title: &str,
+    desc: Option<&str>,
+    control: impl IntoElement,
+) -> Div {
+    if state.narrow {
         col()
             .py(px(12.))
             .px(px(14.))
@@ -263,17 +395,18 @@ pub(crate) fn setting_row(
             .child(row_label(t, title, desc).w_full())
             .child(row().flex_wrap().gap(px(8.)).child(control))
     } else {
+        let (top, bottom) = row_insets(state.scale);
         row()
             .min_h(px(60.))
-            .py(px(10.))
+            .pt(top)
+            .pb(bottom)
             .pl(px(16.))
             .pr(px(12.))
             .gap(px(24.))
             .justify_between()
             .child(row_label(t, title, desc))
             .child(div().flex_shrink_0().child(control))
-    };
-    state.apply(content.id(row_id), row_id, t, first, title)
+    }
 }
 
 pub(crate) fn setting_block_row(
@@ -306,7 +439,9 @@ pub(crate) fn setting_block_row(
     if state.narrow {
         base.py(px(12.)).px(px(14.)).child(head).child(body)
     } else {
-        base.py(px(10.))
+        let (top, bottom) = row_insets(state.scale);
+        base.pt(top)
+            .pb(bottom)
             .pl(px(16.))
             .pr(px(12.))
             .child(head)
@@ -316,21 +451,27 @@ pub(crate) fn setting_block_row(
 
 pub(crate) fn nav_row(
     t: Theme,
-    slot: (impl Into<ElementId>, bool),
+    slot: (impl Into<ElementId>, bool, bool),
     leading: Option<AnyElement>,
     text: (&str, Option<&str>),
     trailing_meta: Option<&str>,
     cx: &mut Context<Workbench>,
     on_click: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
 ) -> Stateful<Div> {
-    let (id, first) = slot;
+    let (id, first, narrow) = slot;
     let (title, desc) = text;
     button(t, id, title)
         .min_h(px(60.))
-        .py(px(10.))
-        .pl(px(16.))
-        .pr(px(12.))
-        .gap(px(12.))
+        .when(narrow, |el| {
+            el.flex_col()
+                .items_start()
+                .py(px(12.))
+                .px(px(14.))
+                .gap(px(10.))
+        })
+        .when(!narrow, |el| {
+            el.py(px(10.)).pl(px(16.)).pr(px(12.)).gap(px(12.))
+        })
         .justify_between()
         .when(!first, |el| {
             el.border_t_1().border_color(t.c("border-subtle"))
@@ -339,13 +480,14 @@ pub(crate) fn nav_row(
         .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
         .child(
             row()
-                .flex_1()
+                .when(narrow, |el| el.w_full())
+                .when(!narrow, |el| el.flex_1())
                 .min_w_0()
                 .gap(px(12.))
                 .when_some(leading, |el, lead| {
                     el.child(div().flex_shrink_0().child(lead))
                 })
-                .child(row_label(t, title, desc)),
+                .child(row_label_inner(t, title, desc, true)),
         )
         .child(
             row()
@@ -355,20 +497,26 @@ pub(crate) fn nav_row(
                     el.child(
                         div()
                             .text_size(px(t.ui - 1.))
+                            .line_height(px(16.))
                             .text_color(t.c("shell-muted"))
                             .child(SharedString::from(meta.to_owned())),
                     )
                 })
-                .child(icon("ArrowRight01Icon", 15., t.c("shell-faint"))),
+                .child(icon("ArrowRight01Icon", 14., t.c("shell-faint"))),
         )
 }
 
 pub(crate) fn row_label(t: Theme, title: &str, desc: Option<&str>) -> Div {
+    row_label_inner(t, title, desc, false)
+}
+
+fn row_label_inner(t: Theme, title: &str, desc: Option<&str>, single_line: bool) -> Div {
     col()
         .flex_1()
         .min_w_0()
         .child(
             div()
+                .when(single_line, |d| d.truncate())
                 .text_size(px(t.ui))
                 .line_height(px(20.))
                 .font_weight(FontWeight::MEDIUM)
@@ -378,10 +526,16 @@ pub(crate) fn row_label(t: Theme, title: &str, desc: Option<&str>) -> Div {
         .when_some(desc, |el, d| {
             el.child(
                 div()
+                    .when(single_line, |d| d.truncate())
+                    .when(!single_line, |el| el.mr(hanging_space(d, t.ui - 1.)))
                     .text_size(px(t.ui - 1.))
                     .line_height(px(16.))
                     .text_color(t.c("shell-muted"))
-                    .child(SharedString::from(d.to_owned())),
+                    .child(if single_line {
+                        SharedString::from(d.to_owned())
+                    } else {
+                        wrap_note(d)
+                    }),
             )
         })
 }
@@ -393,46 +547,63 @@ fn switch_inset(scale: f32) -> f32 {
 
 #[derive(IntoElement)]
 struct SwitchTrack {
-    theme: Theme,
     on: bool,
-    disabled: bool,
+    width: f32,
+    height: f32,
+    radius: f32,
+    thumb_radius: f32,
+    color: Hsla,
+    thumb: Hsla,
+    shadow: Hsla,
 }
 
-impl RenderOnce for SwitchTrack {
-    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
-        let t = self.theme;
-        let inset = switch_inset(window.scale_factor());
-        let thumb_size = 20. - 2. * inset;
-        // Blend each visible surface against the card to match group opacity.
+impl SwitchTrack {
+    fn new(t: Theme, on: bool, disabled: bool) -> Self {
+        // Resolve colors and dimensions now. RenderOnce runs after the
+        // protected dialog's built-in theme scope has exited.
         let fill = |color: Hsla| {
-            if self.disabled {
+            if disabled {
                 t.c("shell-card").blend(color.opacity(0.45))
             } else {
                 color
             }
         };
-        row()
-            .w(px(32.))
-            .h(px(20.))
-            .rounded(px(6.))
-            .bg(fill(if self.on {
-                t.c("shell-switch-on")
+        Self {
+            on,
+            width: super::themes::length("switch-width", 32.).clamp(24., 48.),
+            height: super::themes::length("switch-height", 20.).clamp(14., 28.),
+            radius: super::themes::radius("switch-radius", 6.),
+            thumb_radius: super::themes::radius("switch-thumb-radius", 4.5),
+            color: fill(t.c(if on {
+                "shell-switch-on"
             } else {
-                t.c("shell-toggle-off")
-            }))
+                "shell-toggle-off"
+            })),
+            thumb: fill(t.c("switch-thumb")),
+            shadow: t
+                .c("canvas-ink")
+                .opacity(if disabled { 0.22 * 0.45 } else { 0.22 }),
+        }
+    }
+}
+
+impl RenderOnce for SwitchTrack {
+    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+        let inset = switch_inset(window.scale_factor());
+        let thumb_size = self.height.min(self.width) - 2. * inset;
+        row()
+            .w(px(self.width))
+            .h(px(self.height))
+            .rounded(px(self.radius))
+            .bg(self.color)
             .px(px(inset))
             .when(self.on, |s| s.justify_end())
             .child(
                 div()
                     .size(px(thumb_size))
-                    .rounded(px(4.5))
-                    .bg(fill(t.c("switch-thumb")))
-                    .shadow(vec![css_shadow(
-                        1.,
-                        3.,
-                        t.c("canvas-ink")
-                            .opacity(if self.disabled { 0.22 * 0.45 } else { 0.22 }),
-                    )]),
+                    .rounded(px(self.thumb_radius))
+                    .bg(self.thumb)
+                    .shadow(vec![css_shadow(1., 3., self.shadow)]),
             )
     }
 }
@@ -445,13 +616,14 @@ pub(crate) fn switch_btn(
     cx: &mut Context<Workbench>,
     on_toggle: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
 ) -> Stateful<Div> {
-    // Keep a 44 x 32 hit target while the track occupies 32 x 20 in the row.
+    // The hit target extends 6px past each edge of the track (44 x 32 by default).
+    let track = SwitchTrack::new(t, on, disabled);
     row()
         .id(id)
         .role(gpui::Role::Switch)
         .aria_toggled(on.into())
-        .w(px(44.))
-        .h(px(32.))
+        .w(px(track.width + 12.))
+        .h(px(track.height + 12.))
         .m(px(-6.))
         .justify_center()
         .rounded(px(8.))
@@ -462,11 +634,7 @@ pub(crate) fn switch_btn(
                 .focus_visible(|s| s.border(px(2.)).border_color(t.c("focus-ring-color")))
                 .on_click(cx.listener(move |this, _, window, cx| on_toggle(this, window, cx)))
         })
-        .child(SwitchTrack {
-            theme: t,
-            on,
-            disabled,
-        })
+        .child(track)
 }
 
 pub(crate) fn segmented<V: Copy + Eq + 'static>(
@@ -477,47 +645,116 @@ pub(crate) fn segmented<V: Copy + Eq + 'static>(
     cx: &mut Context<Workbench>,
     on_select: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Copy + 'static,
 ) -> Div {
+    segmented_enabled(t, id_prefix, current, options, true, cx, on_select)
+}
+
+pub(crate) fn segmented_enabled<V: Copy + Eq + 'static>(
+    t: Theme,
+    id_prefix: &'static str,
+    current: V,
+    options: &[(V, &str)],
+    enabled: bool,
+    cx: &mut Context<Workbench>,
+    on_select: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Copy + 'static,
+) -> Div {
+    segmented_when(t, id_prefix, current, options, |_| enabled, cx, on_select)
+}
+
+pub(crate) fn segmented_small<V: Copy + Eq + 'static>(
+    t: Theme,
+    id_prefix: &'static str,
+    current: V,
+    options: &[(V, &str)],
+    cx: &mut Context<Workbench>,
+    on_select: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Copy + 'static,
+) -> Div {
+    segment_track::<true, _>(t, id_prefix, current, options, |_| true, cx, on_select)
+}
+
+pub(crate) fn segmented_when<V: Copy + Eq + 'static>(
+    t: Theme,
+    id_prefix: &'static str,
+    current: V,
+    options: &[(V, &str)],
+    available: impl Fn(V) -> bool,
+    cx: &mut Context<Workbench>,
+    on_select: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Copy + 'static,
+) -> Div {
+    segment_track::<false, _>(t, id_prefix, current, options, available, cx, on_select)
+}
+
+pub(super) fn segment_track<const SMALL: bool, V: Copy + Eq + 'static>(
+    t: Theme,
+    id_prefix: &'static str,
+    current: V,
+    options: &[(V, &str)],
+    available: impl Fn(V) -> bool,
+    cx: &mut Context<Workbench>,
+    on_select: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Copy + 'static,
+) -> Div {
+    let any_enabled = options.iter().any(|&(value, _)| available(value));
     let mut track = row()
-        .h(px(30.))
+        .when(!any_enabled, |s| s.opacity(0.45))
+        .h(px(if SMALL { 28. } else { 32. }))
         .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(t.c("segment-track"));
+        .rounded(px(super::themes::radius("radius-segments", 8.)))
+        .bg(t.c("segment-track"))
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(0.), t.c("segment-track-border"))
+                .spread_radius(px(0.5))
+                .inset(),
+        ]);
 
     for (idx, (val, label)) in options.iter().copied().enumerate() {
         let active = val == current;
-        let seg = button(t, (id_prefix, idx), label)
+        let enabled = available(val);
+        let seg = if enabled {
+            button(t, (id_prefix, idx), label)
+        } else {
+            row()
+                .id((id_prefix, idx))
+                .role(gpui::Role::Button)
+                .aria_label(SharedString::new(label))
+        };
+        let seg = seg
+            .when(any_enabled && !enabled, |s| s.opacity(0.45))
             .aria_selected(active)
-            .h(px(26.))
-            .px(px(10.))
-            .rounded(px(6.))
+            .h(px(if SMALL { 24. } else { 28. }))
+            .px(px(if SMALL { 10. } else { 12. }))
+            .rounded(px(super::themes::radius("radius-segment", 6.)))
             .justify_center()
-            .text_size(px(t.ui - 0.5))
-            .font_weight(if active {
-                FontWeight::MEDIUM
-            } else {
-                FontWeight::NORMAL
-            })
+            .text_size(px(t.ui))
+            .line_height(px(20.))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(if active {
                 t.c("segment-text-active")
             } else {
                 t.c("segment-text")
             })
             .when(active, |s| {
-                s.bg(t.c("segment-thumb"))
-                    .border_1()
-                    .border_color(t.c("segment-thumb-border"))
+                s.bg(t.c("segment-thumb")).shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), t.c("segment-thumb-border"))
+                        .spread_radius(px(0.5))
+                        .inset(),
+                    css_shadow(1., 2., t.c("canvas-ink").opacity(0.08)),
+                ])
             })
-            .when(!active, |s| s.hover(|h| h.text_color(t.c("shell-ink"))))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if !active {
-                    on_select(this, val, window, cx);
-                }
-            }))
+            .when(enabled && !active, |s| {
+                s.hover(|h| h.text_color(t.c("shell-ink")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_select(this, val, window, cx);
+                    }))
+            })
             .child(SharedString::from(label.to_owned()));
         track = track.child(seg);
     }
 
+    #[cfg(feature = "visual-tests")]
+    let track = track.on_children_prepainted(move |rects, _, _| {
+        for (index, bounds) in rects.iter().enumerate() {
+            crate::visual_tests::record_target(&format!("segment-{id_prefix}-{index}"), *bounds);
+        }
+    });
     track
 }
 
@@ -569,7 +806,12 @@ pub(crate) fn select_trigger(
     select_trigger_lead(t, menu_id, open_menu, lead, current_label, cx)
 }
 
-pub(super) fn select_button(t: Theme, id: &'static str, label: &str, open: bool) -> Stateful<Div> {
+pub(super) fn select_button(
+    t: Theme,
+    id: impl Into<ElementId>,
+    label: &str,
+    open: bool,
+) -> Stateful<Div> {
     let shadow = if open {
         css_shadow(0., 0., t.c("shell-accent-soft")).spread_radius(px(3.))
     } else {
@@ -598,44 +840,39 @@ pub(crate) fn select_trigger_lead(
     cx: &mut Context<Workbench>,
 ) -> Stateful<Div> {
     let is_open = open_menu == Some(menu_id);
-    select_button(t, menu_id, current_label, is_open)
-        .w(px(210.))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.settings.host_picker_open = false;
-            if this.settings.open_menu == Some(menu_id) {
-                this.settings.open_menu = None;
-            } else {
-                this.settings.open_menu = Some(menu_id);
-            }
-            cx.notify();
-        }))
-        .child(
-            row()
-                .flex_1()
-                .min_w_0()
-                .gap(px(8.))
-                .when_some(leading, |el, lead| {
-                    el.child(
-                        row()
-                            .w(px(16.))
-                            .h(px(16.))
-                            .flex_shrink_0()
-                            .justify_center()
-                            .child(lead),
-                    )
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(t.ui))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(t.c("shell-ink"))
-                        .child(SharedString::from(current_label.to_owned())),
-                ),
-        )
-        .child(icon("ArrowDown01Icon", 14., t.c("shell-faint")))
+    super::select::trigger(
+        select_button(t, menu_id, current_label, is_open).w(px(210.)),
+        menu_id,
+        is_open,
+        cx,
+    )
+    .child(
+        row()
+            .flex_1()
+            .min_w_0()
+            .gap(px(8.))
+            .when_some(leading, |el, lead| {
+                el.child(
+                    row()
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_shrink_0()
+                        .justify_center()
+                        .child(lead),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(t.ui))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(t.c("shell-ink"))
+                    .child(SharedString::from(current_label.to_owned())),
+            ),
+    )
+    .child(icon("ArrowDown01Icon", 14., t.c("shell-faint")))
 }
 
 pub(crate) fn inline_select_menu<V: Copy + Eq + 'static>(
@@ -644,7 +881,7 @@ pub(crate) fn inline_select_menu<V: Copy + Eq + 'static>(
     current: V,
     options: &[(V, &str, Option<&str>)],
     cx: &mut Context<Workbench>,
-    on_pick: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Copy + 'static,
+    on_pick: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Clone + 'static,
 ) -> Div {
     inline_select_menu_lead(
         t,
@@ -664,23 +901,63 @@ pub(crate) fn inline_select_menu_lead<V: Copy + Eq + 'static, F: Fn(Theme, V) ->
     options: &[(V, &str, Option<&str>)],
     lead_fn: Option<F>,
     cx: &mut Context<Workbench>,
-    on_pick: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Copy + 'static,
+    on_pick: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Clone + 'static,
 ) -> Div {
-    let mut list = col()
-        .mx(px(12.))
-        .mb(px(10.))
-        .p(px(4.))
-        .gap(px(2.))
-        .rounded(px(9.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(t.c("border-default"));
+    select_choices(
+        t,
+        menu_id,
+        current,
+        options,
+        (lead_fn, |_| true),
+        cx,
+        on_pick,
+    )
+}
+
+pub(crate) fn inline_select_menu_enabled<V: Copy + Eq + 'static>(
+    t: Theme,
+    menu_id: &'static str,
+    current: V,
+    options: &[(V, &str, Option<&str>)],
+    enabled: impl Fn(V) -> bool,
+    cx: &mut Context<Workbench>,
+    on_pick: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Clone + 'static,
+) -> Div {
+    select_choices(
+        t,
+        menu_id,
+        current,
+        options,
+        (None::<fn(Theme, V) -> AnyElement>, enabled),
+        cx,
+        on_pick,
+    )
+}
+
+fn select_choices<V: Copy + Eq + 'static, F: Fn(Theme, V) -> AnyElement>(
+    t: Theme,
+    menu_id: &'static str,
+    current: V,
+    options: &[(V, &str, Option<&str>)],
+    behavior: (Option<F>, impl Fn(V) -> bool),
+    cx: &mut Context<Workbench>,
+    on_pick: impl Fn(&mut Workbench, V, &mut Window, &mut Context<Workbench>) + Clone + 'static,
+) -> Div {
+    let (lead_fn, enabled) = behavior;
+    let mut items = Vec::with_capacity(options.len());
+    let mut selected = 0;
 
     for (idx, (val, label, hint)) in options.iter().copied().enumerate() {
+        let on_pick = on_pick.clone();
         let active = val == current;
+        if active {
+            selected = idx;
+        }
         let leading = lead_fn.as_ref().map(|f| f(t, val));
+        let available = enabled(val);
         let item = button(t, (menu_id, idx), label)
             .aria_selected(active)
+            .when(!available, |s| s.opacity(0.5).cursor_default())
             .min_h(px(32.))
             .px(px(10.))
             .py(px(5.))
@@ -688,12 +965,16 @@ pub(crate) fn inline_select_menu_lead<V: Copy + Eq + 'static, F: Fn(Theme, V) ->
             .rounded(px(6.))
             .justify_between()
             .when(active, |s| s.bg(t.c("shell-select")))
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.settings.open_menu = None;
-                on_pick(this, val, window, cx);
-                cx.notify();
-            }))
+            .when(available, |s| {
+                s.hover(|s| s.bg(t.c("bg-hover"))).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.settings.open_menu = None;
+                        this.settings.select_anchor.restore_focus(window, cx);
+                        on_pick(this, val, window, cx);
+                        cx.notify();
+                    },
+                ))
+            })
             .child(
                 row()
                     .flex_1()
@@ -739,119 +1020,10 @@ pub(crate) fn inline_select_menu_lead<V: Copy + Eq + 'static, F: Fn(Theme, V) ->
             } else {
                 div().w(px(14.)).h(px(14.)).into_any_element()
             });
-        list = list.child(item);
+        items.push(item);
     }
 
-    list
-}
-
-pub(crate) fn secondary_btn(
-    t: Theme,
-    id: impl Into<ElementId>,
-    label: &str,
-    leading_icon: Option<&'static str>,
-    cx: &mut Context<Workbench>,
-    on_click: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
-) -> Stateful<Div> {
-    button(t, id, label)
-        .h(px(30.))
-        .px(px(11.))
-        .gap(px(6.))
-        .rounded(px(7.))
-        .bg(t.c("bg-surface"))
-        .border_1()
-        .border_color(t.c("border-default"))
-        .text_size(px(t.ui - 0.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.c("shell-ink"))
-        .hover(|s| s.bg(t.c("shell-hover")).border_color(t.c("border-strong")))
-        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-        .when_some(leading_icon, |el, ic| {
-            el.child(icon(ic, 14., t.c("shell-muted")))
-        })
-        .child(SharedString::from(label.to_owned()))
-}
-
-pub(crate) fn primary_btn(
-    t: Theme,
-    id: impl Into<ElementId>,
-    label: &str,
-    leading_icon: Option<&'static str>,
-    cx: &mut Context<Workbench>,
-    on_click: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
-) -> Stateful<Div> {
-    button(t, id, label)
-        .h(px(30.))
-        .px(px(12.))
-        .gap(px(6.))
-        .rounded(px(7.))
-        .bg(t.c("primary-from"))
-        .text_size(px(t.ui - 0.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.c("primary-foreground"))
-        .hover(|s| s.bg(t.c("primary-hover-from")))
-        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-        .when_some(leading_icon, |el, ic| {
-            el.child(icon(ic, 14., t.c("primary-foreground")))
-        })
-        .child(SharedString::from(label.to_owned()))
-}
-
-pub(crate) fn ghost_btn(
-    t: Theme,
-    id: impl Into<ElementId>,
-    label: &str,
-    cx: &mut Context<Workbench>,
-    on_click: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
-) -> Stateful<Div> {
-    button(t, id, label)
-        .h(px(26.))
-        .px(px(8.))
-        .rounded(px(6.))
-        .text_size(px(t.ui - 1.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.c("shell-muted"))
-        .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
-        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-        .child(SharedString::from(label.to_owned()))
-}
-
-pub(crate) fn danger_btn(
-    t: Theme,
-    id: impl Into<ElementId>,
-    label: &str,
-    filled: bool,
-    cx: &mut Context<Workbench>,
-    on_click: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
-) -> Stateful<Div> {
-    let bg = if filled {
-        t.c("danger")
-    } else {
-        t.c("danger-tint")
-    };
-    let fg = if filled {
-        t.c("on-fill")
-    } else {
-        t.c("danger")
-    };
-    button(t, id, label)
-        .h(px(30.))
-        .px(px(11.))
-        .gap(px(6.))
-        .rounded(px(7.))
-        .bg(bg)
-        .border_1()
-        .border_color(if filled {
-            t.c("danger")
-        } else {
-            t.c("danger-border")
-        })
-        .text_size(px(t.ui - 0.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
-        .hover(|s| s.opacity(0.88))
-        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-        .child(SharedString::from(label.to_owned()))
+    super::select::menu(t, menu_id, items, selected, cx)
 }
 
 pub(crate) fn status_pill(t: Theme, tone: PillTone, label: &str) -> Div {
@@ -873,24 +1045,28 @@ pub(crate) fn status_pill(t: Theme, tone: PillTone, label: &str) -> Div {
 }
 
 pub(crate) fn kbd_cap(t: Theme, label: &str) -> Div {
+    let mut shadows = vec![css_shadow(0., 0., t.c("border-default")).spread_radius(px(0.5))];
+    if !t.dark {
+        shadows.push(css_shadow(1., 1., t.c("canvas-ink").opacity(0.1)).spread_radius(px(-1.)));
+        shadows.push(css_shadow(1., 2., t.c("canvas-ink").opacity(0.05)));
+    }
     row()
         .min_w(px(22.))
         .h(px(22.))
         .px(px(6.))
         .justify_center()
-        .rounded(px(5.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(t.c("border-default"))
-        .font_family("Inter")
-        .text_size(px(t.ui - 1.5))
+        .rounded(px(7.2))
+        .bg(t.c("shell-card"))
+        .shadow(shadows)
+        .text_size(px(t.ui - 1.))
+        .line_height(px(16.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(t.c("shell-ink"))
+        .text_color(t.c("text-secondary"))
         .child(SharedString::from(label.to_owned()))
 }
 
 pub(crate) fn kbd_combo(t: Theme, caps: &[String]) -> Div {
-    let mut r = row().gap(px(3.));
+    let mut r = row().gap(px(4.));
     for cap in caps {
         r = r.child(kbd_cap(t, cap));
     }
@@ -944,7 +1120,60 @@ pub(crate) fn empty_state_card(
 
 #[cfg(test)]
 mod tests {
-    use super::switch_inset;
+    use super::{switch_inset, wrap_note};
+
+    #[test]
+    fn dynamic_highlight_skips_the_list_and_non_matching_siblings() {
+        let scroll = std::cell::RefCell::new(None);
+        let rows = super::RowState {
+            flashed: Some("allowed-apps"),
+            flashed_item: Some("second"),
+            focused: None,
+            reveal_scroll: &scroll,
+            narrow: false,
+            scale: 1.,
+        };
+        assert!(rows.for_item(None).flashed.is_none());
+        assert!(rows.for_item(Some("first")).flashed.is_none());
+        assert_eq!(rows.for_item(Some("second")).flashed, Some("allowed-apps"));
+        let list = super::RowState {
+            flashed_item: None,
+            ..rows
+        };
+        assert_eq!(list.for_item(None).flashed, Some("allowed-apps"));
+        assert!(list.for_item(Some("second")).flashed.is_none());
+    }
+
+    #[test]
+    fn wrapping_notes_keep_the_final_pair_of_words_together() {
+        assert_eq!(
+            wrap_note("Changes apply at once.").as_ref(),
+            "Changes apply at\u{a0}once."
+        );
+        for unchanged in [
+            "中文 立即生效。",
+            "See https://example.org",
+            "One\ntwo",
+            "A long folder/name",
+        ] {
+            assert_eq!(wrap_note(unchanged).as_ref(), unchanged);
+        }
+    }
+
+    #[test]
+    fn settings_rows_keep_total_padding_and_minimum_height_at_each_scale() {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let (top, bottom) = super::row_insets(scale);
+            let snapped = |p: gpui::Pixels| (p.as_f32() * scale - 0.5).ceil();
+            let padding = snapped(top) + snapped(bottom);
+            assert_eq!(padding, 20. * scale);
+            assert!((snapped(top) - snapped(bottom)).abs() <= 1.);
+            for (lines, height) in [(1., 60.), (2., 72.), (3., 88.)] {
+                let content = (20. + lines * 16.) * scale;
+                assert_eq!((content + padding).max(60. * scale), height * scale);
+            }
+        }
+    }
 
     #[test]
     fn switch_thumb_preserves_equal_device_pixel_insets_at_fractional_scale() {

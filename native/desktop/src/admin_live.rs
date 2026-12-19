@@ -1,9 +1,12 @@
 //! Live admin settings state and host service bridge for GPUI `--live` mode.
 //! Handles `SectionId::{Harnesses, Permissions, Storage, Artifacts}` with isolated
 //! per-branch loading/refresh, token+row validation, two-step confirmation for
-//! consent reset/revocation and controlled regenerable-cache cleanup, and zero
-//! consent grants or user data deletion.
+//! consent changes and controlled regenerable-cache cleanup.
+mod archive;
+mod permissions;
+mod publishing;
 mod storage;
+mod storage_page;
 mod view;
 
 use storage::{ConfirmStorageCleanTarget, StorageCategoryId};
@@ -178,9 +181,11 @@ pub(crate) struct State {
     bound_row: Option<usize>,
     pub(super) harnesses: ReadBranch<Vec<String>>,
     pub(super) project_consents: ConsentBranch<ProjectConsent>,
+    project_grant: bool,
     pub(super) artifact_consents: ConsentBranch<ArtifactConsent>,
     pub(super) storage_stats: ReadBranch<ArchivedStats>,
     storage_cleanup: storage::StorageCleanupBranch,
+    library: archive::Library,
 }
 
 #[derive(Deserialize)]
@@ -254,6 +259,7 @@ impl State {
 
     fn begin_project_consent_reset(&mut self, row_id: usize, token: u32, target: ConfirmTarget) {
         self.mark_bound(row_id);
+        self.project_grant = false;
         self.project_consents.action_error = None;
         self.project_consents.notice = None;
         self.project_consents.confirm = None;
@@ -407,6 +413,7 @@ impl State {
         {
             let expected_action = match &pending.kind {
                 PendingKind::Load => "projectConsents",
+                PendingKind::Mutate { .. } if self.project_grant => "allowProjectConsent",
                 PendingKind::Mutate { .. } => "resetProjectConsent",
             };
             match result.and_then(|v| {
@@ -640,17 +647,23 @@ impl Workbench {
             }
             return;
         }
+        let cleaned = self.live_admin.storage_cleanup.cleaning_request(id, token);
         if self
             .live_admin
             .receive_reply(id, token, self.active, result)
         {
+            if cleaned
+                && let Some(message) = self.live_admin.storage_cleanup.cleanup_notice(self.theme)
+            {
+                self.notice(message, cx);
+            }
             cx.notify();
         }
     }
 
     pub(crate) fn render_live_admin_settings(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         if self.live.is_none() {
@@ -665,11 +678,20 @@ impl Workbench {
         if self.services_ready() {
             match self.settings.section {
                 SectionId::Harnesses => {
+                    if self.live_settings.agents_overview.is_none()
+                        && !self.live_settings.agents_overview_failed
+                    {
+                        self.refresh_live_agents_overview(cx);
+                    }
                     if self.live_admin.harnesses.needs_load() {
                         self.refresh_admin_harnesses(cx);
                     }
                 }
                 SectionId::Permissions => {
+                    self.ensure_desktop_permissions(cx);
+                    self.ensure_browser_sites(cx);
+                    self.sync_live_access_row();
+                    self.load_live_access(cx);
                     if self.live_admin.project_consents.needs_load() {
                         self.refresh_admin_project_consents(cx);
                     }
@@ -678,15 +700,28 @@ impl Workbench {
                     }
                 }
                 SectionId::Artifacts => {
-                    if self.live_admin.artifact_consents.needs_load() {
-                        self.refresh_admin_artifact_consents(cx);
-                    }
+                    self.ensure_desktop_permissions(cx);
+                    self.ensure_artifact_sharing(window, cx);
                 }
                 SectionId::Storage => {
+                    if self.settings.subpage != Some(SubPage::ArchivedSessions) {
+                        self.ensure_desktop_folders(cx);
+                        let storage = &self.live_admin.storage_cleanup;
+                        if storage.scan.is_none()
+                            && !storage.is_busy()
+                            && storage.scan_error.is_none()
+                        {
+                            self.scan_admin_storage(cx);
+                        }
+                    }
                     if self.live_admin.storage_stats.needs_load() {
                         self.refresh_admin_storage_stats(cx);
                     }
                     if self.settings.subpage == Some(SubPage::ArchivedSessions)
+                        && !self.is_remote_workspace()
+                    {
+                        self.ensure_settings_archives(window, cx);
+                    } else if self.settings.subpage == Some(SubPage::ArchivedSessions)
                         && self.live.as_ref().is_some_and(|live| {
                             !live.archives.visible
                                 && live.archives.pending.is_none()
@@ -752,6 +787,77 @@ impl Workbench {
         self.live_admin.project_consents.action_error = None;
         self.live_admin.project_consents.confirm = Some(target);
         cx.notify();
+    }
+
+    fn review_project_grant(
+        &mut self,
+        target: ConfirmTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_remote_workspace()
+            || !self.services_ready()
+            || self.live_admin.project_consents.is_busy()
+            || !self.live_admin.verify_project_confirm(&target)
+        {
+            return;
+        }
+        let Some(project) = self
+            .live_admin
+            .project_consents
+            .data
+            .as_deref()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item.id == target.id && item.status != ConsentStatus::Allowed)
+            })
+        else {
+            return;
+        };
+        let t = self.theme;
+        let title = if t.zh {
+            format!("允许「{}」的项目配置？", project.name)
+        } else {
+            format!("Allow project config for “{}”?", project.name)
+        };
+        let detail = format!("{}\n{}",project.folder_hint,t.tr(
+            "Settings, skills, hooks and MCP servers from this folder can run in future sessions.",
+            "这个目录中的项目配置、技能、钩子和 MCP 服务器可在此后的会话中使用。"));
+        let dialog = window.prompt(
+            gpui::PromptLevel::Warning,
+            &title,
+            Some(&detail),
+            &[
+                gpui::PromptButton::cancel(t.tr("Cancel", "取消")),
+                gpui::PromptButton::new(t.setting("projectConfig.allow")),
+            ],
+            cx,
+        );
+        let row = self.active;
+        cx.spawn(async move|this,cx|{
+            if !matches!(dialog.await,Ok(1)){return;}
+            let _=this.update(cx,|this,cx|{
+                if this.active!=row || this.is_remote_workspace() || !this.services_ready()
+                    || this.overlay!=Some(crate::actions::Overlay::Settings) || this.settings.section!=SectionId::Permissions {
+                    return;
+                }
+                if this.live_admin.project_consents.is_busy() || this.live_admin.project_consents.stale
+                    || !this.live_admin.verify_project_confirm(&target) {
+                    this.live_admin.project_consents.action_error=Some("conflict".to_owned());
+                    cx.notify();
+                    return;
+                }
+                let payload=json!({"action":"allowProjectConsent","id":target.id,"confirmed":true,"expectedRevision":target.revision});
+                if let Some(token)=this.send_service("admin",row,payload,cx){
+                    this.live_admin.begin_project_consent_reset(row,token,target);
+                    this.live_admin.project_grant=true;
+                }else{
+                    this.live_admin.project_consents.action_error=Some("agent_unavailable".to_owned());
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub(super) fn confirm_project_reset(&mut self, target: ConfirmTarget, cx: &mut Context<Self>) {

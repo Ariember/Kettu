@@ -155,9 +155,9 @@ function service(
           throw new Error(`unexpected ${call.kind}`)
       }
     }) as never,
-    installWorkflow: (text, origin) => {
+    installWorkflow: (text, origin, reviewed) => {
       if (!extra.workflows) throw new Error('no workflow library')
-      return extra.workflows.installListing(text, origin)
+      return extra.workflows.installListing(text, origin, reviewed)
     },
   })
 }
@@ -819,6 +819,46 @@ steps:
         version: '1.0.0',
         reason: 'install',
       })
+    })
+
+    it('only replaces the reviewed version and never resurrects a removed listing', async () => {
+      const f = published()
+      const lib = await workflowLibrary()
+      const community = service(f, { workflows: lib })
+      const id = 'abcdefgh23'
+      const first = await community.installWorkflow(id)
+      await lib.approve(first.id, first.hash)
+      const reviewed = {
+        workflowId: first.id,
+        hash: first.hash,
+        fromVersion: '1.0.0',
+        toVersion: '1.0.1',
+      }
+      f.listings.abcdefgh23 = workflowListing({ version: '1.0.1', versions: ['1.0.0', '1.0.1'] })
+      f.files['workflow.yaml'] = WORKFLOW.replace('Draft the notes.', 'Draft the new notes.')
+      const conflict = { code: 'conflict' }
+      await expect(
+        community.installWorkflow(id, { reviewed, approve: true }),
+      ).rejects.toMatchObject(conflict)
+      for (const change of [
+        { hash: 'f'.repeat(64) },
+        { workflowId: 'other-workflow' },
+        { fromVersion: '0.9.0' },
+        { toVersion: '1.0.2' },
+      ]) {
+        await expect(
+          community.installWorkflow(id, { reviewed: { ...reviewed, ...change } }),
+        ).rejects.toMatchObject(conflict)
+        expect((await lib.read(first.id)).text).toBe(WORKFLOW)
+      }
+      const updated = await community.installWorkflow(id, { reviewed })
+      expect(updated.approval).toBe('changed')
+      expect(updated.id).toBe(first.id)
+      await expect(lib.resolve(first.id)).rejects.toMatchObject({ code: 'restricted' })
+      await expect(community.installWorkflow(id, { reviewed })).rejects.toMatchObject(conflict)
+      await lib.remove(first.id)
+      await expect(community.installWorkflow(id, { reviewed })).rejects.toMatchObject(conflict)
+      expect((await lib.list()).some((entry) => entry.id === first.id)).toBe(false)
     })
 
     it('replaces the installed version on update, which waits for approval again', async () => {

@@ -373,6 +373,12 @@ export function githubSkillUpdateUrl(skill: Pick<MarketSkill, 'id' | 'origin'>):
 }
 
 /** Where a skill to add comes from. */
+export interface SkillUpdateReview {
+  id: string
+  current: string | null
+  next: string
+}
+
 export type SkillSource =
   | { kind: 'catalog'; id: string }
   | { kind: 'github'; url: string } // a repository or one folder in it, on github.com

@@ -4,6 +4,7 @@ pub(crate) use attachments::{ImagePreview, Submission};
 mod builtin_commands;
 mod cache_notice;
 mod completions;
+mod custom_models;
 mod input_history;
 mod lightbox;
 mod live;
@@ -950,6 +951,13 @@ impl Composer {
 
     pub(crate) fn reset_launch_mode(&mut self) {
         self.drafts.current.launch_mode = LaunchMode::Chat;
+    }
+
+    pub(crate) fn disable_workflows(&mut self) {
+        self.drafts.disable_workflows();
+        if self.open_menu == Some(ComposerMenu::Workflow) {
+            self.open_menu = None;
+        }
     }
 
     pub(crate) fn reset_inline_highlight(&mut self) {
@@ -2487,9 +2495,6 @@ impl Workbench {
         let index = self.active;
         let (selected_idx, selected_model) = self.active_model();
         let current_effort = self.active_effort();
-        let thumb_border = t
-            .c("composer-border")
-            .opacity(if t.dark { 0.85 } else { 0.65 });
         let pop_w = (width - 16.).clamp(260., 380.);
         let show_bars = pop_w >= 340.;
 
@@ -2601,76 +2606,54 @@ impl Workbench {
             );
         }
 
+        let picker = &self.composer.model_picker;
+        let labels = EffortLevel::ALL.map(|level| level.menu_label(t));
+        let effort = crate::settings::effort_control(
+            t,
+            self.settings.effort_style,
+            crate::settings::EffortOptions {
+                id: "composer-effort-seg",
+                label: t.tr("Thinking Level", "思考强度"),
+                levels: &labels,
+                active: current_effort as usize,
+                disabled: false,
+                pending: false,
+                expanded: picker.effort_expanded || picker.effort_pinned,
+            },
+            cx,
+            move |this, i, _, cx| {
+                if this.active == index {
+                    this.composer.drafts.current.effort = Some(EffortLevel::ALL[i]);
+                    cx.notify();
+                }
+            },
+            |this, cx| {
+                this.composer.model_picker.effort_pinned = true;
+                cx.notify();
+            },
+        )
+        .on_hover(cx.listener(|this, hovered, _, cx| {
+            this.composer.model_picker.effort_expanded = *hovered;
+            if !*hovered {
+                this.composer.model_picker.effort_pinned = false;
+            }
+            cx.notify();
+        }));
         panel = panel
+            .relative()
+            .child(crate::settings::effort_glow(
+                t,
+                self.settings.effort_ambient_glow,
+                current_effort as usize,
+                labels.len(),
+            ))
             .child(
-                row()
+                col()
                     .mt(px(4.))
                     .pt(px(4.))
-                    .px(px(8.))
-                    .h(px(36.))
-                    .gap(px(8.))
-                    .items_center()
                     .border_t_1()
                     .border_color(t.c("border-subtle"))
-                    .child(
-                        row()
-                            .w(px(20.))
-                            .h(px(20.))
-                            .flex_shrink_0()
-                            .justify_center()
-                            .child(icon("BulbIcon", 16., t.c("icon-default"))),
-                    )
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(24.))
-                            .p(px(2.))
-                            .gap(px(1.))
-                            .rounded(px(6.))
-                            .bg(t.c("bg-selected"))
-                            .children(EffortLevel::ALL.into_iter().enumerate().map(
-                                |(i, level)| {
-                                    let active = level == current_effort;
-                                    let fg = if active && level == EffortLevel::Max {
-                                        t.c("composer-ultra-text")
-                                    } else if active {
-                                        t.c("text-primary")
-                                    } else {
-                                        t.c("text-secondary")
-                                    };
-                                    row()
-                                        .id(("composer-effort-seg", i))
-                                        .flex_1()
-                                        .h(px(20.))
-                                        .justify_center()
-                                        .rounded(px(4.5))
-                                        .cursor_pointer()
-                                        .when(active, |d| {
-                                            d.bg(t.c("composer-thumb"))
-                                                .border_1()
-                                                .border_color(thumb_border)
-                                        })
-                                        .when(!active, |d| {
-                                            d.hover(|s| s.text_color(t.c("text-primary")))
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.active != index {
-                                                return;
-                                            }
-                                            this.composer.drafts.current.effort = Some(level);
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(fg)
-                                                .child(level.menu_label(t)),
-                                        )
-                                },
-                            )),
-                    ),
+                    .child(effort),
             )
             .child(
                 row()
@@ -3613,6 +3596,16 @@ impl Workbench {
             (session.draft.is_empty(), !session.draft.trim().is_empty())
         };
         let has_content = has_text || !state.attachments.is_empty();
+        if self.settings.prompt_cache_notices
+            && has_content
+            && !running
+            && !waiting
+            && let Some(expiry) = session.host_info.cache_expiry
+        {
+            self.composer
+                .cache_notice
+                .schedule_expiry(expiry.expires_at, cx);
+        }
         // Keep the preview visible behind a popover. Acceptance still uses
         // active_suggestion, so Tab inside a menu cannot replace a draft.
         let suggestion = state
@@ -3678,7 +3671,7 @@ impl Workbench {
         let trays = [
             self.recovery_tray(index, width, cx),
             rewind_tray,
-            self.cache_drop_tray(index, width, cx),
+            self.cache_notice_tray(index, width, has_content, cx),
             in_workflow
                 .then(|| self.render_workflow_cap(index, width, cx))
                 .flatten(),
@@ -4018,14 +4011,16 @@ impl Workbench {
                             has_project,
                             cx,
                         ))
-                        .child(self.render_mode_segment(
-                            focused,
-                            state.launch_mode,
-                            LaunchMode::Workflow,
-                            show_mode_labels,
-                            has_project,
-                            cx,
-                        )),
+                        .when(self.settings.workflow.enabled, |el| {
+                            el.child(self.render_mode_segment(
+                                focused,
+                                state.launch_mode,
+                                LaunchMode::Workflow,
+                                show_mode_labels,
+                                has_project,
+                                cx,
+                            ))
+                        }),
                 )
         } else {
             let shown_project = if has_project {
@@ -4430,8 +4425,13 @@ impl Workbench {
                     .pt(px(if compact { 6. } else { 14. }))
                     .px(px(10.))
                     .pb(px(if compact { 6. } else { 10. }))
-                    .rounded(px(16.))
+                    .rounded(px(crate::settings::themes::radius("composer-radius", 16.)))
                     .bg(t.c("composer-bg"))
+                    .children(self.settings.theme_background(
+                        "composer",
+                        t,
+                        crate::settings::themes::radius("composer-radius", 16.),
+                    ))
                     .shadow(write_card_shadow(t))
                     .cursor(CursorStyle::IBeam)
                     .when(focused, |d| {

@@ -1178,9 +1178,13 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
             } else {
                 let gutter = GutterStyle::default()
                     .with_gap(px(10.))
-                    .with_line_number_font_family(MONO_FONT)
-                    .with_line_number_font_size(px(11.5))
-                    .with_line_number_color(t.c("syntax-comment"))
+                    .with_line_number_font_family(this.settings.code_family())
+                    .with_line_number_font_size(px(this.settings.code_px() - 1.))
+                    .with_line_number_color(crate::settings::themes::syntax_color(
+                        t,
+                        "gutter",
+                        "syntax-comment",
+                    ))
                     .with_active_line_number_color(t.c("text-primary"));
                 div()
                     .flex_1()
@@ -1194,9 +1198,13 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                             .with_size(Size::Small)
                             .appearance(false)
                             .bordered(false)
-                            .font_family(MONO_FONT)
-                            .text_size(px(12.5))
-                            .text_color(t.c("text-primary"))
+                            .font(this.settings.code_font())
+                            .text_size(px(this.settings.code_px()))
+                            .text_color(crate::settings::themes::syntax_color(
+                                t,
+                                "editor",
+                                "text-primary",
+                            ))
                             .size_full(),
                     )
                     .into_any_element()
@@ -2119,6 +2127,7 @@ pub(crate) fn rail(
                             .gap(px(5.))
                             .child(if is_folder {
                                 icon("Folder01Icon", 13., t.c("text-secondary"))
+                                    .for_path(sel, true, false)
                             } else {
                                 file_kind_icon(sel, t)
                             })
@@ -2511,15 +2520,18 @@ pub(crate) fn rail(
                             12.,
                             t.c("text-tertiary"),
                         ))
-                        .child(icon(
-                            if item.expanded {
-                                "FolderOpenIcon"
-                            } else {
-                                "Folder01Icon"
-                            },
-                            14.,
-                            t.c("text-secondary"),
-                        ))
+                        .child(
+                            icon(
+                                if item.expanded {
+                                    "FolderOpenIcon"
+                                } else {
+                                    "Folder01Icon"
+                                },
+                                14.,
+                                t.c("text-secondary"),
+                            )
+                            .for_path(&path, true, item.expanded),
+                        )
                     })
                     .when(node == Kind::File, |d| {
                         d.child(div().w(px(12.))).child(file_kind_icon(&path, t))

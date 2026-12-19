@@ -43,6 +43,14 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
   const opened = []
   const requests = []
   const instances = []
+  let submitGate
+  let malformedReport = false
+  const avatarPath =
+    '/api/v1/avatars/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png'
+  const avatarBody =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const avatarRequests = []
+  let avatarUrl = hidden
   let cloud = false
   let locale = 'zh-CN'
   let statuses = [agent, { ...agent, id: 'fake-agent' }, { ...agent, id: 'pi', hidden: true }]
@@ -91,6 +99,21 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
       const pathname = new URL(url).pathname
       requests.push(pathname)
       if (offline) throw new Error(hidden)
+      if (pathname === '/api/v1/reports') {
+        assert.equal(init.method, 'POST')
+        assert.equal(init.redirect, 'error')
+        assert.ok(init.headers.authorization === 'Bearer ' + hidden + '-access')
+        assert.equal(init.body.get('description'), 'Example report')
+        assert.deepEqual(
+          Array.from(new Uint8Array(await init.body.get('bundle').arrayBuffer())),
+          [80, 75, 3, 4],
+        )
+        if (submitGate) {
+          submitGate.entered.resolve()
+          await submitGate.resume.promise
+        }
+        return Response.json({ id: malformedReport ? hidden : 'KR-7F3K2Q', private: hidden })
+      }
       if (pathname === '/api/oauth/token') {
         if (exchangeGate) {
           exchangeGate.entered.resolve()
@@ -109,9 +132,15 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
           expires_in: 3600,
         })
       }
+      if (pathname === avatarPath) {
+        avatarRequests.push(init)
+        return new Response(globalThis.Buffer.from(avatarBody, 'base64'), {
+          headers: { 'content-type': 'image/png' },
+        })
+      }
       if (pathname === '/api/v1/me') {
         return Response.json({
-          account: { id: hidden, email: 'dev@example.test', name: 'Dev', avatarUrl: hidden },
+          account: { id: hidden, email: 'dev@example.test', name: 'Dev', avatarUrl },
           subscription: { status: 'active' },
           plan: { id: hidden, name: 'Team', maxDevices: 4, storageBytes: 4096 },
           usage: { devices: 1, storageBytes: 0 },
@@ -178,10 +207,16 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
       {},
       { action: 'signIn' },
       { action: 'agents.logout' },
+      { action: 'sharingAccess' },
+      { action: 'reportAccess' },
+      { action: 'submitReport', bundle: hidden },
+      { action: 'withToken' },
       { action: 'status', profile: hidden },
       { action: 'sign-in', url: hidden },
       { action: 'sign-out', token: hidden },
       { action: 'manage', url: hidden },
+      { action: 'points', url: hidden },
+      { action: 'devices', accountId: hidden },
       { action: 'refresh', params: null },
       Object.create({ action: 'sign-in' }),
     ]) {
@@ -196,9 +231,20 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     assert.equal(first.account.state, 'signed-out')
     assert.deepEqual(first.agents, [{ id: 'codex', name: 'Codex', state: 'unchecked' }])
     assert.equal(first.cloud, false)
+    assert.equal(await service.reportAccess(), null)
+    const unavailableSharing = await service.sharingAccess()
+    assert.equal(unavailableSharing.account(), null)
+    await assert.rejects(
+      unavailableSharing.withToken(async () => assert.fail('signed-out callback')),
+      {
+        name: 'NotSignedIn',
+      },
+    )
     await assert.rejects(send('sign-in'), restricted)
     await assert.rejects(send('sign-out'), restricted)
     await assert.rejects(send('manage'), restricted)
+    await assert.rejects(send('points'), restricted)
+    await assert.rejects(send('devices'), restricted)
     assert.deepEqual(await readdir(profile), [])
     assert.equal(opened.length, 0)
     assert.equal(requests.length, 0)
@@ -222,6 +268,20 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     failBrowser = true
     assert.equal((await send('sign-in')).account.failure, 'local')
     failBrowser = false
+    await assert.rejects(send('devices'), restricted)
+    await send('sign-in')
+    const full = opened.at(-1)
+    const denied = new URL(full.searchParams.get('redirect_uri'))
+    denied.searchParams.set('error', 'device_limit')
+    denied.searchParams.set('state', full.searchParams.get('state'))
+    const redirect = await fetch(denied, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    })
+    assert.equal(redirect.status, 302)
+    assert.equal((await send('status')).account.manageDevices, true)
+    await send('devices')
+    assert.equal(opened.at(-1).pathname, '/zh-CN/account/devices/')
     browserGate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() }
     const opening = send('sign-in')
     await browserGate.entered.promise
@@ -283,6 +343,9 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     locale = 'en'
     await send('manage')
     assert.equal(opened.at(-1).pathname, '/account/')
+    await send('points')
+    assert.equal(opened.at(-1).pathname, '/account/points/')
+    await assert.rejects(send('devices'), restricted)
     await service.close()
     await assert.rejects(send('status'), restricted)
     service = start()
@@ -300,6 +363,24 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     assert.equal(stale.problem, 'refresh')
     offline = false
     assert.equal((await send('refresh')).problem, undefined)
+    avatarUrl = avatarPath
+    await send('refresh')
+    await setImmediate()
+    const pictured = await send('status')
+    assert.equal(pictured.account.avatar, `data:image/png;base64,${avatarBody}`)
+    assert.ok(!JSON.stringify(pictured).includes(avatarPath))
+    assert.equal(avatarRequests.length, 1)
+    assert.equal(avatarRequests[0].headers, undefined)
+    assert.equal(avatarRequests[0].credentials, 'omit')
+    assert.equal(avatarRequests[0].redirect, 'manual')
+    cloud = false
+    assert.equal((await send('status')).account.avatar, undefined)
+    cloud = true
+    avatarUrl = `https://avatars.githubusercontent.com/u/1?token=${hidden}`
+    const countBefore = requests.length
+    assert.equal((await send('refresh')).account.avatar, undefined)
+    assert.ok(requests.slice(countBefore).every((path) => path.startsWith('/api/')))
+    avatarUrl = hidden
     offline = true
     const out = await send('sign-out')
     assert.equal(out.account.state, 'signed-out')
@@ -397,9 +478,52 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     assert.equal(relayChanges, 0, 'lazy initial hydration must not fire spurious change event')
     assert.deepEqual(requests, ['/api/oauth/token', '/api/v1/relay/token'])
 
+    // Sharing lives inside the host. Only its callbacks see tokens. Signed-out, closed and
+    // cloud-disabled account handles must not retain access to an earlier identity.
+    const sharing = await service.sharingAccess()
+    assert.equal(new URL(sharing.base).protocol, 'https:')
+    assert.deepEqual(sharing.account(), { id: hidden, email: 'dev@example.test' })
+    const beforeSharing = frames.length
+    const submit = await service.reportAccess()
+    const upload = {
+      description: 'Example report',
+      version: '0',
+      platform: 'test',
+      bundle: new Uint8Array([80, 75, 3, 4]),
+    }
+    assert.deepEqual(verifyPublic(await submit(upload)), { ok: true, id: 'KR-7F3K2Q' })
+    malformedReport = true
+    assert.equal(verifyPublic(await submit(upload)).ok, false)
+    malformedReport = false
+    submitGate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() }
+    const inflightReport = submit(upload)
+    await submitGate.entered.promise
+    assert.equal(await sharing.withToken(async (token) => token === hidden + '-access'), true)
+    assert.equal(frames.length, beforeSharing)
+    const gate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() }
+    const inflightSharing = sharing.withToken(async () => {
+      gate.entered.resolve()
+      await gate.resume.promise
+      return 'stale'
+    })
+    await gate.entered.promise
+
     // Cloud off hides relayAccountId immediately and rejects relayGrant without network.
     cloud = false
     requests.length = 0
+    gate.resume.resolve()
+    submitGate.resume.resolve()
+    assert.deepEqual(await inflightReport, { ok: false, reason: 'signed_out' })
+    assert.deepEqual(await submit(upload), { ok: false, reason: 'signed_out' })
+    submitGate = undefined
+    await assert.rejects(inflightSharing, { name: 'NotSignedIn' })
+    assert.equal(sharing.account(), null)
+    await assert.rejects(
+      sharing.withToken(async () => assert.fail('disabled callback')),
+      {
+        name: 'NotSignedIn',
+      },
+    )
     assert.equal(service.relayAccountId(), null)
     await assert.rejects(() => service.relayGrant(), restricted)
     assert.equal(requests.length, 0)
@@ -441,6 +565,13 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     // Sign-out notifies onRelayAccountChange and clears relayAccountId.
     await send('sign-out')
     assert.ok(relayChanges >= 1)
+    assert.equal(sharing.account(), null)
+    await assert.rejects(
+      sharing.withToken(async () => assert.fail('signed-out callback')),
+      {
+        name: 'NotSignedIn',
+      },
+    )
     assert.equal(service.relayAccountId(), null)
     await assert.rejects(() => service.relayGrant(), {
       name: 'PreviewError',
@@ -608,6 +739,23 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
       async createSync(deps) {
         capturedDeps = deps
         return {
+          async compare(req) {
+            return {
+              action: 'syncCompare',
+              revision: req.revision,
+              recoveryCode: syncRecoveryCanary,
+              items: [
+                {
+                  ...req.entries[0],
+                  detectedAt: 11,
+                  accountId: hidden,
+                  fields: hidden,
+                  local: { text: 'Example', truncated: false, token: hidden },
+                  remote: null,
+                },
+              ],
+            }
+          },
           async handle(data) {
             if (data.action === 'syncStatus') {
               const cloudOn = deps.cloud()
@@ -738,6 +886,29 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     assert.equal(readySync.hasKey, true)
     assert.ok(!JSON.stringify(readySync).includes('acct-alpha'))
     assert.ok(!JSON.stringify(readySync).includes(syncRecoveryCanary))
+    const compare = {
+      action: 'syncCompare',
+      revision: readySync.revision,
+      ticket: 'a'.repeat(32),
+      entries: [{ index: 0, reference: '1234abcd' }],
+    }
+    const comparison = verifyPublic(await service.handle(3, ++token, compare))
+    assert.deepEqual(comparison, {
+      action: 'syncCompare',
+      revision: readySync.revision,
+      items: [
+        {
+          index: 0,
+          reference: '1234abcd',
+          detectedAt: 11,
+          local: { text: 'Example', truncated: false },
+          remote: null,
+        },
+      ],
+    })
+    await assert.rejects(service.handle(3, ++token, { ...compare, path: 'unlisted' }), {
+      code: 'invalid_request',
+    })
     assert.equal(requests.length, 0)
     assert.equal(syncHttpCalls.length, 0)
     assert.equal(syncInvalidations, 0)
@@ -875,6 +1046,149 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     assert.equal(realSignedOut.hasKey, false)
     assert.equal(requests.length, 0)
     await realSyncService.close()
+
+    // A signed-out user with Kettu Cloud switched off can still review a
+    // local storage plugin, keep the choice and revoke it on the next run.
+    cloud = false
+    const local = path.join(root, 'local-plugin')
+    await mkdir(local)
+    const protectedValues = new Map()
+    const cipher = {
+      available: async () => true,
+      plainText: () => false,
+      async encrypt(text) {
+        const id = 'fixture-' + protectedValues.size
+        protectedValues.set(id, text)
+        return Buffer.from(id)
+      },
+      async decrypt(buffer) {
+        const result = protectedValues.get(buffer.toString())
+        assert.equal(typeof result, 'string')
+        return { result }
+      },
+    }
+    const pluginId = 'p0123456789ab'
+    const plugin = {
+      id: 'plugin:' + pluginId + ':cloud',
+      pluginId,
+      backendId: 'cloud',
+      name: 'Archive',
+    }
+    const storageCalls = []
+    let agentsGate
+    const runtime = {
+      profile: local,
+      settings: { snapshot: () => ({ remote: { ownRelays: [], relayOrder: [] } }) },
+      async agentsReady() {
+        if (agentsGate) {
+          agentsGate.entered.resolve()
+          await agentsGate.resume.promise
+        }
+      },
+      syncRelaySecrets: () => {
+        throw new Error('unexpected relay credential read')
+      },
+      syncPlugins: {
+        list: () => [plugin],
+        async invoke(call) {
+          storageCalls.push(call.action)
+          assert.equal(call.backendId, plugin.id)
+          assert.ok(!JSON.stringify(call).includes(hidden))
+          assert.equal(call.action, 'getStatus')
+          return {
+            ok: true,
+            result: {
+              generation: 1,
+              nextRevision: 0,
+              itemCount: 0,
+              usedBytes: 0,
+              quotaBytes: null,
+            },
+          }
+        },
+      },
+    }
+    const resumed = []
+    class GuestFixture extends SyncFixture {
+      async createSync(deps) {
+        const instance = await super.createSync(deps)
+        return {
+          ...instance,
+          async resume() {
+            resumed.push(deps.accountId())
+          },
+        }
+      }
+    }
+    const openLocal = () => {
+      const next = new GuestFixture({ ...ctx, profile: local }, runtime, {}, cipher)
+      instances.push(next)
+      return next
+    }
+    requests.length = 0
+    syncHttpCalls.length = 0
+    service = openLocal()
+    const catalog = { action: 'syncBackends' }
+    const listing = verifyPublic(await service.handle(3, ++token, catalog))
+    assert.equal(listing.selected, 0)
+    assert.deepEqual(
+      listing.items.map((o) => o.kind),
+      ['official', 'plugin'],
+    )
+    assert.deepEqual(await readdir(local), [])
+    agentsGate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() }
+    const selection = service.handle(3, ++token, {
+      ...catalog,
+      index: 1,
+      revision: listing.revision,
+    })
+    await agentsGate.entered.promise
+    await assert.rejects(service.handle(3, ++token, catalog), { code: 'session_busy' })
+    await assert.rejects(service.handle(3, ++token, { action: 'syncStatus' }), {
+      code: 'session_busy',
+    })
+    agentsGate.resume.resolve()
+    agentsGate = undefined
+    assert.equal((await selection).selected, 1)
+    const localStatus = verifyPublic(await service.handle(3, ++token, { action: 'syncStatus' }))
+    const localScope = capturedDeps.accountId()
+    assert.equal(localStatus.state, 'ready')
+    assert.equal(capturedDeps.cloud(), true)
+    assert.match(localScope, /^local-vault-[0-9a-f]{64}$/)
+    assert.ok(!JSON.stringify(localStatus).includes(localScope))
+    assert.deepEqual(storageCalls, [])
+    await service.close()
+
+    service = openLocal()
+    await service.resumeSync()
+    assert.deepEqual(resumed, [localScope])
+    await service.handle(3, ++token, { action: 'syncStatus' })
+    assert.equal(capturedDeps.accountId(), localScope)
+    const restored = await service.handle(3, ++token, catalog)
+    assert.equal(restored.selected, 1)
+    const localBackend = capturedDeps.backend(
+      'device1',
+      localScope,
+      new globalThis.AbortController().signal,
+    )
+    await localBackend.status()
+    assert.deepEqual(storageCalls, ['getStatus'])
+    const toDefault = await service.handle(3, ++token, {
+      ...catalog,
+      index: 0,
+      revision: restored.revision,
+    })
+    assert.equal(toDefault.selected, 0)
+    assert.equal(capturedDeps.accountId(), null)
+    assert.equal(capturedDeps.cloud(), false)
+    await assert.rejects(localBackend.status(), restricted)
+    assert.deepEqual(storageCalls, ['getStatus'])
+    assert.equal((await service.handle(3, ++token, { action: 'syncStatus' })).state, 'cloud-off')
+    await service.resumeSync()
+    assert.deepEqual(resumed, [localScope])
+    assert.equal(requests.length, 0)
+    assert.equal(syncHttpCalls.length, 0)
+    await service.close()
   } finally {
     for (const instance of instances) await instance.close()
     await rm(root, { recursive: true, force: true })

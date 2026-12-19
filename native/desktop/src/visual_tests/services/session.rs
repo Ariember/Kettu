@@ -143,6 +143,10 @@ impl Chat {
                         "multiSelect":false,"allowsText":true,"secret":false,
                         "options":[{"label":"Windows x64","description":"For this computer"},
                                    {"label":"Windows ARM64"}]
+                     },{
+                        "header":"Package","question":"Which additional files should I include?",
+                        "multiSelect":true,"allowsText":false,"secret":false,
+                        "options":[{"label":"Symbols"},{"label":"Readme"}]
                      }],"options":[{"kind":"allow_once","id":"submit","name":"Submit"},
                          {"kind":"reject_once","id":"skip","name":"Skip"}]}
                 ]}));
@@ -473,29 +477,135 @@ pub(super) async fn exercise(
     })
     .await?;
     frame(path, "requests", cx).await?;
-    cx.update(|window, cx| {
+    cx.update(|_, cx| {
         view.update(cx, |app, cx| {
             app.show_pane(None, cx);
-            let id = app
-                .sessions
-                .iter()
-                .position(|s| s.live.session_key() == Some("build"))
-                .unwrap();
-            app.open_session(id, window, cx);
+            assert_eq!(app.capture_foreground_notice("release", cx), 0);
+            assert_eq!(app.capture_foreground_notice("build", cx), 1);
         })
+    })?;
+    wait_for("dismissable foreground notice", view, cx, |_| {
+        bounds("foreground-notice-close").is_ok()
+    })
+    .await?;
+    hit("foreground-notice-close", cx).await?;
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            assert_eq!(app.sessions[app.active].live.session_key(), Some("release"));
+            assert_eq!(app.capture_foreground_notice("reachability", cx), 1);
+            assert_eq!(app.capture_foreground_notice("build", cx), 2);
+            assert_eq!(app.capture_foreground_notice("reachability", cx), 2);
+            assert_eq!(app.capture_foreground_notice("build", cx), 2);
+        })
+    })?;
+    wait_for("merged session notifications", view, cx, |_| {
+        bounds("foreground-notice-open").is_ok()
+    })
+    .await?;
+    frame(path, "foreground-notice", cx).await?;
+    hit("foreground-notice-open", cx).await?;
+    cx.update(|window, cx| {
+        let app = view.read(cx);
+        assert_eq!(app.sessions[app.active].live.session_key(), Some("build"));
+        assert!(app.composer.editor_focused(window, cx));
     })?;
     wait_for("question form", view, cx, |app| {
         let row = &app.sessions[app.active];
         row.live.current() && row.waiting && row.live.permissions == 1
     })
     .await?;
+    let guided = cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            let before = app.settings.guided_questions;
+            app.settings.guided_questions = false;
+            app.refresh_question_steps();
+            cx.notify();
+            before
+        })
+    })?;
     frame(path, "questions", cx).await?;
     // Use the actual painted labels. If the bottom of the form sits under the
     // composer in a short window, the click cannot reach its handler.
     click_form("review-pick", 0, cx).await?;
+    wait_for(
+        "ordinary single choice stays on the question",
+        view,
+        cx,
+        |app| {
+            app.host
+                .as_ref()
+                .and_then(|host| host.review_card(app.active, 1))
+                .is_some_and(|card| {
+                    card.step() == 0 && card.draft(0).is_some_and(|d| d.choices == [0])
+                })
+        },
+    )
+    .await?;
     click_form("review-next", 0, cx).await?;
+    wait_for("ordinary next opens the second question", view, cx, |app| {
+        app.host
+            .as_ref()
+            .and_then(|host| host.review_card(app.active, 1))
+            .is_some_and(|card| card.step() == 1)
+    })
+    .await?;
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.settings.guided_questions = true;
+            app.refresh_question_steps();
+            cx.notify();
+        })
+    })?;
+    frame(path, "questions-guided", cx).await?;
+    click_form("question-tab", 0, cx).await?;
+    click_form("review-pick", 0, cx).await?;
+    wait_for(
+        "guided single choice advances without sending",
+        view,
+        cx,
+        |app| {
+            app.host
+                .as_ref()
+                .and_then(|host| host.review_card(app.active, 1))
+                .is_some_and(|card| card.step() == 1 && !card.sending)
+        },
+    )
+    .await?;
+    click_form("review-pick", 1, cx).await?;
+    wait_for(
+        "multi-select stays on the second question",
+        view,
+        cx,
+        |app| {
+            app.host
+                .as_ref()
+                .and_then(|host| host.review_card(app.active, 1))
+                .is_some_and(|card| {
+                    card.step() == 1 && card.draft(1).is_some_and(|d| d.choices == [1])
+                })
+        },
+    )
+    .await?;
+    click_form("review-skip", 1, cx).await?;
     frame(path, "answers", cx).await?;
-    click_form("review-submit", 1, cx).await?;
+    key("1", cx).await?;
+    wait_for("a review number edits its answer", view, cx, |app| {
+        app.host
+            .as_ref()
+            .and_then(|host| host.review_card(app.active, 1))
+            .is_some_and(|card| card.step() == 0 && card.draft(1).is_none())
+    })
+    .await?;
+    click_form("review-pick", 0, cx).await?;
+    click_form("review-skip", 1, cx).await?;
+    click_form("review-submit", 2, cx).await?;
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.settings.guided_questions = guided;
+            app.refresh_question_steps();
+            cx.notify();
+        })
+    })?;
     wait_for("answer accepted", view, cx, |app| {
         let row = &app.sessions[app.active];
         !row.waiting

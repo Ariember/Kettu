@@ -39,6 +39,8 @@ import {
   type ProviderKind,
   type ProviderModel,
   type ProviderModelSource,
+  type ProviderPreset,
+  type ProviderPresetsState,
   type ProviderProtocol,
   type ProviderProtocolProbeStatus,
   type ProviderTestOutcome,
@@ -65,8 +67,10 @@ import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 
 const LIST_KEYS = new Set(['action'])
+const CATALOG_KEYS = new Set(['action', 'catalog'])
 const BIND_KEYS = new Set(['action', 'agentId', 'providerId', 'confirmed', 'convert'])
 const UNBIND_KEYS = new Set(['action', 'agentId', 'providerId', 'confirmed'])
+const SET_OFFICIAL_DISABLED_KEYS = new Set(['action', 'agentId', 'disabled', 'confirmed'])
 const SET_DEFAULT_KEYS = new Set(['action', 'agentId', 'target', 'confirmed'])
 const SET_CONVERT_KEYS = new Set(['action', 'agentId', 'providerId', 'convert', 'confirmed'])
 const IMPORT_DISCOVERED_KEYS = new Set(['action', 'opaqueId', 'confirmed'])
@@ -82,6 +86,9 @@ const APPLY_MODEL_SYNC_KEYS = new Set([
 ])
 const CREATE_PROVIDER_KEYS = new Set([
   'action',
+  'presetId',
+  'routeId',
+  'catalogSequence',
   'name',
   'endpoints',
   'authKind',
@@ -164,9 +171,10 @@ type ParsedDefaultTarget =
   { kind: 'official' } | { kind: 'provider'; providerId: string; model?: string } | null
 
 type ParsedRequest =
-  | { action: 'list' | 'refresh' | 'discover' }
+  | { action: 'list' | 'refresh' | 'discover'; catalog?: true }
   | { action: 'bind'; agentId: AgentId; providerId: string; convert?: boolean }
   | { action: 'unbind'; agentId: AgentId; providerId: string }
+  | { action: 'setOfficialDisabled'; agentId: AgentId; disabled: boolean }
   | { action: 'setDefault'; agentId: AgentId; target: ParsedDefaultTarget }
   | { action: 'setConvert'; agentId: AgentId; providerId: string; convert: boolean }
   | { action: 'importDiscovered'; opaqueId: string }
@@ -181,6 +189,8 @@ type ParsedRequest =
     }
   | {
       action: 'createProvider'
+      presetId?: string
+      routeId?: string
       name: string
       endpoints: ProviderEndpoints
       authKind?: ProviderAuthKind
@@ -230,6 +240,7 @@ export interface WireProviderBalance {
 }
 
 export interface WireProvider {
+  icon?: string
   id: string
   name: string
   kind: ProviderKind
@@ -464,13 +475,19 @@ function parseDefaultTarget(value: unknown): ParsedDefaultTarget {
   throw new PreviewError('invalid_request')
 }
 
-function parseRequest(data: unknown): ParsedRequest {
+function parseRequest(data: unknown, catalog?: ProviderPresetsState): ParsedRequest {
   if (!isRecord(data) || !Object.hasOwn(data, 'action') || typeof data.action !== 'string') {
     throw new PreviewError('invalid_request')
   }
   switch (data.action) {
     case 'list':
     case 'refresh':
+      if (data.catalog === true) {
+        checkAllowedKeys(data, CATALOG_KEYS)
+        return { action: data.action, catalog: true }
+      }
+      checkAllowedKeys(data, LIST_KEYS)
+      return { action: data.action }
     case 'discover':
       checkAllowedKeys(data, LIST_KEYS)
       return { action: data.action }
@@ -496,6 +513,16 @@ function parseRequest(data: unknown): ParsedRequest {
         action: 'unbind',
         agentId: parseAgentIdParam(data.agentId),
         providerId: parseProviderIdParam(data.providerId),
+      }
+    }
+    case 'setOfficialDisabled': {
+      checkAllowedKeys(data, SET_OFFICIAL_DISABLED_KEYS)
+      requireConfirmed(data)
+      if (typeof data.disabled !== 'boolean') throw new PreviewError('invalid_request')
+      return {
+        action: 'setOfficialDisabled',
+        agentId: parseAgentIdParam(data.agentId),
+        disabled: data.disabled,
       }
     }
     case 'setDefault': {
@@ -568,8 +595,23 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'createProvider': {
       checkAllowedKeys(data, CREATE_PROVIDER_KEYS)
       requireConfirmed(data)
+      const presetId = data.presetId === undefined ? undefined : parseProviderIdParam(data.presetId)
+      const routeId = data.routeId === undefined ? undefined : parseProviderIdParam(data.routeId)
+      if (
+        (!presetId && (routeId || data.catalogSequence !== undefined)) ||
+        (presetId && (data.endpoints !== undefined || !Number.isSafeInteger(data.catalogSequence)))
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      const preset = catalog?.presets.find((p) => p.id === presetId)
+      const presetEndpoints = routeId
+        ? preset?.routes?.find((route) => route.id === routeId)?.endpoints
+        : preset?.endpoints
+      if (presetId && (data.catalogSequence !== catalog?.sequence || !presetEndpoints)) {
+        throw new PreviewError('conflict')
+      }
       const name = parseProviderNameParam(data.name)
-      const endpoints = parseEndpointsParam(data.endpoints)
+      const endpoints = parseEndpointsParam(presetEndpoints ?? data.endpoints)
       const authKind =
         Object.hasOwn(data, 'authKind') && data.authKind !== undefined
           ? parseAuthKindParam(data.authKind)
@@ -584,6 +626,8 @@ function parseRequest(data: unknown): ParsedRequest {
           : undefined
       return {
         action: 'createProvider',
+        ...(presetId && { presetId }),
+        ...(routeId && { routeId }),
         name,
         endpoints,
         ...(authKind !== undefined ? { authKind } : {}),
@@ -778,6 +822,40 @@ function safeProtocolHosts(
     if (label) out[proto] = label
   }
   return out
+}
+
+/** The signed catalog is public. Only project display data and destination hostnames,
+ * never raw addresses, custom headers, billing configuration or private profile data. */
+function projectPreset(p: ProviderPreset) {
+  const text = (raw: unknown) =>
+    typeof raw === 'string' && !raw.includes('://') ? sanitizeLine(raw, 240) : undefined
+  const route = (endpoints: ProviderEndpoints) => ({
+    hosts: safeProtocolHosts(parseEndpointsParam(endpoints)),
+    local: isLocalEndpoints(endpoints),
+  })
+  return {
+    id: parseProviderIdParam(p.id),
+    icon: isValidProviderId(p.icon) ? p.icon : p.id,
+    name: text(p.name) ?? p.id,
+    zhName: text(p.zhName),
+    description: text(p.description),
+    zhDescription: text(p.zhDescription),
+    catalogGroup: p.catalogGroup ?? (p.isCodingPlan ? 'coding_plan' : p.category),
+    authKind: parseAuthKindParam(p.authKind),
+    modelKeywords: (p.modelKeywords ?? []).flatMap((word) => text(word) ?? []),
+    models: p.models.map((m) => ({
+      id: parseModelIdParam(m.id),
+      name: text(m.name),
+      recommended: m.recommended === true,
+    })),
+    routes: (p.routes ?? []).map((r) => ({
+      id: parseProviderIdParam(r.id),
+      name: text(r.name) ?? r.id,
+      zhName: text(r.zhName),
+      ...route(r.endpoints),
+    })),
+    ...route(p.endpoints),
+  }
 }
 
 function projectDiscoveredEntry(
@@ -975,6 +1053,7 @@ function projectProvider(raw: ModelProvider): WireProvider | null {
     id: raw.id,
     name,
     kind,
+    ...(isValidProviderId(raw.icon) && { icon: raw.icon }),
     readOnly,
     isLocal,
     hostLabel: safeHostLabel(endpoints),
@@ -1189,6 +1268,7 @@ function projectSyncAddedModel(
 }
 
 export class ProvidersService {
+  private catalog?: ProviderPresetsState
   private closed = false
   private loaded = false
   private revision = 0
@@ -1440,6 +1520,21 @@ export class ProvidersService {
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
     }
 
+    const updated = await this.readSnapshotBody()
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async handleSetOfficialDisabled(
+    agentId: AgentId,
+    disabled: boolean,
+  ): Promise<WireProvidersSnapshot> {
+    const { visibleAgents } = await this.readSnapshotBody()
+    if (!visibleAgents.has(agentId)) throw new PreviewError('agent_unavailable')
+    try {
+      await this.ctx.port.request('agentProviders.setOfficialDisabled', { agentId, disabled })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
     const updated = await this.readSnapshotBody()
     return this.commitSnapshot(updated.body)
   }
@@ -1878,6 +1973,8 @@ export class ProvidersService {
   }
 
   private async handleCreateProvider(req: {
+    presetId?: string
+    routeId?: string
     name: string
     endpoints: ProviderEndpoints
     authKind?: ProviderAuthKind
@@ -1889,7 +1986,7 @@ export class ProvidersService {
       throw new PreviewError('operation_restricted')
     }
 
-    const models: ProviderModel[] | undefined = req.models?.map((m) => ({
+    let models: ProviderModel[] | undefined = req.models?.map((m) => ({
       id: m.id,
       ...(m.name ? { name: m.name } : {}),
       contextWindow: m.contextWindow,
@@ -1901,9 +1998,44 @@ export class ProvidersService {
       userModified: true,
     }))
 
+    let preset: ProviderPreset | undefined
+    if (req.presetId) {
+      // Resolve the preset again at confirmation. Never send a key to a route which
+      // changed since the dialog was opened, or trust client-supplied preset metadata.
+      const manifest = await this.ctx.port.request('providers.presets', undefined)
+      preset = manifest.presets.find((item) => item.id === req.presetId)
+      const endpoints = req.routeId
+        ? preset?.routes?.find((route) => route.id === req.routeId)?.endpoints
+        : preset?.endpoints
+      if (
+        !preset ||
+        !endpoints ||
+        !isDeepStrictEqual(parseEndpointsParam(endpoints), req.endpoints)
+      ) {
+        throw new PreviewError('conflict')
+      }
+      const selected = new Set(models?.map((m) => m.id) ?? [])
+      const known = new Set(preset.models.map((m) => m.id))
+      models = [
+        ...preset.models.map((m): ProviderModel => ({
+          ...m,
+          source: 'preset',
+          enabled: selected.size ? selected.has(m.id) : m.recommended === true,
+        })),
+        ...(models ?? []).filter((m) => !known.has(m.id)),
+      ]
+    }
     const createInput: ProviderCreateInput = {
       name: req.name,
       endpoints: req.endpoints,
+      ...(preset && {
+        presetId: preset.id,
+        icon: preset.icon,
+        ...(req.routeId && { routeId: req.routeId }),
+        ...(preset.currency && { currency: preset.currency }),
+        ...(preset.balance && { balanceSpec: preset.balance }),
+        ...(preset.headers && { headers: preset.headers }),
+      }),
       ...(req.authKind !== undefined ? { authKind: req.authKind } : {}),
       ...(req.apiKey !== undefined ? { apiKey: req.apiKey } : {}),
       ...(models && models.length > 0 ? { models } : {}),
@@ -2400,12 +2532,33 @@ export class ProvidersService {
     })
   }
 
+  private async catalogSnapshot() {
+    const catalog = this.ctx.port
+      .request('providers.presets', undefined)
+      .then((manifest) => {
+        const presets = manifest.presets.map(projectPreset)
+        this.catalog = manifest
+        return { catalog: { sequence: manifest.sequence, presets } }
+      })
+      .catch((error) => ({ catalogError: toSafeErrorCode(error, 'request_failed') }))
+    // A failed config scan must not hide already configured providers.
+    const snapshot = await this.handleDiscover().catch(async (error) => {
+      const { body } = await this.readSnapshotBody()
+      return {
+        ...this.commitSnapshot(body),
+        discoveryError: toSafeErrorCode(error, 'request_failed'),
+      }
+    })
+    return { ...snapshot, ...(await catalog) }
+  }
+
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
     if (this.closed) throw new PreviewError('operation_restricted')
-    const req = parseRequest(data)
+    const req = parseRequest(data, this.catalog)
     switch (req.action) {
       case 'list':
       case 'refresh': {
+        if (req.catalog) return this.catalogSnapshot()
         const { body } = await this.readSnapshotBody()
         return this.commitSnapshot(body)
       }
@@ -2415,6 +2568,8 @@ export class ProvidersService {
         return this.handleBind(req.agentId, req.providerId, req.convert)
       case 'unbind':
         return this.handleUnbind(req.agentId, req.providerId)
+      case 'setOfficialDisabled':
+        return this.handleSetOfficialDisabled(req.agentId, req.disabled)
       case 'setDefault':
         return this.handleSetDefault(req.agentId, req.target)
       case 'setConvert':

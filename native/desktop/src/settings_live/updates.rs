@@ -36,6 +36,16 @@ fn overlay_patch(base: &Value, patch: &Value) -> Value {
             continue;
         };
         for (key, value) in field_map {
+            if section == "notifications"
+                && key == "sounds"
+                && let (Some(sounds), Some(changes)) = (
+                    section_map.get_mut(key).and_then(Value::as_object_mut),
+                    value.as_object(),
+                )
+            {
+                sounds.extend(changes.clone());
+                continue;
+            }
             section_map.insert(key.clone(), value.clone());
         }
     }
@@ -55,6 +65,17 @@ fn filter_patch_excluding(patch: &Value, excluded: Option<&Value>) -> Option<Val
     for (section, fields) in patch.as_object()? {
         let mut section_kept = Map::new();
         for (key, value) in fields.as_object()? {
+            if section == "notifications"
+                && key == "sounds"
+                && let Some(conflicts) = excluded.and_then(|patch| patch[section][key].as_object())
+            {
+                let mut sounds = value.as_object()?.clone();
+                sounds.retain(|name, _| !conflicts.contains_key(name));
+                if !sounds.is_empty() {
+                    section_kept.insert(key.clone(), Value::Object(sounds));
+                }
+                continue;
+            }
             if !patch_contains(excluded, section, key) {
                 section_kept.insert(key.clone(), value.clone());
             }
@@ -102,10 +123,22 @@ pub(super) fn apply_external_update(
     let incoming_server = canonical_snapshot(&saved);
     let current = capture(settings);
     let local_edits = delta(&old_baseline, &current);
-    let remote_diff = state.server_baseline.as_ref().map_or_else(
+    let mut remote_diff = state.server_baseline.as_ref().map_or_else(
         || delta(&old_baseline, &incoming_server),
         |prev| delta(prev, &incoming_server),
     );
+
+    // Choosing "system" via SettingsTools can end a CLI override without
+    // changing the stored preference. Ignore this hint on stale revisions.
+    if state.startup_language.is_some()
+        && event_data.get("languageSelected").and_then(Value::as_bool) == Some(true)
+    {
+        let diff = remote_diff.get_or_insert_with(|| Value::Object(Map::new()));
+        diff["general"]["language"] = incoming_server["general"]["language"].clone();
+    }
+    if patch_contains(remote_diff.as_ref(), "general", "language") {
+        state.startup_language = None;
+    }
 
     let mut ui_changed = false;
     if let Some(diff) = &remote_diff {
@@ -131,7 +164,9 @@ pub(super) fn apply_external_update(
         state.last_session = None;
         state.split.clear_remembered();
     }
-    ui_changed
+    // Marketplace and built-in tool settings are deliberately omitted from the
+    // public snapshot. A committed sync can change only these private fields.
+    ui_changed || event_data["marketplaceChanged"] == true
 }
 
 /// Applies the host-confirmed snapshot returned by a GPUI `patch` request.
@@ -159,6 +194,11 @@ pub(super) fn apply_patch_ack(
         |prev| delta(prev, &incoming_server),
     );
 
+    if patch_contains(remote_diff.as_ref(), "general", "language")
+        || patch_contains(sent_patch, "general", "language")
+    {
+        state.startup_language = None;
+    }
     let baseline_after_send = match sent_patch {
         Some(patch) => overlay_patch(&old_baseline, patch),
         None => sent.clone(),
@@ -219,6 +259,60 @@ mod tests {
             confirmed_revision: Some(revision),
             ..State::default()
         }
+    }
+
+    #[test]
+    fn only_a_fresh_marketplace_commit_refreshes_private_views() {
+        let mut settings = Settings::default();
+        let mut state = loaded_state(&settings, 7);
+        let event = json!({
+            "event":"updated", "revision":8, "marketplaceChanged":true,
+            "settings":capture(&settings)
+        });
+        assert!(apply_external_update(&mut state, &mut settings, &event));
+        assert!(!apply_external_update(&mut state, &mut settings, &event));
+        assert_eq!(state.confirmed_revision, Some(8));
+    }
+
+    #[test]
+    fn sound_edits_merge_by_scenario_during_external_updates_and_acks() {
+        use crate::settings::sounds::{Preset, Scenario};
+        let mut settings = Settings::default();
+        let mut state = loaded_state(&settings, 1);
+        settings.notify_sounds[Scenario::Bot] = Preset::Chime;
+        let sent = capture(&settings);
+        state.pending = Some(Pending {
+            token: 7,
+            patch: delta(state.baseline.as_ref().unwrap(), &sent),
+            sent: Some(sent),
+        });
+        settings.notify_sounds[Scenario::Subtask] = Preset::Glass;
+        let mut remote = Settings::default();
+        remote.notify_sounds[Scenario::Error] = Preset::None;
+        remote.notify_sounds[Scenario::Subtask] = Preset::Basso;
+        let event = json!({"event": "updated", "revision": 2, "settings": capture(&remote)});
+        assert!(apply_external_update(&mut state, &mut settings, &event));
+        assert_eq!(settings.notify_sounds[Scenario::Error], Preset::None);
+        assert_eq!(settings.notify_sounds[Scenario::Bot], Preset::Chime);
+        assert_eq!(settings.notify_sounds[Scenario::Subtask], Preset::Glass);
+
+        remote.notify_sounds[Scenario::Bot] = Preset::Chime;
+        remote.notify_sounds[Scenario::TurnEnded] = Preset::Basso;
+        let pending = state.pending.take().unwrap();
+        let saved = snapshot_from(&remote, Some(3));
+        assert!(apply_patch_ack(
+            &mut state,
+            &mut settings,
+            pending.sent.as_ref().unwrap(),
+            pending.patch.as_ref(),
+            &saved,
+        ));
+        assert_eq!(settings.notify_sounds[Scenario::TurnEnded], Preset::Basso);
+        assert_eq!(settings.notify_sounds[Scenario::Error], Preset::None);
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
+            Some(json!({"notifications":{"sounds":{"subtask":"glass"}}})),
+        );
     }
 
     #[test]
@@ -378,6 +472,30 @@ mod tests {
         assert_eq!(
             delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
             Some(json!({"git": {"backgroundFetch": true}}))
+        );
+    }
+
+    #[test]
+    fn launch_language_changes_only_on_fresh_explicit_external_edits() {
+        let host = Settings::default();
+        let mut settings = Settings::default();
+        let mut state = loaded_state(&host, 1);
+        state.startup_language = Some(true);
+        state.apply_startup(&mut settings);
+        assert_eq!(settings.language, LanguagePref::Chinese);
+        let mut event = json!({"revision":2, "settings":capture(&host)});
+        assert!(!apply_external_update(&mut state, &mut settings, &event));
+        assert_eq!(state.launch_language(), Some(true));
+        event["languageSelected"] = json!(true);
+        assert!(!apply_external_update(&mut state, &mut settings, &event));
+        assert_eq!(state.launch_language(), Some(true));
+        event["revision"] = json!(3);
+        assert!(apply_external_update(&mut state, &mut settings, &event));
+        assert_eq!(settings.language, LanguagePref::System);
+        assert_eq!(state.launch_language(), None);
+        assert_eq!(
+            delta(state.baseline.as_ref().unwrap(), &capture(&settings)),
+            None
         );
     }
 

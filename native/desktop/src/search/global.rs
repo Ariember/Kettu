@@ -448,6 +448,10 @@ pub(super) enum GlobalTarget {
         token: u32,
         rank: usize,
     },
+    ArchiveHistory {
+        token: u32,
+        rank: usize,
+    },
     Project(String),
     Artifact {
         session_ix: usize,
@@ -938,6 +942,51 @@ impl Workbench {
             });
         }
 
+        if include_archived
+            && !remote_workspace
+            && scope.supports_archived()
+            && let Some((token, _, hits)) = self.finder.history.archived_hits()
+        {
+            for (rank, hit) in hits.iter().enumerate() {
+                let title = if hit.title.trim().is_empty() {
+                    t.tr("Untitled session", "未命名会话").to_owned()
+                } else {
+                    hit.title.clone()
+                };
+                let project = if hit.project_name.trim().is_empty() {
+                    t.tr("No project", "无项目").to_owned()
+                } else {
+                    hit.project_name.clone()
+                };
+                let archived = t.tr("Archived", "已归档");
+                let trailing = match hit.matches {
+                    Some(count) => format!("{archived} · {}", message_badge(count as usize, t)),
+                    None => archived.to_owned(),
+                };
+                let kind = if hit.snippet.is_some() {
+                    EntryKind::Conversation
+                } else {
+                    EntryKind::Session
+                };
+                let folded_primary = fold_str(&title);
+                let folded_haystack = fold_str(&format!("{title} {project}"));
+                candidates.push(SearchCandidate {
+                    kind,
+                    visual: LeadingVisual::Agent(crate::host::live::mark(&hit.agent)),
+                    title,
+                    meta: Some(project),
+                    detail: hit.snippet.clone(),
+                    trailing: Some(trailing),
+                    shortcut: None,
+                    exact_terms: Vec::new(),
+                    folded_primary,
+                    folded_haystack,
+                    recency: -(rank as i64),
+                    target: GlobalTarget::ArchiveHistory { token, rank },
+                });
+            }
+        }
+
         for (proj, count, rec) in project_counts {
             let trail = if t.zh {
                 format!("{count} 个会话")
@@ -1350,6 +1399,9 @@ impl Workbench {
                 }
             }
             GlobalTarget::History { token, rank } => self.open_history_hit(token, rank, window, cx),
+            GlobalTarget::ArchiveHistory { token, rank } => {
+                self.open_archive_hit(token, rank, window, cx)
+            }
             GlobalTarget::Conversation {
                 session_ix,
                 msg_ix,
@@ -1558,7 +1610,9 @@ impl Workbench {
         }
 
         let notice = notice.filter(|n| {
-            n.invalid_query() || matches!(scope, GlobalScope::All | GlobalScope::Conversations)
+            n.invalid_query()
+                || matches!(scope, GlobalScope::All | GlobalScope::Conversations)
+                || (scope == GlobalScope::Sessions && self.finder.global.include_archived)
         });
         let resource_banner = resource_banner.filter(|banner| {
             !(matches!(banner, ResourceBanner::LoadingMore) && notice == Some(Notice::Searching))
@@ -1591,7 +1645,7 @@ impl Workbench {
         let max_list_h = (h - 240. - notice_h).clamp(160., 420.);
 
         let include_archived = self.finder.global.include_archived;
-        let show_archived_toggle = !live && scope.supports_archived();
+        let show_archived_toggle = !remote_workspace && scope.supports_archived();
 
         // 1. Top search bar
         let field = Input::new(input)
@@ -2226,7 +2280,7 @@ impl Workbench {
         };
 
         let arch_matches = self.finder.global.archived_hidden_matches;
-        let offer_archived = self.live.is_none()
+        let offer_archived = !self.is_remote_workspace()
             && !self.finder.global.include_archived
             && scope.supports_archived()
             && !trimmed.is_empty()

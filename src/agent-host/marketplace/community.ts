@@ -38,6 +38,7 @@ import {
   WORKFLOW_FILE_BYTES,
   type Workflow,
   type WorkflowEntry,
+  type WorkflowListingReview,
   type WorkflowStep,
 } from '@shared/workflow'
 import { HostError } from '../errors'
@@ -186,6 +187,7 @@ export interface CommunityDeps {
   installWorkflow(
     text: string,
     origin: CommunityOrigin,
+    reviewed?: WorkflowListingReview,
   ): Promise<{ entry: WorkflowEntry; updated: boolean }>
   /** Approves a newly installed workflow in one step (for detail-page Install & Approve). */
   approveWorkflow?(id: string, hash: string): Promise<WorkflowEntry>
@@ -718,15 +720,20 @@ export class MarketCommunityService {
   async addWorkflowVersion(
     listing: { id: string; version: string; handle: string; slug: string; official: boolean },
     text: string,
+    reviewed?: WorkflowListingReview,
   ): Promise<WorkflowEntry> {
-    const { entry, updated } = await this.deps.installWorkflow(text, {
-      kind: 'community',
-      listingId: listing.id,
-      version: listing.version,
-      handle: listing.handle,
-      slug: listing.slug,
-      official: listing.official,
-    })
+    const { entry, updated } = await this.deps.installWorkflow(
+      text,
+      {
+        kind: 'community',
+        listingId: listing.id,
+        version: listing.version,
+        handle: listing.handle,
+        slug: listing.slug,
+        official: listing.official,
+      },
+      reviewed,
+    )
     void this.count(listing.id, listing.version, updated ? 'update' : 'install')
     return entry
   }
@@ -792,12 +799,22 @@ export class MarketCommunityService {
    * every file is checked before its `workflow.yaml` is read, and the library refuses one that does
    * not read. It waits there for the user's approval.
    */
-  async installWorkflow(id: string, options?: { approve?: boolean }): Promise<WorkflowEntry> {
+  async installWorkflow(
+    id: string,
+    options?: { approve?: boolean; reviewed?: WorkflowListingReview },
+  ): Promise<WorkflowEntry> {
+    const reviewed = options?.reviewed
+    if (reviewed && options?.approve) {
+      throw new HostError('conflict', t('workflow.changedSinceShown'))
+    }
     const { listing, files } = await this.download(id, 'workflow')
+    if (reviewed && (listing.id !== id || listing.version !== reviewed.toVersion)) {
+      throw new HostError('conflict', t('workflow.changedSinceShown'))
+    }
     const file = files.find((item) => item.path === WORKFLOW_FILE)
     const text = file ? utf8(file.data) : null
     if (text === null) throw refuse(t('marketCommunity.noWorkflow'))
-    const entry = await this.addWorkflowVersion(listing, text)
+    const entry = await this.addWorkflowVersion(listing, text, reviewed)
     if (
       options?.approve &&
       this.deps.approveWorkflow &&

@@ -1,6 +1,7 @@
 //! Live marketplace state and service protocol handling for GPUI `--live` mode.
 //! Keeps local snapshot reads separate from asynchronous remote discovery so
 //! network errors or slow registries never block local plugin/MCP management.
+mod channels;
 pub(crate) mod manual_mcp;
 
 use std::collections::{BTreeSet, HashMap};
@@ -263,6 +264,8 @@ impl Deref for LiveInstalledPlugin {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LiveInstalledPluginData {
     pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) channels: Vec<channels::Channel>,
     pub(crate) name: String,
     pub(crate) title: String,
     #[serde(default)]
@@ -949,6 +952,7 @@ enum PushEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LiveDetailTarget {
     BuiltinKettu,
+    RemoteDesktop,
     InstalledPlugin(String),
     CatalogMcp(String),
     InstalledMcp(String),
@@ -965,7 +969,7 @@ impl LiveDetailTarget {
             Self::InstalledMcp(id) => Some(("mcp", id.as_str())),
             Self::BuiltinSkill(name) => Some(("builtin-skill", name.as_str())),
             Self::Community(id) => Some(("community", id.as_str())),
-            Self::CatalogMcp(_) | Self::CatalogSkill(_) => None,
+            Self::CatalogMcp(_) | Self::CatalogSkill(_) | Self::RemoteDesktop => None,
         }
     }
 }
@@ -1021,6 +1025,7 @@ struct PendingMcpAccept {
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) bound_row: Option<usize>,
+    channels: channels::State,
     pub(crate) overview: Option<MarketOverview>,
     pub(crate) overview_error: Option<String>,
     overview_pending: Option<PendingSlot>,
@@ -1113,6 +1118,12 @@ impl State {
 
     pub(crate) fn current_installed_filter(&self) -> InstalledFilter {
         self.installed_filter.unwrap_or(InstalledFilter::All)
+    }
+
+    pub(crate) fn invalidate_installed(&mut self) {
+        // An overview started before an external sync cannot describe the new selection.
+        self.overview_pending = None;
+        self.local_dirty = true;
     }
 
     pub(crate) fn is_overview_loading(&self) -> bool {
@@ -1325,6 +1336,7 @@ impl State {
             return;
         }
         self.bound_row = Some(row);
+        self.channels = channels::State::default();
         self.overview = None;
         self.overview_error = None;
         self.overview_pending = None;
@@ -1444,6 +1456,9 @@ impl State {
                     return ReceiveOutcome::Updated;
                 }
                 PushEvent::Changed { scope } => {
+                    if scope == "plugins" {
+                        self.channels = channels::State::default();
+                    }
                     if scope == "plugins" && self.ignore_next_plugin_event {
                         self.ignore_next_plugin_event = false;
                         return ReceiveOutcome::Ignored;
@@ -1473,6 +1488,10 @@ impl State {
 
         // Strict token + row + active-row validation for all responses.
         let row_matches_active = self.bound_row == Some(id) && active_row == id;
+
+        if self.channels.take_request(id, token) {
+            return self.channels.receive(row_matches_active, result);
+        }
 
         if self.manual_mcp.matches_pending(id, token) {
             return self.manual_mcp.apply_response(
@@ -2136,7 +2155,8 @@ impl State {
             }
             return match result {
                 Ok(val) => match serde_json::from_value::<PluginToggleResponse>(val) {
-                    Ok(resp) => {
+                    Ok(resp) if resp.plugin.id == plugin_id => {
+                        self.channels = channels::State::default();
                         if let Some(ov) = self.overview.as_mut()
                             && let Some(slot) = ov
                                 .plugins
@@ -2156,7 +2176,7 @@ impl State {
                         self.ignore_next_plugin_event = true;
                         ReceiveOutcome::Updated
                     }
-                    Err(_) => ReceiveOutcome::ToggleFailed {
+                    _ => ReceiveOutcome::ToggleFailed {
                         code: "request_failed".to_owned(),
                     },
                 },
@@ -2295,6 +2315,7 @@ impl Workbench {
         if self.live_market.bound_row == Some(row) {
             return;
         }
+        self.dismiss_plugin_review(cx);
         self.discard_live_plugin_preview_quiet(cx);
         self.discard_live_manual_mcp_quiet(cx);
         self.live_market.rebind_row(row);
@@ -2436,6 +2457,8 @@ impl Workbench {
         target: LiveDetailTarget,
         cx: &mut Context<Self>,
     ) {
+        self.live_settings.system.installed.group = None;
+        self.dismiss_plugin_review(cx);
         self.discard_live_plugin_preview_quiet(cx);
         self.discard_live_manual_mcp_quiet(cx);
         self.live_market.clear_uninstall_state();
@@ -2450,6 +2473,8 @@ impl Workbench {
     }
 
     pub(crate) fn close_live_market_detail(&mut self, cx: &mut Context<Self>) {
+        self.live_settings.system.installed.group = None;
+        self.dismiss_plugin_review(cx);
         self.discard_live_plugin_preview_quiet(cx);
         self.discard_live_manual_mcp_quiet(cx);
         self.live_market.clear_uninstall_state();
@@ -2499,21 +2524,32 @@ impl Workbench {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        let payload = json!({
+            "action": "setPluginEnabled",
+            "pluginId": plugin_id,
+            "enabled": enabled,
+        });
+        self.send_live_plugin_change(plugin_id, payload, cx);
+    }
+
+    fn send_live_plugin_change(
+        &mut self,
+        plugin_id: String,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
         if self.live.is_none() || !self.services_ready() {
             return;
         }
-        if self.live_market.toggle_pending.contains_key(&plugin_id) {
+        if self.live_market.toggle_pending.contains_key(&plugin_id)
+            || self.live_settings.system.plugin_updates.blocks(&plugin_id)
+        {
             return;
         }
         let id = self.active;
         if self.live_market.bound_row != Some(id) {
             return;
         }
-        let payload = json!({
-            "action": "setPluginEnabled",
-            "pluginId": plugin_id,
-            "enabled": enabled,
-        });
         if let Some(token) = self.send_service("market", id, payload, cx) {
             self.live_market
                 .toggle_pending
@@ -2619,7 +2655,9 @@ impl Workbench {
         version: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.live_market.is_uninstall_pending(&plugin_id) {
+        if self.live_market.is_uninstall_pending(&plugin_id)
+            || self.live_settings.system.plugin_updates.blocks(&plugin_id)
+        {
             return;
         }
         self.live_market.uninstall_confirm = Some((plugin_id, version));
@@ -3048,6 +3086,9 @@ impl Workbench {
                 cx.notify();
             }
             ReceiveOutcome::LocalDirty => {
+                if !self.is_remote_workspace() {
+                    self.live_settings.system.extensions.invalidate();
+                }
                 if self.page == Page::Marketplace
                     && self.live_market.overview_pending.is_none()
                     && self.live_market.toggle_pending.is_empty()
@@ -3087,6 +3128,9 @@ impl Workbench {
                 cx.notify();
             }
             ReceiveOutcome::PluginInstalled { plugin_id, title } => {
+                if !self.is_remote_workspace() {
+                    self.live_settings.system.extensions.invalidate();
+                }
                 self.live_market.space = Some(MarketSpace::Installed);
                 self.live_market.installed_filter = Some(InstalledFilter::Plugins);
                 self.open_live_market_detail(LiveDetailTarget::InstalledPlugin(plugin_id), cx);
@@ -3106,6 +3150,9 @@ impl Workbench {
                 cx.notify();
             }
             ReceiveOutcome::PluginUninstalled { plugin_id } => {
+                if !self.is_remote_workspace() {
+                    self.live_settings.system.extensions.invalidate();
+                }
                 if self.live_market.active_detail
                     == Some(LiveDetailTarget::InstalledPlugin(plugin_id))
                 {

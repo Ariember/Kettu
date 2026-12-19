@@ -243,6 +243,7 @@ export class Avatars {
     private readonly fetch: AvatarFetch,
     private readonly requestUrl: (raw: string) => string | null = avatarRequestUrl,
     private readonly now: () => number = Date.now,
+    private readonly warn: (message: string) => void = (message) => log.warn(message),
   ) {}
 
   /** 加载头像并返回 data: URL；地址非法、未找到或拉取失败时返回 null（绝不写入空图缓存）。 */
@@ -327,20 +328,20 @@ export class Avatars {
       void response.body?.cancel()
 
       if (redirects >= MAX_AVATAR_REDIRECTS) {
-        log.warn(`Avatar redirect limit (${MAX_AVATAR_REDIRECTS}) exceeded for ${url}`)
+        this.warn(`Avatar redirect limit (${MAX_AVATAR_REDIRECTS}) exceeded for ${url}`)
         return null
       }
       if (!location) {
-        log.warn(`${currentUrl} redirected (${response.status}) without a location`)
+        this.warn(`${currentUrl} redirected (${response.status}) without a location`)
         return null
       }
       const nextUrl = this.resolveRedirectTarget(currentUrl, location)
       if (!nextUrl) {
-        log.warn(`Blocked avatar redirect from ${currentUrl}`)
+        this.warn(`Blocked avatar redirect from ${currentUrl}`)
         return null
       }
       if (visited.has(nextUrl)) {
-        log.warn(`Blocked avatar redirect loop from ${currentUrl}`)
+        this.warn(`Blocked avatar redirect loop from ${currentUrl}`)
         return null
       }
       visited.add(nextUrl)
@@ -366,13 +367,13 @@ export class Avatars {
       const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? ''
       if (!response.ok || !TYPES.has(type)) {
         void response.body?.cancel()
-        log.warn(`${url} answered ${response.status} ${type || 'without a type'}`)
+        this.warn(`${url} answered ${response.status} ${type || 'without a type'}`)
         if (!resetSignal.aborted) this.rememberFailure(url, AVATAR_FAILURE_TTL_MS)
         return null
       }
       const bytes = await readBody(response, MAX_AVATAR_BYTES)
       if (!bytes || bytes.length === 0) {
-        log.warn(
+        this.warn(
           bytes
             ? `${url} returned an empty avatar body`
             : `${url} is larger than ${MAX_AVATAR_BYTES} bytes`,
@@ -392,7 +393,7 @@ export class Avatars {
       return picture
     } catch (error) {
       if (!resetSignal.aborted) {
-        log.warn(`Could not read ${url}: ${describeError(error)}`)
+        this.warn(`Could not read ${url}: ${describeError(error)}`)
         this.rememberFailure(url, AVATAR_FAILURE_TTL_MS)
       }
       return null

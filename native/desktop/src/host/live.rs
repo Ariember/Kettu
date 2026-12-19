@@ -36,6 +36,8 @@ pub(crate) struct Agent {
     pub name: String,
     pub state: Availability,
     pub models: Vec<Choice>,
+    #[serde(default, rename = "customModelStart")]
+    pub custom_model_start: Option<usize>,
     pub modes: Vec<Choice>,
     pub model: Option<String>,
     pub mode: Option<String>,
@@ -417,11 +419,21 @@ impl Workbench {
         if self.page == Page::Chat
             && self.composer.open_menu == Some(crate::composer::ComposerMenu::Model)
             && row.is_draft()
-            && row.live.agent_id.is_empty()
             && row.live.preview.is_none()
-            && let Some(agent) = self.live.as_ref().and_then(Live::initial_agent)
+            && row.live.checked.is_none()
+            && row.live.checking.is_none()
+            && row.live.error.is_none()
         {
-            self.check_live_agent(agent.to_owned(), cx);
+            // Settings may invalidate the selected agent's model sources while the menu
+            // is closed. Preserve its identity and re-check only on the next open.
+            let agent = if row.live.agent_id.is_empty() {
+                self.live.as_ref().and_then(Live::initial_agent)
+            } else {
+                Some(row.live.agent_id.as_str())
+            };
+            if let Some(agent) = agent {
+                self.check_live_agent(agent.to_owned(), cx);
+            }
         }
     }
 

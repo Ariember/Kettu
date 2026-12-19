@@ -108,6 +108,7 @@ impl ModelInput {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CreateProviderMutation {
+    pub(crate) preset: Option<(u64, String, Option<String>)>,
     pub(crate) name: String,
     pub(crate) endpoints: Vec<(Protocol, String)>,
     pub(crate) destinations: Vec<String>,

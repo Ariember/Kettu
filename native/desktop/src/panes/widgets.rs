@@ -371,7 +371,7 @@ pub(super) fn segmented_pair(
         )
 }
 
-pub(super) fn file_kind_icon(path: &str, t: Theme) -> gpui::Svg {
+pub(super) fn file_kind_icon(path: &str, t: Theme) -> crate::ui::Glyph {
     let lower = path.to_ascii_lowercase();
     let (glyph, color) = if lower.ends_with(".rs") {
         ("CodeIcon", t.c("syntax-number"))
@@ -386,7 +386,7 @@ pub(super) fn file_kind_icon(path: &str, t: Theme) -> gpui::Svg {
     } else {
         ("File01Icon", t.c("icon-default"))
     };
-    icon(glyph, 14., color)
+    icon(glyph, 14., color).for_path(path, false, false)
 }
 
 pub(super) fn is_double_click(ev: &ClickEvent) -> bool {
@@ -411,7 +411,13 @@ pub(super) fn render_diff_hunks(
     on_toggle_hunk: impl Fn(&mut Workbench, usize, &mut Context<Workbench>) + Clone + 'static,
     on_toggle_context: impl Fn(&mut Workbench, usize, &mut Context<Workbench>) + Clone + 'static,
 ) -> Div {
-    let mut out = col().w_full().bg(t.c("bg-code-block"));
+    let code = gpui_component::Theme::global(cx);
+    let mut out = col()
+        .w_full()
+        .bg(t.c("bg-code-block"))
+        .font_family(code.mono_font_family.clone())
+        .text_size(code.mono_font_size)
+        .line_height(code.mono_font_size * 1.65);
 
     if hunks.is_empty() {
         return out.p(px(12.)).child(
@@ -522,8 +528,6 @@ pub(super) fn render_diff_hunks(
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.5))
                         .text_color(t.c("syntax-function"))
                         .child(hunk.header),
                 )
@@ -581,8 +585,6 @@ fn render_context_line(line_no: u32, text: &'static str, layout: DiffLayout, t: 
         DiffLayout::Split => row()
             .w_full()
             .min_h(px(20.))
-            .font_family(MONO_FONT)
-            .text_size(px(11.5))
             .child(render_split_cell(
                 DiffLineKind::Context,
                 Some(line_no),
@@ -629,8 +631,6 @@ fn render_unified_diff_line(
         .w_full()
         .min_h(px(20.))
         .bg(bg)
-        .font_family(MONO_FONT)
-        .text_size(px(11.5))
         .child(div().flex_none().w(px(3.)).self_stretch().bg(bar_color))
         .child(
             div()
@@ -670,8 +670,6 @@ fn render_split_hunk_lines(hunk: &DiffHunk, t: Theme) -> Div {
                     row()
                         .w_full()
                         .min_h(px(20.))
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.5))
                         .child(render_split_cell(
                             DiffLineKind::Context,
                             l.old_line,
@@ -711,8 +709,6 @@ fn render_split_hunk_lines(hunk: &DiffHunk, t: Theme) -> Div {
                         row()
                             .w_full()
                             .min_h(px(20.))
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.5))
                             .child(if let Some(d) = left {
                                 render_split_cell(
                                     DiffLineKind::Del,

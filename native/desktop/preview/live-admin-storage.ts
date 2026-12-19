@@ -4,8 +4,8 @@
 // Security invariants:
 // 1. Never accepts any filesystem path from wire requests; profile comes only from ServiceContext.
 // 2. Rejects symlinks, relative paths, missing profile lock files, and reserved Kettu profiles.
-// 3. Only allows cleaning the regenerable `caches` category; `rotatedLogs`, `staleUpdates`,
-//    `searchIndex`, and protected `threads` are never cleaned here and report explicit reasons.
+// 3. Only enable rotated journal cleanup and online index rebuild when their
+//    actual owners are bound to this local profile. Never clean updates or history.
 // 4. Re-verifies profile containment and live scan state before cleanup; never leaks raw errors.
 import { lstat, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -24,27 +24,44 @@ import { version as PACKAGE_VERSION } from '../../../package.json'
 import { isInside, samePath } from '../../../src/agent-host/paths'
 import type { AdminStorage } from '../../../src/host-services/host-admin'
 import { createStorageCleanupService } from '../../../src/host-services/storage-cleanup'
+import type { LiveDiagnostics } from './live-diagnostics'
 import { PreviewError } from './protocol'
 
 export const GPUI_PROFILE_DIR_NAME = 'Kettu GPUI Dev'
 export const GPUI_PROFILE_LOCK_FILE = 'gpui-lock.sqlite'
 
-/** Only the regenerable cache category is cleanable in GPUI --live mode. */
-export const GPUI_CLEANABLE_STORAGE_CATEGORIES = ['caches'] as const
+/** Sanitized category names. Runtime ownership is checked separately. */
+export const GPUI_CLEANABLE_STORAGE_CATEGORIES = ['caches', 'rotatedLogs', 'searchIndex'] as const
 export type GpuiCleanableStorageCategoryId = (typeof GPUI_CLEANABLE_STORAGE_CATEGORIES)[number]
 
-const GPUI_CLEANABLE_SET: ReadonlySet<string> = new Set(GPUI_CLEANABLE_STORAGE_CATEGORIES)
+interface StorageOwner {
+  readonly profile: string
+  readonly journal?: Pick<LiveDiagnostics, 'withRotatedLogs' | 'journalState'>
+  readonly rebuildSearchIndex?: () => Promise<void>
+}
+
+function enabled(id: StorageCategoryId, owner?: StorageOwner): boolean {
+  return (
+    id === 'caches' ||
+    (id === 'rotatedLogs' && owner?.journal?.journalState === 'available') ||
+    (id === 'searchIndex' && !!owner?.rebuildSearchIndex)
+  )
+}
 
 const DISPLAY_ORDER: readonly StorageCategoryId[] = [
-  'caches',
   'rotatedLogs',
+  'caches',
   'staleUpdates',
   'searchIndex',
   'threads',
 ]
 
 export type WireStorageDisabledReason =
-  'no_process_log_dir' | 'no_updater_owner' | 'no_online_index_rebuild' | 'protected_history'
+  | 'no_process_log_dir'
+  | 'recording'
+  | 'no_updater_owner'
+  | 'no_online_index_rebuild'
+  | 'protected_history'
 
 export type WireStorageCleanErrorCode = 'permission_denied' | 'busy' | 'cleanup_failed'
 
@@ -92,6 +109,8 @@ export interface StorageFactoryInput {
   platform: Platform
   currentVersion: string
   now: () => number
+  rotatedJournal?: boolean
+  rebuildSearchIndex?: () => Promise<void>
 }
 
 export type AdminStorageFactory = (input: StorageFactoryInput) => AdminStorage
@@ -99,6 +118,8 @@ export type AdminStorageFactory = (input: StorageFactoryInput) => AdminStorage
 export interface AdminStorageOptions {
   /** Test/host injection hook; defaults to `createStorageCleanupService` in cache-only mode. */
   storageFactory?: AdminStorageFactory
+  /** Provided by the local desktop at startup. Never constructed from a request. */
+  storageOwner?: StorageOwner
   platform?: Platform
   currentVersion?: string
   now?: () => number
@@ -244,25 +265,31 @@ export async function resolveControlledProfile(
 
 /**
  * Validates requested cleanup categories against both upstream cleanable IDs and the
- * stricter GPUI allowlist (regenerable `caches` only).
+ * available local cleanup services.
  */
-export function parseGpuiCleanCategories(raw: unknown): GpuiCleanableStorageCategoryId[] {
+export function parseGpuiCleanCategories(
+  raw: unknown,
+  owner?: StorageOwner,
+): GpuiCleanableStorageCategoryId[] {
   const valid = parseCleanableCategories(raw)
   if (!valid) throw new PreviewError('invalid_request')
   for (const id of valid) {
-    if (!GPUI_CLEANABLE_SET.has(id)) {
+    if (!enabled(id, owner)) {
       throw new PreviewError('operation_restricted')
     }
   }
   return valid as GpuiCleanableStorageCategoryId[]
 }
 
-function disabledReasonFor(id: StorageCategoryId): WireStorageDisabledReason | null {
+function disabledReasonFor(
+  id: StorageCategoryId,
+  owner?: StorageOwner,
+): WireStorageDisabledReason | null {
   switch (id) {
     case 'caches':
       return null
     case 'rotatedLogs':
-      return 'no_process_log_dir'
+      return owner?.journal?.journalState === 'recording' ? 'recording' : 'no_process_log_dir'
     case 'staleUpdates':
       return 'no_updater_owner'
     case 'searchIndex':
@@ -272,7 +299,7 @@ function disabledReasonFor(id: StorageCategoryId): WireStorageDisabledReason | n
   }
 }
 
-export function projectStorageScan(raw: unknown): WireStorageScan {
+export function projectStorageScan(raw: unknown, owner?: StorageOwner): WireStorageScan {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new PreviewError('request_failed')
   }
@@ -311,9 +338,9 @@ export function projectStorageScan(raw: unknown): WireStorageScan {
         ? 0
         : parseNonNegInt(rawCat.obsoleteFileCount, 'request_failed')
     const isProtected = id === 'threads'
-    const isCleanable = GPUI_CLEANABLE_SET.has(id)
+    const isCleanable = enabled(id, owner)
     const rebuilds = id === 'searchIndex'
-    const disabledReason = disabledReasonFor(id)
+    const disabledReason = isCleanable ? null : disabledReasonFor(id, owner)
 
     if (isProtected) protectedBytes += bytes
     else if (isCleanable) cleanableBytes += bytes
@@ -355,6 +382,7 @@ function classifyCleanItemError(rawError: unknown): WireStorageCleanErrorCode {
 export function projectStorageCleanResult(
   raw: unknown,
   requested: readonly GpuiCleanableStorageCategoryId[],
+  owner?: StorageOwner,
 ): { result: WireStorageCleanResult; scan: WireStorageScan } {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new PreviewError('cleanup_failed')
@@ -384,7 +412,8 @@ export function projectStorageCleanResult(
     const afterBytes = parseNonNegInt(item.afterBytes, 'cleanup_failed')
     const itemFreed = parseNonNegInt(item.freedBytes, 'cleanup_failed')
     const itemRemoved = parseNonNegInt(item.removedFiles, 'cleanup_failed')
-    const partial = item.ok && beforeBytes > 0 && afterBytes > 0
+    // A successful online rebuild leaves a valid, usually nonempty database.
+    const partial = item.ok && item.id !== 'searchIndex' && beforeBytes > 0 && afterBytes > 0
     const errorCode = item.ok ? null : classifyCleanItemError(item.error)
 
     if (!item.ok || partial) partialFailure = true
@@ -409,7 +438,15 @@ export function projectStorageCleanResult(
 
   let scan: WireStorageScan
   try {
-    scan = projectStorageScan(clean.scan)
+    scan = projectStorageScan(clean.scan, owner)
+    const index = items.find((item) => item.id === 'searchIndex')
+    if (
+      index?.ok &&
+      scan.categories.some((c) => c.id === 'searchIndex' && c.obsoleteFileCount > 0)
+    ) {
+      index.partial = true
+      partialFailure = true
+    }
   } catch {
     throw new PreviewError('cleanup_failed')
   }
@@ -427,11 +464,13 @@ export function projectStorageCleanResult(
 }
 
 function defaultStorageFactory(input: StorageFactoryInput): AdminStorage {
-  // Bind strictly to the verified GPUI profile. Never supply process logsDir, updater caches,
-  // DMG folders, daemon temp/versions dirs, runtime cache hooks, or offline search deletion.
+  // The derived index is rebuilt by its active thread store. Never allow
+  // offline deletion, updater caches or maintenance of an unrelated log.
   return createStorageCleanupService({
     userDataPath: input.userDataPath,
-    logsDir: () => null,
+    logsDir: () => (input.rotatedJournal ? path.join(input.userDataPath, 'logs') : null),
+    ownsRotatedLog: (name) => /^(verbose-)?gpui-\d{4}-\d{2}-\d{2}\.1\.log$/.test(name),
+    rebuildSearchIndex: input.rebuildSearchIndex,
     platform: input.platform,
     currentVersion: input.currentVersion,
     now: input.now,
@@ -455,6 +494,8 @@ export class AdminStorageController {
   private readonly currentVersion: string
   private readonly now: () => number
   private readonly reservedRoots: readonly string[]
+  private readonly owner?: StorageOwner
+  private operation = Promise.resolve()
 
   constructor(options: AdminStorageOptions = {}) {
     this.factory = options.storageFactory ?? defaultStorageFactory
@@ -462,9 +503,29 @@ export class AdminStorageController {
     this.currentVersion = options.currentVersion ?? PACKAGE_VERSION
     this.now = options.now ?? Date.now
     this.reservedRoots = options.reservedRoots ?? []
+    this.owner = options.storageOwner
   }
 
-  async scan(rawProfile: unknown): Promise<{ revision: number; scan: WireStorageScan }> {
+  parseCategories(raw: unknown) {
+    return parseGpuiCleanCategories(raw, this.owner)
+  }
+
+  private queue<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.operation.then(action)
+    this.operation = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    return result
+  }
+
+  scan(rawProfile: unknown) {
+    return this.queue(() => this.scanLocked(rawProfile))
+  }
+
+  private async scanLocked(
+    rawProfile: unknown,
+  ): Promise<{ revision: number; scan: WireStorageScan }> {
     if (this.closed) throw new PreviewError('operation_restricted')
     const canonicalProfile = await resolveControlledProfile(
       rawProfile,
@@ -479,7 +540,7 @@ export class AdminStorageController {
       if (error instanceof PreviewError) throw error
       throw new PreviewError('request_failed')
     }
-    const scan = projectStorageScan(rawScan)
+    const scan = projectStorageScan(rawScan, this.owner)
     if (this.closed) throw new PreviewError('operation_restricted')
     this.lastScan = scan
     this.lastScanProfile = canonicalProfile
@@ -487,13 +548,35 @@ export class AdminStorageController {
     return { revision: this.revision, scan }
   }
 
-  async clean(
+  clean(
+    rawProfile: unknown,
+    categories: readonly GpuiCleanableStorageCategoryId[],
+    expectation: StorageCleanExpectation,
+  ) {
+    return this.queue(async () => {
+      if (this.closed) throw new PreviewError('operation_restricted')
+      const run = () => this.cleanLocked(rawProfile, categories, expectation)
+      if (this.owner?.journal && categories.includes('rotatedLogs')) {
+        const canonical = await resolveControlledProfile(
+          rawProfile,
+          this.platform,
+          this.reservedRoots,
+        )
+        if (!samePath(canonical, this.owner.profile, this.platform))
+          throw new PreviewError('operation_restricted')
+        return this.owner.journal.withRotatedLogs(this.owner.profile, run)
+      }
+      return run()
+    })
+  }
+
+  private async cleanLocked(
     rawProfile: unknown,
     categories: readonly GpuiCleanableStorageCategoryId[],
     expectation: StorageCleanExpectation,
   ): Promise<{ revision: number; result: WireStorageCleanResult; scan: WireStorageScan }> {
     if (this.closed) throw new PreviewError('operation_restricted')
-    const validated = parseGpuiCleanCategories(categories)
+    const validated = this.parseCategories(categories)
     if (
       this.revision === 0 ||
       !this.lastScan ||
@@ -541,7 +624,7 @@ export class AdminStorageController {
       if (error instanceof PreviewError) throw error
       throw new PreviewError('request_failed')
     }
-    const liveScan = projectStorageScan(liveRaw)
+    const liveScan = projectStorageScan(liveRaw, this.owner)
     if (this.closed) throw new PreviewError('operation_restricted')
 
     const liveById = new Map(liveScan.categories.map((cat) => [cat.id, cat]))
@@ -572,7 +655,7 @@ export class AdminStorageController {
       if (error instanceof PreviewError) throw error
       throw new PreviewError('cleanup_failed')
     }
-    const projected = projectStorageCleanResult(rawClean, validated)
+    const projected = projectStorageCleanResult(rawClean, validated, this.owner)
     if (this.closed) throw new PreviewError('operation_restricted')
 
     this.lastScan = projected.scan
@@ -593,6 +676,8 @@ export class AdminStorageController {
   }
 
   private createStorage(canonicalProfile: string): AdminStorage {
+    if (this.owner && !samePath(this.owner.profile, canonicalProfile, this.platform))
+      throw new PreviewError('operation_restricted')
     if (this.cachedStorage && this.cachedStorage.profile === canonicalProfile) {
       return this.cachedStorage.service
     }
@@ -601,6 +686,8 @@ export class AdminStorageController {
       platform: this.platform,
       currentVersion: this.currentVersion,
       now: this.now,
+      rotatedJournal: !!this.owner?.journal,
+      rebuildSearchIndex: this.owner?.rebuildSearchIndex,
     })
     this.cachedStorage = { profile: canonicalProfile, service }
     return service

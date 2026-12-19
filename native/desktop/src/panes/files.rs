@@ -1965,9 +1965,13 @@ fn render_local_file_stage(
             {
                 let gutter = GutterStyle::default()
                     .with_gap(px(10.))
-                    .with_line_number_font_family(MONO_FONT)
-                    .with_line_number_font_size(px(11.5))
-                    .with_line_number_color(t.c("syntax-comment"))
+                    .with_line_number_font_family(this.settings.code_family())
+                    .with_line_number_font_size(px(this.settings.code_px() - 1.))
+                    .with_line_number_color(crate::settings::themes::syntax_color(
+                        t,
+                        "gutter",
+                        "syntax-comment",
+                    ))
                     .with_active_line_number_color(t.c("text-primary"));
 
                 div()
@@ -1982,9 +1986,13 @@ fn render_local_file_stage(
                             .with_size(Size::Small)
                             .appearance(false)
                             .bordered(false)
-                            .font_family(MONO_FONT)
-                            .text_size(px(12.5))
-                            .text_color(t.c("text-primary"))
+                            .font(this.settings.code_font())
+                            .text_size(px(this.settings.code_px()))
+                            .text_color(crate::settings::themes::syntax_color(
+                                t,
+                                "editor",
+                                "text-primary",
+                            ))
                             .size_full(),
                     )
                     .into_any_element()
@@ -2576,9 +2584,13 @@ fn render_synthetic_file_stage(
             {
                 let gutter = GutterStyle::default()
                     .with_gap(px(10.))
-                    .with_line_number_font_family(MONO_FONT)
-                    .with_line_number_font_size(px(11.5))
-                    .with_line_number_color(t.c("syntax-comment"))
+                    .with_line_number_font_family(this.settings.code_family())
+                    .with_line_number_font_size(px(this.settings.code_px() - 1.))
+                    .with_line_number_color(crate::settings::themes::syntax_color(
+                        t,
+                        "gutter",
+                        "syntax-comment",
+                    ))
                     .with_active_line_number_color(t.c("text-primary"));
 
                 div()
@@ -2592,9 +2604,13 @@ fn render_synthetic_file_stage(
                             .with_size(Size::Small)
                             .appearance(false)
                             .bordered(false)
-                            .font_family(MONO_FONT)
-                            .text_size(px(12.5))
-                            .text_color(t.c("text-primary"))
+                            .font(this.settings.code_font())
+                            .text_size(px(this.settings.code_px()))
+                            .text_color(crate::settings::themes::syntax_color(
+                                t,
+                                "editor",
+                                "text-primary",
+                            ))
                             .size_full(),
                     )
                     .into_any_element()
@@ -4175,6 +4191,7 @@ fn render_file_tree(
                         t.c("project-folder-body")
                     },
                 )
+                .for_path(&item.path, true, is_open_folder)
             } else {
                 file_kind_icon(&item.path, t)
             })

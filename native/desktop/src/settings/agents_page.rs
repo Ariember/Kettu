@@ -1,22 +1,32 @@
 //! Settings > Agents: faithful GPUI port of the upstream Agents settings page,
 //! agent detail subpage, and add-agent flow for both `--live` and isolated preview.
+mod add;
+pub(crate) use add::AddDialog;
+mod google;
+mod keys;
+pub(crate) use keys::KeyDialog;
+mod marks;
+mod models;
+mod proxy;
+mod signin;
+pub(crate) use proxy::AgentProxyEditor;
+
 use gpui::{
-    AnyElement, BoxShadow, Context, Div, Entity, FontWeight, Hsla, MouseButton, SharedString,
-    Window, div, prelude::*, px,
+    AnyElement, BoxShadow, Context, Div, Entity, FontWeight, Hsla, SharedString, Window, div,
+    prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
+pub(super) use marks::agent_mark;
 use serde_json::json;
 
 use crate::{
     Workbench,
-    host::live::mark,
     settings_live::{
         DEFAULT_MAX_PINNED_MODELS, LiveAddableHarness, LiveAgentConfigPlace, LiveAgentTaskConfirm,
         LiveAutoCompactLoad, LiveAutoCompactSettings, LiveEnvironmentInfo, LiveIdleReleaseState,
         LiveSettingsAgent, LiveSettingsChoice, LiveSettingsLimit, format_compact_value,
         format_size_bytes, move_pinned_model, toggle_pinned_model,
     },
-    sidebar::agent_mark_color,
     ui::{Theme, col, icon, row},
 };
 
@@ -37,6 +47,7 @@ const IDLE_LIMITS: [Option<u8>; 5] = [None, Some(1), Some(2), Some(3), Some(5)];
 
 struct AgentViewItem {
     id: String,
+    proxy: Option<crate::settings_live::system::network::Proxy>,
     name: String,
     harness_id: String,
     harness_name: String,
@@ -60,7 +71,11 @@ struct AgentViewItem {
     api_key_set: Option<bool>,
     can_logout: bool,
     signed_in: bool,
+    shares_sign_in: bool,
+    sign_in_methods: Vec<crate::settings_live::AgentSignInMethod>,
+    google_sign_in: Option<crate::settings_live::GoogleSignIn>,
     isolation_mode: Option<String>,
+    isolation_shared_config: Option<bool>,
     takes_start_mode: bool,
     start_mode: Option<String>,
     modes: Vec<LiveSettingsChoice>,
@@ -94,6 +109,7 @@ impl From<&LiveSettingsAgent> for AgentViewItem {
     fn from(a: &LiveSettingsAgent) -> Self {
         Self {
             id: a.id.clone(),
+            proxy: a.proxy.clone(),
             name: a.name.clone(),
             harness_id: a.harness_id.clone(),
             harness_name: a.harness_name.clone(),
@@ -117,7 +133,11 @@ impl From<&LiveSettingsAgent> for AgentViewItem {
             api_key_set: a.api_key_set,
             can_logout: a.can_logout,
             signed_in: a.signed_in,
+            shares_sign_in: a.shares_sign_in,
+            sign_in_methods: a.sign_in_methods.clone(),
+            google_sign_in: a.google_sign_in.clone(),
             isolation_mode: a.isolation_mode.clone(),
+            isolation_shared_config: a.isolation_shared_config,
             takes_start_mode: a.takes_start_mode,
             start_mode: a.start_mode.clone(),
             modes: a.modes.clone(),
@@ -149,7 +169,7 @@ impl From<&LiveSettingsAgent> for AgentViewItem {
     }
 }
 
-fn preview_models_for(harness_id: &str) -> Vec<LiveSettingsChoice> {
+pub(super) fn preview_models_for(harness_id: &str) -> Vec<LiveSettingsChoice> {
     let list: &[(&str, &str)] = match harness_id {
         "claude-code" => &[
             ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
@@ -251,6 +271,7 @@ fn preview_item(p: &PreviewAgentProfile, pinned: &[String]) -> AgentViewItem {
     let limits = primary_limit.iter().cloned().collect();
     AgentViewItem {
         id: p.id.clone(),
+        proxy: None,
         name: p.name.clone(),
         harness_id: p.harness_id.to_owned(),
         harness_name: p.harness_name.to_owned(),
@@ -259,7 +280,7 @@ fn preview_item(p: &PreviewAgentProfile, pinned: &[String]) -> AgentViewItem {
         color: p.color.map(str::to_owned),
         state: "ready".into(),
         detail: None,
-        version: Some(p.version.to_owned()),
+        version: (!p.version.is_empty()).then(|| p.version.to_owned()),
         account_kind: p.account_kind.to_owned(),
         account_email: p.account_email.map(str::to_owned),
         account_label: p.account_label.map(str::to_owned),
@@ -271,9 +292,13 @@ fn preview_item(p: &PreviewAgentProfile, pinned: &[String]) -> AgentViewItem {
         primary_limit,
         limits,
         exhausted_secondary: Vec::new(),
-        api_key_set: (p.harness_id == "claude-code").then_some(false),
+        api_key_set: None,
         can_logout: false,
         signed_in: p.account_email.is_some(),
+        shares_sign_in: false,
+        sign_in_methods: Vec::new(),
+        google_sign_in: None,
+        isolation_shared_config: None,
         isolation_mode: (p.harness_id == "antigravity").then(|| {
             if p.is_default {
                 "keychain".into()
@@ -311,30 +336,36 @@ fn preview_item(p: &PreviewAgentProfile, pinned: &[String]) -> AgentViewItem {
     }
 }
 
-fn preview_addable() -> Vec<LiveAddableHarness> {
-    vec![
-        LiveAddableHarness {
-            harness_id: "claude-code".into(),
-            harness_name: "Claude Code".into(),
-            version: Some("2.1.12".into()),
-            can_use_default: false,
-            multi_agent: true,
-        },
-        LiveAddableHarness {
-            harness_id: "codex".into(),
-            harness_name: "Codex".into(),
-            version: Some("0.42.0".into()),
-            can_use_default: false,
-            multi_agent: true,
-        },
-        LiveAddableHarness {
-            harness_id: "antigravity".into(),
-            harness_name: "Google Antigravity".into(),
-            version: Some("1.6.2".into()),
-            can_use_default: false,
-            multi_agent: true,
-        },
-    ]
+fn preview_addable(settings: &super::Settings) -> Vec<LiveAddableHarness> {
+    super::harnesses::programs(settings)
+        .into_iter()
+        .filter(|h| h.installed)
+        .filter_map(|h| {
+            let can_use_default = !settings
+                .preview_agents
+                .iter()
+                .any(|agent| agent.harness_id == h.id && agent.is_default);
+            let multi_agent = matches!(h.id.as_str(), "claude-code" | "codex" | "antigravity");
+            if !can_use_default && !multi_agent {
+                return None;
+            }
+            Some(LiveAddableHarness {
+                providers: matches!(
+                    h.id.as_str(),
+                    "claude-code" | "codex" | "opencode" | "pi" | "gemini"
+                ),
+                harness_id: h.id,
+                harness_name: h.name,
+                version: h.version,
+                can_use_default,
+                multi_agent,
+                isolation_minimum: None,
+                takes_key: false,
+                native_sources: false,
+                command: None,
+            })
+        })
+        .collect()
 }
 
 fn agent_badge_color(color: &str, t: Theme) -> Hsla {
@@ -348,9 +379,14 @@ fn agent_badge_color(color: &str, t: Theme) -> Hsla {
     }
 }
 
-fn agent_tile(agent_id: &str, size: f32, dot_color: Option<&str>, dimmed: bool, t: Theme) -> Div {
-    let mark_name = mark(agent_id);
-    let icon_size = (size * 0.68).round();
+pub(super) fn agent_tile(
+    agent_id: &str,
+    size: f32,
+    dot_color: Option<&str>,
+    dimmed: bool,
+    t: Theme,
+) -> Div {
+    let icon_size = (size * 0.75).round();
     row()
         .relative()
         .w(px(size))
@@ -358,19 +394,19 @@ fn agent_tile(agent_id: &str, size: f32, dot_color: Option<&str>, dimmed: bool, 
         .flex_shrink_0()
         .justify_center()
         .when(dimmed, |el| el.opacity(0.45))
-        .child(icon(mark_name, icon_size, agent_mark_color(mark_name, t)))
+        .child(agent_mark(agent_id, icon_size, t))
         .when_some(dot_color, |el, color| {
-            let dot = (size * 0.28).clamp(8., 11.);
+            let dot = (size / 4.).round().clamp(3., 7.);
+            let ring = (dot / 4.).min(1.5);
             el.child(
                 div()
                     .absolute()
-                    .right(px(0.))
-                    .bottom(px(0.))
-                    .w(px(dot))
-                    .h(px(dot))
+                    .right(px(-ring))
+                    .bottom(px(-ring))
+                    .size(px(dot + 2. * ring))
                     .rounded(px(999.))
                     .bg(agent_badge_color(color, t))
-                    .border(px(1.5))
+                    .border(px(ring))
                     .border_color(t.c("shell-card")),
             )
         })
@@ -586,22 +622,10 @@ fn idle_auto_note(state: Option<&LiveIdleReleaseState>, t: Theme) -> Option<Stri
     let state = state?;
     let rule = state.rule.as_ref()?;
     if rule.now {
-        return Some(
-            t.tr(
-                "Memory is critical: idle sessions are released now.",
-                "现在内存紧张：空闲的会话立刻释放。",
-            )
-            .to_owned(),
-        );
+        return Some(t.setting("agents.idle.auto.critical").to_owned());
     }
     if rule.limit == Some(0) {
-        return Some(
-            t.tr(
-                "This computer has little memory: idle sessions are released now.",
-                "这台电脑内存少：空闲的会话立刻释放。",
-            )
-            .to_owned(),
-        );
+        return Some(t.setting("agents.idle.auto.noneKept").to_owned());
     }
     let out_s = duration_label(rule.out_of_view, t);
     let in_s = duration_label(rule.in_view, t);
@@ -731,43 +755,25 @@ fn format_observed_ago(observed_at: i64, t: Theme) -> String {
 
 fn follow_start_mode_label(harness_id: &str, t: Theme) -> &'static str {
     match harness_id {
-        "claude-code" => t.tr("Follow Claude Code", "跟随 Claude Code"),
-        "codex" => t.tr("Follow Codex (Auto review)", "跟随 Codex（自动审查）"),
-        "deepseek" => t.tr("Follow DeepSeek Harness", "跟随 DeepSeek Harness"),
-        "antigravity" => t.tr("Follow Antigravity (Default)", "跟随 Antigravity（默认）"),
-        "grok" => t.tr("Follow Grok (Ask before edit)", "跟随 Grok（编辑前询问）"),
-        "pi" => t.tr("Follow Pi (Auto)", "跟随 Pi（自动）"),
-        "omp" => t.tr("Follow OMP (Auto)", "跟随 OMP（自动）"),
-        _ => t.tr("Follow agent", "跟随智能体"),
+        "claude-code" => t.setting("agents.startMode.follow.claude-code"),
+        "codex" => t.setting("agents.startMode.follow.codex"),
+        "deepseek" => t.setting("agents.startMode.follow.deepseek"),
+        "antigravity" => t.setting("agents.startMode.follow.antigravity"),
+        "grok" => t.setting("agents.startMode.follow.grok"),
+        "pi" => t.setting("agents.startMode.follow.pi"),
+        "omp" => t.setting("agents.startMode.follow.omp"),
+        _ => t.setting("agentSettings.agent.followAgent"),
     }
 }
 
 fn limits_reason_text(reason: &str, t: Theme) -> &'static str {
     match reason {
-        "vendor-disallows" => t.tr(
-            "Google does not allow other apps to read this usage.",
-            "Google 不允许其他应用读取此用量。",
-        ),
-        "harness-does-not-offer" => t.tr(
-            "This agent doesn’t offer a way to read plan usage.",
-            "此智能体未提供套餐用量读取方式。",
-        ),
-        "administrator-managed" => t.tr(
-            "Plan usage is managed by your administrator.",
-            "套餐用量由管理员管理。",
-        ),
-        "model-provider-managed" => t.tr(
-            "Plan usage is managed by your Model API.",
-            "套餐用量由你的模型 API 管理。",
-        ),
-        "console-managed" => t.tr(
-            "With this sign-in, usage is viewed in Google AI Studio or Google Cloud.",
-            "用这种方式登录时，用量在 Google AI Studio 或 Google Cloud 里查看。",
-        ),
-        _ => t.tr(
-            "Kettu can’t read plan usage for this agent yet.",
-            "Kettu 暂时还不能读取这个智能体的套餐用量。",
-        ),
+        "vendor-disallows" => t.setting("agents.usageReasons.vendor-disallows"),
+        "harness-does-not-offer" => t.setting("agents.usageReasons.harness-does-not-offer"),
+        "administrator-managed" => t.setting("agents.usageReasons.administrator-managed"),
+        "model-provider-managed" => t.setting("agents.usageReasons.model-provider-managed"),
+        "console-managed" => t.setting("agents.usageReasons.console-managed"),
+        _ => t.setting("agents.usageReasons.not-yet-supported"),
     }
 }
 
@@ -782,6 +788,17 @@ pub(super) fn render_live_agents_page(
         && !this.live_settings.agents_overview_failed
     {
         this.refresh_live_agents_overview(cx);
+    }
+
+    if this.settings.subpage.is_none() {
+        let extra = &this.live_settings.agents_extra;
+        if extra.commands.is_none()
+            && extra.commands_pending.is_none()
+            && extra.commands_error.is_none()
+        {
+            this.read_user_commands(false, None, cx);
+        }
+        this.load_live_providers(cx);
     }
 
     let overview = this.live_settings.agents_overview.clone();
@@ -832,7 +849,7 @@ pub(super) fn render_preview_agents_page(
             preview_item(p, pinned)
         })
         .collect();
-    let addable = preview_addable();
+    let addable = preview_addable(&this.settings);
     let idle_release = LiveIdleReleaseState {
         memory: "plenty".into(),
         rule: Some(crate::settings_live::LiveIdleReleaseRule {
@@ -857,6 +874,41 @@ pub(super) fn render_preview_agents_page(
     )
 }
 
+// Chromium reserves the block's full line-height before snapping its edges.
+// GPUI snaps every line individually, so at 125% an 18px line loses half a
+// device pixel. Measure the two paragraphs in the current font and keep the
+// total height, allowing longer labels to grow naturally.
+fn agents_hint_height(this: &Workbench, window: &Window) -> Option<gpui::Pixels> {
+    let scale = window.scale_factor();
+    if (18. * scale).fract() == 0. && (10. * scale).fract() == 0. {
+        return None;
+    }
+    let t = this.theme;
+    let width = px((this.settings.body_width - 4.).max(1.));
+    let lines = |text: SharedString| {
+        let mut run = window.text_style().to_run(text.len());
+        run.font = this.settings.ui_font();
+        window
+            .text_system()
+            .shape_text(text, px(t.ui - 0.5), &[run], Some(width), None)
+            .ok()
+            .map(|shaped| {
+                shaped
+                    .iter()
+                    .map(|line| line.wrap_boundaries().len() + 1)
+                    .sum::<usize>()
+            })
+    };
+    let first = format!(
+        "{}{}{}",
+        t.setting("agents.footerBefore"),
+        t.setting("sections.harnesses"),
+        t.setting("agents.footerAfter"),
+    );
+    let count = lines(first.into())? + lines(t.setting("agents.registrationNote").into())?;
+    Some(px(10. + 18. * count as f32))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_agents_common(
     this: &mut Workbench,
@@ -874,6 +926,7 @@ fn render_agents_common(
         return render_agent_detail_page(this, live, &agent_id, agents, window, cx);
     }
 
+    models::prepare(this, live, cx);
     let t = this.theme;
     let flashed = this.settings.row_state();
     let open_menu = this.settings.open_menu;
@@ -883,7 +936,7 @@ fn render_agents_common(
     let add_btn = primary_btn(
         t,
         "btn-add-agent",
-        t.tr("Add agent", "添加智能体"),
+        t.setting("agents.add.button"),
         Some("Add01Icon"),
         cx,
         move |this, window, cx| {
@@ -892,16 +945,7 @@ fn render_agents_common(
                 cx.notify();
                 return;
             }
-            this.settings.add_agent_open = !this.settings.add_agent_open;
-            this.settings.add_agent_error = None;
-            this.settings.add_agent_harness_idx = 0;
-            this.settings.add_agent_use_default = false;
-            if this.settings.add_agent_open
-                && let Some(inp) = this.settings.agent_name_input.clone()
-            {
-                inp.update(cx, |s, cx| s.set_value("", window, cx));
-            }
-            cx.notify();
+            this.open_add_agent(window, cx);
         },
     );
 
@@ -939,32 +983,64 @@ fn render_agents_common(
             )
             .into_any_element()
     } else if agents.is_empty() {
-        empty_state_card(
-            t,
-            "AiBrain01Icon",
-            t.tr("No agents yet", "还没有智能体"),
-            if has_addable {
-                t.tr(
-                    "An installed harness is ready. Choose one and use the configuration you already use, or create a separate one.",
-                    "已经有可用的 Harness。选择一个，沿用现有的配置，或创建独立的配置。",
-                )
-            } else {
-                t.tr(
-                    "Add your first agent to get started. If its harness is not installed, Kettu helps you install it first.",
-                    "添加第一个智能体开始使用。如果它的 Harness 还没安装，Kettu 会先帮你安装。",
-                )
-            },
-            Some(add_btn.into_any_element()),
-        )
-        .into_any_element()
+        card(t, true)
+            .child(setting_row(
+                t,
+                "agents-list",
+                flashed,
+                true,
+                t.setting("agents.empty.title"),
+                Some(if has_addable {
+                    t.setting("agents.empty.installed")
+                } else {
+                    t.setting("agents.empty.description")
+                }),
+                add_btn,
+            ))
+            .into_any_element()
     } else {
         let mut list_card = card(t, false);
         for (idx, agent) in agents.iter().enumerate() {
             let has_others = agents
                 .iter()
                 .any(|other| other.harness_id == agent.harness_id && other.id != agent.id);
-            let (subtitle, is_error) = account_subtitle(agent, t);
+            let (mut subtitle, is_error) = account_subtitle(agent, t);
+            let api_only = this.live_providers.snapshot.as_ref().and_then(|snapshot| {
+                let api = snapshot
+                    .agents
+                    .iter()
+                    .find(|a| a.agent_id == agent.id && a.official_disabled)?;
+                let names: Vec<_> = api
+                    .bindings
+                    .iter()
+                    .filter_map(|b| {
+                        if matches!(
+                            b.route,
+                            crate::providers_live::ProviderRoute::Unavailable { .. }
+                        ) {
+                            return None;
+                        }
+                        snapshot
+                            .providers
+                            .iter()
+                            .find(|p| p.id == b.provider_id)
+                            .map(|p| p.name.as_str())
+                    })
+                    .collect();
+                Some(names)
+            });
+            if let Some(names) = &api_only
+                && !matches!(agent.state.as_str(), "failed" | "missing")
+            {
+                subtitle = Some(if names.is_empty() {
+                    t.setting("agents.modelProviders.noSourcesLine").to_owned()
+                } else {
+                    t.setting("agents.modelProviders.onlyApiLine")
+                        .replace("{{names}}", &names.join(if t.zh { "、" } else { ", " }))
+                });
+            }
             let secondary_note = if !agent.disabled
+                && api_only.is_none()
                 && agent.state != "sign_in"
                 && !agent.exhausted_secondary.is_empty()
             {
@@ -978,18 +1054,26 @@ fn render_agents_common(
                 None
             };
 
-            let list_action_el: Option<AnyElement> = if live {
-                render_list_row_task_action(this, t, idx, agent, cx)
-            } else {
+            let right_el: Option<AnyElement> = if agent.disabled {
                 None
-            };
-
-            let right_el: Option<AnyElement> = if list_action_el.is_some() {
-                list_action_el
-            } else if agent.disabled {
-                None
+            } else if let Some(names) = &api_only {
+                (names.is_empty() && !matches!(agent.state.as_str(), "failed" | "missing")).then(
+                    || {
+                        status_pill(
+                            t,
+                            PillTone::Warning,
+                            t.setting("agents.modelProviders.noSourcesPill"),
+                        )
+                        .into_any_element()
+                    },
+                )
             } else if agent.state == "sign_in" {
-                Some(status_pill(t, PillTone::Warning, t.tr("Sign in", "登录")).into_any_element())
+                let key = if matches!(agent.harness_id.as_str(), "opencode" | "pi") {
+                    "agents.addProviderPill"
+                } else {
+                    "agents.signInPill"
+                };
+                Some(status_pill(t, PillTone::Warning, t.setting(key)).into_any_element())
             } else if let Some(limit) = &agent.primary_limit {
                 let pct = limit
                     .used_percent
@@ -1019,8 +1103,8 @@ fn render_agents_common(
                     ])
                 })
                 .cursor_pointer()
-                .min_h(px(64.))
-                .py(px(12.))
+                .min_h(px(60.))
+                .py(px(10.))
                 .pl(px(16.))
                 .pr(px(12.))
                 .gap(px(12.))
@@ -1030,19 +1114,7 @@ fn render_agents_common(
                 })
                 .hover(|s| s.bg(t.c("shell-hover")))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.subpage = Some(SubPage::AgentDetail(open_id.clone()));
-                    this.settings.open_menu = None;
-                    this.live_settings.agents_extra.open_compact_menu = None;
-                    this.settings.rename_agent_open = false;
-                    this.settings.confirm_remove_agent = false;
-                    this.settings.scroll_epoch += 1;
-                    if live {
-                        this.load_live_agent_details(&open_id, cx);
-                        if open_takes_compact {
-                            this.load_live_agent_auto_compact(&open_id, cx);
-                        }
-                    }
-                    cx.notify();
+                    this.open_settings_agent(&open_id, live, open_takes_compact, cx);
                 }))
                 .child(
                     row()
@@ -1078,41 +1150,16 @@ fn render_agents_common(
                                             el.child(status_pill(
                                                 t,
                                                 PillTone::Neutral,
-                                                t.tr("Default", "默认"),
+                                                t.setting("agents.default"),
                                             ))
                                         })
                                         .when(agent.disabled, |el| {
                                             el.child(status_pill(
                                                 t,
                                                 PillTone::Neutral,
-                                                t.tr("Turned off", "已停用"),
+                                                t.setting("agents.turnedOff"),
                                             ))
-                                        })
-                                        .when(
-                                            agent.update_available
-                                                && !agent.update_skipped
-                                                && !agent.disabled
-                                                && !agent.can_update,
-                                            |el| {
-                                                el.child(status_pill(
-                                                    t,
-                                                    PillTone::Accent,
-                                                    t.tr("Update", "有更新"),
-                                                ))
-                                            },
-                                        )
-                                        .when(
-                                            agent.can_update
-                                                && agent.update_skipped
-                                                && !agent.disabled,
-                                            |el| {
-                                                el.child(status_pill(
-                                                    t,
-                                                    PillTone::Neutral,
-                                                    t.tr("Skipped", "已跳过"),
-                                                ))
-                                            },
-                                        ),
+                                        }),
                                 )
                                 .when_some(subtitle, |el, sub| {
                                     el.child(
@@ -1149,51 +1196,58 @@ fn render_agents_common(
                 );
             list_card = list_card.child(row_el);
         }
-        list_card.into_any_element()
-    };
-
-    let add_panel = if this.settings.add_agent_open && !addable.is_empty() {
-        Some(render_add_agent_card(this, live, addable, window, cx))
-    } else {
-        None
+        flashed
+            .apply(
+                col().id("agents-list"),
+                "agents-list",
+                t,
+                true,
+                t.setting("agents.groups.list"),
+            )
+            .child(list_card)
+            .into_any_element()
     };
 
     let footer = col()
-        .mt(px(10.))
+        .pt(px(10.))
+        .when_some(agents_hint_height(this, window), |el, height| {
+            el.min_h(height)
+        })
         .px(px(2.))
-        .gap(px(2.))
+        .gap_0()
         .child(
             row()
                 .flex_wrap()
                 .gap(px(0.))
-                .text_size(px(t.ui - 1.))
+                .text_size(px(t.ui - 0.5))
                 .line_height(px(18.))
                 .text_color(t.c("shell-muted"))
-                .child(t.tr("To use another program, install it in ", "要用别的程序，先到 "))
+                .child(t.setting("agents.footerBefore"))
                 .child(
                     div()
                         .id("agents-footer-harnesses")
                         .role(gpui::Role::Button)
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
                         .cursor_pointer()
                         .text_color(t.c("shell-ink"))
+                        .underline()
                         .hover(|s| s.text_color(t.c("shell-strong")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.settings.open_section(SectionId::Harnesses);
                             cx.notify();
                         }))
-                        .child(t.tr("Harnesses", "Harness")),
+                        .child(t.setting("sections.harnesses")),
                 )
-                .child(t.tr(".", " 里安装。")),
+                .child(t.setting("agents.footerAfter")),
         )
         .child(
             div()
-                .text_size(px(t.ui - 1.))
+                .text_size(px(t.ui - 0.5))
                 .line_height(px(18.))
                 .text_color(t.c("shell-muted"))
-                .child(t.tr(
-                    "Kettu adds an agent for each harness it finds when a computer first starts, and for each one you install in Kettu. Any other, such as a program you install later in a terminal, you add here yourself. An agent you remove is not added back on its own.",
-                    "首次启动时找到的 Harness，以及你在 Kettu 里安装的 Harness，Kettu 会各添加一个智能体。别的，比如之后在终端里装的程序，请在这里自己添加。移除的智能体不会自己加回来。",
-                )),
+                .child(t.setting("agents.registrationNote")),
         );
 
     let default_agent_cur = this.settings.default_agent_id.clone();
@@ -1203,64 +1257,8 @@ fn render_agents_common(
     let default_agent_label = default_agent_found
         .map(|a| a.name.clone())
         .or_else(|| default_agent_cur.clone())
-        .unwrap_or_else(|| t.tr("Ask each time", "每次询问").to_owned());
-    let default_agent_lead = default_agent_found.map(|a| {
-        let m = mark(&a.id);
-        icon(m, 15., agent_mark_color(m, t)).into_any_element()
-    });
-
-    let light_label = match &this.settings.light_model {
-        LightModelPref::Small => t.tr("Pick a small model", "自动选小模型").to_owned(),
-        LightModelPref::Session => t.tr("Same as the session", "跟随会话").to_owned(),
-        LightModelPref::Pinned { agent_id, model } => {
-            let a_name = agents
-                .iter()
-                .find(|a| a.id == *agent_id)
-                .map(|a| a.name.as_str())
-                .unwrap_or(agent_id.as_str());
-            let m_name = agents
-                .iter()
-                .find(|a| a.id == *agent_id)
-                .and_then(|a| a.models.iter().find(|m| m.id == *model))
-                .map(|m| m.name.as_str())
-                .unwrap_or(model.as_str());
-            format!("{a_name} · {m_name}")
-        }
-    };
-    let light_lead = match &this.settings.light_model {
-        LightModelPref::Pinned { agent_id, .. } => {
-            let m = mark(agent_id);
-            Some(icon(m, 15., agent_mark_color(m, t)).into_any_element())
-        }
-        _ => None,
-    };
-
-    let thinking_label = match &this.settings.thinking_translation_model {
-        ThinkingModelPref::Follow => t
-            .tr("Follow lightweight model", "跟随轻量任务模型")
-            .to_owned(),
-        ThinkingModelPref::Pinned { agent_id, model } => {
-            let a_name = agents
-                .iter()
-                .find(|a| a.id == *agent_id)
-                .map(|a| a.name.as_str())
-                .unwrap_or(agent_id.as_str());
-            let m_name = agents
-                .iter()
-                .find(|a| a.id == *agent_id)
-                .and_then(|a| a.models.iter().find(|m| m.id == *model))
-                .map(|m| m.name.as_str())
-                .unwrap_or(model.as_str());
-            format!("{a_name} · {m_name}")
-        }
-    };
-    let thinking_lead = match &this.settings.thinking_translation_model {
-        ThinkingModelPref::Pinned { agent_id, .. } => {
-            let m = mark(agent_id);
-            Some(icon(m, 15., agent_mark_color(m, t)).into_any_element())
-        }
-        _ => None,
-    };
+        .unwrap_or_else(|| t.setting("general.defaultAgent.askEachTime").to_owned());
+    let default_agent_lead = default_agent_found.map(|a| agent_mark(&a.id, 15., t));
 
     let title_input_box = row()
         .h(px(34.))
@@ -1287,11 +1285,8 @@ fn render_agents_common(
             "agents-defaults",
             flashed,
             true,
-            t.tr("Default agent", "默认智能体"),
-            Some(t.tr(
-                "Which agent New session starts with.",
-                "新建会话时默认使用的智能体。",
-            )),
+            t.setting("general.defaultAgent.name"),
+            Some(t.setting("general.defaultAgent.description")),
             select_trigger_lead(
                 t,
                 "menu-default-agent",
@@ -1302,7 +1297,7 @@ fn render_agents_common(
             ),
         ))
         .when(open_menu == Some("menu-default-agent"), |el| {
-            el.child(render_default_agent_menu(
+            el.child(models::default_menu(
                 t,
                 default_agent_cur.as_deref(),
                 agents,
@@ -1314,11 +1309,8 @@ fn render_agents_common(
             "agents-auto-title",
             flashed,
             false,
-            t.tr("Write titles for new sessions", "为新会话生成标题"),
-            Some(t.tr(
-                "A small model names each session once, on its plan.",
-                "由小模型为每个会话命名一次，会用掉少量智能体的套餐额度。",
-            )),
+            t.setting("general.sessionTitles.name"),
+            Some(t.setting("general.sessionTitles.description")),
             switch_btn(
                 t,
                 "sw-auto-titles",
@@ -1336,11 +1328,8 @@ fn render_agents_common(
             "agents-prompt-suggestions",
             flashed,
             false,
-            t.tr("Suggest the next message", "建议下一条消息"),
-            Some(t.tr(
-                "After a turn, the empty message box shows what you might say next; Tab fills it in. The agent guesses from the conversation, mostly from its prompt cache. Agents that need an extra request skip suggestions at 80k tokens or near a plan limit.",
-                "一轮结束后，空着的输入框显示你接下来可能要说的话，按 Tab 填入。由 Agent 自己看着对话来猜，大多借用它的提示词缓存；需要额外请求的智能体在上下文达到 80k tokens 或接近套餐限额时会跳过。",
-            )),
+            t.setting("general.promptSuggestions.name"),
+            Some(t.setting("general.promptSuggestions.description")),
             switch_btn(
                 t,
                 "sw-prompt-suggest",
@@ -1358,25 +1347,16 @@ fn render_agents_common(
             "agents-light-model",
             flashed,
             false,
-            t.tr("Model for lightweight tasks", "轻量任务的模型"),
-            Some(t.tr(
-                "Writes titles, branch names, commit messages, report drafts and thinking translations, on that agent’s plan.",
-                "用来写标题、分支名、提交信息、问题报告草稿和思考翻译，用掉这个智能体的套餐额度。",
-            )),
-            select_trigger_lead(
-                t,
-                "menu-light-model",
-                open_menu,
-                light_lead,
-                &light_label,
-                cx,
-            ),
+            t.setting("general.lightModel.name"),
+            Some(t.setting("general.lightModel.description")),
+            models::trigger(this, models::Target::Light, agents, cx),
         ))
         .when(open_menu == Some("menu-light-model"), |el| {
-            el.child(render_light_model_menu(
-                t,
-                &this.settings.light_model,
+            el.child(models::menu(
+                this,
+                models::Target::Light,
                 agents,
+                window,
                 cx,
             ))
         })
@@ -1385,14 +1365,8 @@ fn render_agents_common(
             "agents-localize-titles",
             flashed,
             false,
-            t.tr(
-                "Auto-localize upstream English titles",
-                "自动本地化上游英文标题",
-            ),
-            Some(t.tr(
-                "In non-English interfaces, uses the lightweight model on demand to localize English session titles pushed by agents such as Antigravity, Claude Code, or OpenCode without overriding manual renames.",
-                "中文界面下，对 Antigravity / Claude Code / OpenCode 等推送的英文会话标题按需调用轻量模型本地化，不覆盖用户手动重命名。",
-            )),
+            t.setting("general.localizeUpstreamTitles.name"),
+            Some(t.setting("general.localizeUpstreamTitles.description")),
             switch_btn(
                 t,
                 "sw-localize-titles",
@@ -1410,14 +1384,8 @@ fn render_agents_common(
             t,
             ("agents-title-rules", flashed, false),
             (
-                t.tr(
-                    "Session title naming constraints (optional)",
-                    "会话标题命名约束（可选）",
-                ),
-                Some(t.tr(
-                    "Leave empty to keep the default prompt. When set, appended to the lightweight model’s title prompt for new sessions, upstream title localization, and manual AI title regeneration.",
-                    "留空时保持默认提示词不变；填写后附加到轻量模型的标题提示词中，统一作用于新会话自动命名、上游标题本地化及手动 AI 重新生成标题。",
-                )),
+                t.setting("general.sessionTitleConstraints.name"),
+                Some(t.setting("general.sessionTitleConstraints.description")),
             ),
             None,
             title_input_box,
@@ -1427,25 +1395,16 @@ fn render_agents_common(
             "agents-thinking-model",
             flashed,
             false,
-            t.tr("Thinking translation model", "思考翻译模型"),
-            Some(t.tr(
-                "Model used to translate thinking summaries. Follows the lightweight task model by default.",
-                "用于翻译思考摘要的模型。默认跟随轻量任务模型。",
-            )),
-            select_trigger_lead(
-                t,
-                "menu-thinking-model",
-                open_menu,
-                thinking_lead,
-                &thinking_label,
-                cx,
-            ),
+            t.setting("general.thinkingTranslationModel.name"),
+            Some(t.setting("general.thinkingTranslationModel.description")),
+            models::trigger(this, models::Target::Thinking, agents, cx),
         ))
         .when(open_menu == Some("menu-thinking-model"), |el| {
-            el.child(render_thinking_model_menu(
-                t,
-                &this.settings.thinking_translation_model,
+            el.child(models::menu(
+                this,
+                models::Target::Thinking,
                 agents,
+                window,
                 cx,
             ))
         });
@@ -1459,14 +1418,8 @@ fn render_agents_common(
             "agents-backup-limit",
             flashed,
             true,
-            t.tr(
-                "Continue after a plan limit resets",
-                "套餐限额重置后自动继续",
-            ),
-            Some(t.tr(
-                "A session stopped by a used-up plan window carries on by itself when the window resets.",
-                "被套餐限额停下的会话，在窗口重置后自己接着做。",
-            )),
+            t.setting("general.continueAfterLimit.name"),
+            Some(t.setting("general.continueAfterLimit.description")),
             switch_btn(
                 t,
                 "sw-backup-limit",
@@ -1484,14 +1437,8 @@ fn render_agents_common(
             "agents-auto-switch-limit",
             flashed,
             false,
-            t.tr(
-                "Auto-switch to a same-model backup account on limit",
-                "遇限额自动切换同模型备用账号",
-            ),
-            Some(t.tr(
-                "Off by default. When a plan limit is reached, automatically hands off only to a ready account on the same harness with the same model ID and posts a notice in the thread.",
-                "默认关闭。触发套餐限额时，仅限同 Harness 且支持相同模型 ID 的就绪备用账号自动接力，并在对话中写入系统提示。",
-            )),
+            t.setting("conversation.autoSwitchAccountOnLimit.name"),
+            Some(t.setting("conversation.autoSwitchAccountOnLimit.description")),
             switch_btn(
                 t,
                 "sw-auto-switch-limit",
@@ -1506,59 +1453,33 @@ fn render_agents_common(
             ),
         ));
 
-    let list_header = if agents.is_empty() && !loading && !failed {
-        first_group_head(
-            t,
-            t.tr("On this computer", "这台电脑上的"),
-            None,
-            None,
-            None,
-        )
+    let list_header = if agents.is_empty() {
+        div()
     } else {
+        let add = primary_btn(
+            t,
+            "btn-add-agent-head",
+            t.setting("agents.add.button"),
+            Some("Add01Icon"),
+            cx,
+            move |this, window, cx| {
+                if !has_addable {
+                    this.settings.open_section(SectionId::Harnesses);
+                    cx.notify();
+                    return;
+                }
+                this.open_add_agent(window, cx);
+            },
+        );
+        #[cfg(feature = "visual-tests")]
+        let add = crate::ui::test_target(row(), "agent-add-button").child(add);
         first_group_head(
             t,
-            t.tr("On this computer", "这台电脑上的"),
+            t.setting("agents.groups.list"),
             (!loading && !failed).then_some(agents.len()),
-            Some(
-                primary_btn(
-                    t,
-                    "btn-add-agent-head",
-                    t.tr("Add agent", "添加智能体"),
-                    Some("Add01Icon"),
-                    cx,
-                    move |this, window, cx| {
-                        if !has_addable {
-                            this.settings.open_section(SectionId::Harnesses);
-                            cx.notify();
-                            return;
-                        }
-                        this.settings.add_agent_open = !this.settings.add_agent_open;
-                        this.settings.add_agent_error = None;
-                        this.settings.add_agent_harness_idx = 0;
-                        this.settings.add_agent_use_default = false;
-                        if this.settings.add_agent_open
-                            && let Some(inp) = this.settings.agent_name_input.clone()
-                        {
-                            inp.update(cx, |s, cx| s.set_value("", window, cx));
-                        }
-                        cx.notify();
-                    },
-                )
-                .into_any_element(),
-            ),
+            Some(add.into_any_element()),
             None,
         )
-    };
-
-    let host_cli_bar = if live && !loading {
-        let env = this
-            .live_settings
-            .agents_overview
-            .as_ref()
-            .and_then(|o| o.environment.as_ref());
-        Some(render_host_cli_toolbar(this, env, agents, cx))
-    } else {
-        None
     };
 
     let task_confirm_panel = if live && this.live_settings.agents_extra.task_confirm.is_some() {
@@ -1570,21 +1491,16 @@ fn render_agents_common(
     col()
         .child(page_header(
             t,
-            t.tr("Agents", "智能体"),
-            t.tr(
-                "An agent runs a harness with a configuration. Kettu adds one for each harness it finds on first start and each one you install in Kettu; add any others you need.",
-                "智能体用一个 Harness 和一份账号配置运行。首次启动时找到的 Harness，以及你在 Kettu 里安装的 Harness，Kettu 会各添加一个智能体；其他的，你需要哪个就添加哪个。",
-            ),
+            t.setting("sections.agents"),
+            t.setting("pages.agents"),
         ))
         .child(list_header)
-        .when_some(add_panel, |el, panel| el.child(panel))
-        .when_some(host_cli_bar, |el, bar| el.child(bar))
         .when_some(task_confirm_panel, |el, panel| el.child(panel))
         .child(list_section)
         .child(footer)
         .child(group_head(
             t,
-            t.tr("Sessions and runs", "会话与运行"),
+            t.setting("agents.groups.sessions"),
             None,
             None,
             None,
@@ -1592,7 +1508,7 @@ fn render_agents_common(
         .child(sessions_card)
         .child(group_head(
             t,
-            t.tr("Idle sessions", "空闲会话"),
+            t.setting("agents.idle.group"),
             None,
             None,
             None,
@@ -1600,7 +1516,7 @@ fn render_agents_common(
         .child(idle_card)
         .child(group_head(
             t,
-            t.tr("Sessions agents start", "智能体开的会话"),
+            t.setting("agents.started.group"),
             None,
             None,
             None,
@@ -1608,439 +1524,159 @@ fn render_agents_common(
         .child(started_card)
         .child(
             div()
-                .mt(px(8.))
+                .mt(px(10.))
                 .px(px(2.))
-                .text_size(px(t.ui - 1.))
+                .text_size(px(t.ui - 0.5))
                 .line_height(px(18.))
                 .text_color(t.c("shell-muted"))
-                .child(t.tr(
-                    "Optional guardrails; leave empty for unlimited. Higher or unlimited settings let agents use more of your plan.",
-                    "默认不限制，按需填写防跑飞上限；留空表示无限制，放宽上限会多用你的套餐。",
-                )),
+                .child(t.setting("agents.started.note")),
         )
-        .child(group_head(t, t.tr("Limits", "限额"), None, None, None))
+        .child(group_head(
+            t,
+            t.setting("agents.groups.commandsAndRoles"),
+            None,
+            None,
+            None,
+        ))
+        .child(user_commands(this, cx))
+        .child(group_head(
+            t,
+            t.setting("agents.groups.limits"),
+            None,
+            None,
+            None,
+        ))
         .child(limits_card)
 }
 
-fn render_default_agent_menu(
-    t: Theme,
-    current: Option<&str>,
-    agents: &[AgentViewItem],
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let mut list = col()
-        .mx(px(12.))
-        .mb(px(10.))
-        .p(px(4.))
-        .gap(px(2.))
-        .rounded(px(9.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(t.c("border-default"));
-
-    let ask_active = current.is_none();
-    list = list.child(
+fn user_commands(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = this.theme;
+    let extra = &this.live_settings.agents_extra;
+    let commands = extra.commands.as_deref().unwrap_or_default();
+    let busy = extra.commands_pending.is_some();
+    let label = if this.live.is_some() && extra.commands.is_none() && busy {
+        t.tr("Loading…", "加载中…").to_owned()
+    } else if commands.is_empty() {
+        t.setting("agents.commandsAndRoles.none").to_owned()
+    } else {
+        let key = if commands.len() == 1 && !t.zh {
+            "agents.commandsAndRoles.commandsCount_one"
+        } else {
+            "agents.commandsAndRoles.commandsCount_other"
+        };
+        t.setting(key)
+            .replace("{{count}}", &commands.len().to_string())
+    };
+    let mut body = col().gap(px(6.)).child(
         row()
-            .id("menu-default-agent-ask")
-            .role(gpui::Role::Button)
-            .cursor_pointer()
-            .min_h(px(32.))
-            .px(px(10.))
-            .py(px(5.))
             .gap(px(8.))
-            .rounded(px(6.))
-            .justify_between()
-            .when(ask_active, |s| s.bg(t.c("shell-select")))
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.settings.default_agent_id = None;
-                this.settings.open_menu = None;
-                cx.notify();
-            }))
+            .flex_wrap()
             .child(
                 div()
-                    .text_size(px(t.ui - 0.5))
-                    .font_weight(if ask_active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(t.c("shell-ink"))
-                    .child(t.tr("Ask each time", "每次询问")),
+                    .text_size(px(t.ui - 1.))
+                    .text_color(t.c("shell-muted"))
+                    .child(label),
             )
-            .child(if ask_active {
-                icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-            } else {
-                div().w(px(14.)).h(px(14.)).into_any_element()
+            .when(!commands.is_empty(), |d| {
+                d.child(ghost_btn(
+                    t,
+                    "agents-toggle-commands",
+                    if extra.commands_expanded {
+                        t.setting("agents.commandsAndRoles.hide")
+                    } else {
+                        t.setting("agents.commandsAndRoles.show")
+                    },
+                    cx,
+                    |this, _, cx| {
+                        let extra = &mut this.live_settings.agents_extra;
+                        extra.commands_expanded = !extra.commands_expanded;
+                        cx.notify();
+                    },
+                ))
+            })
+            .when(this.live.is_some() && !busy, |d| {
+                d.child(secondary_btn(
+                    t,
+                    "agent-show-command-folder",
+                    t.setting("agents.commandsAndRoles.openFolder"),
+                    Some("Folder01Icon"),
+                    cx,
+                    |this, _, cx| this.read_user_commands(true, None, cx),
+                ))
             }),
     );
-
-    for (idx, agent) in agents.iter().enumerate() {
-        let active = current == Some(agent.id.as_str());
-        let disabled = agent.disabled || agent.state == "missing";
-        let hint = if agent.disabled {
-            Some(t.tr("Turned off", "已停用"))
-        } else if agent.state == "missing" {
-            Some(t.tr("Not installed", "未安装"))
-        } else {
-            None
-        };
-        let pick_id = agent.id.clone();
-        let m = mark(&agent.id);
-        list = list.child(
+    if let Some(message) = &extra.commands_error {
+        body = body.child(
             row()
-                .id(("menu-default-agent-item", idx))
-                .role(gpui::Role::Button)
-                .min_h(px(32.))
-                .px(px(10.))
-                .py(px(5.))
-                .gap(px(10.))
-                .rounded(px(6.))
-                .justify_between()
-                .when(active, |s| s.bg(t.c("shell-select")))
-                .when(disabled, |s| s.opacity(0.45))
-                .when(!disabled, |s| {
-                    s.cursor_pointer()
-                        .hover(|h| h.bg(t.c("bg-hover")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.default_agent_id = Some(pick_id.clone());
-                            this.settings.open_menu = None;
-                            cx.notify();
-                        }))
-                })
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(8.))
-                        .child(icon(m, 15., agent_mark_color(m, t)))
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(t.ui - 0.5))
-                                        .font_weight(if active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(t.c("shell-ink"))
-                                        .child(SharedString::from(agent.name.clone())),
-                                )
-                                .when_some(hint, |el, h| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(t.ui - 1.5))
-                                            .text_color(t.c("shell-muted"))
-                                            .child(h),
-                                    )
-                                }),
-                        ),
-                )
-                .child(if active {
-                    icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-                } else {
-                    div().w(px(14.)).h(px(14.)).into_any_element()
-                }),
+                .gap(px(8.))
+                .text_size(px(t.ui - 1.))
+                .text_color(t.c("danger"))
+                .child(message.clone())
+                .child(ghost_btn(
+                    t,
+                    "agents-command-retry",
+                    t.tr("Retry", "重试"),
+                    cx,
+                    |this, _, cx| this.read_user_commands(false, None, cx),
+                )),
         );
-    }
-
-    list
-}
-
-fn render_light_model_menu(
-    t: Theme,
-    current: &LightModelPref,
-    agents: &[AgentViewItem],
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let mut list = col()
-        .mx(px(12.))
-        .mb(px(10.))
-        .p(px(4.))
-        .gap(px(2.))
-        .rounded(px(9.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(t.c("border-default"));
-
-    for (idx, (pref, label, hint)) in [
-        (
-            LightModelPref::Small,
-            t.tr("Pick a small model", "自动选小模型"),
-            t.tr("A small model of the session’s agent", "会话智能体的小模型"),
-        ),
-        (
-            LightModelPref::Session,
-            t.tr("Same as the session", "跟随会话"),
-            t.tr("The session’s agent and model", "会话的智能体和它选的模型"),
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let active = *current == pref;
-        list = list.child(
-            row()
-                .id(("menu-light-mode", idx))
-                .role(gpui::Role::Button)
-                .cursor_pointer()
-                .min_h(px(34.))
-                .px(px(10.))
-                .py(px(5.))
-                .gap(px(10.))
-                .rounded(px(6.))
-                .justify_between()
-                .when(active, |s| s.bg(t.c("shell-select")))
-                .hover(|s| s.bg(t.c("bg-hover")))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.light_model = pref.clone();
-                    this.settings.open_menu = None;
-                    cx.notify();
-                }))
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(px(t.ui - 0.5))
-                                .font_weight(if active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(t.c("shell-ink"))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(t.ui - 1.5))
-                                .text_color(t.c("shell-muted"))
-                                .child(hint),
-                        ),
-                )
-                .child(if active {
-                    icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-                } else {
-                    div().w(px(14.)).h(px(14.)).into_any_element()
-                }),
-        );
-    }
-
-    let pinned_agents: Vec<&AgentViewItem> = agents
-        .iter()
-        .filter(|a| !a.disabled && a.can_be_light_task && !a.models.is_empty())
-        .collect();
-    if !pinned_agents.is_empty() {
-        list = list.child(
-            div()
-                .my(px(4.))
-                .mx(px(6.))
-                .h(px(0.5))
-                .bg(t.c("border-subtle")),
-        );
-        list = list.child(
-            div()
-                .px(px(10.))
-                .py(px(3.))
-                .text_size(px(t.ui - 1.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("shell-faint"))
-                .child(t.tr("A specific model", "指定模型")),
-        );
-        let mut opt_idx = 0usize;
-        for agent in pinned_agents {
-            let m_icon = mark(&agent.id);
-            for model in agent.models.iter().take(8) {
-                let target = LightModelPref::Pinned {
-                    agent_id: agent.id.clone(),
-                    model: model.id.clone(),
-                };
-                let active = *current == target;
-                let text = format!("{} · {}", agent.name, model.name);
-                list = list.child(
-                    row()
-                        .id(("menu-light-pin", opt_idx))
-                        .role(gpui::Role::Button)
-                        .cursor_pointer()
-                        .min_h(px(30.))
-                        .px(px(10.))
-                        .py(px(4.))
-                        .gap(px(8.))
-                        .rounded(px(6.))
-                        .justify_between()
-                        .when(active, |s| s.bg(t.c("shell-select")))
-                        .hover(|s| s.bg(t.c("bg-hover")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.light_model = target.clone();
-                            this.settings.open_menu = None;
-                            cx.notify();
-                        }))
-                        .child(
-                            row()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(8.))
-                                .child(icon(m_icon, 14., agent_mark_color(m_icon, t)))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(t.ui - 0.5))
-                                        .text_color(t.c("shell-ink"))
-                                        .child(SharedString::from(text)),
-                                ),
-                        )
-                        .child(if active {
-                            icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-                        } else {
-                            div().w(px(14.)).h(px(14.)).into_any_element()
-                        }),
-                );
-                opt_idx += 1;
-            }
-        }
-    }
-
-    list
-}
-
-fn render_thinking_model_menu(
-    t: Theme,
-    current: &ThinkingModelPref,
-    agents: &[AgentViewItem],
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let mut list = col()
-        .mx(px(12.))
-        .mb(px(10.))
-        .p(px(4.))
-        .gap(px(2.))
-        .rounded(px(9.))
-        .bg(t.c("bg-app"))
-        .border_1()
-        .border_color(t.c("border-default"));
-
-    let follow_active = *current == ThinkingModelPref::Follow;
-    list = list.child(
-        row()
-            .id("menu-thinking-follow")
-            .role(gpui::Role::Button)
-            .cursor_pointer()
-            .min_h(px(34.))
-            .px(px(10.))
-            .py(px(5.))
-            .gap(px(10.))
-            .rounded(px(6.))
-            .justify_between()
-            .when(follow_active, |s| s.bg(t.c("shell-select")))
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.settings.thinking_translation_model = ThinkingModelPref::Follow;
-                this.settings.open_menu = None;
-                cx.notify();
-            }))
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
+    } else if extra.commands_expanded {
+        for (i, command) in commands.iter().enumerate() {
+            let name = command.name.clone();
+            let description = if command.description.is_empty() {
+                format!("marketplace/commands/{name}.md")
+            } else {
+                command.description.clone()
+            };
+            body = body.child(
+                row()
+                    .min_h(px(30.))
+                    .gap(px(8.))
                     .child(
                         div()
+                            .font_family(this.settings.code_family())
                             .text_size(px(t.ui - 0.5))
-                            .font_weight(if follow_active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(t.c("shell-ink"))
-                            .child(t.tr("Follow lightweight model", "跟随轻量任务模型")),
+                            .child(format!("/{name}")),
                     )
                     .child(
                         div()
-                            .text_size(px(t.ui - 1.5))
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(t.ui - 1.))
                             .text_color(t.c("shell-muted"))
-                            .child(t.tr(
-                                "Uses the model for lightweight tasks",
-                                "使用“轻量任务的模型”设置",
-                            )),
+                            .child(description),
+                    )
+                    .child(
+                        row()
+                            .id(("agent-command-file", i))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("/{name}"))
+                            .focusable()
+                            .tab_stop(true)
+                            .size(px(26.))
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("shell-hover")))
+                            .child(icon("Folder01Icon", 14., t.c("shell-muted")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.read_user_commands(true, Some(&name), cx)
+                            })),
                     ),
-            )
-            .child(if follow_active {
-                icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-            } else {
-                div().w(px(14.)).h(px(14.)).into_any_element()
-            }),
-    );
-
-    let pinned_agents: Vec<&AgentViewItem> = agents
-        .iter()
-        .filter(|a| !a.disabled && a.can_be_light_task && !a.models.is_empty())
-        .collect();
-    if !pinned_agents.is_empty() {
-        list = list.child(
-            div()
-                .my(px(4.))
-                .mx(px(6.))
-                .h(px(0.5))
-                .bg(t.c("border-subtle")),
-        );
-        let mut opt_idx = 0usize;
-        for agent in pinned_agents {
-            let m_icon = mark(&agent.id);
-            for model in agent.models.iter().take(8) {
-                let target = ThinkingModelPref::Pinned {
-                    agent_id: agent.id.clone(),
-                    model: model.id.clone(),
-                };
-                let active = *current == target;
-                let text = format!("{} · {}", agent.name, model.name);
-                list = list.child(
-                    row()
-                        .id(("menu-thinking-pin", opt_idx))
-                        .role(gpui::Role::Button)
-                        .cursor_pointer()
-                        .min_h(px(30.))
-                        .px(px(10.))
-                        .py(px(4.))
-                        .gap(px(8.))
-                        .rounded(px(6.))
-                        .justify_between()
-                        .when(active, |s| s.bg(t.c("shell-select")))
-                        .hover(|s| s.bg(t.c("bg-hover")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.thinking_translation_model = target.clone();
-                            this.settings.open_menu = None;
-                            cx.notify();
-                        }))
-                        .child(
-                            row()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(8.))
-                                .child(icon(m_icon, 14., agent_mark_color(m_icon, t)))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(t.ui - 0.5))
-                                        .text_color(t.c("shell-ink"))
-                                        .child(SharedString::from(text)),
-                                ),
-                        )
-                        .child(if active {
-                            icon("Tick02Icon", 14., t.c("control-on")).into_any_element()
-                        } else {
-                            div().w(px(14.)).h(px(14.)).into_any_element()
-                        }),
-                );
-                opt_idx += 1;
-            }
+            );
         }
     }
-
-    list
+    card(t, false).child(setting_block_row(
+        t,
+        ("agents-user-commands", this.settings.row_state(), true),
+        (
+            t.setting("agents.commandsAndRoles.commandsName"),
+            Some(t.setting("agents.commandsAndRoles.commandsDescription")),
+        ),
+        None,
+        body,
+    ))
 }
 
 fn render_idle_card(
@@ -2071,10 +1707,7 @@ fn render_idle_card(
                 .text_size(px(t.ui - 1.))
                 .line_height(px(17.))
                 .text_color(t.c("shell-muted"))
-                .child(t.tr(
-                    "Idle sessions keep their agent. Archiving, deleting, switching agent and quitting Kettu still end it.",
-                    "空闲的会话一直留着智能体，只在归档、删除、换智能体和退出时结束。",
-                )),
+                .child(t.setting("agents.idle.never")),
         ),
         IdleReleaseMode::Custom => {
             let out_label = duration_label(this.settings.idle_out_of_view, t);
@@ -2083,7 +1716,7 @@ fn render_idle_card(
                 .settings
                 .idle_limit
                 .map(|v| v.to_string())
-                .unwrap_or_else(|| t.tr("No limit", "不限").to_owned());
+                .unwrap_or_else(|| t.setting("agents.idle.limit.none").to_owned());
 
             let out_opts: Vec<(u16, String)> = OUT_OF_VIEW_MINUTES
                 .iter()
@@ -2099,7 +1732,7 @@ fn render_idle_card(
                     (
                         l,
                         l.map(|v| v.to_string())
-                            .unwrap_or_else(|| t.tr("No limit", "不限").to_owned()),
+                            .unwrap_or_else(|| t.setting("agents.idle.limit.none").to_owned()),
                     )
                 })
                 .collect();
@@ -2116,11 +1749,8 @@ fn render_idle_card(
                         .gap(px(16.))
                         .child(row_label(
                             t,
-                            t.tr("After leaving view", "离开前台后"),
-                            Some(t.tr(
-                                "How long a session you are not looking at keeps its agent once idle.",
-                                "不在屏幕上的会话空闲多久后释放。",
-                            )),
+                            t.setting("agents.idle.outOfView.name"),
+                            Some(t.setting("agents.idle.outOfView.description")),
                         ))
                         .child(select_trigger(
                             t,
@@ -2132,8 +1762,10 @@ fn render_idle_card(
                         )),
                 )
                 .when(open_menu == Some("menu-idle-out"), |el| {
-                    let refs: Vec<(u16, &str, Option<&str>)> =
-                        out_opts.iter().map(|(v, s)| (*v, s.as_str(), None)).collect();
+                    let refs: Vec<(u16, &str, Option<&str>)> = out_opts
+                        .iter()
+                        .map(|(v, s)| (*v, s.as_str(), None))
+                        .collect();
                     el.child(inline_select_menu(
                         t,
                         "menu-idle-out-opt",
@@ -2151,11 +1783,8 @@ fn render_idle_card(
                         .gap(px(16.))
                         .child(row_label(
                             t,
-                            t.tr("In view", "在前台时"),
-                            Some(t.tr(
-                                "How long a session on screen keeps its agent while idle.",
-                                "屏幕上的会话空闲多久后释放。",
-                            )),
+                            t.setting("agents.idle.inView.name"),
+                            Some(t.setting("agents.idle.inView.description")),
                         ))
                         .child(select_trigger(
                             t,
@@ -2167,8 +1796,10 @@ fn render_idle_card(
                         )),
                 )
                 .when(open_menu == Some("menu-idle-in"), |el| {
-                    let refs: Vec<(u16, &str, Option<&str>)> =
-                        in_opts.iter().map(|(v, s)| (*v, s.as_str(), None)).collect();
+                    let refs: Vec<(u16, &str, Option<&str>)> = in_opts
+                        .iter()
+                        .map(|(v, s)| (*v, s.as_str(), None))
+                        .collect();
                     el.child(inline_select_menu(
                         t,
                         "menu-idle-in-opt",
@@ -2186,11 +1817,8 @@ fn render_idle_card(
                         .gap(px(16.))
                         .child(row_label(
                             t,
-                            t.tr("Idle processes at most", "最多保留的空闲进程"),
-                            Some(t.tr(
-                                "Beyond it, the session used least recently is released first.",
-                                "超过时先释放最久没用的会话。",
-                            )),
+                            t.setting("agents.idle.limit.name"),
+                            Some(t.setting("agents.idle.limit.description")),
                         ))
                         .child(select_trigger(
                             t,
@@ -2202,8 +1830,10 @@ fn render_idle_card(
                         )),
                 )
                 .when(open_menu == Some("menu-idle-limit"), |el| {
-                    let refs: Vec<(Option<u8>, &str, Option<&str>)> =
-                        lim_opts.iter().map(|(v, s)| (*v, s.as_str(), None)).collect();
+                    let refs: Vec<(Option<u8>, &str, Option<&str>)> = lim_opts
+                        .iter()
+                        .map(|(v, s)| (*v, s.as_str(), None))
+                        .collect();
                     el.child(inline_select_menu(
                         t,
                         "menu-idle-limit-opt",
@@ -2220,10 +1850,7 @@ fn render_idle_card(
                         .text_size(px(t.ui - 1.5))
                         .line_height(px(16.))
                         .text_color(t.c("shell-faint"))
-                        .child(t.tr(
-                            "Neither waits past a session’s prompt cache, after which its next turn writes the cache again anyway.",
-                            "两个时长都不超过会话的 prompt cache 过期：过期后下一轮本来就要重新写入缓存。",
-                        )),
+                        .child(t.setting("agents.idle.cacheNote")),
                 )
         }
     };
@@ -2270,11 +1897,8 @@ fn render_idle_card(
         t,
         ("agents-idle-release", flashed, first_row),
         (
-            t.tr("Release idle sessions’ agents", "释放空闲会话的智能体"),
-            Some(t.tr(
-                "Ending an idle session’s agent process frees memory. Your next message brings it back, and its first reply comes a few seconds later. Sessions with running work are not affected. For Claude Code for now.",
-                "释放会结束空闲会话的智能体进程来省内存，下次发消息时接回，第一句回复会晚几秒。在跑工作的会话不受影响。现在用于 Claude Code。",
-            )),
+            t.setting("agents.idle.release.name"),
+            Some(t.setting("agents.idle.release.description")),
         ),
         Some(
             segmented(
@@ -2284,7 +1908,10 @@ fn render_idle_card(
                 &[
                     (IdleReleaseMode::Auto, t.tr("Auto", "自动")),
                     (IdleReleaseMode::Custom, t.tr("Custom", "自定义")),
-                    (IdleReleaseMode::Never, t.tr("Never", "不释放")),
+                    (
+                        IdleReleaseMode::Never,
+                        t.setting("agents.idle.release.never"),
+                    ),
                 ],
                 cx,
                 |this, next, _, cx| {
@@ -2336,11 +1963,8 @@ fn render_started_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             "agents-started",
             flashed,
             true,
-            t.tr("Working at once", "同时工作的个数"),
-            Some(t.tr(
-                "Optional cap on how many sessions started by one session’s agent may work at the same time (leave empty for unlimited).",
-                "一个会话的智能体开的会话里，最多几个同时在工作（留空表示无限制）。",
-            )),
+            t.setting("agents.started.working.name"),
+            Some(t.setting("agents.started.working.description")),
             short_number_input(t, inp, this.settings.started_invalid[0]),
         ));
     }
@@ -2350,11 +1974,8 @@ fn render_started_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             "agents-started-reports",
             flashed,
             false,
-            t.tr("Reports per message", "每条消息后的回报次数"),
-            Some(t.tr(
-                "Optional cap on how many times reports from started sessions may wake a session after you last wrote there (leave empty for unlimited).",
-                "你在一个会话里发消息后，它开的会话的回报最多唤醒它几次（留空表示无限制）。",
-            )),
+            t.setting("agents.started.reports.name"),
+            Some(t.setting("agents.started.reports.description")),
             short_number_input(t, inp, this.settings.started_invalid[1]),
         ));
     }
@@ -2364,11 +1985,8 @@ fn render_started_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             "agents-started-unarchived",
             flashed,
             false,
-            t.tr("Unarchived sub-sessions", "未归档的子会话数"),
-            Some(t.tr(
-                "Optional cap on how many unarchived child sessions one parent session may keep open at once (leave empty for unlimited).",
-                "一个父会话下最多同时保留几个未归档的子会话（留空表示无限制）。",
-            )),
+            t.setting("agents.started.unarchived.name"),
+            Some(t.setting("agents.started.unarchived.description")),
             short_number_input(t, inp, this.settings.started_invalid[2]),
         ));
     }
@@ -2377,11 +1995,8 @@ fn render_started_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         "agents-auto-archive",
         flashed,
         false,
-        t.tr("Allow agents to archive sessions", "允许智能体归档会话"),
-        Some(t.tr(
-            "On by default. Grants agents permission to archive finished sessions when needed—finished sessions are not automatically archived after every task. Turn off to block agents from archiving regular sessions.",
-            "默认开启。授予智能体按需归档已完成会话的权限，并非做完就全部直接归档；关闭后禁止智能体归档普通会话。",
-        )),
+        t.setting("conversation.autoArchiveFinishedSessions.name"),
+        Some(t.setting("conversation.autoArchiveFinishedSessions.description")),
         switch_btn(
             t,
             "sw-auto-archive-sessions",
@@ -2398,367 +2013,29 @@ fn render_started_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     c
 }
 
-fn render_add_agent_card(
-    this: &Workbench,
-    live: bool,
-    addable: &[LiveAddableHarness],
-    _window: &mut Window,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let t = this.theme;
-    let idx = this
-        .settings
-        .add_agent_harness_idx
-        .min(addable.len().saturating_sub(1));
-    let chosen = &addable[idx];
-    let use_default =
-        chosen.can_use_default && (this.settings.add_agent_use_default || !chosen.multi_agent);
-    let busy = this.live_settings.agents_action_token.is_some();
-    let chosen_harness_id = chosen.harness_id.clone();
-    let chosen_harness_name = chosen.harness_name.clone();
-
-    let mut panel = card(t, false)
-        .p(px(16.))
-        .gap(px(12.))
-        .border_1()
-        .border_color(t.c("border-default"));
-
-    // Header
-    panel = panel.child(
-        row()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                row()
-                    .gap(px(10.))
-                    .child(agent_tile(
-                        &chosen.harness_id,
-                        32.,
-                        (!use_default).then_some(this.settings.add_agent_color),
-                        false,
-                        t,
-                    ))
-                    .child(
-                        col()
-                            .child(
-                                div()
-                                    .text_size(px(t.ui + 0.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.c("shell-strong"))
-                                    .child(t.tr("Add agent", "添加智能体")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(t.ui - 1.))
-                                    .text_color(t.c("shell-muted"))
-                                    .child(t.tr(
-                                        "Choose a harness and configuration. Sign-ins you already use keep working.",
-                                        "选择一个 Harness 和配置。已经在用的登录可以继续使用。",
-                                    )),
-                            ),
-                    ),
-            )
-            .child(ghost_btn(
-                t,
-                "btn-add-agent-close",
-                t.tr("Cancel", "取消"),
-                cx,
-                |this, _, cx| {
-                    this.settings.add_agent_open = false;
-                    this.settings.add_agent_error = None;
-                    cx.notify();
-                },
-            )),
-    );
-
-    // Harness selector pills
-    let mut harness_row = row().flex_wrap().gap(px(6.));
-    for (i, h) in addable.iter().enumerate() {
-        let active = i == idx;
-        let m = mark(&h.harness_id);
-        let can_def = h.can_use_default;
-        harness_row = harness_row.child(
-            row()
-                .id(("add-harness-opt", i))
-                .role(gpui::Role::Button)
-                .cursor_pointer()
-                .h(px(30.))
-                .px(px(10.))
-                .gap(px(6.))
-                .rounded(px(7.))
-                .bg(if active {
-                    t.c("shell-select")
-                } else {
-                    t.c("bg-app")
-                })
-                .border_1()
-                .border_color(if active {
-                    t.c("border-strong")
-                } else {
-                    t.c("border-subtle")
-                })
-                .hover(|s| s.bg(t.c("shell-hover")))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.add_agent_harness_idx = i;
-                    this.settings.add_agent_use_default = can_def;
-                    this.settings.add_agent_error = None;
-                    cx.notify();
-                }))
-                .child(icon(m, 14., agent_mark_color(m, t)))
-                .child(
-                    div()
-                        .text_size(px(t.ui - 0.5))
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(t.c("shell-ink"))
-                        .child(SharedString::from(h.harness_name.clone())),
-                )
-                .when_some(h.version.as_ref(), |el, ver| {
-                    el.child(
-                        div()
-                            .text_size(px(t.ui - 2.))
-                            .text_color(t.c("shell-faint"))
-                            .child(format!("v{ver}")),
-                    )
-                }),
-        );
-    }
-    panel = panel.child(
-        col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .text_size(px(t.ui - 1.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.c("shell-muted"))
-                    .child("Harness"),
-            )
-            .child(harness_row),
-    );
-
-    // Configuration mode toggle (if both default and new are available)
-    if chosen.can_use_default && chosen.multi_agent {
-        panel = panel.child(
-            row()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .text_size(px(t.ui - 0.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("shell-ink"))
-                        .child(t.tr("Configuration", "配置")),
-                )
-                .child(segmented(
-                    t,
-                    "seg-add-folder",
-                    use_default,
-                    &[
-                        (true, t.tr("Use existing", "沿用现有配置")),
-                        (false, t.tr("New folder", "新建独立目录")),
-                    ],
-                    cx,
-                    |this, def, _, cx| {
-                        this.settings.add_agent_use_default = def;
-                        cx.notify();
-                    },
-                )),
-        );
-    }
-
-    // Name + badge color (when creating a new multi-agent profile)
-    if !use_default && let Some(inp) = &this.settings.agent_name_input {
-        let mut swatches = row().gap(px(6.));
-        for (ci, color) in AGENT_COLORS.iter().copied().enumerate() {
-            let picked = this.settings.add_agent_color == color;
-            swatches = swatches.child(
-                div()
-                    .id(("add-agent-color", ci))
-                    .role(gpui::Role::Button)
-                    .cursor_pointer()
-                    .w(px(16.))
-                    .h(px(16.))
-                    .rounded(px(999.))
-                    .bg(agent_badge_color(color, t))
-                    .when(picked, |el| {
-                        el.border(px(2.)).border_color(t.c("shell-strong"))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings.add_agent_color = color;
-                        cx.notify();
-                    })),
-            );
+impl Workbench {
+    pub(super) fn open_settings_agent(
+        &mut self,
+        id: &str,
+        live: bool,
+        auto_compact: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_settings.agents_extra.confirm_logout = None;
+        self.settings.subpage = Some(SubPage::AgentDetail(id.to_string()));
+        self.settings.open_menu = None;
+        self.live_settings.agents_extra.open_compact_menu = None;
+        self.settings.rename_agent_open = false;
+        self.settings.confirm_remove_agent = false;
+        self.settings.scroll_epoch += 1;
+        if live {
+            self.load_live_agent_details(id, cx);
+            if auto_compact {
+                self.load_live_agent_auto_compact(id, cx);
+            }
         }
-        panel = panel.child(
-            col()
-                .gap(px(6.))
-                .child(
-                    row()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(t.ui - 1.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("shell-muted"))
-                                .child(t.tr("Name & badge color", "名称与标识色")),
-                        )
-                        .child(swatches),
-                )
-                .child(
-                    row()
-                        .h(px(32.))
-                        .px(px(10.))
-                        .rounded(px(7.))
-                        .bg(t.c("bg-app"))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .child(
-                            Input::new(inp)
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .px_0()
-                                .py_0()
-                                .w_full()
-                                .text_size(px(t.ui))
-                                .text_color(t.c("shell-ink")),
-                        ),
-                ),
-        );
+        cx.notify();
     }
-
-    if let Some(err) = &this.settings.add_agent_error {
-        panel = panel.child(
-            div()
-                .text_size(px(t.ui - 1.))
-                .text_color(t.c("danger"))
-                .child(SharedString::from(err.clone())),
-        );
-    }
-
-    let submit_color = this.settings.add_agent_color;
-    panel = panel.child(
-        row()
-            .justify_end()
-            .gap(px(8.))
-            .child(secondary_btn(
-                t,
-                "btn-add-agent-cancel",
-                t.tr("Cancel", "取消"),
-                None,
-                cx,
-                |this, _, cx| {
-                    this.settings.add_agent_open = false;
-                    this.settings.add_agent_error = None;
-                    cx.notify();
-                },
-            ))
-            .child(primary_btn(
-                t,
-                "btn-add-agent-submit",
-                if busy {
-                    t.tr("Adding…", "正在添加…")
-                } else {
-                    t.tr("Add agent", "添加智能体")
-                },
-                None,
-                cx,
-                move |this, _, cx| {
-                    if busy {
-                        return;
-                    }
-                    let raw_name = this
-                        .settings
-                        .agent_name_input
-                        .as_ref()
-                        .map(|inp| inp.read(cx).value().trim().to_owned())
-                        .unwrap_or_default();
-                    if !use_default && raw_name.is_empty() {
-                        this.settings.add_agent_error = Some(
-                            this.theme
-                                .tr("Enter a name for this agent.", "请输入智能体名称。")
-                                .to_owned(),
-                        );
-                        cx.notify();
-                        return;
-                    }
-                    if live {
-                        let payload = if use_default {
-                            json!({
-                                "action": "agentAdd",
-                                "harnessId": chosen_harness_id,
-                                "mode": "default"
-                            })
-                        } else {
-                            json!({
-                                "action": "agentAdd",
-                                "harnessId": chosen_harness_id,
-                                "mode": "new",
-                                "name": raw_name,
-                                "color": submit_color
-                            })
-                        };
-                        this.run_live_agent_action("add", payload, cx);
-                    } else {
-                        let slug: String = raw_name
-                            .to_lowercase()
-                            .chars()
-                            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                            .collect();
-                        let new_id = format!(
-                            "{chosen_harness_id}~{}",
-                            if slug.is_empty() { "profile" } else { &slug }
-                        );
-                        let harness_static: &'static str = match chosen_harness_id.as_str() {
-                            "claude-code" => "claude-code",
-                            "codex" => "codex",
-                            "antigravity" => "antigravity",
-                            _ => "opencode",
-                        };
-                        let harness_label: &'static str = match chosen_harness_id.as_str() {
-                            "claude-code" => "Claude Code",
-                            "codex" => "Codex",
-                            "antigravity" => "Google Antigravity",
-                            _ => "OpenCode",
-                        };
-                        let display_name = if use_default {
-                            chosen_harness_name.clone()
-                        } else {
-                            raw_name
-                        };
-                        this.settings.preview_agents.push(PreviewAgentProfile {
-                            id: new_id.clone(),
-                            name: display_name,
-                            harness_id: harness_static,
-                            harness_name: harness_label,
-                            version: "1.0.0",
-                            is_default: false,
-                            disabled: false,
-                            color: Some(submit_color),
-                            account_email: None,
-                            account_label: None,
-                            account_tier: None,
-                            account_kind: "none",
-                            reports_limits: true,
-                            primary_window: None,
-                            model_idx: 0,
-                            start_mode: None,
-                            autocompact_pct: 85,
-                        });
-                        this.settings.add_agent_open = false;
-                        this.settings.add_agent_error = None;
-                        this.settings.subpage = Some(SubPage::AgentDetail(new_id));
-                        this.settings.scroll_epoch += 1;
-                        cx.notify();
-                    }
-                },
-            )),
-    );
-
-    panel
 }
 
 fn render_agent_detail_page(
@@ -2766,7 +2043,7 @@ fn render_agent_detail_page(
     live: bool,
     agent_id: &str,
     agents: &[AgentViewItem],
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = this.theme;
@@ -2806,6 +2083,20 @@ fn render_agent_detail_page(
         this.load_live_agent_auto_compact(&agent.id, cx);
     }
 
+    if !this.is_remote_workspace() {
+        let saved = if live {
+            agent.proxy.clone()
+        } else {
+            this.live_settings
+                .agents_extra
+                .preview_proxy
+                .get(&agent.id)
+                .cloned()
+        };
+        this.ensure_agent_proxy(Some(&agent.id), saved, window, cx);
+    }
+    let provider_section =
+        super::providers::agent_section(this, &agent.id, &agent.name, &agent.harness_id, cx);
     let flashed = this.settings.row_state();
     let open_menu = this.settings.open_menu;
     let show_left = this.settings.usage_show_left;
@@ -2826,7 +2117,7 @@ fn render_agent_detail_page(
     let (dot_color, status_text) = if agent.disabled {
         (
             t.c("shell-faint"),
-            format!("{} · {on_harness}", t.tr("Turned off", "已停用")),
+            format!("{} · {on_harness}", t.setting("agents.turnedOff")),
         )
     } else if agent.state == "failed" {
         (
@@ -2836,7 +2127,10 @@ fn render_agent_detail_page(
     } else if agent.state == "sign_in" {
         (
             t.c("warning"),
-            format!("{} · {on_harness}", t.tr("Sign-in required", "需要登录")),
+            format!(
+                "{} · {on_harness}",
+                t.setting("agents.providers.needsSignIn")
+            ),
         )
     } else if agent.state == "missing" {
         (
@@ -2938,7 +2232,7 @@ fn render_agent_detail_page(
                                     el.child(status_pill(
                                         t,
                                         PillTone::Neutral,
-                                        t.tr("Default", "默认"),
+                                        t.setting("agents.default"),
                                     ))
                                 })
                                 .child(
@@ -3012,7 +2306,7 @@ fn render_agent_detail_page(
                 actions = actions.child(primary_btn(
                     t,
                     "btn-agent-install-head",
-                    t.tr("Install", "安装"),
+                    t.setting("agents.install.button"),
                     None,
                     cx,
                     move |this, _, cx| this.open_live_agent_install_confirm(&install_id, cx),
@@ -3163,17 +2457,11 @@ fn render_agent_detail_page(
         "agent-detail-enabled",
         flashed,
         true,
-        t.tr("Enabled", "启用"),
+        t.setting("agents.enable.name"),
         Some(if currently_enabled {
-            t.tr(
-                "Available in New session and for routines.",
-                "可以在新会话和定时任务里选它。",
-            )
+            t.setting("agents.enable.on")
         } else {
-            t.tr(
-                "Turned off: it never starts and is not offered where an agent is chosen. Its sessions, login and configuration stay.",
-                "已停用：不会启动，也不在选智能体的地方列出；会话、登录和配置都留着。",
-            )
+            t.setting("agents.enable.off")
         }),
         switch_btn(
             t,
@@ -3218,11 +2506,12 @@ fn render_agent_detail_page(
         || agent.account_email.is_some()
         || agent.api_key_set.is_some()
         || agent.isolation_mode.is_some()
+        || !agent.sign_in_methods.is_empty()
+        || agent.google_sign_in.is_some()
         || (agent.can_logout && agent.signed_in);
 
     let account_section = has_account_rows.then(|| {
         let refresh_acc_id = agent.id.clone();
-        let logout_id = agent.id.clone();
         let mut acc_card = card(t, false);
         let mut first = true;
         if let Some(label) = &account_label {
@@ -3234,7 +2523,7 @@ fn render_agent_detail_page(
                 flashed,
                 first,
                 if is_plan {
-                    t.tr("Plan", "套餐")
+                    t.setting("agents.plan")
                 } else {
                     t.tr("Sign-in method", "登录方式")
                 },
@@ -3268,17 +2557,11 @@ fn render_agent_detail_page(
                 "agent-detail-isolation",
                 flashed,
                 first,
-                t.tr("Credential storage", "凭据隔离方式"),
+                t.setting("agents.antigravity.isolationRow"),
                 Some(if is_file {
-                    t.tr(
-                        "Stored only in this folder's local token file; never touches the system keyring or other accounts.",
-                        "仅保存在该账号目录的本地令牌文件中，绝不触碰系统钥匙串或其他账号。",
-                    )
+                    t.setting("agents.antigravity.isolationFileHint")
                 } else {
-                    t.tr(
-                        "Uses this computer's system keyring shared with your terminal agy and Antigravity apps.",
-                        "使用本机系统钥匙串，与终端中的 agy 及 Antigravity 应用共享登录状态。",
-                    )
+                    t.setting("agents.antigravity.isolationKeychainHint")
                 }),
                 status_pill(
                     t,
@@ -3288,74 +2571,32 @@ fn render_agent_detail_page(
                         PillTone::Neutral
                     },
                     if is_file {
-                        t.tr("Isolated file · 0600", "独立文件 · 0600")
+                        t.setting("agents.antigravity.isolationBadgeFile")
                     } else {
-                        t.tr("System keyring", "系统钥匙串")
+                        t.setting("agents.antigravity.isolationBadgeKeychain")
                     },
                 ),
             ));
             first = false;
         }
-        if let Some(key_set) = agent.api_key_set {
+        if live
+            && !this.is_remote_workspace()
+            && let Some(key_set) = agent.api_key_set
+        {
+            let (description, buttons) = keys::controls(t, agent, key_set, busy, cx);
             acc_card = acc_card.child(setting_row(
                 t,
                 "agent-detail-apikey",
                 flashed,
                 first,
-                "API key",
-                Some(if key_set {
-                    t.tr(
-                        "Set in this agent’s configuration folder.",
-                        "已保存在该智能体的配置目录中。",
-                    )
-                } else {
-                    t.tr(
-                        "Your own key and provider, in place of a sign-in.",
-                        "用你自己的 key 和 API，代替登录。",
-                    )
-                }),
-                status_pill(
-                    t,
-                    if key_set {
-                        PillTone::Success
-                    } else {
-                        PillTone::Neutral
-                    },
-                    if key_set {
-                        t.tr("Set", "已设置")
-                    } else {
-                        t.tr("Not set", "未设置")
-                    },
-                ),
+                t.setting("agents.key.row"),
+                Some(&description),
+                buttons,
             ));
             first = false;
         }
-        if live && agent.can_logout && agent.signed_in && !agent.disabled {
-            acc_card = acc_card.child(setting_row(
-                t,
-                "agent-detail-signout",
-                flashed,
-                first,
-                t.tr("Sign-in", "登录"),
-                Some(t.tr(
-                    "The harness signs in itself, in a terminal; Kettu never sees the credentials.",
-                    "由 Harness 自己在终端里登录，Kettu 不经手凭据。",
-                )),
-                danger_btn(
-                    t,
-                    "btn-agent-logout",
-                    t.tr("Sign out", "退出登录"),
-                    false,
-                    cx,
-                    move |this, _, cx| {
-                        this.run_live_agent_action(
-                            "logout",
-                            json!({"action": "agentLogout", "agentId": logout_id}),
-                            cx,
-                        );
-                    },
-                ),
-            ));
+        if live && !agent.disabled {
+            acc_card = signin::rows(this, agent, acc_card, first, cx);
         }
         col()
             .child(group_head(
@@ -3461,12 +2702,12 @@ fn render_agent_detail_page(
                     "agent-detail-check-limits",
                     flashed,
                     true,
-                    t.tr("Plan limits", "套餐限额"),
+                    t.setting("agents.planLimits"),
                     None,
                     secondary_btn(
                         t,
                         "btn-check-limits",
-                        t.tr("Check plan limits", "查看套餐限额"),
+                        t.setting("agents.checkLimits"),
                         None,
                         cx,
                         move |this, _, cx| {
@@ -3496,7 +2737,7 @@ fn render_agent_detail_page(
         col()
             .child(group_head(
                 t,
-                t.tr("Plan usage", "套餐用量"),
+                t.setting("agents.usage"),
                 None,
                 header_right,
                 None,
@@ -3546,11 +2787,15 @@ fn render_agent_detail_page(
             .child(ghost_btn(
                 t,
                 "btn-open-harness-from-agent",
-                t.tr("Open", "打开"),
+                t.setting("agents.openHarnessButton"),
                 cx,
-                |this, _, cx| {
-                    this.settings.open_section(SectionId::Harnesses);
-                    cx.notify();
+                {
+                    let harness = agent.harness_id.clone();
+                    move |this, _, cx| {
+                        this.settings.open_section(SectionId::Harnesses);
+                        this.settings.subpage = Some(SubPage::HarnessDetail(harness.clone()));
+                        cx.notify();
+                    }
                 },
             )),
     ));
@@ -3584,7 +2829,7 @@ fn render_agent_detail_page(
                 "agent-detail-start-mode",
                 flashed,
                 false,
-                t.tr("Mode for new sessions", "新会话的模式"),
+                t.setting("agents.startMode.name"),
                 Some(t.tr(
                     "The permission mode new sessions start in, regardless of the project’s own setting.",
                     "新会话一开始使用的权限模式，不论项目自己的设置怎么写。",
@@ -3609,6 +2854,12 @@ fn render_agent_detail_page(
                     cx,
                 ))
             });
+    }
+
+    if !this.is_remote_workspace()
+        && let Some(proxy) = &this.settings.agent_proxy
+    {
+        cfg_card = cfg_card.child(proxy.detail(this, cx));
     }
 
     // Live auto-compact configuration (driven by real host capabilities + readback)
@@ -3693,6 +2944,64 @@ fn render_agent_detail_page(
                     },
                 ),
             ));
+    }
+
+    if agent.harness_id == "antigravity"
+        && !agent.is_default
+        && agent.isolation_mode.as_deref() == Some("file")
+    {
+        let id = agent.id.clone();
+        let shared = agent.isolation_shared_config.unwrap_or_else(|| {
+            this.live_settings
+                .agents_extra
+                .shared_preview
+                .get(&id)
+                .copied()
+                .unwrap_or(false)
+        });
+        cfg_card = cfg_card.child(setting_row(
+            t,
+            "agent-detail-shared-config",
+            flashed,
+            false,
+            t.setting("agents.antigravity.configModeRow"),
+            Some(t.setting(if shared {
+                "agents.antigravity.configSharedHint"
+            } else {
+                "agents.antigravity.configIsolatedHint"
+            })),
+            segmented(
+                t,
+                "agent-shared-config",
+                shared,
+                &[
+                    (false, t.setting("agents.antigravity.configIsolatedShort")),
+                    (true, t.setting("agents.antigravity.configSharedShort")),
+                ],
+                cx,
+                move |this, next, _, cx| {
+                    if busy || shared == next {
+                        return;
+                    }
+                    let Some(SubPage::AgentDetail(id)) = this.settings.subpage.clone() else {
+                        return;
+                    };
+                    if live {
+                        this.run_live_agent_action(
+                            "setSharedConfig",
+                            json!({"action":"agentSetSharedConfig","agentId":id,"shared":next}),
+                            cx,
+                        );
+                    } else {
+                        this.live_settings
+                            .agents_extra
+                            .shared_preview
+                            .insert(id.clone(), next);
+                        cx.notify();
+                    }
+                },
+            ),
+        ));
     }
 
     // Config places loaded from `agents.details` in live mode
@@ -3791,7 +3100,33 @@ fn render_agent_detail_page(
                             cx,
                         );
                     } else {
+                        if let Some(profile) = this
+                            .settings
+                            .preview_agents
+                            .iter()
+                            .find(|a| a.id == remove_id)
+                        {
+                            this.settings.harness.registered(profile.harness_id);
+                        }
                         this.settings.preview_agents.retain(|a| a.id != remove_id);
+                        if this.settings.default_agent_id.as_ref() == Some(&remove_id) {
+                            this.settings.default_agent_id = None;
+                        }
+                        this.live_settings
+                            .agents_extra
+                            .preview_proxy
+                            .remove(&remove_id);
+                        this.live_settings
+                            .agents_extra
+                            .preview_pinned
+                            .remove(&remove_id);
+                        this.live_settings
+                            .agents_extra
+                            .shared_preview
+                            .remove(&remove_id);
+                        if let Some(snapshot) = &mut this.live_providers.snapshot {
+                            snapshot.agents.retain(|a| a.agent_id != remove_id);
+                        }
                         this.settings.confirm_remove_agent = false;
                         this.settings.subpage = None;
                         this.settings.scroll_epoch += 1;
@@ -3820,11 +3155,8 @@ fn render_agent_detail_page(
         "agent-detail-remove",
         flashed,
         danger_first,
-        t.tr("Remove agent", "移除智能体"),
-        Some(t.tr(
-            "Its sessions stay, but can’t continue.",
-            "它的会话会留着，但不能再继续。",
-        )),
+        t.setting("agents.remove.name"),
+        Some(t.setting("agents.remove.description")),
         remove_ctrl,
     ));
 
@@ -3861,6 +3193,7 @@ fn render_agent_detail_page(
         .when_some(detail_task_notice, |el, notice| el.child(notice))
         .child(enable_card)
         .when_some(account_section, |el, sec| el.child(sec))
+        .when_some(provider_section, |el, sec| el.child(sec))
         .when_some(usage_section, |el, sec| el.child(sec))
         .when_some(favorites_section, |el, sec| el.child(sec))
         .child(group_head(
@@ -3883,20 +3216,15 @@ fn env_source_label(source: &str, t: Theme) -> &'static str {
     }
 }
 
-fn render_host_cli_toolbar(
+pub(super) fn render_host_cli_toolbar(
     this: &Workbench,
     env: Option<&LiveEnvironmentInfo>,
-    agents: &[AgentViewItem],
+    update_count: usize,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = this.theme;
     let active_action = this.live_settings.active_agent_action();
     let busy = this.live_settings.agents_action_token.is_some();
-    let update_count = agents
-        .iter()
-        .filter(|a| a.update_available && !a.update_skipped)
-        .count();
-
     let mut summary_parts: Vec<String> = Vec::new();
     if let Some(env) = env {
         summary_parts.push(env_source_label(&env.source, t).to_owned());
@@ -4055,7 +3383,7 @@ fn render_host_cli_toolbar(
                 .child(ghost_btn(
                     t,
                     "btn-dismiss-updates-note",
-                    t.tr("Dismiss", "关闭"),
+                    t.setting("agents.task.dismiss"),
                     cx,
                     |this, _, cx| {
                         this.live_settings.agents_extra.last_updates_note = None;
@@ -4099,7 +3427,7 @@ fn render_host_cli_toolbar(
                         .child(ghost_btn(
                             t,
                             "btn-dismiss-env-err",
-                            t.tr("Dismiss", "关闭"),
+                            t.setting("agents.task.dismiss"),
                             cx,
                             |this, _, cx| {
                                 this.live_settings.agents_extra.last_env_error = None;
@@ -4194,7 +3522,7 @@ fn render_agent_cli_update_row(
     } else if agent.cli_found == Some(false) {
         status_pill(t, PillTone::Neutral, t.tr("Missing", "未找到")).into_any_element()
     } else if agent.update_checked_at.is_some() {
-        status_pill(t, PillTone::Success, t.tr("Up to date", "已是最新")).into_any_element()
+        status_pill(t, PillTone::Success, t.setting("agents.update.upToDate")).into_any_element()
     } else {
         status_pill(t, PillTone::Neutral, t.tr("Installed", "已检测")).into_any_element()
     };
@@ -4296,157 +3624,6 @@ fn source_kind_label(source: &str, t: Theme) -> &'static str {
     }
 }
 
-fn render_list_row_task_action(
-    this: &Workbench,
-    t: Theme,
-    idx: usize,
-    agent: &AgentViewItem,
-    cx: &mut Context<Workbench>,
-) -> Option<AnyElement> {
-    let local_run = this.live_settings.agents_extra.running_task_for(&agent.id);
-    let effective_running = agent.task_state.as_deref() == Some("running") || local_run.is_some();
-    let cancelling_this = this.live_settings.agents_extra.cancelling_for(&agent.id);
-    if effective_running {
-        let cancel_id = agent.id.clone();
-        let is_update = match (agent.task_kind.as_deref(), local_run) {
-            (Some(kind), _) => kind == "update",
-            (None, Some(run)) => run.is_update,
-            (None, None) => false,
-        };
-        let label = if is_update {
-            t.tr("Updating…", "更新中…")
-        } else {
-            t.tr("Installing…", "安装中…")
-        };
-        return Some(
-            row()
-                .flex_shrink_0()
-                .gap(px(6.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(status_pill(t, PillTone::Accent, label))
-                .child(ghost_btn(
-                    t,
-                    ("btn-row-cancel-task", idx),
-                    if cancelling_this {
-                        t.tr("Cancelling…", "取消中…")
-                    } else {
-                        t.tr("Cancel", "取消")
-                    },
-                    cx,
-                    move |this, _, cx| {
-                        cx.stop_propagation();
-                        if !cancelling_this {
-                            this.cancel_live_agent_task(&cancel_id, "running", is_update, cx);
-                        }
-                    },
-                ))
-                .into_any_element(),
-        );
-    }
-    if agent.task_has_error {
-        let retry_id = agent.id.clone();
-        let dismiss_id = agent.id.clone();
-        let is_update = agent.task_kind.as_deref() == Some("update");
-        let badge = if is_update {
-            t.tr("Update failed", "更新失败")
-        } else {
-            t.tr("Install failed", "安装失败")
-        };
-        return Some(
-            row()
-                .flex_shrink_0()
-                .flex_wrap()
-                .gap(px(6.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(status_pill(t, PillTone::Warning, badge))
-                .child(secondary_btn(
-                    t,
-                    ("btn-row-retry-task", idx),
-                    t.tr("Retry", "重试"),
-                    Some("RefreshIcon"),
-                    cx,
-                    move |this, _, cx| {
-                        cx.stop_propagation();
-                        if is_update {
-                            this.open_live_agent_update_confirm(&retry_id, cx);
-                        } else {
-                            this.open_live_agent_install_confirm(&retry_id, cx);
-                        }
-                    },
-                ))
-                .child(ghost_btn(
-                    t,
-                    ("btn-row-dismiss-task", idx),
-                    if cancelling_this {
-                        t.tr("Clearing…", "清除中…")
-                    } else {
-                        t.tr("Dismiss", "清除")
-                    },
-                    cx,
-                    move |this, _, cx| {
-                        cx.stop_propagation();
-                        if !cancelling_this {
-                            this.cancel_live_agent_task(&dismiss_id, "failed", is_update, cx);
-                        }
-                    },
-                ))
-                .into_any_element(),
-        );
-    }
-    if agent.can_install {
-        let install_id = agent.id.clone();
-        return Some(
-            row()
-                .flex_shrink_0()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(secondary_btn(
-                    t,
-                    ("btn-row-install", idx),
-                    t.tr("Install", "安装"),
-                    None,
-                    cx,
-                    move |this, _, cx| {
-                        cx.stop_propagation();
-                        this.open_live_agent_install_confirm(&install_id, cx);
-                    },
-                ))
-                .into_any_element(),
-        );
-    }
-    if agent.can_update && !agent.update_skipped {
-        let update_id = agent.id.clone();
-        let label = match agent.managed_update_version.as_deref() {
-            Some(ver) if !agent.update_downgrade => {
-                if t.zh {
-                    format!("更新 v{ver}")
-                } else {
-                    format!("Update v{ver}")
-                }
-            }
-            _ if agent.update_downgrade => t.tr("Switch", "切换").to_owned(),
-            _ => t.tr("Update", "更新").to_owned(),
-        };
-        return Some(
-            row()
-                .flex_shrink_0()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(secondary_btn(
-                    t,
-                    ("btn-row-update", idx),
-                    &label,
-                    None,
-                    cx,
-                    move |this, _, cx| {
-                        cx.stop_propagation();
-                        this.open_live_agent_update_confirm(&update_id, cx);
-                    },
-                ))
-                .into_any_element(),
-        );
-    }
-    None
-}
-
 fn render_agent_task_notice_card(
     t: Theme,
     agent: &AgentViewItem,
@@ -4467,9 +3644,9 @@ fn render_agent_task_notice_card(
             t.tr("Installing CLI…", "正在安装 CLI…")
         }
     } else if is_update {
-        t.tr("Update failed", "更新失败")
+        t.setting("agents.update.failedTitle")
     } else {
-        t.tr("Install failed", "安装失败")
+        t.setting("agents.install.failedTitle")
     };
 
     let body = if running {
@@ -4622,7 +3799,7 @@ fn render_confirm_fact_row(t: Theme, label: &str, value: String) -> Div {
         )
 }
 
-fn render_agent_task_confirm_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
+pub(super) fn render_agent_task_confirm_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let busy = this.live_settings.agents_action_token.is_some();
     let task_busy = this.live_settings.agents_extra.has_running_task();
@@ -5499,7 +4676,7 @@ fn render_favorite_models_section(
     col()
         .child(group_head(
             t,
-            t.tr("Favorite models", "常用模型"),
+            t.setting("agents.favorites.name"),
             (!active_pins.is_empty()).then_some(active_pins.len()),
             header_right,
             Some(&desc),
@@ -5785,7 +4962,7 @@ fn render_live_auto_compact_rows(
         .get(&agent.id)
         .cloned();
     let open_key = this.live_settings.agents_extra.open_compact_menu.clone();
-    let title = t.tr("Auto-compact", "自动压缩");
+    let title = t.setting("agents.autoCompact.name");
     let auto_word = t.tr("Auto", "自动");
 
     let mut wrapper = col();
@@ -5815,7 +4992,11 @@ fn render_live_auto_compact_rows(
                     "This host or agent does not support configuring auto-compact.",
                     "当前主机或智能体不支持配置自动压缩。",
                 )),
-                status_pill(t, PillTone::Neutral, t.tr("Unsupported", "不支持")),
+                status_pill(
+                    t,
+                    PillTone::Neutral,
+                    t.setting("harnesses.versionWarning.pillUnsupported"),
+                ),
             ));
         }
         LiveAutoCompactLoad::Failed(err) => {
@@ -6102,9 +5283,9 @@ fn render_start_mode_menu(
 
 fn render_config_place_row(t: Theme, place: &LiveAgentConfigPlace) -> Div {
     let name = match place.id.as_str() {
-        "folder" => t.tr("Folder", "目录"),
-        "settings" => t.tr("Settings file", "设置文件"),
-        "instructions" => t.tr("Instructions file", "指令文件"),
+        "folder" => t.setting("agents.config.folder"),
+        "settings" => t.setting("agents.config.settings"),
+        "instructions" => t.setting("agents.config.instructions"),
         other => other,
     };
     let desc = place.env_var.as_ref().map(|env| {

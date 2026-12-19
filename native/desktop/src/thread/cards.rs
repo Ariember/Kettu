@@ -354,7 +354,7 @@ pub(super) fn render_user_message(
         .min_w_0()
         .max_w_full()
         .gap(px(6.0))
-        .font_family(settings.prose_family())
+        .font(settings.prose_font())
         .text_size(px(t.prose))
         .line_height(px(t.prose * 1.55))
         .text_color(t.c("message-user-fg"));
@@ -495,7 +495,7 @@ pub(super) fn render_user_message(
                             .pt(px(2.0))
                             .pb(px(9.0))
                             .overflow_x_scroll()
-                            .font_family(settings.code_family())
+                            .font(settings.code_font())
                             .text_size(px(settings.code_px()))
                             .line_height(px(19.5))
                             .text_color(t.c("text-primary"))
@@ -529,9 +529,23 @@ pub(super) fn render_user_message(
             div()
                 .max_w(px(bubble_max))
                 .min_w_0()
-                .px(px(14.0))
-                .py(px(8.))
-                .rounded(px(12.))
+                .px(px(crate::settings::themes::length(
+                    "message-user-padding-x",
+                    14.,
+                )))
+                .py(px(crate::settings::themes::length(
+                    "message-user-padding-y",
+                    8.,
+                )))
+                .rounded(px(crate::settings::themes::radius(
+                    "message-user-radius",
+                    12.,
+                )))
+                .border(px(crate::settings::themes::length(
+                    "message-user-border-width",
+                    0.,
+                )))
+                .border_color(t.c("message-user-border"))
                 .bg(t.c("message-user-bg"))
                 .child(bubble_body),
         )
@@ -1854,8 +1868,7 @@ pub(super) fn render_tool_message(
                                     .min_w_0()
                                     .truncate()
                                     .when(opts.info.is_some(), |d| {
-                                        d.font_family(settings.code_family())
-                                            .text_size(px(t.ui - 1.))
+                                        d.font(settings.code_font()).text_size(px(t.ui - 1.))
                                     })
                                     .text_color(if active_running {
                                         t.c("text-primary")
@@ -2002,7 +2015,7 @@ pub(super) fn render_tool_message(
                         div()
                             .w_full()
                             .min_w_0()
-                            .font_family(settings.prose_family())
+                            .font(settings.prose_font())
                             .text_size(px(prose_size))
                             .line_height(px(prose_lh))
                             .text_color(t.c("text-secondary"))
@@ -2209,7 +2222,7 @@ pub(super) fn render_tool_message(
                 .py(px(10.0))
                 .bg(t.c("bg-code-block"))
                 .overflow_x_scroll()
-                .font_family(settings.code_family())
+                .font(settings.code_font())
                 .text_size(px(settings.code_px()))
                 .line_height(px(19.5))
                 .text_color(t.c("text-primary"))
@@ -2634,7 +2647,7 @@ pub(super) fn render_permission_message(
                         d.child(
                             div()
                                 .min_w_0()
-                                .font_family(settings.code_family())
+                                .font(settings.code_font())
                                 .text_size(px(12.))
                                 .line_height(px(16.0))
                                 .text_color(if is_origin {
@@ -2701,7 +2714,7 @@ pub(super) fn render_permission_message(
     let target_text = div()
         .flex_1()
         .min_w_0()
-        .font_family(settings.code_family())
+        .font(settings.code_font())
         .font_weight(FontWeight::MEDIUM)
         .text_size(px(settings.code_px()))
         .line_height(px(18.));
@@ -2911,7 +2924,7 @@ pub(super) fn render_permission_message(
                                 .inset(),
                         ])
                         .overflow_x_scroll()
-                        .font_family(settings.code_family())
+                        .font(settings.code_font())
                         .text_size(px(settings.code_px()))
                         .line_height(px(18.))
                         .text_color(t.c("thread-ink"))

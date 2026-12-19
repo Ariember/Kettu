@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import console from 'node:console'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -424,6 +424,127 @@ export async function verifyLiveAdminStorage(AdminService) {
         }),
       { name: 'PreviewError', code: 'not_found' },
     )
+
+    // The bound desktop may clear its own rotated GPUI logs and ask its
+    // live reader/writer to rebuild the derived index. No operation receives
+    // arbitrary paths, touches the active journal, or deletes the current DB.
+    const rotated = path.join(profile, 'logs', 'gpui-2026-04-03.1.log')
+    const verbose = path.join(profile, 'logs', 'verbose-gpui-2026-04-03.1.log')
+    const activeLog = path.join(profile, 'logs', 'gpui-2026-04-03.log')
+    const unrelated = path.join(profile, 'logs', 'another-app.1.log')
+    const hardlink = path.join(profile, 'logs', 'gpui-2026-04-02.1.log')
+    const rotatedBytes =
+      (await writeSized(rotated, 'r'.repeat(100))) + (await writeSized(verbose, 'v'.repeat(50)))
+    await writeSized(activeLog, 'active')
+    await writeSized(unrelated, 'other')
+    await link(outsideDoc, hardlink)
+    let journalLock = false
+    let builds = 0
+    let failRebuild = false
+    const owner = {
+      profile,
+      journal: {
+        journalState: 'recording',
+        async withRotatedLogs(dir, operation) {
+          assert.equal(dir, profile)
+          assert.equal(journalLock, false)
+          journalLock = true
+          try {
+            return await operation()
+          } finally {
+            journalLock = false
+          }
+        },
+      },
+      rebuildSearchIndex: async () => {
+        builds++
+        if (failRebuild) throw new Error('worker failed ' + SECRET_MARKER)
+        assert(journalLock)
+        assert.equal(await sha256File(searchActive), searchHashBefore)
+        assert.equal(await sha256File(threadsFile), threadsHashBefore)
+        await writeSized(searchActive, 'R'.repeat(128))
+      },
+    }
+    const bound = new AdminService(makeCtx(profile), { storageOwner: owner })
+    const boundScan = () => bound.handle(0, ++token, { action: 'storageScan' })
+    const recording = assertNoPathOrSecretLeak(await boundScan(), forbidden)
+    const journal = recording.scan.categories.find((c) => c.id === 'rotatedLogs')
+    assert.equal(journal.cleanable, false)
+    assert.equal(journal.disabledReason, 'recording')
+    assert.equal(journal.bytes, rotatedBytes)
+    owner.journal.journalState = 'unavailable'
+    const unavailable = await boundScan()
+    assert.equal(
+      unavailable.scan.categories.find((c) => c.id === 'rotatedLogs').disabledReason,
+      'no_process_log_dir',
+    )
+    owner.journal.journalState = 'available'
+    const firstOwned = assertNoPathOrSecretLeak(await boundScan(), forbidden)
+    assert.equal(firstOwned.scan.cleanableBytes, rotatedBytes + searchBytes)
+    const owned = new Map(firstOwned.scan.categories.map((c) => [c.id, c]))
+    for (const name of ['rotatedLogs', 'searchIndex']) {
+      assert.equal(owned.get(name).cleanable, true)
+      assert.equal(owned.get(name).disabledReason, null)
+    }
+    assert.equal(owned.get('rotatedLogs').fileCount, 2)
+    assert.equal(owned.get('rotatedLogs').bytes, rotatedBytes)
+    assert.equal(owned.get('searchIndex').rebuilds, true)
+    assert.equal(owned.get('threads').cleanable, false)
+    assert.equal(owned.get('staleUpdates').cleanable, false)
+    const cleanOwned = (changes = {}) =>
+      bound.handle(0, ++token, {
+        action: 'storageClean',
+        categories: ['rotatedLogs', 'searchIndex'],
+        confirmed: true,
+        expectedRevision: firstOwned.revision,
+        expectedBytes: rotatedBytes + searchBytes,
+        expectedFileCount: 4,
+        ...changes,
+      })
+    await assert.rejects(cleanOwned({ confirmed: false }), { code: 'invalid_request' })
+    await assert.rejects(cleanOwned({ expectedFileCount: 3 }), { code: 'conflict' })
+    await assert.rejects(cleanOwned({ path: outsideDoc }), { code: 'unexpected_field' })
+    assert.equal(builds, 0)
+    assert(existsSync(rotated) && existsSync(verbose) && existsSync(searchLegacy))
+    const [done, replay] = await Promise.allSettled([cleanOwned(), cleanOwned()])
+    assert.equal(done.status, 'fulfilled')
+    assert.equal(replay.status, 'rejected')
+    assert.equal(replay.reason.code, 'conflict')
+    const cleaned = assertNoPathOrSecretLeak(done.value, forbidden)
+    assert.equal(cleaned.result.partialFailure, false)
+    assert.equal(cleaned.result.freedBytes, rotatedBytes + searchBytes - 128)
+    assert.equal(cleaned.scan.cleanableBytes, 128)
+    assert.equal(builds, 1)
+    assert(!existsSync(rotated) && !existsSync(verbose) && !existsSync(searchLegacy))
+    assert.equal(await readFile(activeLog, 'utf8'), 'active')
+    assert.equal(await readFile(unrelated, 'utf8'), 'other')
+    assert.equal(await sha256File(hardlink), outsideHash)
+    assert.equal(await sha256File(outsideDoc), outsideHash)
+    assert.equal(await sha256File(threadsFile), threadsHashBefore)
+    failRebuild = true
+    const failed = assertNoPathOrSecretLeak(
+      await cleanOwned({
+        expectedRevision: cleaned.revision,
+        categories: ['searchIndex'],
+        expectedBytes: 128,
+        expectedFileCount: 1,
+      }),
+      forbidden,
+    )
+    assert.equal(failed.result.partialFailure, true)
+    assert.equal(failed.result.items[0].errorCode, 'cleanup_failed')
+    assert.equal(builds, 2)
+    assert.equal(await readFile(searchActive, 'utf8'), 'R'.repeat(128))
+    await bound.close()
+    await assert.rejects(boundScan(), { code: 'operation_restricted' })
+    const wrongOwner = new AdminService(makeCtx(profile), {
+      storageOwner: { ...owner, profile: outsideDir },
+    })
+    await assert.rejects(wrongOwner.handle(0, 1, { action: 'storageScan' }), {
+      code: 'operation_restricted',
+    })
+    await wrongOwner.close()
+    await service.close()
 
     // 2. Profile containment checks: reject relative, traversal, wrong name, unlocked, leaf/ancestor symlinks, reserved.
     const wrongName = await makeTempProfile(root, 'NotGPUI', true)

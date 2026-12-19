@@ -3,10 +3,17 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
+import { verifyWorkspaceSync } from './live-sync-workspace.test.mjs'
+import { verifyRelaySync } from './live-sync-relay.test.mjs'
+import { verifyBackendPicker } from './live-sync-backends.test.mjs'
+import { verifyVaultReset } from './live-sync-reset.test.mjs'
+import { verifyFreshSync } from './live-sync-start.test.mjs'
+import { verifyHandoff } from './live-sync-handoff.test.mjs'
 
 const ALLOWED_SNAPSHOT_KEYS = new Set([
   'action',
@@ -17,6 +24,11 @@ const ALLOWED_SNAPSHOT_KEYS = new Set([
   'pulled',
   'pushed',
   'backupCount',
+  'backups',
+  'usedBytes',
+  'quotaBytes',
+  'rolledBack',
+  'clientConflict',
   'problem',
   'copied',
 ])
@@ -41,6 +53,14 @@ function verifyWireSnapshot(snap, forbiddenSubstrings = []) {
   assert.equal(typeof snap.hasKey, 'boolean')
   for (const key of Object.keys(snap)) {
     assert.ok(ALLOWED_SNAPSHOT_KEYS.has(key), `Unexpected snapshot key: ${key}`)
+  }
+  if (snap.backups) {
+    assert.equal(snap.backups.length, snap.backupCount)
+    for (const backup of snap.backups) {
+      assert.deepEqual(Object.keys(backup).sort(), ['createdAt', 'sizeBytes'])
+      assert.ok(Number.isSafeInteger(backup.createdAt) && backup.createdAt >= 0)
+      assert.ok(Number.isSafeInteger(backup.sizeBytes) && backup.sizeBytes >= 0)
+    }
   }
   const serialized = JSON.stringify(snap)
   assert.ok(!serialized.includes('KTSK-'), 'Snapshot leaked recovery code prefix')
@@ -343,6 +363,8 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     encryptSyncJson,
     decryptSyncJson,
     SyncBackendError,
+    encodeSyncItemId,
+    exportPortableWorkspace,
   } = helpers
 
   if (SAFE_SYNC_SETTINGS_KEYS) {
@@ -373,6 +395,49 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
 
   const root = await mkdtemp(path.join(tmpdir(), 'kettu-config-sync-test-'))
   try {
+    await verifyFreshSync({
+      root,
+      LiveConfigSync,
+      FakeVault,
+      keyFileName,
+      fakeSettings: () =>
+        createFakeSettings(DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch),
+      cipher: createMockCipher().cipher,
+    })
+    await verifyVaultReset({
+      root,
+      fakeSettings: () =>
+        createFakeSettings(DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch),
+      cipher: createMockCipher().cipher,
+      keyFileName,
+    })
+    await verifyWorkspaceSync({
+      root,
+      LiveConfigSync,
+      fakeSettings: () =>
+        createFakeSettings(DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch),
+      vault: new FakeVault(),
+      cipher: createMockCipher().cipher,
+    })
+    await verifyHandoff({
+      root,
+      settings: createFakeSettings(DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch),
+      vault: new FakeVault(),
+      cipher: createMockCipher().cipher,
+    })
+    await verifyBackendPicker({ root, cipher: createMockCipher().cipher })
+    await verifyRelaySync({
+      profile: path.join(root, 'PairedDesktop'),
+      LiveConfigSync,
+      settings: createFakeSettings(DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch),
+      vault: new FakeVault(),
+      cipher: createMockCipher().cipher,
+      encodeSyncItemId,
+      accountHashDir,
+      keyFileName,
+      encryptSyncJson,
+      decryptSyncJson,
+    })
     const profile = path.join(root, 'Kettu GPUI Dev')
     await mkdir(profile, { recursive: true })
 
@@ -429,6 +494,24 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
       [{}, 'invalid_request'],
       [{ action: 'syncReset', confirmed: true, revision: 1 }, 'invalid_request'],
       [{ action: 'syncStatus', extra: true }, 'unexpected_field'],
+      [
+        { action: 'syncCreate', confirmed: true, revision: 1, extras: ['usage'] },
+        'unexpected_field',
+      ],
+      [
+        { action: 'syncNow', confirmed: true, revision: 1, extras: ['usage', 'usage'] },
+        'invalid_request',
+      ],
+      [
+        { action: 'syncNow', confirmed: true, revision: 1, extras: ['credentials'] },
+        'invalid_request',
+      ],
+      [
+        { action: 'syncRollback', confirmed: true, revision: 1, backup: '../data' },
+        'invalid_request',
+      ],
+      [{ action: 'syncRollback', confirmed: true, revision: 1, backup: -1 }, 'invalid_request'],
+      [{ action: 'syncRollback', confirmed: true, revision: 1, backup: 10 }, 'invalid_request'],
       [{ action: 'syncCreate', confirmed: false, revision: 1 }, 'invalid_request'],
       [{ action: 'syncCreate', revision: 1 }, 'invalid_request'],
       [{ action: 'syncCreate', confirmed: true }, 'invalid_request'],
@@ -852,6 +935,10 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.ok(synced1.pulled >= 3)
     assert.ok(synced1.pushed >= 1)
     assert.equal(synced1.backupCount, 1)
+    assert.equal(synced1.backups.length, 1)
+    assert.equal(synced1.quotaBytes, 1024 * 1024)
+    assert.equal(synced1.usedBytes, vaultB.usedBytes())
+    assert.ok(!vaultB.getEntry('settings', 'usage'))
     assert.equal(vaultB.resetCalls, 0)
 
     const afterSync = settings.snapshot()
@@ -898,6 +985,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     })
     assert.equal(remoteAppearance.fields['appearance.colorTheme'].value, 'catppuccin')
     assert.deepEqual(remoteAppearance.fields['appearance.fonts'].value, { ui: 'CustomSans' })
+    assert.equal(remoteAppearance.fields['appearance.appIcon'], undefined)
 
     const remoteNotifications = decryptSyncJson({
       masterKey: masterKeyB,
@@ -943,6 +1031,243 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.equal(settings.snapshot().appearance.textSize, 'large')
     assert.ok(retriedApply.backupCount >= 2)
 
+    // Rollback is local-only. An expired confirmation, an unlisted index or a failed
+    // settings write must not acknowledge a successful restore.
+    const rollback = (revision, backup = 0) =>
+      sync.handle({ action: 'syncRollback', confirmed: true, revision, backup })
+    const statusCalls = vaultB.statusCalls
+    const putCalls = vaultB.putCalls
+    const copiedWithSnapshots = verifyWireSnapshot(
+      await sync.handle({ action: 'syncCopy', confirmed: true, revision: retriedApply.revision }),
+      forbiddenTokens,
+    )
+    assert.equal(copiedWithSnapshots.copied, true)
+    assert.deepEqual(copiedWithSnapshots.backups, retriedApply.backups)
+    assert.equal(copiedWithSnapshots.usedBytes, retriedApply.usedBytes)
+    assert.equal(copiedWithSnapshots.quotaBytes, retriedApply.quotaBytes)
+    await assert.rejects(() => rollback(synced1.revision), { code: 'conflict' })
+    await assert.rejects(() => rollback(copiedWithSnapshots.revision, 9), { code: 'conflict' })
+    settings.failNextApply(new Error(`disk full ${SECRET_CANARY}`))
+    const failedRollback = verifyWireSnapshot(
+      await rollback(copiedWithSnapshots.revision),
+      forbiddenTokens,
+    )
+    assert.equal(failedRollback.problem, 'storage')
+    assert.equal(failedRollback.rolledBack, undefined)
+    assert.equal(settings.snapshot().appearance.textSize, 'large')
+    const rolledBack = verifyWireSnapshot(await rollback(failedRollback.revision), forbiddenTokens)
+    assert.equal(rolledBack.rolledBack, true)
+    assert.notEqual(settings.snapshot().appearance.textSize, 'large')
+    assert.equal(settings.snapshot().general.strictPermissions, true)
+    assert.equal(settings.snapshot().general.sessionTitleConstraints, 'local-only-note')
+    assert.equal(vaultB.statusCalls, statusCalls)
+    assert.equal(vaultB.putCalls, putCalls)
+
+    // Consent covers only this run. Upload only the additional typed display
+    // settings, then change them and run the default sync with no new consent.
+    settings.set((cur) => {
+      cur.appearance.appIcon = 'ink'
+      cur.usage.limits = 'left'
+      cur.usage.fromComputer = true
+      cur.terminal.fontSize = 14
+      cur.terminal.ctrlCopyPaste = true
+      return cur
+    })
+    const expanded = verifyWireSnapshot(
+      await sync.handle({
+        action: 'syncNow',
+        confirmed: true,
+        revision: rolledBack.revision,
+        extras: ['layout', 'usage', 'terminal'],
+      }),
+      forbiddenTokens,
+    )
+    assert.equal(expanded.state, 'ready')
+    const readGroup = (itemId) =>
+      decryptSyncJson({
+        masterKey: masterKeyB,
+        accountId: accountB,
+        domain: 'settings',
+        schemaVersion: 1,
+        itemId,
+        ciphertext: vaultB.getEntry('settings', itemId).ciphertext,
+      }).fields
+    assert.equal(readGroup('appearance')['appearance.appIcon'].value, 'ink')
+    assert.equal(readGroup('usage')['usage.limits'].value, 'left')
+    assert.equal(readGroup('usage')['usage.fromComputer'], undefined)
+    assert.equal(readGroup('terminal')['terminal.fontSize'].value, 14)
+    assert.equal(readGroup('terminal')['terminal.ctrlCopyPaste'], undefined)
+    settings.set((cur) => {
+      cur.appearance.appIcon = 'paper'
+      cur.usage.limits = 'used'
+      cur.terminal.fontSize = 13
+      return cur
+    })
+    const defaultAgain = verifyWireSnapshot(
+      await sync.handle({
+        action: 'syncNow',
+        confirmed: true,
+        revision: expanded.revision,
+      }),
+      forbiddenTokens,
+    )
+    assert.equal(defaultAgain.state, 'ready')
+    assert.equal(readGroup('appearance')['appearance.appIcon'].value, 'ink')
+    assert.equal(readGroup('usage')['usage.limits'].value, 'left')
+    assert.equal(settings.snapshot().appearance.appIcon, 'paper')
+    assert.equal(settings.snapshot().usage.limits, 'used')
+    assert.equal(readGroup('terminal')['terminal.fontSize'].value, 14)
+
+    // Cross-client preferences are a separate, encrypted collection item.
+    // A cursor advanced while off must not hide an existing cloud object.
+    const mobileId = encodeSyncItemId('prefs:default')
+    const mobileWire = {
+      masterKey: masterKeyB,
+      accountId: accountB,
+      domain: 'client-prefs',
+      schemaVersion: 1,
+      itemId: mobileId,
+    }
+    const readMobile = () =>
+      decryptSyncJson({
+        ...mobileWire,
+        ciphertext: vaultB.getEntry('client-prefs', mobileId).ciphertext,
+      }).value.fields
+    const seedMobile = (fields) => {
+      const encrypted = encryptSyncJson({
+        ...mobileWire,
+        vaultGeneration: 1,
+        payload: {
+          kind: 'collection_item',
+          itemId: 'prefs:default',
+          value: { kind: 'client_prefs', fields },
+          lamport: 800,
+          updatedAt: 1_700_000_999_000,
+          deviceId: 'mobile-peer',
+          baseChecksum: null,
+        },
+      })
+      vaultB.seed('client-prefs', mobileId, encrypted.ciphertext)
+    }
+    const doSync = async (before, extras = []) =>
+      verifyWireSnapshot(
+        await sync.handle({
+          action: 'syncNow',
+          confirmed: true,
+          revision: before.revision,
+          extras,
+        }),
+        forbiddenTokens,
+      )
+    const initialMobileFields = exportPortableWorkspace({ settings: settings.snapshot() })[
+      'client-prefs'
+    ]['prefs:default'].fields
+    const localLang = settings.snapshot().general.language
+    const otherLang = localLang === 'en' ? 'zh-CN' : 'en'
+    assert.equal(vaultB.getEntry('client-prefs', mobileId), null)
+    seedMobile({
+      ...initialMobileFields,
+      'general.language': otherLang,
+      'appearance.colorTheme': 'mobile-custom',
+    })
+    const off = await doSync(defaultAgain)
+    assert.equal(off.state, 'ready')
+    assert.equal(settings.snapshot().general.language, localLang)
+    assert.equal(readMobile()['general.language'], otherLang)
+    await assert.rejects(() => doSync(off, ['clientPrefs', 'clientLocal']), { code: 'conflict' })
+    const firstReview = await doSync(off, ['clientPrefs'])
+    assert.equal(firstReview.problem, 'conflict')
+    assert.deepEqual(firstReview.clientConflict, { fields: ['general.language'], usage: false })
+    assert.equal(settings.snapshot().general.language, localLang)
+    assert.equal(readMobile()['general.language'], otherLang)
+    // Mutating either side after review invalidates the old choice.
+    const localZoom = settings.snapshot().appearance.zoom
+    const newZoom = localZoom === 1.25 ? 1 : 1.25
+    settings.set((cur) => {
+      cur.appearance.zoom = newZoom
+      return cur
+    })
+    const changedLocal = await doSync(firstReview, ['clientPrefs', 'clientRemote'])
+    assert.ok(changedLocal.clientConflict.fields.includes('appearance.zoom'))
+    assert.equal(settings.snapshot().appearance.zoom, newZoom)
+    seedMobile({ ...readMobile(), 'appearance.zoom': newZoom })
+    const changedCloud = await doSync(changedLocal, ['clientPrefs', 'clientLocal'])
+    assert.deepEqual(changedCloud.clientConflict, { fields: ['general.language'], usage: false })
+    await assert.rejects(() => doSync(changedCloud, ['clientPrefs', 'usage', 'clientLocal']), {
+      code: 'conflict',
+    })
+    const keep = await doSync(changedCloud, ['clientPrefs', 'clientLocal'])
+    assert.equal(keep.state, 'ready')
+    assert.equal(readMobile()['general.language'], localLang)
+    assert.equal(readMobile()['appearance.colorTheme'], 'mobile-custom')
+    assert.equal(readMobile()['general.strictPermissions'], undefined)
+    assert.equal(readMobile()['terminal.fontSize'], undefined)
+    assert.equal(readMobile()['general.sessionTitleConstraints'], undefined)
+
+    // Both sides independently changed while disabled. Adopt the reviewed
+    // cloud copy and create an actual local, restorable pre-resolution backup.
+    settings.set((cur) => {
+      cur.appearance.zoom = localZoom
+      return cur
+    })
+    seedMobile({ ...readMobile(), 'general.language': otherLang })
+    const paused = await doSync(keep)
+    assert.equal(settings.snapshot().general.language, localLang)
+    assert.equal(readMobile()['appearance.zoom'], newZoom)
+    const resumed = await doSync(paused, ['clientPrefs'])
+    assert.equal(resumed.problem, 'conflict')
+    assert.ok(resumed.clientConflict.fields.includes('general.language'))
+    // An independent local edit can remove the last difference while the
+    // pre-resolution backup is being committed. Never send a stale resolution
+    // or an unrenderable empty review to the desktop.
+    const backupIndex = path.join(
+      profile,
+      'sync',
+      'accounts',
+      accountHashDir(accountB),
+      'backups',
+      'index.json',
+    )
+    const snapshotBeforeChoice = settings.snapshot
+    const localBeforeChoice = snapshotBeforeChoice()
+    let editedDuringBackup = false
+    settings.snapshot = () => {
+      const { snapshots } = JSON.parse(readFileSync(backupIndex, 'utf8'))
+      if (!editedDuringBackup && snapshots[0]?.reason === 'pre-client-prefs-resolution') {
+        editedDuringBackup = true
+        settings.set((cur) => {
+          cur.general.language = otherLang
+          cur.appearance.zoom = newZoom
+          return cur
+        })
+      }
+      return snapshotBeforeChoice()
+    }
+    const applied = settings.appliedPatches.length
+    const superseded = await doSync(resumed, ['clientPrefs', 'clientRemote'])
+    settings.snapshot = snapshotBeforeChoice
+    assert.equal(editedDuringBackup, true)
+    assert.equal(superseded.problem, 'conflict')
+    assert.equal(superseded.clientConflict, undefined)
+    assert.equal(settings.appliedPatches.length, applied)
+    assert.equal(settings.snapshot().general.language, otherLang)
+    assert.equal(settings.snapshot().appearance.zoom, newZoom)
+    settings.set(() => localBeforeChoice)
+    const repeated = await doSync(superseded, ['clientPrefs'])
+    assert.deepEqual(repeated.clientConflict, resumed.clientConflict)
+    const accepted = await doSync(repeated, ['clientPrefs', 'clientRemote'])
+    assert.equal(accepted.state, 'ready')
+    assert.equal(settings.snapshot().general.language, otherLang)
+    assert.equal(settings.snapshot().appearance.zoom, newZoom)
+    assert.notEqual(settings.snapshot().appearance.colorTheme, 'mobile-custom')
+    assert.equal(readMobile()['appearance.colorTheme'], 'mobile-custom')
+    assert.ok(accepted.backupCount > resumed.backupCount)
+    const restoredClient = await rollback(accepted.revision)
+    assert.equal(restoredClient.rolledBack, true)
+    assert.equal(settings.snapshot().general.language, localLang)
+    assert.equal(settings.snapshot().appearance.zoom, localZoom)
+    assert.equal(readMobile()['general.language'], otherLang)
+
     // 9. Persistent 412 etag_mismatch -> visible 'conflict' error (never fake success).
     settings.set((cur) => {
       cur.notifications.sound = !cur.notifications.sound
@@ -950,7 +1275,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     })
     vaultB.forcePutReason = 'etag_mismatch'
     const conflictRes = verifyWireSnapshot(
-      await sync.handle({ action: 'syncNow', confirmed: true, revision: retriedApply.revision }),
+      await sync.handle({ action: 'syncNow', confirmed: true, revision: restoredClient.revision }),
       forbiddenTokens,
     )
     assert.equal(conflictRes.state, 'error')
@@ -1344,13 +1669,16 @@ if (import.meta.main) {
   const { runnerImport } = await import('vite')
   const alias = { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') }
   const load = (file) => runnerImport(file, { resolve: { alias }, logLevel: 'silent' })
-  const [syncMod, settingsMod, schemaMod, cryptoMod, backendMod] = await Promise.all([
-    load(path.join(import.meta.dirname, 'live-config-sync.ts')),
-    load(path.resolve(import.meta.dirname, '../../../src/shared/settings.ts')),
-    load(path.resolve(import.meta.dirname, '../../../src/host-services/settings-schema.ts')),
-    load(path.resolve(import.meta.dirname, '../../../src/host-services/sync/crypto.ts')),
-    load(path.resolve(import.meta.dirname, '../../../src/host-services/sync/cloud-backend.ts')),
-  ])
+  const [syncMod, settingsMod, schemaMod, cryptoMod, backendMod, domainMod, providerMod] =
+    await Promise.all([
+      load(path.join(import.meta.dirname, 'live-config-sync.ts')),
+      load(path.resolve(import.meta.dirname, '../../../src/shared/settings.ts')),
+      load(path.resolve(import.meta.dirname, '../../../src/host-services/settings-schema.ts')),
+      load(path.resolve(import.meta.dirname, '../../../src/host-services/sync/crypto.ts')),
+      load(path.resolve(import.meta.dirname, '../../../src/host-services/sync/cloud-backend.ts')),
+      load(path.resolve(import.meta.dirname, '../../../src/shared/config-sync.ts')),
+      load(path.resolve(import.meta.dirname, '../../../src/host-services/sync/provider.ts')),
+    ])
   await verifyLiveConfigSync(
     syncMod.module.LiveConfigSync,
     {
@@ -1363,6 +1691,8 @@ if (import.meta.main) {
       encryptSyncJson: cryptoMod.module.encryptSyncJson,
       decryptSyncJson: cryptoMod.module.decryptSyncJson,
       SyncBackendError: backendMod.module.SyncBackendError,
+      encodeSyncItemId: domainMod.module.encodeSyncItemId,
+      exportPortableWorkspace: providerMod.module.exportPortableWorkspace,
     },
     syncMod.module.SAFE_SYNC_SETTINGS_KEYS,
   )

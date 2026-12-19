@@ -160,11 +160,15 @@ impl Workbench {
     }
 
     pub(super) fn disconnect_services(&mut self) {
+        if let Some(scope) = self.settings.host_scope.as_mut() {
+            scope.disconnected();
+        }
         self.disconnect_search();
         self.disconnect_options();
         self.disconnect_projects();
         self.disconnect_sessions();
         self.live_settings.disconnected();
+        self.disconnect_native_themes();
         self.live_account = Default::default();
         self.live_git = Default::default();
         self.composer.worktree.disconnect();

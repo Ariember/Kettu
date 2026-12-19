@@ -519,6 +519,8 @@ export async function verifyLiveBots(BotsService) {
     [{ action: 'deleteChat', botId: 'bot_alpha', chatId: 'chat_main_1' }, 'unsupported_op'],
     [{ action: 'dispatch', botId: 'bot_alpha' }, 'unsupported_op'],
     [{ action: 'channelsList' }, 'unsupported_op'],
+    [{ action: 'channelSettings', operation: 'list', botId: 'bot_alpha' }, 'operation_restricted'],
+    [{ action: 'cancelBotPairing', botId: 'bot_alpha', revision: 1 }, 'operation_restricted'],
     [
       { action: 'renameChat', botId: 'bot_alpha', chatId: 'chat_main_1', title: '   ' },
       'invalid_request',

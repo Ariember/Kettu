@@ -153,6 +153,11 @@ export class HostStore {
     return this.file.flush()
   }
 
+  /** Settings edits need to report a failed write, even while a retry is pending. */
+  flushWritten(): Promise<boolean> {
+    return this.file.flushWritten()
+  }
+
   private save(): void {
     this.file.save({ version: 1, hosts: this.list() })
   }

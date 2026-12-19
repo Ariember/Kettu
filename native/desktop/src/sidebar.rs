@@ -1,4 +1,5 @@
 mod archives;
+mod bots;
 mod children;
 mod navigation;
 mod peek;
@@ -6,6 +7,7 @@ pub(crate) mod plan_ring;
 pub(crate) mod projects;
 mod rows;
 pub(crate) mod tasks;
+mod toolbar;
 pub(crate) use navigation::step_in_order;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -123,6 +125,9 @@ enum HoveredItem {
 
 #[derive(Clone, Debug, PartialEq)]
 enum SidebarPopup {
+    Toolbar {
+        pos: Point<Pixels>,
+    },
     Host,
     Account,
     PlanLimits,
@@ -223,6 +228,8 @@ pub(crate) struct SidebarState {
     pub(crate) scroll_handle: ScrollHandle,
     pub(crate) activity_view: bool,
     pub(crate) pinned_collapsed: bool,
+    bots_collapsed: bool,
+    compact_bots: bool,
     pub(crate) window_pinned: bool,
     pub(crate) project_sort: ProjectSortMode,
     pub(crate) pinned_sort: SessionSortMode,
@@ -236,6 +243,7 @@ pub(crate) struct SidebarState {
     hovered: Option<HoveredItem>,
     popup: Option<SidebarPopup>,
     pending_scroll_active: Cell<bool>,
+    toolbar_fold_count: Cell<Option<usize>>,
     hierarchy: RefCell<children::SessionHierarchy>,
     pub(super) kept_plan_card: RefCell<Option<plan_ring::RingCardRef>>,
     pub(super) plan_ring_hovered: bool,
@@ -255,6 +263,8 @@ impl Default for SidebarState {
             scroll_handle: ScrollHandle::new(),
             activity_view: false,
             pinned_collapsed: false,
+            bots_collapsed: false,
+            compact_bots: false,
             window_pinned: false,
             project_sort: ProjectSortMode::Manual,
             pinned_sort: SessionSortMode::Activity,
@@ -268,6 +278,7 @@ impl Default for SidebarState {
             hovered: None,
             popup: None,
             pending_scroll_active: Cell::new(false),
+            toolbar_fold_count: Cell::new(None),
             hierarchy: RefCell::new(children::SessionHierarchy::default()),
             kept_plan_card: RefCell::new(None),
             plan_ring_hovered: false,
@@ -385,14 +396,13 @@ fn show_top_nav_page(
     remote_workspace: bool,
     current_page: Page,
 ) -> bool {
-    if !enabled || remote_workspace {
+    if !enabled || remote_workspace || page == Page::Bots {
         return false;
     }
     if live {
         return page.available_in_live();
     }
     match page {
-        Page::Bots => false,
         Page::RemoteDesktop => demo && current_page == Page::RemoteDesktop,
         _ => true,
     }
@@ -746,6 +756,16 @@ impl Workbench {
     }
 
     pub(crate) fn render_corner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let layout = self.settings.toolbar.fold(0., IS_MAC, None);
+        self.render_toolbar_corner(layout.left, None, cx)
+    }
+
+    fn render_toolbar_corner(
+        &self,
+        left: Vec<crate::settings::ToolbarItem>,
+        activity_dot: Option<Hsla>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme;
         let muted = t.c("shell-muted");
         let hover_bg = t.c("shell-hover");
@@ -882,48 +902,32 @@ impl Workbench {
             .on_hover(cx.listener(|this, &over, _, cx| this.hover_sidebar_region(true, over, cx)))
             .flex_shrink_0()
             .child(toggle_btn)
-            .child(history_btn(
-                "corner-history-back",
-                "ArrowLeft01Icon",
-                t.tr("Back", "后退"),
-                self.can_back(),
-                true,
-            ))
-            .child(history_btn(
-                "corner-history-forward",
-                "ArrowRight01Icon",
-                t.tr("Forward", "前进"),
-                self.can_forward(),
-                false,
-            ))
-            .when(IS_MAC, |el| {
-                let pinned = self.sidebar.window_pinned;
-                let pin_fg = if pinned { t.c("control-on") } else { muted };
-                let label = if pinned {
-                    t.tr("Unpin window", "取消窗口置顶")
-                } else {
-                    t.tr("Keep window on top", "窗口置顶")
-                };
-                el.child(
-                    icon_btn(
-                        "corner-pin-window",
-                        (24., 28.),
-                        8.,
-                        "PinIcon",
-                        15.,
-                        label,
-                        pin_fg,
-                        hover_bg,
-                        t,
-                    )
-                    .ml(px(2.))
-                    .when(pinned, |b| b.bg(t.c("control-on-tint")))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.sidebar.close_popups();
-                        this.toggle_pin(window, cx);
-                    })),
-                )
-            })
+            .when(
+                self.settings
+                    .toolbar
+                    .visible(crate::settings::ToolbarItem::History),
+                |el| {
+                    el.child(history_btn(
+                        "corner-history-back",
+                        "ArrowLeft01Icon",
+                        t.tr("Back", "后退"),
+                        self.can_back(),
+                        true,
+                    ))
+                    .child(history_btn(
+                        "corner-history-forward",
+                        "ArrowRight01Icon",
+                        t.tr("Forward", "前进"),
+                        self.can_forward(),
+                        false,
+                    ))
+                },
+            )
+            .children(
+                left.into_iter()
+                    .map(|item| self.toolbar_button(item, true, activity_dot, cx))
+                    .collect::<Vec<_>>(),
+            )
     }
 
     pub(crate) fn render_sidebar(
@@ -1014,7 +1018,14 @@ impl Workbench {
         );
         child_ix += 1;
 
-        for (p_idx, nav_page) in SIDEBAR_PAGES.into_iter().enumerate() {
+        for p_idx in self
+            .settings
+            .sidebar_order
+            .map(crate::settings::SidebarPage::index)
+            .into_iter()
+            .chain([6])
+        {
+            let nav_page = SIDEBAR_PAGES[p_idx];
             if !show_top_nav_page(
                 nav_page,
                 self.settings.sidebar_pages[p_idx],
@@ -1094,6 +1105,7 @@ impl Workbench {
             .size_full()
             .pb(m.snap(8.0))
             .bg(t.c("bg-sidebar"))
+            .children(self.settings.theme_background("sidebar", t, 0.))
             .text_size(px(t.ui))
             .text_color(t.c("shell-row"))
             .when(!self.sidebar.peek.visible() || IS_MAC, |el| {
@@ -1134,9 +1146,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let activity_open = self.sidebar.activity_view
-            && !self.live.as_ref().is_some_and(|live| live.archives.visible);
-        let hover_bg = t.c("shell-hover");
         let dot_color = if stats.waiting > 0 {
             Some(t.c("attention-dot"))
         } else if stats.running > 0 {
@@ -1147,60 +1156,18 @@ impl Workbench {
             None
         };
 
-        let search_btn = icon_btn(
-            "sidebar-head-search",
-            (28., 28.),
-            8.,
-            "Search01Icon",
-            16.,
-            t.tr("Search sessions", "搜索会话"),
-            t.c("shell-muted"),
-            hover_bg,
-            t,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.sidebar.close_popups();
-            this.search(window, cx);
-        }));
-
-        let act_fg = if activity_open {
-            t.c("shell-ink")
-        } else {
-            t.c("shell-muted")
-        };
-        let activity_btn = icon_btn(
-            "sidebar-head-activity",
-            (28., 28.),
-            8.,
-            "Activity01Icon",
-            16.,
-            t.tr("Activity", "活动"),
-            act_fg,
-            hover_bg,
-            t,
-        )
-        .relative()
-        .when(activity_open, |el| el.bg(t.c("shell-select")))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.sidebar.close_popups();
-            this.hide_archives();
-            this.sidebar.activity_view = !activity_open;
-            cx.notify();
-        }))
-        .when_some(dot_color, |el, color| {
-            el.child(
-                row()
-                    .absolute()
-                    .top(px(4.))
-                    .right(px(4.))
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(t.c("bg-sidebar"))
-                    .justify_center()
-                    .child(div().size(px(5.5)).rounded_full().bg(color)),
-            )
-        });
-
+        let layout = self.settings.toolbar.fold(
+            self.layout.sidebar,
+            IS_MAC,
+            self.sidebar.toolbar_fold_count.get(),
+        );
+        self.sidebar.toolbar_fold_count.set(Some(layout.more.len()));
+        let more = !layout.more.is_empty();
+        let more_dot = layout
+            .more
+            .contains(&crate::settings::ToolbarItem::Activity)
+            .then_some(dot_color)
+            .flatten();
         let show_corner = !self.layout.drawer || crate::shell::narrow::drawer_shows_corner(IS_MAC);
         row()
             .w_full()
@@ -1217,7 +1184,9 @@ impl Workbench {
             })
             .pr(m.side_pr)
             .flex_shrink_0()
-            .when(show_corner, |el| el.child(self.render_corner(cx)))
+            .when(show_corner, |el| {
+                el.child(self.render_toolbar_corner(layout.left, dot_color, cx))
+            })
             .child(
                 div()
                     .flex_1()
@@ -1228,8 +1197,14 @@ impl Workbench {
                 row()
                     .gap(px(2.))
                     .flex_shrink_0()
-                    .child(search_btn)
-                    .child(activity_btn),
+                    .when(more, |el| el.child(self.toolbar_more(more_dot, cx)))
+                    .children(
+                        layout
+                            .right
+                            .into_iter()
+                            .map(|item| self.toolbar_button(item, false, dot_color, cx))
+                            .collect::<Vec<_>>(),
+                    ),
             )
     }
 
@@ -1280,7 +1255,7 @@ impl Workbench {
                             .text_size(px(14.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.c("shell-ink"))
-                            .child(self.sidebar.host_name.clone()),
+                            .child(self.current_computer_label()),
                     )
                     .when(!remote_workspace, |el| {
                         el.child(div().ml_auto().flex_shrink_0().child(icon(
@@ -1320,7 +1295,10 @@ impl Workbench {
             .when(gap_top, |el| el.mt(m.nav_gap))
             .px(m.row_pad)
             .gap(m.snap(8.0))
-            .rounded(px(ROW_RADIUS))
+            .rounded(px(crate::settings::themes::radius(
+                "sidebar-item-radius",
+                ROW_RADIUS,
+            )))
             .flex_shrink_0()
             .cursor_pointer()
             .focusable()
@@ -1438,7 +1416,10 @@ impl Workbench {
             self.schedule_live_projects_load(cx);
         }
 
-        if self.live.is_none() && self.settings.sidebar_pages[6] {
+        if self.live.is_some() && !self.is_remote_workspace() {
+            scroller = self.append_bot_group(scroller, m, child_ix, cx);
+        }
+        if self.live.is_none() {
             let bots_active = self.page == Page::Bots;
             let bots_hovered = self.sidebar.hovered == Some(HoveredItem::BotsHead);
             scroller = scroller.child(
@@ -2124,7 +2105,7 @@ impl Workbench {
                 .h(m.row_h)
                 .mt(m.nav_gap)
                 .px(m.row_pad)
-                .rounded(px(ROW_RADIUS))
+                .rounded(px(crate::settings::themes::radius("sidebar-item-radius", ROW_RADIUS)))
                 .flex_shrink_0()
                 .text_color(row_fg)
                 .when(show_tools, |el| el.bg(t.c("shell-hover")))
@@ -2320,7 +2301,10 @@ impl Workbench {
                         .mt(m.nav_gap)
                         .pl(m.indent_pad)
                         .pr(m.row_pad)
-                        .rounded(px(ROW_RADIUS))
+                        .rounded(px(crate::settings::themes::radius(
+                            "sidebar-item-radius",
+                            ROW_RADIUS,
+                        )))
                         .flex_shrink_0()
                         .cursor_pointer()
                         .focusable()
@@ -2484,7 +2468,10 @@ impl Workbench {
             })
             .pl(m.snap(row_pl))
             .pr(m.row_pad)
-            .rounded(px(ROW_RADIUS))
+            .rounded(px(crate::settings::themes::radius(
+                "sidebar-item-radius",
+                ROW_RADIUS,
+            )))
             .flex_shrink_0()
             .text_color(row_fg)
             .when(active, |el| {
@@ -3344,6 +3331,46 @@ impl Workbench {
         let remote_workspace = self.is_remote_workspace();
 
         let menu_elem = match popup {
+            SidebarPopup::Toolbar { pos } => {
+                let layout = self.settings.toolbar.fold(
+                    self.layout.sidebar,
+                    IS_MAC,
+                    self.sidebar.toolbar_fold_count.get(),
+                );
+                let mut menu = card_shell("popup-toolbar", 226., cx);
+                for item in layout.more {
+                    let enabled = self.toolbar_enabled(item);
+                    menu = menu.child(div().when(!enabled, |el| el.opacity(0.45)).child(
+                        self.render_popup_item(
+                            ("toolbar-more-item", item as usize),
+                            item.glyph(),
+                            item.label(t),
+                            item.shortcut(&self.settings),
+                            cx.listener(move |this, _, window, cx| {
+                                this.run_toolbar_item(item, window, cx)
+                            }),
+                        ),
+                    ));
+                }
+                menu = menu.child(menu_divider(t)).child(self.render_popup_item(
+                    "toolbar-customize",
+                    "Settings01Icon",
+                    t.tr("Customize toolbar", "自定义工具栏"),
+                    None,
+                    cx.listener(|this, _, window, cx| {
+                        this.sidebar.close_popups();
+                        this.settings
+                            .open_section(crate::settings::SectionId::Appearance);
+                        this.navigate(Page::Settings, window, cx);
+                        this.flash_setting("appearance-toolbar-toggle", cx);
+                    }),
+                ));
+                anchored()
+                    .position(pos)
+                    .anchor(Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu)
+            }
             SidebarPopup::Host => {
                 if remote_workspace {
                     return None;
@@ -3390,7 +3417,7 @@ impl Workbench {
                                         col()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(self.sidebar.host_name.clone()))
+                                            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(self.current_computer_label()))
                                             .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.c("shell-muted")).child(count_line)),
                                     ),
                             )
@@ -3566,7 +3593,7 @@ impl Workbench {
                 .child(
                     card_shell("popup-plan-limits", Self::PLAN_POPOVER_W, cx).child(
                         self.render_plan_popover(
-                            self.sidebar.host_name.clone().into(),
+                            self.current_computer_label().into(),
                             current_plan_key,
                             demo_signed_in,
                             cx,
@@ -3902,9 +3929,14 @@ mod tests {
                 Page::Marketplace,
                 Page::Usage,
                 Page::RemoteDesktop,
-                Page::Bots,
             ]
         );
+        // Bots now has its own collapsible group above Pinned.
+        assert!(!live_visible.contains(&Page::Bots));
+        assert!(super::bots::show_group(true, false, true, false));
+        assert!(!super::bots::show_group(true, true, true, false));
+        assert!(!super::bots::show_group(true, false, false, false));
+        assert!(super::bots::show_group(true, false, false, true));
         for page in SIDEBAR_PAGES {
             assert!(!show_top_nav_page(page, false, true, false, false, page));
             assert!(!show_top_nav_page(page, true, true, false, true, page));

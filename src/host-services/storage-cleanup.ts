@@ -61,6 +61,8 @@ export interface StorageCleanupOptions {
   userDataPath: string
   /** Returns the active process logs folder, or null if unavailable. */
   logsDir: () => string | null
+  /** Further restrict rotations to files this process owns in a shared log directory. */
+  ownsRotatedLog?: (name: string) => boolean
   platform: Platform
   currentVersion: string
   /** Only inspect a legacy installer cache when its owner explicitly supplies the path. */
@@ -356,10 +358,11 @@ export function createStorageCleanupService(options: StorageCleanupOptions): Adm
     }
     const files: { filePath: string; size: number }[] = []
     for (const name of entries) {
-      if (!ROTATED_LOG_RE.test(name)) continue
+      if (!ROTATED_LOG_RE.test(name) || (options.ownsRotatedLog && !options.ownsRotatedLog(name)))
+        continue
       const full = path.join(canonicalLogs, name)
       const st = await safeLstat(full)
-      if (!st || st.isSymbolicLink() || !st.isFile()) continue
+      if (!st || st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) continue
       files.push({ filePath: full, size: st.size })
     }
     return { canonicalLogs, files }

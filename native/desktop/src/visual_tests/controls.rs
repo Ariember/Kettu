@@ -8,6 +8,8 @@ use crate::{Message, Pane, Workbench};
 use gpui::{AsyncWindowContext, Bounds, Entity, EntityInputHandler, Focusable, Pixels, Result};
 use std::{cell::RefCell, collections::BTreeMap, io, path::Path};
 
+pub(super) mod client_settings;
+
 thread_local! {
     static TARGETS: RefCell<BTreeMap<String, Bounds<Pixels>>> = const {RefCell::new(BTreeMap::new())};
 }
@@ -28,6 +30,25 @@ pub(super) fn bounds(id: &str) -> Result<Bounds<Pixels>> {
 
 pub(super) async fn hit(id: &str, cx: &mut AsyncWindowContext) -> Result<()> {
     click(bounds(id)?.center(), cx).await
+}
+
+pub(super) async fn settings_query(
+    text: &str,
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    key("mod-f", cx).await?;
+    cx.update(|window, cx| {
+        let field = view.read(cx).settings.search_field();
+        assert!(field.read(cx).focus_handle(cx).is_focused(window));
+        field.update(cx, |input, cx| {
+            EntityInputHandler::replace_text_in_range(input, None, text, window, cx)
+        });
+    })?;
+    super::host::wait_for("Settings search input", view, cx, |app| {
+        app.settings.search_query() == text
+    })
+    .await
 }
 
 pub(super) async fn commit_diff(
@@ -129,6 +150,134 @@ pub(super) async fn review(
     Ok(())
 }
 
+pub(super) async fn language_menu(
+    dir: &Path,
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    use crate::settings::LanguagePref;
+    let saved = cx.update(|_, cx| view.read(cx).settings.language)?;
+    let trigger = bounds("menu-general-lang")?;
+    hit("menu-general-lang", cx).await?;
+    frame(dir, "settings-language-menu", cx).await?;
+    let option = bounds("menu-general-lang-opt")?;
+    check(
+        view,
+        cx,
+        "dropdown floats next to the language trigger",
+        |app, _| {
+            app.settings.open_menu == Some("menu-general-lang")
+                && bounds("menu-general-lang").is_ok_and(|b| b == trigger)
+                && (option.top() >= trigger.bottom() || option.bottom() <= trigger.top())
+        },
+    )?;
+    key("down", cx).await?;
+    key("escape", cx).await?;
+    check(
+        view,
+        cx,
+        "Escape discards the focused language",
+        |app, _| app.settings.open_menu.is_none() && app.settings.language == saved,
+    )?;
+    key("down", cx).await?;
+    check(
+        view,
+        cx,
+        "language trigger regains keyboard focus",
+        |app, _| app.settings.open_menu == Some("menu-general-lang"),
+    )?;
+    let other = if saved == LanguagePref::English {
+        LanguagePref::Chinese
+    } else {
+        LanguagePref::English
+    };
+    for choice in [other, saved] {
+        if choice == saved {
+            hit("menu-general-lang", cx).await?;
+        }
+        key("home", cx).await?;
+        for _ in 0..match choice {
+            LanguagePref::System => 0,
+            LanguagePref::English => 1,
+            LanguagePref::Chinese => 2,
+        } {
+            key("down", cx).await?;
+        }
+        key("enter", cx).await?;
+        let (actual, open, zh) = cx.update(|_, cx| {
+            let app = view.read(cx);
+            (app.settings.language, app.settings.open_menu, app.theme.zh)
+        })?;
+        check(
+            view,
+            cx,
+            &format!(
+                "Enter selects {choice:?} and closes the language menu (actual {actual:?}, menu {open:?}, zh {zh})"
+            ),
+            |app, _| {
+                app.settings.language == choice
+                    && app.settings.open_menu.is_none()
+                    && (choice == LanguagePref::System
+                        || app.theme.zh == (choice == LanguagePref::Chinese))
+            },
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) async fn settings_host_menu(
+    dir: &Path,
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    use crate::settings::SectionId;
+    let before = bounds("btn-settings-host-picker")?;
+    hit("btn-settings-host-picker", cx).await?;
+    frame(dir, "settings-host-menu", cx).await?;
+    check(
+        view,
+        cx,
+        "opening the computer menu preserves sidebar layout",
+        |app, _| {
+            app.settings.host_picker_open
+                && bounds("btn-settings-host-picker").is_ok_and(|rect| rect == before)
+                && bounds("settings-host-options-0").is_ok()
+        },
+    )?;
+    key("escape", cx).await?;
+    check(
+        view,
+        cx,
+        "Escape returns to General and closes just the computer menu",
+        |app, _| !app.settings.host_picker_open && app.settings.section == SectionId::General,
+    )?;
+    key("down", cx).await?;
+    check(
+        view,
+        cx,
+        "the computer selector reopens from its restored focus",
+        |app, _| app.settings.host_picker_open,
+    )?;
+    hit("settings-host-options-0", cx).await?;
+    check(
+        view,
+        cx,
+        "selecting this computer from General opens Agents",
+        |app, _| {
+            app.settings.section == SectionId::Agents
+                && app.settings.host_scope.is_none()
+                && !app.settings.host_picker_open
+        },
+    )?;
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.settings.open_section(SectionId::General);
+            cx.notify();
+        })
+    })?;
+    Ok(())
+}
+
 pub(super) async fn shortcuts(
     dir: &Path,
     view: &Entity<Workbench>,
@@ -163,11 +312,48 @@ pub(super) async fn shortcuts(
         app.settings.shortcuts.bindings[0] == "Alt+Shift+Z"
             && app.settings.shortcuts.recording.is_none()
     })?;
+    let reset = bounds("shortcut-reset-new")?;
+    check(
+        view,
+        cx,
+        "Reset uses the compact control beside its binding",
+        |_, _| reset.size.height == gpui::px(24.),
+    )?;
+    hit("shortcut-reset-new", cx).await?;
+    check(view, cx, "Reset restores just this binding", |app, _| {
+        app.settings.shortcuts.bindings[0] == saved && app.settings.shortcuts.recording.is_none()
+    })?;
+    hit("newSession", cx).await?;
+    key("alt-shift-z", cx).await?;
     hit("newSession", cx).await?;
     key("mod-n", cx).await?;
     check(view, cx, "default binding restored", |app, _| {
         app.settings.shortcuts.bindings[0] == saved && app.settings.shortcuts.recording.is_none()
     })?;
+    hit("newSession", cx).await?;
+    key("alt-shift-z", cx).await?;
+    let action = bounds("shortcut-all")?;
+    let recorder = bounds("newSession")?;
+    check(
+        view,
+        cx,
+        "Reset all uses the small button above the first binding",
+        |app, _| {
+            app.settings.shortcuts.bindings[0] == "Alt+Shift+Z"
+                && action.size.height == gpui::px(24.)
+                && action.bottom() < recorder.top()
+        },
+    )?;
+    hit("shortcut-all", cx).await?;
+    check(
+        view,
+        cx,
+        "Reset all restores the custom binding",
+        |app, _| {
+            app.settings.shortcuts.bindings[0] == saved
+                && app.settings.shortcuts.recording.is_none()
+        },
+    )?;
     Ok(())
 }
 

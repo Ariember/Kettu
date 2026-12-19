@@ -1,11 +1,14 @@
 //! Live Managed SSH Servers settings state and host service bridge for GPUI `--live` mode.
 //! Bound strictly to the local host `ssh` service; never auto-probes, auto-connects, reads
 //! arbitrary private keys, or falls back to plaintext secret storage.
+mod batch;
+mod credentials;
 mod view;
+use credentials::CredentialDraft;
 
 use std::collections::BTreeSet;
 
-use gpui::{AppContext as _, Context, Entity, Subscription, Window};
+use gpui::{AppContext as _, Context, Entity, Focusable, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -46,12 +49,29 @@ pub(crate) enum SshAgentProvider {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct KeyReview {
+    algorithm: String,
+    fingerprint: String,
+    expected: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+struct TrustedKey {
+    algorithm: String,
+    fingerprint: String,
+    source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SshServer {
     pub(crate) id: String,
     pub(crate) alias: String,
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) username: String,
+    #[serde(default)]
+    pub(crate) groups: Vec<String>,
     #[serde(default)]
     pub(crate) tier: Option<SshTier>,
     #[serde(default)]
@@ -60,11 +80,23 @@ pub(crate) struct SshServer {
     #[serde(default)]
     pub(crate) proxy_jump: Option<String>,
     #[serde(default)]
+    pub(crate) jump_server_id: Option<String>,
+    #[serde(default)]
+    pub(crate) source: Option<String>,
+    #[serde(default)]
     pub(crate) credential_id: Option<String>,
     #[serde(default)]
     pub(crate) credential_name: Option<String>,
     #[serde(default)]
     pub(crate) has_host_key: bool,
+    #[serde(default)]
+    key_review: Option<KeyReview>,
+    #[serde(default)]
+    trusted_key: Option<TrustedKey>,
+    #[serde(default)]
+    checked_at: Option<i64>,
+    #[serde(default)]
+    remote_os: Option<String>,
     #[serde(default)]
     pub(crate) check_status: Option<String>,
 }
@@ -79,9 +111,15 @@ pub(crate) struct SshCredential {
     pub(crate) key_algorithm: Option<String>,
     #[serde(default)]
     pub(crate) agent_provider: Option<SshAgentProvider>,
+    #[serde(default)]
+    pub(crate) has_agent_socket: bool,
+    #[serde(default)]
+    pub(crate) has_agent_key_filter: bool,
+    #[serde(default)]
+    pub(crate) has_passphrase: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SshAuditEntry {
     pub(crate) timestamp: i64,
@@ -91,7 +129,7 @@ pub(crate) struct SshAuditEntry {
     pub(crate) ok: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
     pub(crate) revision: u64,
@@ -144,18 +182,6 @@ pub(crate) struct ImportBatch {
     pub(crate) confirming: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CredKind {
-    SshAgent,
-    ManagedPassword,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AgentPreset {
-    System,
-    OnePassword,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ConfirmAction {
     ToggleEnabled(bool),
@@ -172,16 +198,11 @@ pub(crate) enum ServerFormMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ServerDraft {
     pub(crate) mode: ServerFormMode,
+    pub(crate) from_config: bool,
+    pub(crate) jump_server_id: Option<String>,
     pub(crate) tier: SshTier,
     pub(crate) sign_in: SshSignIn,
     pub(crate) credential_id: Option<String>,
-    pub(crate) confirming: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CredentialDraft {
-    pub(crate) kind: CredKind,
-    pub(crate) agent_preset: AgentPreset,
     pub(crate) confirming: bool,
 }
 
@@ -189,6 +210,8 @@ pub(crate) struct CredentialDraft {
 enum PendingKind {
     Load,
     Discover,
+    OpenConfig,
+    InspectKey,
     Mutate,
 }
 
@@ -200,23 +223,59 @@ pub(crate) struct State {
     pub(crate) notice: Option<(bool, String)>,
     pub(crate) confirm: Option<ConfirmAction>,
     pub(crate) import_batch: Option<ImportBatch>,
+    config_open: bool,
+    csv: Option<batch::Csv>,
     pub(crate) server_draft: Option<ServerDraft>,
-    pub(crate) cred_draft: Option<CredentialDraft>,
+    cred_draft: Option<CredentialDraft>,
     pub(crate) form_error: Option<String>,
-    pub(crate) show_audit: bool,
+    filter_input: Option<Entity<InputState>>,
+    filter_subscription: Option<Subscription>,
+    filter_group: Option<String>,
+    only_needs_attention: bool,
+    dismissed_keys: BTreeSet<String>,
+    filter_action: usize,
+    visible_items: usize,
     pending_token: Option<(u32, PendingKind)>,
-    // Lazy single-line inputs for server & credential forms.
+    // Server and group fields. Credential inputs live only for their form.
+    group_input: Option<Entity<InputState>>,
     pub(crate) alias_input: Option<Entity<InputState>>,
     pub(crate) host_input: Option<Entity<InputState>>,
     pub(crate) port_input: Option<Entity<InputState>>,
     pub(crate) user_input: Option<Entity<InputState>>,
     pub(crate) note_input: Option<Entity<InputState>>,
-    pub(crate) cred_name_input: Option<Entity<InputState>>,
-    pub(crate) cred_secret_input: Option<Entity<InputState>>,
     subscriptions: Vec<Subscription>,
 }
 
 impl State {
+    pub(crate) fn close_page(&mut self) {
+        self.clear_transient();
+        if matches!(
+            self.pending_token,
+            Some((
+                _,
+                PendingKind::Discover | PendingKind::InspectKey | PendingKind::OpenConfig
+            ))
+        ) {
+            self.pending_token = None;
+        }
+        self.close_add();
+        self.cred_draft = None;
+        self.filter_input = None;
+        self.filter_subscription = None;
+        self.filter_group = None;
+        self.only_needs_attention = false;
+        self.dismissed_keys.clear();
+        self.filter_action = 0;
+        self.visible_items = 0;
+        self.subscriptions.clear();
+        self.alias_input = None;
+        self.host_input = None;
+        self.port_input = None;
+        self.user_input = None;
+        self.note_input = None;
+        self.group_input = None;
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.loading || self.pending_token.is_some()
     }
@@ -232,7 +291,13 @@ impl State {
             .as_ref()
             .is_some_and(|prev| prev.revision != next.revision);
         if rev_changed {
+            self.dismissed_keys.clear();
             self.confirm = None;
+            if let Some(draft) = &mut self.server_draft {
+                draft.confirming = false;
+            }
+            self.close_credential_form();
+            self.csv = None;
             if self
                 .import_batch
                 .as_ref()
@@ -244,6 +309,13 @@ impl State {
         self.snapshot = Some(next);
         self.load_error = None;
     }
+}
+
+fn valid_group(group: &str) -> bool {
+    group.len() <= 48
+        && group
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 pub(crate) fn validate_server_fields(
@@ -309,6 +381,10 @@ pub(crate) fn safe_error_text(code: &str, t: Theme) -> &'static str {
             "Selected SSH item no longer exists.",
             "所选 SSH 项已不存在。",
         ),
+        "config_unavailable" => t.tr(
+            "The SSH configuration file could not be verified or opened.",
+            "无法验证或打开 SSH 配置文件。",
+        ),
         "invalid_alias" => t.tr(
             "Alias must start with ASCII letter/digit (a-z, 0-9, ., _, -).",
             "别名须以 ASCII 字母或数字开头，仅允许字母、数字、.、_、-。",
@@ -323,6 +399,18 @@ pub(crate) fn safe_error_text(code: &str, t: Theme) -> &'static str {
         ),
         "invalid_username" => t.tr("Enter a valid SSH username.", "请输入有效的 SSH 用户名。"),
         "invalid_cred_name" => t.tr("Enter a credential name.", "请输入凭据名称。"),
+        "invalid_group" => t.tr(
+            "Use up to 48 letters, numbers, dots, underscores or hyphens in a group name.",
+            "分组名仅支持英文字母、数字、点、下划线或连字符，最多 48 个字符。",
+        ),
+        "invalid_key" => t.tr(
+            "Choose a valid local OpenSSH or PEM private key (up to 64 KB) and check the passphrase.",
+            "请选择有效的本机 OpenSSH 或 PEM 私钥（最多 64 KB），并检查口令。",
+        ),
+        "invalid_socket" => t.tr(
+            "Enter a local SSH Agent socket path or a Windows named pipe.",
+            "请输入本机 SSH Agent 套接字路径或 Windows 命名管道。",
+        ),
         "invalid_secret" => t.tr(
             "Enter a password without line breaks.",
             "请输入不含换行的密码。",
@@ -336,18 +424,80 @@ pub(crate) fn safe_error_text(code: &str, t: Theme) -> &'static str {
 }
 
 impl Workbench {
+    pub(crate) fn handle_ssh_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::settings::{SectionId, SubPage};
+        if self.settings.section != SectionId::Devtools
+            || self.settings.open_menu.is_some()
+            || self.settings.host_picker_open
+        {
+            return false;
+        }
+        let ssh = &mut self.live_ssh;
+        if ssh.csv.as_ref().is_some_and(|draft| {
+            draft.input.read(cx).focus_handle(cx).is_focused(window)
+                && draft.input.read(cx).is_composing()
+        }) {
+            return true;
+        }
+        if [
+            &ssh.alias_input,
+            &ssh.host_input,
+            &ssh.port_input,
+            &ssh.user_input,
+            &ssh.note_input,
+            &ssh.group_input,
+            &ssh.filter_input,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(ssh.cred_draft.iter().flat_map(CredentialDraft::fields))
+        .any(|input| {
+            input.read(cx).focus_handle(cx).is_focused(window) && input.read(cx).is_composing()
+        }) {
+            return true;
+        }
+        if ssh.confirm.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if !matches!(
+            self.settings.subpage,
+            Some(SubPage::SshServers | SubPage::SshCredentials | SubPage::SshAudit)
+        ) {
+            return false;
+        }
+        let had_form =
+            ssh.add_tab().is_some() || ssh.server_draft.is_some() || ssh.cred_draft.is_some();
+        ssh.close_page();
+        if had_form {
+            cx.notify();
+        }
+        had_form
+    }
+
+    fn local_ssh_available(&self) -> bool {
+        self.live.is_some()
+            && self.services_ready()
+            && self.settings.host_scope.is_none()
+            && !self.is_remote_workspace()
+    }
+
     pub(crate) fn ensure_ssh_loaded(&mut self, cx: &mut Context<Self>) {
         if self.live_ssh.snapshot.is_none()
             && self.live_ssh.load_error.is_none()
             && !self.live_ssh.busy()
-            && self.services_ready()
+            && self.local_ssh_available()
         {
             self.load_live_ssh(cx);
         }
     }
 
     pub(crate) fn load_live_ssh(&mut self, cx: &mut Context<Self>) {
-        if self.live_ssh.busy() || !self.services_ready() {
+        if self.live_ssh.busy() || !self.local_ssh_available() {
             return;
         }
         let action = if self.live_ssh.snapshot.is_some() {
@@ -363,9 +513,46 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn discover_ssh_config(&mut self, cx: &mut Context<Self>) {
-        if self.live_ssh.busy() || !self.services_ready() {
+    fn open_saved_ssh_config(&mut self, id: &str, revision: u64, cx: &mut Context<Self>) {
+        if self.live_ssh.busy() || !self.local_ssh_available() {
             return;
+        }
+        let Some(ServerDraft {
+            mode: ServerFormMode::Edit(edit),
+            from_config: true,
+            ..
+        }) = self.live_ssh.server_draft.as_ref()
+        else {
+            return;
+        };
+        if edit != id
+            || self
+                .live_ssh
+                .snapshot
+                .as_ref()
+                .is_none_or(|s| s.revision != revision)
+        {
+            self.live_ssh.form_error = Some("conflict".to_owned());
+            cx.notify();
+            return;
+        }
+        let request = json!({"action":"openConfig","serverId":id,"expectedRevision":revision,"confirmed":true});
+        self.live_ssh.form_error = None;
+        if let Some(token) = self.send_service("ssh", 0, request, cx) {
+            self.live_ssh.pending_token = Some((token, PendingKind::OpenConfig));
+        } else {
+            self.live_ssh.form_error = Some("request_failed".to_owned());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn discover_ssh_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live_ssh.busy() || !self.local_ssh_available() {
+            return;
+        }
+        self.ensure_ssh_inputs(window, cx);
+        if let Some(input) = &self.live_ssh.group_input {
+            input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
         self.live_ssh.clear_transient();
         self.live_ssh.notice = None;
@@ -394,6 +581,21 @@ impl Workbench {
         let Some(batch) = self.live_ssh.import_batch.as_ref() else {
             return;
         };
+        let group = self
+            .live_ssh
+            .group_input
+            .as_ref()
+            .map_or_else(String::new, |input| {
+                input.read(cx).value().trim().to_owned()
+            });
+        if !valid_group(&group) {
+            self.live_ssh.form_error = Some("invalid_group".to_owned());
+            cx.notify();
+            return;
+        }
+        if !batch.confirming {
+            return;
+        }
         if batch.selected.is_empty() {
             self.live_ssh.form_error = Some("invalid_request".to_owned());
             cx.notify();
@@ -408,6 +610,7 @@ impl Workbench {
             "action": "importConfig",
             "importToken": batch.token,
             "aliases": aliases,
+            "group":group,
             "tier": tier,
             "confirmed": true,
             "expectedRevision": batch.revision,
@@ -451,10 +654,22 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.local_ssh_available() || self.live_ssh.busy() {
+            return;
+        }
         self.ensure_ssh_inputs(window, cx);
+        let group = editing
+            .and_then(|s| s.groups.first())
+            .cloned()
+            .unwrap_or_default();
+        let from_config = editing.is_some_and(|s| s.source.as_deref() == Some("ssh_config"));
+        let jump_server_id = editing.and_then(|s| s.jump_server_id.clone());
+        if let Some(input) = &self.live_ssh.group_input {
+            input.update(cx, |s, cx| s.set_value(group, window, cx));
+        }
         self.live_ssh.clear_transient();
         self.live_ssh.cred_draft = None;
-        self.live_ssh.import_batch = None;
+        self.live_ssh.close_add();
         let (mode, alias, host, port, user, note, tier, sign_in, cred_id) = match editing {
             Some(s) => (
                 ServerFormMode::Edit(s.id.clone()),
@@ -467,30 +682,17 @@ impl Workbench {
                 s.sign_in,
                 s.credential_id.clone(),
             ),
-            None => {
-                let default_cred = self
-                    .live_ssh
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snap| snap.credentials.first())
-                    .map(|c| c.id.clone());
-                let sign_in = if default_cred.is_some() {
-                    SshSignIn::Credential
-                } else {
-                    SshSignIn::SshConfig
-                };
-                (
-                    ServerFormMode::Add,
-                    String::new(),
-                    String::new(),
-                    "22".to_owned(),
-                    String::new(),
-                    String::new(),
-                    SshTier::Standard,
-                    sign_in,
-                    default_cred,
-                )
-            }
+            None => (
+                ServerFormMode::Add,
+                String::new(),
+                String::new(),
+                "22".to_owned(),
+                String::new(),
+                String::new(),
+                SshTier::Standard,
+                SshSignIn::Credential,
+                None,
+            ),
         };
         if let Some(ent) = &self.live_ssh.alias_input {
             ent.update(cx, |s, cx| s.set_value(alias, window, cx));
@@ -509,6 +711,8 @@ impl Workbench {
         }
         self.live_ssh.server_draft = Some(ServerDraft {
             mode,
+            from_config,
+            jump_server_id,
             tier,
             sign_in,
             credential_id: cred_id,
@@ -524,6 +728,35 @@ impl Workbench {
         let Some(draft) = self.live_ssh.server_draft.clone() else {
             return;
         };
+        if !self.local_ssh_available()
+            || self.live_ssh.busy()
+            || [
+                &self.live_ssh.alias_input,
+                &self.live_ssh.host_input,
+                &self.live_ssh.user_input,
+                &self.live_ssh.port_input,
+                &self.live_ssh.note_input,
+                &self.live_ssh.group_input,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|ent| ent.read(cx).is_composing())
+        {
+            return;
+        }
+        let group = self
+            .live_ssh
+            .group_input
+            .as_ref()
+            .map_or_else(String::new, |e| e.read(cx).value().trim().to_owned());
+        if !valid_group(&group) {
+            self.live_ssh.form_error = Some("invalid_group".to_owned());
+            if let Some(d) = self.live_ssh.server_draft.as_mut() {
+                d.confirming = false
+            }
+            cx.notify();
+            return;
+        }
         let alias = self
             .live_ssh
             .alias_input
@@ -588,6 +821,8 @@ impl Workbench {
             "username": username,
             "tier": tier,
             "note": note.trim(),
+            "group":group,
+            "jumpServerId":draft.jump_server_id,
             "signIn": sign_in,
             "credentialId": if draft.sign_in == SshSignIn::Credential { draft.credential_id } else { None },
             "confirmed": true,
@@ -599,106 +834,8 @@ impl Workbench {
         self.dispatch_ssh_mutation(payload, cx);
     }
 
-    pub(crate) fn open_ssh_cred_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ensure_ssh_inputs(window, cx);
-        self.live_ssh.clear_transient();
-        self.live_ssh.server_draft = None;
-        self.live_ssh.import_batch = None;
-        if let Some(ent) = &self.live_ssh.cred_name_input {
-            ent.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        }
-        if let Some(ent) = &self.live_ssh.cred_secret_input {
-            ent.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        }
-        self.live_ssh.cred_draft = Some(CredentialDraft {
-            kind: CredKind::SshAgent,
-            agent_preset: AgentPreset::System,
-            confirming: false,
-        });
-        cx.notify();
-    }
-
-    pub(crate) fn submit_ssh_cred_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(snap) = self.live_ssh.snapshot.as_ref() else {
-            return;
-        };
-        let rev = snap.revision;
-        let encrypted_secrets = snap.encrypted_secrets;
-        let Some(draft) = self.live_ssh.cred_draft.clone() else {
-            return;
-        };
-        let name = self
-            .live_ssh
-            .cred_name_input
-            .as_ref()
-            .map_or_else(String::new, |e| e.read(cx).value().trim().to_owned());
-        if name.is_empty() || name.len() > 80 {
-            self.live_ssh.form_error = Some("invalid_cred_name".to_owned());
-            if let Some(d) = self.live_ssh.cred_draft.as_mut() {
-                d.confirming = false;
-            }
-            cx.notify();
-            return;
-        }
-        let secret = self
-            .live_ssh
-            .cred_secret_input
-            .as_ref()
-            .map_or_else(String::new, |e| e.read(cx).value().to_string());
-        if draft.kind == CredKind::ManagedPassword {
-            if !encrypted_secrets {
-                self.live_ssh.form_error = Some("operation_restricted".to_owned());
-                cx.notify();
-                return;
-            }
-            if secret.is_empty() || secret.contains(['\0', '\r', '\n']) {
-                self.live_ssh.form_error = Some("invalid_secret".to_owned());
-                if let Some(d) = self.live_ssh.cred_draft.as_mut() {
-                    d.confirming = false;
-                }
-                cx.notify();
-                return;
-            }
-        }
-        if !draft.confirming {
-            self.live_ssh.form_error = None;
-            if let Some(d) = self.live_ssh.cred_draft.as_mut() {
-                d.confirming = true;
-            }
-            cx.notify();
-            return;
-        }
-
-        let payload = match draft.kind {
-            CredKind::SshAgent => json!({
-                "action": "upsertCredential",
-                "name": name,
-                "authType": "ssh_agent",
-                "agentProvider": match draft.agent_preset {
-                    AgentPreset::System => "system",
-                    AgentPreset::OnePassword => "1password",
-                },
-                "confirmed": true,
-                "expectedRevision": rev,
-            }),
-            CredKind::ManagedPassword => json!({
-                "action": "upsertCredential",
-                "name": name,
-                "authType": "managed_password",
-                "password": secret,
-                "confirmed": true,
-                "expectedRevision": rev,
-            }),
-        };
-        // Clear masked secret input immediately once queued to host.
-        if let Some(ent) = &self.live_ssh.cred_secret_input {
-            ent.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        }
-        self.dispatch_ssh_mutation(payload, cx);
-    }
-
     fn dispatch_ssh_mutation(&mut self, payload: Value, cx: &mut Context<Self>) {
-        if self.live_ssh.busy() || !self.services_ready() {
+        if self.live_ssh.busy() || !self.local_ssh_available() {
             return;
         }
         self.live_ssh.form_error = None;
@@ -710,15 +847,20 @@ impl Workbench {
     }
 
     fn ensure_ssh_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live_ssh.alias_input.is_some() {
+            return;
+        }
         let t = self.theme;
-        if self.live_ssh.alias_input.is_none() {
-            let ph = t.tr("prod-api", "prod-api");
-            let ent = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-            let sub = cx.subscribe_in(&ent, window, |this, state, event: &InputEvent, _, cx| {
+        let mut make = |ph: &'static str| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+            let sub = cx.subscribe_in(&input, window, |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.live_ssh.form_error = None;
-                    if let Some(d) = this.live_ssh.server_draft.as_mut() {
-                        d.confirming = false;
+                    if let Some(draft) = &mut this.live_ssh.server_draft {
+                        draft.confirming = false;
+                    }
+                    if let Some(batch) = &mut this.live_ssh.import_batch {
+                        batch.confirming = false;
                     }
                     cx.notify();
                 } else if matches!(event, InputEvent::PressEnter { .. })
@@ -728,75 +870,16 @@ impl Workbench {
                 }
             });
             self.live_ssh.subscriptions.push(sub);
-            self.live_ssh.alias_input = Some(ent);
-        }
-        if self.live_ssh.host_input.is_none() {
-            let ph = t.tr("10.0.0.10 or host.example", "10.0.0.10 或主机域名");
-            let ent = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-            let sub = cx.subscribe_in(&ent, window, |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.live_ssh.form_error = None;
-                    if let Some(d) = this.live_ssh.server_draft.as_mut() {
-                        d.confirming = false;
-                    }
-                    cx.notify();
-                }
-            });
-            self.live_ssh.subscriptions.push(sub);
-            self.live_ssh.host_input = Some(ent);
-        }
-        if self.live_ssh.port_input.is_none() {
-            let ent = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
-            self.live_ssh.port_input = Some(ent);
-        }
-        if self.live_ssh.user_input.is_none() {
-            let ph = t.tr("deploy", "deploy");
-            let ent = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-            self.live_ssh.user_input = Some(ent);
-        }
-        if self.live_ssh.note_input.is_none() {
-            let ph = t.tr("Optional note", "备注（选填）");
-            let ent = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-            self.live_ssh.note_input = Some(ent);
-        }
-        if self.live_ssh.cred_name_input.is_none() {
-            let ph = t.tr("System SSH Agent", "系统 SSH Agent");
-            let ent = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-            let sub = cx.subscribe_in(&ent, window, |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.live_ssh.form_error = None;
-                    if let Some(d) = this.live_ssh.cred_draft.as_mut() {
-                        d.confirming = false;
-                    }
-                    cx.notify();
-                }
-            });
-            self.live_ssh.subscriptions.push(sub);
-            self.live_ssh.cred_name_input = Some(ent);
-        }
-        if self.live_ssh.cred_secret_input.is_none() {
-            let ph = t.tr("Password (stored encrypted)", "密码（加密保存）");
-            let ent = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(ph));
-            let sub = cx.subscribe_in(
-                &ent,
-                window,
-                |this, state, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.live_ssh.form_error = None;
-                        if let Some(d) = this.live_ssh.cred_draft.as_mut() {
-                            d.confirming = false;
-                        }
-                        cx.notify();
-                    } else if matches!(event, InputEvent::PressEnter { .. })
-                        && !state.read(cx).is_composing()
-                    {
-                        this.submit_ssh_cred_form(window, cx);
-                    }
-                },
-            );
-            self.live_ssh.subscriptions.push(sub);
-            self.live_ssh.cred_secret_input = Some(ent);
-        }
+            input
+        };
+        self.live_ssh.alias_input = Some(make("prod-api"));
+        self.live_ssh.host_input = Some(make(
+            t.tr("10.0.0.10 or host.example", "10.0.0.10 或主机域名"),
+        ));
+        self.live_ssh.user_input = Some(make("deploy"));
+        self.live_ssh.port_input = Some(make("22"));
+        self.live_ssh.note_input = Some(make(t.setting("sshServers.fields.notePlaceholder")));
+        self.live_ssh.group_input = Some(make("production"));
     }
 
     pub(crate) fn receive_ssh(
@@ -807,6 +890,10 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.live_ssh.receive_csv(token, &result) {
+            cx.notify();
+            return;
+        }
         let Some((expected, kind)) = self.live_ssh.pending_token else {
             return;
         };
@@ -852,13 +939,21 @@ impl Workbench {
             (PendingKind::Discover, Err(code)) => {
                 self.live_ssh.notice = Some((false, code));
             }
+            (PendingKind::OpenConfig, result) => match result {
+                Ok(data) if data["result"] == "opened" => {},
+                Ok(data) if data["result"] == "revealed" => self.notice(
+                    self.theme.tr("No text editor was available. Showing the SSH config file in the file manager.",
+                    "没有可用的文本编辑器，已在文件管理器中显示 SSH 配置文件。"), cx),
+                Err(code) if code=="conflict" || code=="not_found" => self.live_ssh.form_error = Some(code),
+                _ => self.live_ssh.form_error = Some("config_unavailable".to_owned()),
+            },
+            (PendingKind::InspectKey, result) => self.live_ssh.receive_key_inspection(result, cx),
             (PendingKind::Mutate, Ok(val)) => match serde_json::from_value::<Snapshot>(val) {
                 Ok(snap) => {
                     self.live_ssh.apply_snapshot(snap);
                     self.live_ssh.confirm = None;
-                    self.live_ssh.server_draft = None;
+                    self.live_ssh.close_add();
                     self.live_ssh.cred_draft = None;
-                    self.live_ssh.import_batch = None;
                     self.live_ssh.form_error = None;
                     self.live_ssh.notice = Some((true, "saved".to_owned()));
                 }

@@ -12,6 +12,22 @@ use super::LiveAgentsOverview;
 
 pub(crate) const DEFAULT_MAX_PINNED_MODELS: usize = 4;
 
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct AgentSignInMethod {
+    pub(crate) kind: String,
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
+    pub(crate) key: Option<String>,
+    pub(crate) variables: Vec<AgentEnvironmentVariable>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct AgentEnvironmentVariable {
+    pub(crate) name: String,
+    pub(crate) optional: bool,
+    pub(crate) set: bool,
+}
+
 pub(super) fn default_max_pinned_models() -> usize {
     DEFAULT_MAX_PINNED_MODELS
 }
@@ -205,8 +221,51 @@ pub(crate) struct LiveAgentTaskCancel {
     pub(crate) expected_kind: &'static str,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct UserCommand {
+    pub(crate) name: String,
+    pub(crate) description: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct LightModelChoice {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) group: Option<String>,
+    pub(crate) provider: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct LightAgentModels {
+    pub(crate) id: String,
+    pub(crate) models: Vec<LightModelChoice>,
+    pub(crate) failed: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct LightModelMenu {
+    pub(crate) menu: Option<&'static str>,
+    pub(crate) agent: Option<String>,
+    pub(crate) items: Vec<gpui::FocusHandle>,
+    pub(crate) owner: Option<gpui::FocusHandle>,
+    pub(crate) scroll: gpui::ScrollHandle,
+    pub(crate) sources: Option<Vec<LightAgentModels>>,
+    pub(crate) pending: Option<u32>,
+    pub(crate) error: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct LiveAgentsExtra {
+    pub(crate) light: LightModelMenu,
+    pub(crate) google: Option<super::GoogleDialog>,
+    pub(crate) google_seq: u32,
+    pub(crate) google_cancel: Option<u32>,
+    pub(crate) auth_cancel: Option<u32>,
+    pub(crate) confirm_logout: Option<String>,
+    pub(crate) commands: Option<Vec<UserCommand>>,
+    pub(crate) commands_pending: Option<u32>,
+    pub(crate) commands_expanded: bool,
+    pub(crate) commands_error: Option<String>,
     pub(crate) action_target: Option<String>,
     pub(crate) auto_compact: HashMap<String, LiveAutoCompactLoad>,
     pub(crate) auto_compact_token: Option<(u32, String)>,
@@ -218,6 +277,8 @@ pub(crate) struct LiveAgentsExtra {
     pub(crate) last_updates_note: Option<String>,
     pub(crate) open_compact_menu: Option<String>,
     pub(crate) preview_pinned: HashMap<String, Vec<String>>,
+    pub(crate) shared_preview: HashMap<String, bool>,
+    pub(crate) preview_proxy: HashMap<String, super::system::network::Proxy>,
     pub(crate) task_confirm: Option<LiveAgentTaskConfirm>,
     pub(crate) task_confirm_token: Option<(u32, String, bool)>,
     pub(crate) task_run: Option<LiveAgentTaskRun>,
@@ -226,7 +287,16 @@ pub(crate) struct LiveAgentsExtra {
 
 impl LiveAgentsExtra {
     pub(crate) fn clear(&mut self) {
+        self.light = LightModelMenu::default();
+        self.google = None;
+        self.google_cancel = None;
+        self.auth_cancel = None;
+        self.confirm_logout = None;
         self.action_target = None;
+        self.commands = None;
+        self.commands_pending = None;
+        self.commands_expanded = false;
+        self.commands_error = None;
         self.auto_compact.clear();
         self.auto_compact_token = None;
         self.auto_compact_saving = None;
@@ -752,6 +822,39 @@ impl Workbench {
         );
     }
 
+    pub(crate) fn read_light_models(&mut self, read: bool, cx: &mut Context<Self>) {
+        let data = json!({"action":"agentLightModels","read":read});
+        let token = self.send_service("settings", self.active, data, cx);
+        let menu = &mut self.live_settings.agents_extra.light;
+        menu.pending = token;
+        menu.error = token
+            .is_none()
+            .then(|| localize_agent_error("request_failed", None, self.theme));
+        cx.notify();
+    }
+
+    pub(crate) fn read_user_commands(
+        &mut self,
+        reveal: bool,
+        name: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || self.live_settings.agents_extra.commands_pending.is_some() {
+            return;
+        }
+        let mut payload = json!({"action":if reveal {"agentShowCommand"} else {"agentCommands"}});
+        if let Some(name) = name {
+            payload["name"] = json!(name);
+        }
+        let token = self.send_service("settings", self.active, payload, cx);
+        let extra = &mut self.live_settings.agents_extra;
+        extra.commands_pending = token;
+        extra.commands_error = token
+            .is_none()
+            .then(|| localize_agent_error("request_failed", None, self.theme));
+        cx.notify();
+    }
+
     pub(crate) fn load_live_agent_auto_compact(&mut self, agent_id: &str, cx: &mut Context<Self>) {
         if self
             .live_settings
@@ -827,6 +930,53 @@ impl Workbench {
         result: &Result<Value, String>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let extra = &mut self.live_settings.agents_extra;
+        if extra.auth_cancel == Some(token) {
+            extra.auth_cancel = None;
+            if result.is_err() {
+                self.notice(
+                    self.theme.tr("Could not cancel sign-in.", "取消登录失败。"),
+                    cx,
+                );
+            }
+            cx.notify();
+            return true;
+        }
+        if extra.light.pending == Some(token) {
+            extra.light.pending = None;
+            extra.light.sources = result
+                .as_ref()
+                .ok()
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            extra.light.error = extra.light.sources.is_none().then(|| {
+                let code = result
+                    .as_ref()
+                    .err()
+                    .map_or("request_failed", String::as_str);
+                localize_agent_error(code, None, self.theme)
+            });
+            cx.notify();
+            return true;
+        }
+        if extra.commands_pending == Some(token) {
+            extra.commands_pending = None;
+            if let Ok(data) = result
+                && let Some(items) = data
+                    .get("commands")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            {
+                extra.commands = Some(items);
+                extra.commands_error = None;
+            } else {
+                let code = result
+                    .as_ref()
+                    .err()
+                    .map_or("request_failed", String::as_str);
+                extra.commands_error = Some(localize_agent_error(code, None, self.theme));
+            }
+            cx.notify();
+            return true;
+        }
         if let Some((_, agent_id)) = self
             .live_settings
             .agents_extra

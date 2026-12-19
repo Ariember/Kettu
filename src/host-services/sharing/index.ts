@@ -293,7 +293,11 @@ export class Sharing {
    * that account alone; without one it answers with the accounts when the token reaches several,
    * since choosing one is the user's.
    */
-  async connect(rawToken: unknown, rawAccountId: unknown): Promise<SharingConnectResult> {
+  async connect(
+    rawToken: unknown,
+    rawAccountId: unknown,
+    beforeApply?: () => void,
+  ): Promise<SharingConnectResult> {
     const token = typeof rawToken === 'string' ? rawToken.trim() : ''
     if (!CLOUDFLARE_TOKEN.test(token)) return failed('failed', 'The API token is not valid.')
     let accountId: string | null = null
@@ -312,6 +316,7 @@ export class Sharing {
         if (subdomain === null) {
           return failed('no_subdomain', 'The account has no workers.dev subdomain.')
         }
+        beforeApply?.()
         return await this.keep(accountId, subdomain, token)
       }
       const accounts = await findAccounts(this.deps.fetch, token)
@@ -323,6 +328,7 @@ export class Sharing {
       if (only.subdomain === null) {
         return failed('no_subdomain', 'The account has no workers.dev subdomain.')
       }
+      beforeApply?.()
       return await this.keep(only.id, only.subdomain, token)
     } catch (error) {
       return this.failure(error)

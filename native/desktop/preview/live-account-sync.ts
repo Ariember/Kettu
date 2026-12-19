@@ -7,6 +7,7 @@ import {
   isConfigSyncDomain,
   isValidSyncItemId,
   OFFICIAL_SYNC_BACKEND_ID,
+  SYNC_MAX_BACKUPS,
   type ConfigSyncDomain,
   type SyncDeleteResult,
   type SyncPutResult,
@@ -29,11 +30,18 @@ import type {
   WireSyncSnapshot,
   WireSyncState,
 } from './live-config-sync'
+import { parseBackupIndex, parseSyncExtras, parseSyncPreferences } from './live-sync-options'
+import { parseReviewRequest, projectWorkspace } from './live-sync-review'
+import { projectClientConflict } from './live-client-prefs'
+import { parseHandoff, parseHandoffChoice, projectPeers } from './live-sync-handoff'
 import { PreviewError } from './protocol'
+import { registerReset } from './live-sync-reset'
+import { parseStarter } from './live-sync-start'
 
 export type { LiveConfigSyncDeps, SyncAction, WireSyncProblem, WireSyncSnapshot, WireSyncState }
 
-export type LiveConfigSyncHandle = Pick<LiveConfigSync, 'handle' | 'invalidate' | 'close'>
+export type LiveConfigSyncHandle = Pick<LiveConfigSync, 'handle' | 'invalidate' | 'close'> &
+  Partial<Pick<LiveConfigSync, 'resume' | 'running' | 'compare'>>
 
 export const OFFICIAL_SYNC_ORIGIN = new URL(ACCOUNT_URL).origin
 export const OFFICIAL_SYNC_BASE_PATH = '/api/v1/sync'
@@ -53,9 +61,16 @@ const TOKEN_SENTINEL = 'kettu-scoped-sync-token'
 const SYNC_ACTIONS: ReadonlySet<string> = new Set<SyncAction>([
   'syncStatus',
   'syncCreate',
+  'syncEnableFresh',
   'syncCopy',
   'syncRestore',
   'syncNow',
+  'syncRollback',
+  'syncConfigure',
+  'syncHandoff',
+  'syncReview',
+  'syncResetReview',
+  'syncResetVault',
 ])
 
 const WIRE_SYNC_STATES: ReadonlySet<string> = new Set<WireSyncState>([
@@ -78,6 +93,10 @@ const WIRE_SYNC_PROBLEMS: ReadonlySet<string> = new Set<WireSyncProblem>([
   'clipboard',
   'sync',
   'permissions',
+  'review',
+  'reset-unknown',
+  'reset-local',
+  'reset-cancelled',
 ])
 
 const ALLOWED_LIST_QUERY_KEYS: ReadonlySet<string> = new Set(['domain', 'since', 'includeDeleted'])
@@ -126,10 +145,32 @@ export function validateSyncWireRequest(data: unknown): SyncAction | null {
     }
     return action
   }
-  const expectedKeys =
-    action === 'syncRestore'
-      ? (['action', 'confirmed', 'revision', 'recoveryCode'] as const)
-      : (['action', 'confirmed', 'revision'] as const)
+  const expectedKeys = ['action', 'confirmed', 'revision']
+  if (action === 'syncRestore') expectedKeys.push('recoveryCode')
+  if (action === 'syncHandoff') {
+    parseHandoffChoice(data)
+    expectedKeys.push('choice', 'index')
+  }
+  if (action === 'syncEnableFresh') {
+    parseStarter(data.starter)
+    expectedKeys.push('starter')
+  }
+  if (action === 'syncConfigure') {
+    parseSyncPreferences(data.preferences)
+    expectedKeys.push('preferences')
+  }
+  if (action === 'syncReview') {
+    parseReviewRequest(data)
+    expectedKeys.push('choice', 'index')
+  }
+  if (action === 'syncRollback') {
+    parseBackupIndex(data)
+    expectedKeys.push('backup')
+  }
+  if ((action === 'syncNow' || action === 'syncRollback') && Object.hasOwn(data, 'extras')) {
+    parseSyncExtras(data)
+    expectedKeys.push('extras')
+  }
   if (!hasExactKeys(data, expectedKeys)) {
     throw new PreviewError('invalid_request')
   }
@@ -208,17 +249,130 @@ export function projectWireSyncSnapshot(raw: unknown): WireSyncSnapshot {
     }
     snapshot.backupCount = raw.backupCount
   }
+  if (raw.backups !== undefined) {
+    if (
+      !Array.isArray(raw.backups) ||
+      raw.backups.length > SYNC_MAX_BACKUPS ||
+      raw.backups.length !== snapshot.backupCount
+    ) {
+      throw new PreviewError('request_failed')
+    }
+    snapshot.backups = raw.backups.map((entry: unknown) => {
+      if (
+        !isPlainObject(entry) ||
+        typeof entry.createdAt !== 'number' ||
+        !Number.isSafeInteger(entry.createdAt) ||
+        entry.createdAt < 0 ||
+        typeof entry.sizeBytes !== 'number' ||
+        !Number.isSafeInteger(entry.sizeBytes) ||
+        entry.sizeBytes < 0
+      ) {
+        throw new PreviewError('request_failed')
+      }
+      return { createdAt: entry.createdAt, sizeBytes: entry.sizeBytes }
+    })
+  }
+  for (const key of ['usedBytes', 'quotaBytes'] as const) {
+    const value = raw[key]
+    if (value === undefined) continue
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+      throw new PreviewError('request_failed')
+    snapshot[key] = value
+  }
   if (raw.problem !== undefined) {
     if (typeof raw.problem !== 'string' || !WIRE_SYNC_PROBLEMS.has(raw.problem)) {
       throw new PreviewError('request_failed')
     }
     snapshot.problem = raw.problem as WireSyncProblem
   }
+  if (raw.clientConflict !== undefined) {
+    if (snapshot.problem !== 'conflict' || snapshot.state !== 'error')
+      throw new PreviewError('request_failed')
+    snapshot.clientConflict = projectClientConflict(raw.clientConflict)
+  }
+  if (raw.rolledBack !== undefined) {
+    if (typeof raw.rolledBack !== 'boolean') throw new PreviewError('request_failed')
+    snapshot.rolledBack = raw.rolledBack
+  }
   if (raw.copied !== undefined) {
     if (typeof raw.copied !== 'boolean') {
       throw new PreviewError('request_failed')
     }
     snapshot.copied = raw.copied
+  }
+  if (raw.preferences !== undefined) {
+    if (!snapshot.hasKey) throw new PreviewError('request_failed')
+    try {
+      snapshot.preferences = parseSyncPreferences(raw.preferences)
+    } catch {
+      throw new PreviewError('request_failed')
+    }
+  }
+  if (raw.freshThemes !== undefined) {
+    if (snapshot.hasKey || snapshot.state !== 'no-key' || typeof raw.freshThemes !== 'boolean')
+      throw new PreviewError('request_failed')
+    snapshot.freshThemes = raw.freshThemes
+  }
+  if (raw.statistics !== undefined) {
+    const stats = raw.statistics
+    if (
+      !snapshot.preferences?.enabled ||
+      !isPlainObject(stats) ||
+      typeof stats.objects !== 'number' ||
+      !Number.isSafeInteger(stats.objects) ||
+      stats.objects < 0 ||
+      typeof stats.domains !== 'number' ||
+      !Number.isSafeInteger(stats.domains) ||
+      stats.domains < 0 ||
+      stats.domains > stats.objects
+    )
+      throw new PreviewError('request_failed')
+    snapshot.statistics = { objects: stats.objects, domains: stats.domains }
+  }
+  if (raw.resetReview !== undefined) {
+    if (
+      raw.resetReview !== true ||
+      snapshot.state !== 'ready' ||
+      !snapshot.hasKey ||
+      !snapshot.preferences?.enabled ||
+      snapshot.problem
+    )
+      throw new PreviewError('request_failed')
+    snapshot.resetReview = true
+  }
+  if (raw.resetCompleted !== undefined) {
+    if (
+      raw.resetCompleted !== true ||
+      snapshot.state !== 'no-key' ||
+      snapshot.hasKey ||
+      snapshot.problem ||
+      snapshot.resetReview
+    )
+      throw new PreviewError('request_failed')
+    snapshot.resetCompleted = true
+  }
+  if (raw.workspace !== undefined) {
+    if (!snapshot.preferences) throw new PreviewError('request_failed')
+    snapshot.workspace = projectWorkspace(raw.workspace)
+  }
+  if (raw.handoff !== undefined) {
+    snapshot.handoff = parseHandoff(raw.handoff)
+    if (
+      !['ready', 'no-key', 'error'].includes(snapshot.state) ||
+      (snapshot.handoff.direction === 'incoming' && !snapshot.hasKey)
+    )
+      throw new PreviewError('request_failed')
+  }
+  if (raw.handoffPeers !== undefined) {
+    if (snapshot.hasKey || !['no-key', 'error'].includes(snapshot.state))
+      throw new PreviewError('request_failed')
+    snapshot.handoffPeers = projectPeers(raw.handoffPeers)
+  }
+  for (const field of ['relayAvailable', 'relayFailed'] as const) {
+    if (raw[field] === undefined) continue
+    if (typeof raw[field] !== 'boolean' || !snapshot.preferences)
+      throw new PreviewError('request_failed')
+    snapshot[field] = raw[field]
   }
   return snapshot
 }
@@ -397,7 +551,7 @@ function normalizeTimeoutMs(raw: number | undefined, fallback: number, max: numb
 /**
  * Creates a locked-down official `KettuCloudSyncBackend` bound to a single
  * signed-in account and lifecycle signal. Enforces official origin/path, blocks
- * redirects and `/reset`, propagates abort/timeout, and scopes access tokens
+ * redirects and ordinary `/reset` requests, propagates abort/timeout, and scopes access tokens
  * exclusively to validated official sync requests.
  */
 export function createOfficialSyncBackend(options: OfficialSyncBackendOptions): SyncStorageBackend {
@@ -430,44 +584,57 @@ export function createOfficialSyncBackend(options: OfficialSyncBackendOptions): 
   const guardedFetch: typeof fetch = async (input, init) => {
     assertActive()
     const method = (init?.method ?? 'GET').toUpperCase()
-    const validatedUrl = validateOfficialSyncUrl(input, method)
+    return authorizedFetch(validateOfficialSyncUrl(input, method), method, init, false)
+  }
 
+  const authorizedFetch = async (
+    validatedUrl: string,
+    method: string,
+    init: RequestInit | undefined,
+    resetting: boolean,
+  ): Promise<Response> => {
     const baseHeaders = new Headers(init?.headers)
     baseHeaders.delete('authorization')
+    let sent = false
 
     try {
-      return await options.withAccessToken(async (token) => {
-        assertActive()
-        if (typeof token !== 'string' || token.length === 0) {
-          throw new SyncUnauthorizedError()
-        }
-        const headers = new Headers(baseHeaders)
-        headers.set('Authorization', `Bearer ${token}`)
-        const signal = init?.signal
-          ? AbortSignal.any([options.signal, init.signal])
-          : options.signal
+      return await options.withAccessToken(
+        async (token) => {
+          assertActive()
+          if (typeof token !== 'string' || token.length === 0) {
+            throw new SyncUnauthorizedError()
+          }
+          const headers = new Headers(baseHeaders)
+          headers.set('Authorization', `Bearer ${token}`)
+          const signal = init?.signal
+            ? AbortSignal.any([options.signal, init.signal])
+            : options.signal
 
-        const res = await options.request(validatedUrl, {
-          method,
-          headers,
-          ...(init?.body !== undefined ? { body: init.body } : {}),
-          redirect: 'error',
-          signal,
-        })
+          if (resetting && sent) throw new PreviewError('operation_restricted')
+          sent = true
+          const res = await options.request(validatedUrl, {
+            method,
+            headers,
+            ...(init?.body !== undefined ? { body: init.body } : {}),
+            redirect: 'error',
+            signal,
+          })
 
-        if (
-          res.redirected ||
-          res.type === 'opaqueredirect' ||
-          (res.status >= 300 && res.status < 400)
-        ) {
-          throw new SyncRedirectError()
-        }
-        assertActive()
-        if (res.status === 401) {
-          throw new SyncUnauthorizedError()
-        }
-        return res
-      }, isSyncUnauthorizedError)
+          if (
+            res.redirected ||
+            res.type === 'opaqueredirect' ||
+            (res.status >= 300 && res.status < 400)
+          ) {
+            throw new SyncRedirectError()
+          }
+          assertActive()
+          if (res.status === 401) {
+            throw new SyncUnauthorizedError()
+          }
+          return res
+        },
+        resetting ? () => false : isSyncUnauthorizedError,
+      )
     } catch (error) {
       if (options.signal.aborted) {
         throw createAbortError('Cloud sync request aborted')
@@ -523,7 +690,7 @@ export function createOfficialSyncBackend(options: OfficialSyncBackendOptions): 
     }
   }
 
-  return {
+  const backend: SyncStorageBackend = {
     id: OFFICIAL_SYNC_BACKEND_ID,
     status: (): Promise<SyncRemoteStatus> => runGuarded(() => inner.status()),
     list: (params?: {
@@ -557,6 +724,30 @@ export function createOfficialSyncBackend(options: OfficialSyncBackendOptions): 
       throw new PreviewError('operation_restricted')
     },
   }
+
+  // An explicitly reviewed reset is the only request outside the ordinary
+  // URL allowlist. Construct it here, with no caller-supplied URL or body.
+  registerReset(backend, () =>
+    runGuarded(async () => {
+      const response = await authorizedFetch(
+        OFFICIAL_SYNC_ORIGIN + OFFICIAL_SYNC_BASE_PATH + '/reset',
+        'POST',
+        { signal: AbortSignal.timeout(timeoutMs) },
+        true,
+      )
+      if (!response.ok) throw new PreviewError('request_failed')
+      const result: unknown = await response.json()
+      if (
+        !isPlainObject(result) ||
+        typeof result.vaultGeneration !== 'number' ||
+        !Number.isSafeInteger(result.vaultGeneration) ||
+        result.usedBytes !== 0
+      )
+        throw new PreviewError('request_failed')
+      return { vaultGeneration: result.vaultGeneration, usedBytes: 0 }
+    }),
+  )
+  return backend
 }
 
 export interface ClipboardCommandSpec {
@@ -757,6 +948,32 @@ export async function copyRecoveryCodeToClipboard(
     throw new Error('Clipboard copy failed')
   }
 
+  await copyTrustedText(code, signal, options)
+}
+
+/** Only for a host-resolved terminal sign-in, which can include a Unicode configuration folder. */
+export async function copyTerminalLoginToClipboard(
+  command: string,
+  signal: AbortSignal,
+  options: ClipboardCopyOptions = {},
+): Promise<void> {
+  if (signal.aborted) throw createAbortError('Clipboard copy aborted')
+  if (
+    typeof command !== 'string' ||
+    !command.trim() ||
+    command.length > 16_384 ||
+    /[\p{Cc}\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(command)
+  ) {
+    throw new Error('Clipboard copy failed')
+  }
+  await copyTrustedText(command, signal, options)
+}
+
+async function copyTrustedText(
+  code: string,
+  signal: AbortSignal,
+  options: ClipboardCopyOptions,
+): Promise<void> {
   const candidates = resolveClipboardCandidates(options.platform, options.env)
   if (candidates.length === 0) {
     throw new Error('Clipboard copy failed')

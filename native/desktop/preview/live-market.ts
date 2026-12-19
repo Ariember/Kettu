@@ -53,6 +53,11 @@ import {
   type PluginSetting,
 } from '@shared/plugins'
 import {
+  isPluginNoticeKind,
+  PLUGIN_CHANNEL_ID,
+  type PluginNoticeKind,
+} from '@shared/plugin-channels'
+import {
   isMcpImportHandle,
   isMcpManageOperation,
   MarketMcpImport,
@@ -134,6 +139,7 @@ const DISCOVER_KEYS = new Set(['action', 'source', 'mode'])
 const SEARCH_KEYS = new Set(['action', 'query', 'kind'])
 const DETAIL_KEYS = new Set(['action', 'kind', 'id'])
 const SET_PLUGIN_ENABLED_KEYS = new Set(['action', 'pluginId', 'enabled'])
+const CHANNEL_KEYS = new Set(['action', 'pluginId', 'channel', 'kind', 'enabled'])
 const INSPECT_PLUGIN_KEYS = new Set(['action', 'listingId'])
 const INSTALL_PLUGIN_KEYS = new Set(['action', 'handle', 'listingId', 'version', 'confirm'])
 const DISCARD_PLAN_KEYS = new Set(['action', 'handle'])
@@ -162,6 +168,14 @@ type ParsedRequest =
   | { action: 'search'; query: string; kind: MarketKindFilter }
   | { action: 'detail'; kind: MarketDetailKind; id: string }
   | { action: 'setPluginEnabled'; pluginId: string; enabled: boolean }
+  | { action: 'getPluginChannels' }
+  | {
+      action: 'setPluginChannel'
+      pluginId: string
+      channel: string
+      kind: PluginNoticeKind
+      enabled: boolean
+    }
   | { action: 'inspectPlugin'; listingId: string }
   | { action: 'installPlugin'; handle: string; listingId: string; version: string }
   | { action: 'discardPluginPlan'; handle?: string }
@@ -268,7 +282,14 @@ export interface WirePluginPermission {
   isNetwork: boolean
 }
 
+interface WireNotificationChannel {
+  id: string
+  title: string
+  kinds: PluginNoticeKind[]
+}
+
 export interface WireInstalledPlugin {
+  channels: WireNotificationChannel[]
   id: string
   name: string
   title: string
@@ -786,6 +807,23 @@ function projectPluginPermissions(raw: readonly string[] | undefined): WirePlugi
   return out
 }
 
+function projectChannels(plugin: InstalledKettuPlugin, locale: string): WireNotificationChannel[] {
+  const result: WireNotificationChannel[] = []
+  const channels = plugin.contents.channels
+  if (!Array.isArray(channels)) return result
+  for (const { id, title } of channels) {
+    if (typeof id !== 'string' || !PLUGIN_CHANNEL_ID.test(id)) continue
+    const raw = plugin.channelKinds?.[id]
+    const kinds = Array.isArray(raw) ? [...new Set(raw.filter(isPluginNoticeKind))] : []
+    result.push({
+      id,
+      title: sanitizeText(pluginText(title ?? {}, id, locale), MAX_TITLE_CHARS) || id,
+      kinds,
+    })
+  }
+  return result
+}
+
 function projectInstalledPlugin(
   plugin: InstalledKettuPlugin,
   locale: string,
@@ -826,6 +864,7 @@ function projectInstalledPlugin(
     id: plugin.id,
     name,
     title: sanitizeText(rawTitle, MAX_TITLE_CHARS) || name,
+    channels: projectChannels(plugin, locale),
     description: sanitizeText(rawDesc, MAX_DESC_CHARS),
     version: safeTokenLabel(c.version, 48),
     author: sanitizeText(c.author, 80) || null,
@@ -1270,6 +1309,33 @@ export class MarketService {
         throw new PreviewError('invalid_request')
       }
       return { action: 'detail', kind, id }
+    }
+
+    if (action === 'getPluginChannels') {
+      if (Object.keys(data).some((key) => key !== 'action'))
+        throw new PreviewError('unexpected_field')
+      return { action }
+    }
+    if (action === 'setPluginChannel') {
+      if (Object.keys(data).some((key) => !CHANNEL_KEYS.has(key)))
+        throw new PreviewError('unexpected_field')
+      if (
+        typeof data.pluginId !== 'string' ||
+        !PLUGIN_ID.test(data.pluginId) ||
+        typeof data.channel !== 'string' ||
+        !PLUGIN_CHANNEL_ID.test(data.channel) ||
+        !isPluginNoticeKind(data.kind) ||
+        typeof data.enabled !== 'boolean'
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action,
+        pluginId: data.pluginId,
+        channel: data.channel,
+        kind: data.kind,
+        enabled: data.enabled,
+      }
     }
 
     if (action === 'setPluginEnabled') {
@@ -2023,6 +2089,63 @@ export class MarketService {
     }
   }
 
+  // Opening Notifications reads only the installed channels. It must never start marketplace
+  // discovery, inspect MCP credentials, or return plugin settings and per-channel configuration.
+  private async getPluginChannels() {
+    const { plugins } = await this.ctx.port.request('plugins.list', undefined)
+    if (!Array.isArray(plugins)) throw new PreviewError('request_failed')
+    const locale = this.ctx.locale()
+    const sources = []
+    for (const plugin of plugins) {
+      if (!plugin?.contents?.channels?.length || !PLUGIN_ID.test(plugin.id)) continue
+      const channels = projectChannels(plugin, locale)
+      if (!channels.length) continue
+      const c = plugin.contents
+      const title = sanitizeText(
+        pluginText(c.titles ?? {}, c.title || c.name, locale),
+        MAX_TITLE_CHARS,
+      )
+      sources.push({
+        id: plugin.id,
+        title: title || plugin.id,
+        state: pluginState(plugin),
+        channels,
+      })
+    }
+    return { action: 'getPluginChannels', sources }
+  }
+
+  private async setPluginChannel(change: Extract<ParsedRequest, { action: 'setPluginChannel' }>) {
+    const { pluginId, channel, kind, enabled } = change
+    const { plugins } = await this.ctx.port.request('plugins.list', undefined)
+    const plugin = plugins.find((p) => p.id === pluginId)
+    if (!plugin || !plugin.contents.channels?.some((c) => c.id === channel)) {
+      throw new PreviewError('not_found')
+    }
+    const previous = plugin.channelKinds?.[channel] ?? []
+    if (!Array.isArray(previous) || !previous.every(isPluginNoticeKind))
+      throw new PreviewError('request_failed')
+    const kinds = enabled
+      ? [...new Set([...previous, kind])]
+      : previous.filter((item) => item !== kind)
+    const saved = await this.ctx.port.request('plugins.setChannelKinds', {
+      pluginId,
+      channel,
+      kinds,
+    })
+    const projected = projectInstalledPlugin(saved, this.ctx.locale())
+    const current = projected?.channels.find((entry) => entry.id === channel)
+    if (
+      !projected ||
+      projected.id !== pluginId ||
+      !current ||
+      current.kinds.includes(kind) !== enabled
+    ) {
+      throw new PreviewError('request_failed')
+    }
+    return { action: change.action, plugin: projected }
+  }
+
   private async setPluginEnabled(
     pluginId: string,
     enabled: boolean,
@@ -2062,6 +2185,10 @@ export class MarketService {
           return await this.runSearch(req.query, req.kind)
         case 'detail':
           return await this.loadDetail(id, req.kind, req.id)
+        case 'getPluginChannels':
+          return await this.getPluginChannels()
+        case 'setPluginChannel':
+          return await this.setPluginChannel(req)
         case 'setPluginEnabled':
           return await this.setPluginEnabled(req.pluginId, req.enabled)
         case 'inspectPlugin':

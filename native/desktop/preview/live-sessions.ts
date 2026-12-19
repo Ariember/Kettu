@@ -4,6 +4,7 @@ import { harnessOf, isAgentId } from '@shared/agents'
 import { PortRequestError } from '@shared/port-rpc'
 import { liveProject, liveSummary } from './live-protocol'
 import type { ServiceContext } from './live-services'
+import { ArchivedLibrary } from './live-admin-archives'
 import { parseEntryId, parseU32, PreviewError, toSafeErrorCode } from './protocol'
 
 type Summary = ReturnType<typeof liveSummary> & { handle: string; unread?: boolean }
@@ -448,13 +449,30 @@ export class SessionsService {
   // Cursors contain host identifiers. Only accept pages reached through this client's list.
   private readonly cursors: string[] = []
 
-  constructor(private readonly ctx: ServiceContext) {
+  private readonly library?: ArchivedLibrary
+
+  constructor(
+    private readonly ctx: ServiceContext,
+    localProfile?: string,
+  ) {
+    if (localProfile && localProfile === ctx.profile) {
+      this.library = new ArchivedLibrary(ctx, localProfile, (summary) => {
+        validateRecord(summary)
+        return ctx.sessionDirectory.track(summary)
+      })
+    }
     this.ctx.sessionDirectory.onChildrenChanged((sessions) => {
       this.ctx.emit(0, { event: 'children', sessions })
     })
   }
 
+  async searchArchives(query: string) {
+    if (!this.library) throw new PreviewError('operation_restricted')
+    return this.library.searchGlobal(query)
+  }
+
   async close(): Promise<void> {
+    this.library?.close()
     this.ctx.sessionDirectory.onChildrenChanged(undefined)
   }
 
@@ -665,6 +683,14 @@ export class SessionsService {
   }
 
   async handle(id: number, _token: number, data: unknown): Promise<unknown> {
+    if (data && typeof data === 'object' && 'action' in data && data.action === 'archives') {
+      if (!this.library || Array.isArray(data)) throw new PreviewError('operation_restricted')
+      try {
+        return await this.library.handle(data as Record<string, unknown>)
+      } catch (error) {
+        throw new PreviewError(error instanceof PreviewError ? error.code : 'request_failed')
+      }
+    }
     const req = parse(data)
     try {
       if (req.action === 'list') return await this.list(req.page)

@@ -999,6 +999,14 @@
       }
     }
   },
+  "trae": {
+    "auth": {
+      "personal": "使用 TRAE 账号登录",
+      "personalDescription": "在终端运行 `traecli login --personal`",
+      "fromApp": "沿用 TRAE App 的登录",
+      "fromAppDescription": "在终端运行 `traecli login --from-app`，使用 TRAE App 当前登录的账号"
+    }
+  },
   "claude": {
     "mode": {
       "default": {
@@ -2055,6 +2063,7 @@
     "notHttps": "不是 https 连接"
   },
   "marketSkills": {
+    "updateChanged": "已安装的技能或待更新版本已改变，请重新检查更新。",
     "nameTaken": "已经添加过名为 {{name}} 的技能，来自 {{from}}。先移除那一个：同名的两个技能，智能体只会保留一个。",
     "badName": "“{{name}}”不能做技能名：只能用小写字母、数字和连字符",
     "noDescription": "技能 {{name}} 没有描述",

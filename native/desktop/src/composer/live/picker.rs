@@ -3,8 +3,8 @@ use super::model::{
     BodyView, DotTone, FlyoutLayout, FlyoutSide, HeaderTagTone, HeaderView, ModelRating,
     OptionsView, PickerContext, PickerLayout, RailItem, RectF, SessionSnapshot, SpeedTone,
     StateCard, StateCardAction, build_header, build_rail, classify_body, is_fast_mode_toggle,
-    is_intense_effort, model_mark, model_rating, partition_models, plan_header_meta,
-    show_model_filter, speed_badge_tone, split_qualifier,
+    model_mark, model_rating, partition_models, plan_header_meta, show_model_filter,
+    speed_badge_tone, split_qualifier,
 };
 use crate::{
     Page, Workbench,
@@ -999,7 +999,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> (Div, Vec<usize>) {
         let t = self.theme;
-        if choices.is_empty() {
+        if choices.is_empty() && !self.custom_models_enabled() {
             let agent = agent_id.to_owned();
             let preview = self.sessions[id].live.preview.is_some();
             return (
@@ -1162,8 +1162,9 @@ impl Workbench {
         }
 
         let more_count = more_indices.len();
-        let mount_hidden_input =
-            !picker.more_open && !filtering && show_model_filter(choices.len());
+        let mount_hidden_input = !picker.more_open
+            && !filtering
+            && (self.custom_models_enabled() || show_model_filter(choices.len()));
 
         let body = col()
             .flex_1()
@@ -1174,12 +1175,69 @@ impl Workbench {
                 d.child(self.hidden_model_filter_input())
             })
             .child(list)
+            .when(filtering, |d| d.children(self.custom_model_button(id, cx)))
             .when(more_count > 0, |d| {
                 d.child(self.render_more_models_row(more_count, flyout_side, cx))
             })
             .child(div().flex_1().min_h_0());
 
         (body, more_indices)
+    }
+
+    fn custom_model_button(&self, id: usize, cx: &mut Context<Self>) -> Option<Div> {
+        let query = self.custom_draft_query(cx)?;
+        let agent = self.sessions[id].live.picker_agent()?;
+        let mark = crate::host::live::mark(&agent.id);
+        let t = self.theme;
+        let saving = self.composer.model_picker.saving_model.is_some();
+        let label = if saving {
+            t.tr("Saving…", "保存中…").to_owned()
+        } else if t.zh {
+            format!("使用自定义模型“{query}”")
+        } else {
+            format!("Use custom model “{query}”")
+        };
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .p(px(6.))
+                .border_t_1()
+                .border_color(t.c("border-soft"))
+                .child(
+                    row()
+                        .id("choose-custom-model")
+                        .w_full()
+                        .min_h(px(30.))
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .role(gpui::Role::Button)
+                        .aria_label(SharedString::new(label.clone()))
+                        .child(icon(mark, 14., agent_mark_color(mark, t)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font(self.settings.code_font())
+                                .text_size(px(self.settings.code_px()))
+                                .child(label),
+                        )
+                        .when(!saving, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.bg(t.c("bg-selected")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.active == id
+                                        && this.custom_draft_query(cx).as_deref()
+                                            == Some(query.as_str())
+                                    {
+                                        this.use_custom_draft_model(cx);
+                                    }
+                                }))
+                        }),
+                ),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1606,6 +1664,7 @@ impl Workbench {
             })
             .child(self.model_filter_bar())
             .child(list)
+            .children(self.custom_model_button(id, cx))
     }
 
     fn render_fixed_model_notice(&self, snap: &SessionSnapshot<'_>, layout: PickerLayout) -> Div {
@@ -1922,7 +1981,7 @@ impl Workbench {
                 .border_t_1()
                 .border_color(t.c("border-subtle"))
                 .when_some(effort, |d, group| {
-                    d.child(self.render_morph_effort_row(id, group, token, cx))
+                    d.child(self.render_effort_row(id, group, token, cx))
                 })
                 .when_some(speed, |d, group| {
                     if let Some((off_idx, on_idx, is_on)) = is_fast_mode_toggle(group) {
@@ -1936,215 +1995,88 @@ impl Workbench {
         )
     }
 
-    /// Upstream MorphEffort row: collapsed `< Level` pill at rest, expanding on hover/click into
-    /// a single horizontal segmented capsule beside the lightbulb icon.
-    fn render_morph_effort_row(
+    fn render_effort_row(
         &self,
         id: usize,
         group: &Group,
         token: u32,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
+        use crate::settings::{EffortOptions, effort_control, effort_glow};
         let t = self.theme;
         let picker = &self.composer.model_picker;
-        let expanded = picker.effort_expanded || picker.effort_pinned;
-        let queued = group.choices.iter().any(|c| c.pending);
-        let active_choice = group
+        let levels: Vec<_> = group
             .choices
             .iter()
-            .find(|c| c.pending)
-            .or_else(|| group.choices.iter().find(|c| c.selected))
-            .or_else(|| group.choices.first());
-        let active_name = active_choice.map_or("", |c| c.name.as_str());
-        let active_pending = active_choice.is_some_and(|c| c.pending);
-        let active_intense = is_intense_effort(active_name);
-        let thumb_border = segment_thumb_border(t);
-
-        let bulb_color = if expanded {
-            t.c("text-primary")
-        } else {
-            t.c("icon-default")
-        };
-
-        let mut container = row()
-            .id("live-effort-row")
-            .h(px(32.))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(8.))
-            .gap(px(8.))
-            .rounded(px(6.))
-            .items_center()
-            .when(group.disabled, |d| d.opacity(0.5))
-            .on_hover(cx.listener(|this, is_hovered, _, cx| {
-                this.composer.model_picker.effort_expanded = *is_hovered;
-                if *is_hovered {
-                    this.composer.model_picker.hint = Some(PickerHint::Effort);
-                    this.composer.model_picker.hovered_model = None;
-                } else {
-                    this.composer.model_picker.effort_pinned = false;
-                    if this.composer.model_picker.hint == Some(PickerHint::Effort) {
-                        this.composer.model_picker.hint = None;
-                    }
+            .map(|choice| choice.name.as_str())
+            .collect();
+        let pending = group.choices.iter().position(|choice| choice.pending);
+        let selected = group.choices.iter().position(|choice| choice.selected);
+        let current = pending.or(selected);
+        let active = current.unwrap_or(0);
+        let control = effort_control(
+            t,
+            self.settings.effort_style,
+            EffortOptions {
+                id: "live-effort-row",
+                label: t.tr("Thinking Level", "思考强度"),
+                levels: &levels,
+                active,
+                disabled: group.disabled,
+                pending: pending.is_some(),
+                expanded: picker.effort_expanded || picker.effort_pinned,
+            },
+            cx,
+            move |this, index, window, cx| {
+                if this.active != id || this.composer.open_menu != Some(ComposerMenu::Model) {
+                    return;
                 }
+                this.composer.model_picker.effort_pinned = false;
+                if current == Some(index) {
+                    this.composer.open_menu = None;
+                    this.composer.focus(window, cx);
+                    cx.notify();
+                } else {
+                    this.change_option(
+                        id,
+                        Pick {
+                            token,
+                            kind: Kind::Effort,
+                            index,
+                        },
+                        false,
+                        cx,
+                    );
+                }
+            },
+            |this, cx| {
+                this.composer.model_picker.effort_pinned = true;
+                this.composer.model_picker.hint = Some(PickerHint::Effort);
                 cx.notify();
-            }))
-            .child(
-                row()
-                    .w(px(20.))
-                    .h(px(20.))
-                    .flex_shrink_0()
-                    .justify_center()
-                    .child(icon("BulbIcon", 16., bulb_color)),
-            );
-
-        if expanded {
-            let track = row()
-                .flex_1()
-                .min_w_0()
-                .h(px(24.))
-                .p(px(2.))
-                .gap(px(1.))
-                .rounded(px(6.))
-                .bg(t.c("bg-selected"))
-                .children(group.choices.iter().enumerate().map(|(index, choice)| {
-                    let pick = Pick {
-                        token,
-                        kind: Kind::Effort,
-                        index,
-                    };
-                    let unchanged = choice.pending || (choice.selected && !queued);
-                    let intense = is_intense_effort(&choice.name);
-                    let fg = if choice.pending {
-                        t.c("control-on")
-                    } else if choice.selected && intense {
-                        t.c("composer-ultra-text")
-                    } else if choice.selected {
-                        t.c("text-primary")
-                    } else {
-                        t.c("text-secondary")
-                    };
-
-                    row()
-                        .id(("live-effort", index))
-                        .flex_1()
-                        .min_w(px(24.))
-                        .h(px(20.))
-                        .px(px(3.))
-                        .justify_center()
-                        .rounded(px(4.5))
-                        .aria_label(SharedString::new(choice.name.clone()))
-                        .aria_selected(choice.selected)
-                        .when(choice.selected, |d| {
-                            d.bg(t.c("composer-thumb"))
-                                .border_1()
-                                .border_color(thumb_border)
-                        })
-                        .when(!choice.selected && choice.pending, |d| {
-                            d.bg(t.c("control-on-tint"))
-                                .border_1()
-                                .border_color(t.c("control-on").opacity(0.55))
-                        })
-                        .when(group.disabled, |d| {
-                            d.role(gpui::Role::Group).cursor_default()
-                        })
-                        .when(!group.disabled, |d| {
-                            d.role(gpui::Role::Button)
-                                .cursor_pointer()
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                                .when(!choice.selected && !choice.pending, |s| {
-                                    s.hover(|h| h.text_color(t.c("text-primary")))
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this.active != id
-                                        || this.composer.open_menu != Some(ComposerMenu::Model)
-                                    {
-                                        return;
-                                    }
-                                    this.composer.model_picker.effort_pinned = false;
-                                    if unchanged {
-                                        this.composer.open_menu = None;
-                                        this.composer.focus(window, cx);
-                                        cx.notify();
-                                    } else {
-                                        this.change_option(id, pick, false, cx);
-                                    }
-                                }))
-                        })
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .font_weight(if choice.selected || intense {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(fg)
-                                .child(choice.name.clone()),
-                        )
-                }));
-            container = container.child(track);
-        } else {
-            let pill_fg = if active_pending {
-                t.c("control-on")
-            } else if active_intense {
-                t.c("composer-ultra-text")
+            },
+        )
+        .on_hover(cx.listener(|this, is_hovered, _, cx| {
+            this.composer.model_picker.effort_expanded = *is_hovered;
+            if *is_hovered {
+                this.composer.model_picker.hint = Some(PickerHint::Effort);
+                this.composer.model_picker.hovered_model = None;
             } else {
-                t.c("text-secondary")
-            };
-            let label = t.tr("Thinking Level", "思考强度");
-            container = container
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .pl(px(2.))
-                        .truncate()
-                        .text_size(px(t.ui))
-                        .text_color(t.c("text-primary"))
-                        .child(label),
-                )
-                .child(
-                    row()
-                        .id("live-effort-compact")
-                        .h(px(24.))
-                        .pl(px(5.))
-                        .pr(px(8.))
-                        .gap(px(3.))
-                        .flex_shrink_0()
-                        .rounded(px(6.))
-                        .bg(t.c("bg-selected"))
-                        .items_center()
-                        .when(!group.disabled, |d| {
-                            d.cursor_pointer()
-                                .role(gpui::Role::Button)
-                                .aria_label(SharedString::new(format!("{label}: {active_name}")))
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                                .hover(|s| s.bg(t.c("bg-hover")))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.composer.model_picker.effort_pinned = true;
-                                    this.composer.model_picker.hint = Some(PickerHint::Effort);
-                                    cx.notify();
-                                }))
-                        })
-                        .child(icon("ArrowLeft01Icon", 12., t.c("text-tertiary")))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pill_fg)
-                                .child(active_name.to_owned()),
-                        ),
-                );
-        }
-
-        container
+                this.composer.model_picker.effort_pinned = false;
+                if this.composer.model_picker.hint == Some(PickerHint::Effort) {
+                    this.composer.model_picker.hint = None;
+                }
+            }
+            cx.notify();
+        }));
+        col()
+            .relative()
+            .child(effort_glow(
+                t,
+                self.settings.effort_ambient_glow,
+                active,
+                levels.len(),
+            ))
+            .child(control)
     }
 
     #[allow(clippy::too_many_arguments)]

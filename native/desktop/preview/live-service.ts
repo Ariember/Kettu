@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
 import type { HostEvent } from '@shared/agent-host'
+import { browserHostFile } from '@shared/browser-host'
 import type { HostToMain } from '@shared/host-control'
 import { matchLocale, type Locale } from '@shared/locale'
 import { captureConsole, openProcessLogFromEnv, writeLog } from '@shared/log/process-log'
@@ -25,6 +26,9 @@ import {
   type DesktopCallHost,
 } from './live-desktop-calls'
 import { LiveDeviceHost } from './live-device-host'
+import { LiveDiagnostics } from './live-diagnostics'
+import { LocalComputer } from './live-desktop-preferences'
+import { ArtifactError } from '../../../src/agent-host/artifacts/store'
 import { answerUnboundMarketCall, LiveMarketCalls, type MarketCallHost } from './live-market-calls'
 import { LiveMcpInstall } from './live-mcp-install'
 import { LiveNative } from './live-native'
@@ -46,6 +50,8 @@ class ServiceError extends Error {
     super(code)
   }
 }
+
+declare const __KETTU_GPUI_WEB_DEV_ROOT__: string | null
 
 function appData(): string {
   if (process.platform === 'win32') return process.env.APPDATA ?? join(homedir(), 'AppData/Roaming')
@@ -121,6 +127,7 @@ export function answerDesktopCall(
 export async function startLiveService(
   onEvent: (event: HostEvent) => void,
   locale: Locale = matchLocale([Intl.DateTimeFormat().resolvedOptions().locale]),
+  launchLocale?: Locale,
 ): Promise<{
   port: HostRequester
   runtime: DesktopRuntime
@@ -137,6 +144,8 @@ export async function startLiveService(
   let mcpInstaller: LiveMcpInstall | undefined
   let terminalBinding: LiveTerminalBinding | undefined
   let deviceHost: LiveDeviceHost | undefined
+  let diagnostics: LiveDiagnostics | undefined
+  let computer: LocalComputer | undefined
   let native: LiveNative | undefined
   let ssh: LiveSsh | undefined
   let closing: Promise<void> | undefined
@@ -155,6 +164,7 @@ export async function startLiveService(
       port.disconnect()
       // A settings update already handed to the host must finish before the profile unlocks.
       if (binding) await Promise.allSettled([binding])
+      await run(() => computer?.close() ?? Promise.resolve())
       // Stop desktop sharing first so any active viewer/controller disconnects immediately.
       await run(() => native?.close() ?? Promise.resolve())
       // Wait for in-flight local MCP install callbacks before closing credentials and host.
@@ -172,6 +182,7 @@ export async function startLiveService(
       await run(() => host?.shutdown() ?? Promise.resolve())
       await run(() => credentials?.flush() ?? Promise.resolve())
       await run(() => ssh?.close() ?? Promise.resolve())
+      await run(() => diagnostics?.close() ?? Promise.resolve())
       if (failed) throw new ServiceError('cleanup_failed')
       lock?.close()
     } catch {
@@ -181,6 +192,8 @@ export async function startLiveService(
   }
 
   try {
+    const debugRun = process.env.KETTU_GPUI_DEBUG_RUN === '1'
+    delete process.env.KETTU_GPUI_DEBUG_RUN
     delete process.env.KETTU_LOG_DIR
     delete process.env.KETTU_LOG_ECHO
     openProcessLogFromEnv('gpui-live')
@@ -194,8 +207,12 @@ export async function startLiveService(
       ),
     )
     configureAgyWorker(bundle('agy-worker'))
-    const settings = new LiveSettings(profile.dir, locale)
+    const settings = new LiveSettings(profile.dir, locale, launchLocale)
     await settings.load()
+    diagnostics = new LiveDiagnostics(profile.dir, () => settings.snapshot())
+    await diagnostics.start(debugRun)
+    computer = new LocalComputer(settings)
+    const hasComputerDriver = await computer.prepare()
     desktopCalls = new LiveDesktopCalls(settings)
     credentials = await LiveCredentials.load({
       profile: profile.dir,
@@ -211,9 +228,12 @@ export async function startLiveService(
       ssh = undefined
     }
     // RemoteHub and LiveNative perform no I/O on construction and start only on explicit actions.
-    remoteHub = new RemoteHub(profile.dir)
+    remoteHub = new RemoteHub(profile.dir, {
+      relayPreference: () => settings.snapshot().remote.relayPreference,
+    })
     remoteCalls = new LiveRemoteCalls(remoteHub)
     marketCalls = new LiveMarketCalls()
+    settings.themes.bindMarket(marketCalls.themeClient())
     terminalBinding = new LiveTerminalBinding()
     deviceHost = new LiveDeviceHost(profile.dir, () => settings.locale())
     native = new LiveNative(profile.dir, settings)
@@ -227,6 +247,7 @@ export async function startLiveService(
       userDataPath: profile.dir,
       harnessesDir: join(profile.dir, 'harnesses'),
       appVersion: version,
+      ...(hasComputerDriver ? { computer: computer.options } : {}),
       platform: process.platform,
       nodeRuntime: { command: process.execPath, env: {} },
       fakeAgentPath: null,
@@ -245,6 +266,8 @@ export async function startLiveService(
       },
       send(message) {
         if (!host) return
+        if (settings.notifications.handle(message)) return
+        if (computer?.handle(message)) return
         if (credentials?.handle(host, message)) return
         if (mcpInstaller?.handle(host, message)) return
         if (ssh?.handleEvent(message)) return
@@ -256,7 +279,14 @@ export async function startLiveService(
         desktopCalls?.handle(host, message)
       },
     })
+    const threadStore = local.threads
+    diagnostics.bindReportSources({
+      sessions: () => local.sessions.list(),
+      messages: () =>
+        local.agents.ids().flatMap((id) => local.diagnostics.agentRecords(id).traffic),
+    })
     credentials.bind(local)
+    computer.bind(local)
     ssh?.bind(local)
     remoteCalls.bind(local)
     local.connect(port, null)
@@ -294,6 +324,23 @@ export async function startLiveService(
       runtime: {
         profile: profile.dir,
         settings,
+        diagnostics,
+        ...(threadStore ? { rebuildSearchIndex: () => threadStore.rebuildSearchIndex() } : {}),
+        configSync: local.localConfigSync(),
+        syncPlugins: local.localSyncPlugins(),
+        syncMarketSecrets: credentials.syncSecrets.bind(credentials),
+        computer,
+        publishingHost: {
+          artifacts: () => local.artifacts.briefs(),
+          content: async (id, version) => {
+            try {
+              return { kind: 'found', ...(await local.artifacts.content(id, version ?? undefined)) }
+            } catch (error) {
+              return error instanceof ArtifactError ? { kind: 'not_found' } : { kind: 'failed' }
+            }
+          },
+          claimOwner: (id, accountId) => local.claimArtifactOwner(id, accountId),
+        },
         agentsReady,
         remoteHub,
         marketCalls,
@@ -301,6 +348,14 @@ export async function startLiveService(
         terminalBinding,
         deviceHost,
         hostingHost,
+        ...(typeof __KETTU_GPUI_WEB_DEV_ROOT__ === 'undefined'
+          ? {}
+          : {
+              browserHost: join(__dirname, browserHostFile(process.platform)),
+            }),
+        ...(typeof __KETTU_GPUI_WEB_DEV_ROOT__ === 'undefined'
+          ? {}
+          : { webRoot: __KETTU_GPUI_WEB_DEV_ROOT__ ?? join(__dirname, 'web') }),
         native,
         ...(ssh ? { ssh } : {}),
       },

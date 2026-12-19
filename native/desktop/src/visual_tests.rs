@@ -55,6 +55,7 @@ pub(crate) fn record_form_control(id: (&'static str, usize), position: gpui::Poi
 pub(crate) enum Suite {
     Initial,
     Full,
+    Settings,
     Accessibility,
     Services,
     Remote,
@@ -88,6 +89,11 @@ pub(crate) fn capture(
 }
 
 async fn frame(dir: &Path, name: &str, cx: &mut AsyncWindowContext) -> gpui::Result<()> {
+    wait_for_frame(name, cx).await?;
+    save_current_frame(dir, name, cx)?.await
+}
+
+async fn wait_for_frame(name: &str, cx: &mut AsyncWindowContext) -> gpui::Result<()> {
     let executor = cx.update(|_, cx| cx.background_executor().clone())?;
     executor
         .timer(Duration::from_millis(
@@ -113,7 +119,7 @@ async fn frame(dir: &Path, name: &str, cx: &mut AsyncWindowContext) -> gpui::Res
             },
         ))
         .await;
-    save_current_frame(dir, name, cx)?.await
+    Ok(())
 }
 
 fn save_current_frame(
@@ -124,12 +130,27 @@ fn save_current_frame(
     let target = dir.join(format!("{name}.png"));
     let executor = cx.update(|_, cx| cx.background_executor().clone())?;
     let image = cx.update(|window, _| window.render_to_image())??;
-    if name == "working-diff" {
-        // A hit target alone survives a blank SVG. The first child of each
-        // tab is its 16 px icon slot, separate from the title and close button.
+    // A hit target alone survives a blank SVG. Only inspect icons with
+    // their own slot, separate from titles, labels and close buttons.
+    let icons: &[&str] = match name {
+        "working-diff" => &["tab-Requests", "tab-Diff"],
+        "settings-notifications" if controls::bounds("notify-preview-icon").is_ok() => {
+            &["notify-preview-icon"]
+        }
+        _ => &[],
+    };
+    if !icons.is_empty() {
         let scale = cx.update(|window, _| window.scale_factor())?;
-        for id in ["tab-Requests", "tab-Diff"] {
+        for &id in icons {
             let slot = controls::bounds(id)?;
+            if id == "notify-preview-icon"
+                && (slot.top() < gpui::px(0.)
+                    || slot.left() < gpui::px(0.)
+                    || slot.bottom().as_f32() * scale > image.height() as f32
+                    || slot.right().as_f32() * scale > image.width() as f32)
+            {
+                continue;
+            }
             let start = |v: gpui::Pixels| ((v.as_f32() + 1.) * scale).ceil() as u32;
             let end = |v: gpui::Pixels| ((v.as_f32() - 1.) * scale).floor() as u32;
             let mut low = u8::MAX;
@@ -164,6 +185,13 @@ async fn run(
     frame(path, "initial", cx).await?;
     match suite {
         Suite::Initial => return Ok(()),
+        Suite::Settings => {
+            cx.update(|window, cx| {
+                view.update(cx, |app, cx| app.navigate(Page::Settings, window, cx))
+            })?;
+            frame(path, "settings", cx).await?;
+            return views::settings(path, &view, cx).await;
+        }
         Suite::Accessibility => return host::accessible_search(path, &view, cx).await,
         Suite::Services => return services::exercise(path, &view, cx).await,
         Suite::Remote => return remote::exercise(path, &view, cx).await,

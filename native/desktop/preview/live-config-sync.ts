@@ -1,13 +1,16 @@
-// Manual E2EE preference sync for GPUI desktop. Reuses src/host-services/sync
+// E2EE preference sync for GPUI desktop. Reuses src/host-services/sync
 // (ConfigSyncManager, SafeStorageSyncKeyStore, provider, crypto) under strict
 // locked-profile containment, non-plaintext key storage, and a narrow safe
 // bidirectional whitelist of ordinary general/appearance/thread/notifications preferences.
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
+import { comparisonRequest, type CompareResponse } from './live-sync-comparison'
 import { lstat, readdir } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { isHarnessId } from '@shared/agents'
 import {
   isConfigSyncDomain,
+  SYNC_MAX_BACKUPS,
   type ConfigSyncDomain,
   type SyncRemoteItemMeta,
   type SyncStorageBackend,
@@ -32,17 +35,82 @@ import {
   ConfigSyncManager,
   type LocalSyncAdapter,
   type SyncApplyBatch,
+  type SyncApplyResult,
 } from '../../../src/host-services/sync/manager'
+import { SyncBackupStore } from '../../../src/host-services/sync/merge'
 import {
+  exportPortableWorkspace,
   PORTABLE_SETTINGS_KEYS,
   type ExportedSyncItems,
   type LocalSyncInput,
 } from '../../../src/host-services/sync/provider'
+import {
+  CLIENT_PREFS_ID,
+  CLIENT_PREFS_WIRE_ID,
+  clientFields,
+  reviewClientConflict,
+  reviewedClientPrefs,
+  supportsThemePreference,
+  type ThemeAvailability,
+  type ClientConflict,
+  type PendingClientReview,
+} from './live-client-prefs'
 import { liveIdentityCipher } from './live-identity-cipher'
 import type { LiveSettings } from './live-settings'
+import {
+  configuredExtras,
+  defaultSyncPreferences,
+  parseBackupIndex,
+  parseSyncExtras,
+  parseSyncPreferences,
+  SYNC_EXTRAS,
+  type SyncExtra,
+  type SyncPreferences,
+} from './live-sync-options'
+import { readSyncPreferences, saveSyncPreferences } from './live-sync-preferences'
+import { VaultReset, type ResetScope } from './live-sync-reset'
+import {
+  parseStarter,
+  freshPreferences,
+  sameEmptyVault,
+  type FreshVault,
+  type Starter,
+} from './live-sync-start'
+import type { LiveSyncRelay } from './live-sync-relay'
+import {
+  parseHandoffChoice,
+  type HandoffChoice,
+  type HandoffPeer,
+  type WireHandoff,
+} from './live-sync-handoff'
 import { PreviewError } from './protocol'
+import {
+  collectionDomains,
+  collections,
+  optionalChoices,
+  type CollectionChoices,
+} from './live-sync-domains'
+import {
+  WorkspaceReview,
+  parseReviewRequest,
+  type ReviewRequest,
+  type WorkspaceSummary,
+} from './live-sync-review'
+import { restoreChanges, type WorkspaceSync } from './live-sync-workspace'
 
-export type WireSyncAction = 'syncStatus' | 'syncCreate' | 'syncCopy' | 'syncRestore' | 'syncNow'
+export type WireSyncAction =
+  | 'syncStatus'
+  | 'syncCreate'
+  | 'syncEnableFresh'
+  | 'syncCopy'
+  | 'syncRestore'
+  | 'syncNow'
+  | 'syncRollback'
+  | 'syncConfigure'
+  | 'syncHandoff'
+  | 'syncReview'
+  | 'syncResetReview'
+  | 'syncResetVault'
 
 export type WireSyncState =
   'cloud-off' | 'signed-out' | 'unavailable' | 'no-key' | 'ready' | 'error'
@@ -58,6 +126,10 @@ export type WireSyncProblem =
   | 'clipboard'
   | 'sync'
   | 'permissions'
+  | 'review'
+  | 'reset-cancelled'
+  | 'reset-local'
+  | 'reset-unknown'
 
 export interface WireSyncSnapshot {
   action: 'sync'
@@ -68,8 +140,23 @@ export interface WireSyncSnapshot {
   pulled?: number
   pushed?: number
   backupCount?: number
+  backups?: { createdAt: number; sizeBytes: number }[]
+  usedBytes?: number
+  quotaBytes?: number
   problem?: WireSyncProblem
   copied?: boolean
+  freshThemes?: boolean
+  resetReview?: true
+  resetCompleted?: true
+  statistics?: { objects: number; domains: number }
+  rolledBack?: boolean
+  clientConflict?: ClientConflict
+  preferences?: SyncPreferences
+  relayAvailable?: boolean
+  relayFailed?: boolean
+  handoff?: WireHandoff
+  handoffPeers?: string[]
+  workspace?: WorkspaceSummary
 }
 
 export interface LiveConfigSyncDeps {
@@ -81,11 +168,15 @@ export interface LiveConfigSyncDeps {
   ready(): Promise<void>
   backend(deviceId: string, accountId: string, signal: AbortSignal): SyncStorageBackend
   copyRecoveryCode(code: string, signal: AbortSignal): Promise<void>
+  relay?: LiveSyncRelay
+  initialRelayPush?(): boolean
+  workspace?: WorkspaceSync
+  publish?(snapshot: WireSyncSnapshot): void
   cipher?: IdentityCipher
   now?: () => number
 }
 
-type SyncSection = 'general' | 'appearance' | 'thread' | 'notifications'
+type SyncSection = 'general' | 'appearance' | 'thread' | 'notifications' | 'usage' | 'terminal'
 
 // Strict bidirectional whitelist of ordinary GPUI preferences. Excludes cloud
 // toggles, security/permission controls (confirmLinks, webLinkPreviews,
@@ -144,27 +235,61 @@ export const SAFE_SYNC_SETTINGS_KEYS = [
 export type SafeSyncSettingKey = (typeof SAFE_SYNC_SETTINGS_KEYS)[number]
 
 const PORTABLE_SETTINGS_KEY_SET: ReadonlySet<string> = new Set(PORTABLE_SETTINGS_KEYS)
-const SAFE_SYNC_SETTINGS_BY_SECTION: Readonly<Record<SyncSection, readonly string[]>> = {
-  general: [],
-  appearance: [],
-  thread: [],
-  notifications: [],
+interface SyncSelection {
+  desktop: boolean
+  fields: ReadonlyMap<string, { section: SyncSection; field: string }>
+  client: boolean
+  decision?: 'local' | 'remote'
+  collections?: CollectionChoices
+  useThemePreferences?: boolean
+  themeAvailability?: ThemeAvailability
+  review?: WorkspaceReview
+  response?: ReviewRequest
 }
-const SAFE_SYNC_KEY_PAIRS = new Map<string, { section: SyncSection; field: string }>()
 
-for (const dotted of SAFE_SYNC_SETTINGS_KEYS) {
-  if (!PORTABLE_SETTINGS_KEY_SET.has(dotted)) {
-    throw new Error(`Safe sync setting key is not in PORTABLE_SETTINGS_KEYS: ${dotted}`)
+function selectedKeys(extras: readonly SyncExtra[], preferences?: SyncPreferences): SyncSelection {
+  const work = extras.includes('collections')
+  if (work && !preferences?.collections) throw new PreviewError('operation_restricted')
+  const useThemePreferences =
+    !!preferences?.collections?.themes &&
+    (work || extras.includes('clientLocal') || extras.includes('clientRemote'))
+  const selected = new Map<string, { section: SyncSection; field: string }>()
+  for (const dotted of [
+    ...SAFE_SYNC_SETTINGS_KEYS,
+    ...(useThemePreferences ? ['appearance.colorTheme', 'appearance.themeMix'] : []),
+    ...extras.flatMap((name) => SYNC_EXTRAS[name]),
+  ]) {
+    if (!PORTABLE_SETTINGS_KEY_SET.has(dotted)) {
+      throw new Error(`Safe sync setting key is not in PORTABLE_SETTINGS_KEYS: ${dotted}`)
+    }
+    const dot = dotted.indexOf('.')
+    selected.set(dotted, {
+      section: dotted.slice(0, dot) as SyncSection,
+      field: dotted.slice(dot + 1),
+    })
   }
-  const dot = dotted.indexOf('.')
-  const section = dotted.slice(0, dot) as SyncSection
-  const field = dotted.slice(dot + 1)
-  ;(SAFE_SYNC_SETTINGS_BY_SECTION[section] as string[]).push(field)
-  SAFE_SYNC_KEY_PAIRS.set(dotted, { section, field })
+  return {
+    desktop: !extras.includes('clientOnly') && !extras.includes('collectionsOnly'),
+    ...(work ? { collections: preferences?.collections } : {}),
+    useThemePreferences,
+    fields: selected,
+    client: extras.includes('clientPrefs'),
+    ...(extras.includes('clientLocal')
+      ? { decision: 'local' as const }
+      : extras.includes('clientRemote')
+        ? { decision: 'remote' as const }
+        : {}),
+  }
 }
+
+const DEFAULT_SELECTION = selectedKeys([])
 
 const STATUS_KEYS: ReadonlySet<string> = new Set(['action'])
 const MUTATION_KEYS: ReadonlySet<string> = new Set(['action', 'confirmed', 'revision'])
+const PREFERENCE_KEYS = new Set([...MUTATION_KEYS, 'preferences'])
+const REVIEW_KEYS = new Set([...MUTATION_KEYS, 'choice', 'index'])
+const SYNC_KEYS = new Set([...MUTATION_KEYS, 'extras'])
+const ROLLBACK_KEYS = new Set([...SYNC_KEYS, 'backup'])
 const RESTORE_KEYS: ReadonlySet<string> = new Set([
   'action',
   'confirmed',
@@ -182,10 +307,16 @@ const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/
 
 type ParsedRequest =
   | { action: 'syncStatus' }
+  | { action: 'syncHandoff'; revision: number; choice: HandoffChoice; index: number }
+  | { action: 'syncReview'; revision: number; response: ReviewRequest }
+  | { action: 'syncConfigure'; revision: number; preferences: SyncPreferences }
+  | { action: 'syncResetReview' | 'syncResetVault'; revision: number }
   | { action: 'syncCreate'; revision: number }
+  | { action: 'syncEnableFresh'; revision: number; starter: Starter }
   | { action: 'syncCopy'; revision: number }
   | { action: 'syncRestore'; revision: number; recoveryCode: string }
-  | { action: 'syncNow'; revision: number }
+  | { action: 'syncNow'; revision: number; extras: SyncExtra[] }
+  | { action: 'syncRollback'; revision: number; extras: SyncExtra[]; backup: number }
 
 class InternalSyncError extends Error {
   constructor(
@@ -223,10 +354,18 @@ type KeyInspection =
   | { kind: 'present'; masterKey: Uint8Array }
   | { kind: 'corrupt'; problem: 'storage' | 'key' }
 
+interface BackupSummary {
+  id: string
+  createdAt: number
+  sizeBytes: number
+}
+
 interface LocalMetaInspection {
+  backups: BackupSummary[]
+  usedBytes?: number
+  quotaBytes?: number
   kind: 'ok'
   lastSyncAt?: number
-  backupCount: number
 }
 
 interface LocalMetaCorrupt {
@@ -240,6 +379,7 @@ interface RunTelemetry {
   storageError: unknown
   backendFailure: WireSyncProblem | null
   unresolvedPutFailures: Map<string, WireSyncProblem>
+  deferred?: number
 }
 
 interface ActiveOperation {
@@ -247,6 +387,7 @@ interface ActiveOperation {
   accountId: string | null
   abort: AbortController
   manager?: ConfigSyncManager
+  fresh?: FreshVault
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -283,9 +424,48 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'syncStatus':
       checkAllowedKeys(data, STATUS_KEYS)
       return { action: 'syncStatus' }
+    case 'syncHandoff':
+      checkAllowedKeys(data, new Set(['action', 'choice', 'index', 'confirmed', 'revision']))
+      return {
+        action: 'syncHandoff',
+        revision: parseMutationFields(data),
+        ...parseHandoffChoice(data),
+      }
+    case 'syncReview':
+      checkAllowedKeys(data, REVIEW_KEYS)
+      return {
+        action: 'syncReview',
+        revision: parseMutationFields(data),
+        response: parseReviewRequest(data),
+      }
+    case 'syncEnableFresh':
+      checkAllowedKeys(data, new Set([...MUTATION_KEYS, 'starter']))
+      return {
+        action: data.action,
+        revision: parseMutationFields(data),
+        starter: parseStarter(data.starter),
+      }
+    case 'syncConfigure':
+      checkAllowedKeys(data, PREFERENCE_KEYS)
+      return {
+        action: 'syncConfigure',
+        revision: parseMutationFields(data),
+        preferences: parseSyncPreferences(data.preferences),
+      }
+    case 'syncNow':
+    case 'syncRollback': {
+      checkAllowedKeys(data, data.action === 'syncNow' ? SYNC_KEYS : ROLLBACK_KEYS)
+      const revision = parseMutationFields(data)
+      const extras = parseSyncExtras(data)
+      if (data.action === 'syncRollback') {
+        return { action: data.action, revision, extras, backup: parseBackupIndex(data) }
+      }
+      return { action: data.action, revision, extras }
+    }
+    case 'syncResetReview':
+    case 'syncResetVault':
     case 'syncCreate':
-    case 'syncCopy':
-    case 'syncNow': {
+    case 'syncCopy': {
       checkAllowedKeys(data, MUTATION_KEYS)
       const revision = parseMutationFields(data)
       return { action: data.action, revision }
@@ -419,42 +599,50 @@ async function ensurePrivateDir(profile: string, dirPath: string): Promise<void>
   }
 }
 
-function pickSafeSyncSettings(snapshot: SettingsFile): Partial<SettingsFile> {
+function hasPreferencesDomain(domains: unknown[]): boolean {
+  return (
+    domains.length > 0 &&
+    domains.every((domain) => isConfigSyncDomain(domain) && domain !== 'secrets')
+  )
+}
+
+function pickSafeSyncSettings(
+  snapshot: SettingsFile,
+  selection: SyncSelection,
+): Partial<SettingsFile> {
   const out: Record<string, Record<string, unknown>> = {}
-  for (const [section, keys] of Object.entries(SAFE_SYNC_SETTINGS_BY_SECTION) as Array<
-    [SyncSection, readonly string[]]
-  >) {
+  for (const [key, { section, field }] of selection.fields) {
     const group = snapshot[section] as unknown as Record<string, unknown> | undefined
-    if (!group || typeof group !== 'object') continue
-    const sectionOut: Record<string, unknown> = {}
-    for (const field of keys) {
-      if (!Object.hasOwn(group, field)) continue
-      const raw = group[field]
-      if (raw === undefined) continue
-      if (section === 'general' && field === 'defaultAgent') {
-        if (raw === null) {
-          sectionOut[field] = null
-        } else if (typeof raw === 'string' && isHarnessId(raw)) {
-          sectionOut[field] = raw
-        }
-        continue
-      }
-      sectionOut[field] = structuredClone(raw)
-    }
-    if (Object.keys(sectionOut).length > 0) {
-      out[section] = sectionOut
-    }
+    if (!isPlainObject(group) || !Object.hasOwn(group, field)) continue
+    const raw = group[field]
+    if (raw === undefined || !supportsThemePreference(selection.themeAvailability, key, raw))
+      continue
+    if (
+      section === 'general' &&
+      field === 'defaultAgent' &&
+      raw !== null &&
+      (typeof raw !== 'string' || !isHarnessId(raw))
+    )
+      continue
+    out[section] ??= {}
+    out[section]![field] = structuredClone(raw)
   }
   return out as Partial<SettingsFile>
 }
 
 function buildSafeExternalPatch(
   remoteSettings: Record<string, unknown>,
+  selection: SyncSelection,
 ): Record<string, Record<string, unknown>> {
   const patch: Record<string, Record<string, unknown>> = {}
   for (const [dottedKey, value] of Object.entries(remoteSettings)) {
-    const mapped = SAFE_SYNC_KEY_PAIRS.get(dottedKey)
-    if (!mapped || value === undefined) continue
+    const mapped = selection.fields.get(dottedKey)
+    if (
+      !mapped ||
+      value === undefined ||
+      !supportsThemePreference(selection.themeAvailability, dottedKey, value)
+    )
+      continue
     if (mapped.section === 'general' && mapped.field === 'defaultAgent') {
       if (value !== null && (typeof value !== 'string' || !isHarnessId(value))) {
         continue
@@ -615,10 +803,32 @@ export class LiveConfigSync {
   private readonly cipher: IdentityCipher
   private readonly now: () => number
   private closed = false
+  private readonly vaultReset = new VaultReset()
   private generation = 0
   private revision = 0
+  private compareTicket?: string
   private lastRevisionAccountId: string | null = null
   private lastRevisionCloud = false
+  private lastRevisionBackups: BackupSummary[] = []
+  private lastClientReview?: PendingClientReview
+  private workspaceReview?: {
+    accountId: string
+    selection: SyncSelection
+    review: WorkspaceReview
+    backup?: BackupSummary
+  }
+  private binding?: {
+    accountId: string
+    preferences: SyncPreferences
+    replayDesktop: boolean
+    statistics?: WireSyncSnapshot['statistics']
+    detach?: () => void
+  }
+  private pendingPeer?: () => void
+  private detachHandoff?: () => void
+  private handoffPeers: HandoffPeer[] = []
+  private outgoing?: WireHandoff
+  private relayFailed = false
   private activeOperation: ActiveOperation | null = null
   private readonly drainingOps = new Set<Promise<void>>()
   private readonly drainingByAccount = new Map<string, Set<Promise<void>>>()
@@ -628,11 +838,23 @@ export class LiveConfigSync {
     this.now = deps.now ?? (() => Date.now())
   }
 
+  get running(): boolean {
+    return this.activeOperation !== null
+  }
+
   invalidate(): void {
+    this.vaultReset.clear()
+    this.compareTicket = undefined
+    this.stopListening()
+    this.outgoing = undefined
+    this.handoffPeers = []
     this.generation += 1
     this.revision += 1
     this.lastRevisionAccountId = null
     this.lastRevisionCloud = false
+    this.lastRevisionBackups = []
+    this.lastClientReview = undefined
+    this.workspaceReview = undefined
     const active = this.activeOperation
     this.activeOperation = null
     if (active) {
@@ -688,12 +910,17 @@ export class LiveConfigSync {
     opGen: number,
     accountId: string | null,
     cloud: boolean,
-    fields: Omit<WireSyncSnapshot, 'action' | 'revision'>,
+    fields: Omit<WireSyncSnapshot, 'action' | 'revision' | 'clientConflict'> & {
+      meta?: LocalMetaInspection
+      review?: PendingClientReview
+    },
   ): WireSyncSnapshot {
     if (this.closed || opGen !== this.generation) {
       throw new PreviewError('operation_restricted')
     }
+    this.vaultReset.clear()
     const revision = ++this.revision
+    this.compareTicket = undefined
     this.lastRevisionAccountId = accountId
     this.lastRevisionCloud = cloud
     const out: WireSyncSnapshot = {
@@ -705,9 +932,75 @@ export class LiveConfigSync {
     if (fields.lastSyncAt !== undefined) out.lastSyncAt = fields.lastSyncAt
     if (fields.pulled !== undefined) out.pulled = fields.pulled
     if (fields.pushed !== undefined) out.pushed = fields.pushed
-    if (fields.backupCount !== undefined) out.backupCount = fields.backupCount
+    const meta = fields.meta
+    this.lastClientReview = fields.review
+    if (fields.review) out.clientConflict = fields.review.conflict
+    this.lastRevisionBackups = meta?.backups ?? []
+    if (meta) {
+      out.backupCount = meta.backups.length
+      out.backups = meta.backups.map(({ createdAt, sizeBytes }) => ({ createdAt, sizeBytes }))
+      if (meta.usedBytes !== undefined) out.usedBytes = meta.usedBytes
+      if (meta.quotaBytes !== undefined) out.quotaBytes = meta.quotaBytes
+    }
+    if (!fields.hasKey) {
+      if (
+        fields.state === 'no-key' &&
+        accountId &&
+        cloud &&
+        (this.deps.publish || this.deps.workspace)
+      )
+        out.freshThemes = !!this.deps.workspace?.supported.includes('themes')
+      this.stopListening()
+      this.workspaceReview = undefined
+    }
+    this.handoffPeers = []
+    const handoff = this.deps.relay?.handoff
+    if (accountId && cloud && handoff && ['ready', 'no-key', 'error'].includes(fields.state)) {
+      if (fields.hasKey) {
+        const incoming = handoff.incomingFor(accountId)
+        if (incoming) out.handoff = incoming
+      } else if (fields.state === 'no-key' || this.outgoing) {
+        this.handoffPeers = handoff.peers()
+        out.handoffPeers = this.handoffPeers.map(({ name }) => name)
+      }
+      if (this.outgoing) out.handoff = { ...this.outgoing }
+    }
+    if (fields.hasKey && (this.deps.publish || this.binding || this.deps.workspace)) {
+      if (this.deps.workspace) {
+        const review =
+          this.workspaceReview?.accountId === accountId ? this.workspaceReview.review : undefined
+        out.workspace = review
+          ? structuredClone(review.summary)
+          : { supported: [...this.deps.workspace.supported] }
+        if (
+          out.workspace.conflicts?.some((item) => item.documents) &&
+          this.binding?.accountId === accountId &&
+          this.binding?.preferences.enabled
+        ) {
+          this.compareTicket = randomBytes(16).toString('hex')
+          out.workspace.compareTicket = this.compareTicket
+        }
+      }
+      out.preferences = {
+        ...(this.binding?.accountId === accountId
+          ? this.binding.preferences
+          : {
+              ...defaultSyncPreferences,
+              relayPush: !!this.deps.relay && this.deps.initialRelayPush?.() === true,
+              autoTrustHandoff: true,
+              executableGate: false,
+            }),
+      }
+      if (this.binding?.accountId === accountId && this.binding.statistics)
+        out.statistics = { ...this.binding.statistics }
+      out.relayAvailable = !!this.deps.relay
+      if (this.relayFailed) out.relayFailed = true
+    }
     if (fields.problem !== undefined) out.problem = fields.problem
     if (fields.copied !== undefined) out.copied = fields.copied
+    if (fields.rolledBack !== undefined) out.rolledBack = fields.rolledBack
+    if (fields.resetReview) out.resetReview = true
+    if (fields.resetCompleted) out.resetCompleted = true
     return out
   }
 
@@ -720,6 +1013,7 @@ export class LiveConfigSync {
     await checkFileAndTemp(this.deps.profile, this.keyFilePath(accountId))
     await checkFileAndTemp(this.deps.profile, join(dataDir, 'state.json'))
     await checkFileAndTemp(this.deps.profile, join(dataDir, 'approvals.json'))
+    await checkFileAndTemp(this.deps.profile, this.preferencesFile(accountId))
     await checkFileAndTemp(this.deps.profile, join(backupsDir, 'index.json'))
     const backupsExist = await checkProfileEntry(this.deps.profile, backupsDir, true)
     if (backupsExist) {
@@ -768,6 +1062,7 @@ export class LiveConfigSync {
     const backupIndexFile = join(dataDir, 'backups', 'index.json')
 
     let lastSyncAt: number | undefined
+    const quota: Pick<LocalMetaInspection, 'usedBytes' | 'quotaBytes'> = {}
     const stateRead = await readJsonFile(stateFile)
     if (stateRead.kind === 'unreadable') {
       return { kind: 'corrupt', problem: 'storage' }
@@ -775,6 +1070,13 @@ export class LiveConfigSync {
     if (stateRead.kind === 'ok') {
       if (!isPlainObject(stateRead.value) || stateRead.value.version !== STATE_FILE_VERSION) {
         return { kind: 'corrupt', problem: 'storage' }
+      }
+      for (const key of ['usedBytes', 'quotaBytes'] as const) {
+        const bytes = stateRead.value[key]
+        if (bytes === undefined || bytes === null) continue
+        if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0)
+          return { kind: 'corrupt', problem: 'storage' }
+        quota[key] = bytes
       }
       const rawLast = stateRead.value.lastSyncAt
       if (rawLast !== null && rawLast !== undefined) {
@@ -785,7 +1087,7 @@ export class LiveConfigSync {
       }
     }
 
-    let backupCount = 0
+    const backups: BackupSummary[] = []
     const indexRead = await readJsonFile(backupIndexFile)
     if (indexRead.kind === 'unreadable') {
       return { kind: 'corrupt', problem: 'storage' }
@@ -798,13 +1100,38 @@ export class LiveConfigSync {
       ) {
         return { kind: 'corrupt', problem: 'storage' }
       }
-      backupCount = indexRead.value.snapshots.length
+      if (indexRead.value.snapshots.length > SYNC_MAX_BACKUPS)
+        return { kind: 'corrupt', problem: 'storage' }
+      for (const snapshot of indexRead.value.snapshots) {
+        if (
+          !isPlainObject(snapshot) ||
+          typeof snapshot.id !== 'string' ||
+          !/^snap_\d+_[a-f0-9]{8}$/.test(snapshot.id) ||
+          typeof snapshot.createdAt !== 'number' ||
+          !Number.isSafeInteger(snapshot.createdAt) ||
+          snapshot.createdAt < 0 ||
+          typeof snapshot.sizeBytes !== 'number' ||
+          !Number.isSafeInteger(snapshot.sizeBytes) ||
+          snapshot.sizeBytes < 0 ||
+          !Array.isArray(snapshot.domains) ||
+          !hasPreferencesDomain(snapshot.domains) ||
+          backups.some((entry) => entry.id === snapshot.id)
+        ) {
+          return { kind: 'corrupt', problem: 'storage' }
+        }
+        backups.push({
+          id: snapshot.id,
+          createdAt: snapshot.createdAt,
+          sizeBytes: snapshot.sizeBytes,
+        })
+      }
     }
 
     return {
       kind: 'ok',
       ...(lastSyncAt !== undefined ? { lastSyncAt } : {}),
-      backupCount,
+      ...quota,
+      backups,
     }
   }
 
@@ -926,7 +1253,18 @@ export class LiveConfigSync {
     return {
       id: rawBackend.id,
       status: () => guardCall(() => rawBackend.status()),
-      list: (params) => guardCall(() => rawBackend.list(params)),
+      list: (params) =>
+        guardCall(async () => {
+          const page = await rawBackend.list(params)
+          // Only the single canonical mobile preferences item is supported.
+          // Leave future collections untouched, including their tombstones.
+          return {
+            ...page,
+            items: page.items.filter(
+              (entry) => entry.domain !== 'client-prefs' || entry.itemId === CLIENT_PREFS_WIRE_ID,
+            ),
+          }
+        }),
       get: (domain, itemId) => guardCall(() => rawBackend.get(domain, itemId)),
       put: async (params) => {
         const result = await guardCall(() => rawBackend.put(params))
@@ -951,31 +1289,91 @@ export class LiveConfigSync {
     }
   }
 
+  private async refreshThemeAvailability(
+    selection: SyncSelection,
+    accountId: string,
+    opGen: number,
+  ): Promise<void> {
+    if (!selection.useThemePreferences) return
+    selection.themeAvailability = await this.deps.workspace?.readThemeAvailability?.()
+    this.assertAlive(opGen, accountId)
+  }
+
   private createSafeAdapter(
     accountId: string,
     opGen: number,
     signal: AbortSignal,
     telemetry: RunTelemetry,
+    selection: SyncSelection,
+    deviceId: string,
   ): LocalSyncAdapter {
+    const workspace = selection.collections
+      ? this.deps.workspace?.create(selection.collections, deviceId, () => {
+          if (signal.aborted) throw new SyncCancelledError()
+          this.assertAlive(opGen, accountId)
+        })
+      : undefined
+    if (selection.collections && !workspace) throw new PreviewError('operation_restricted')
     return {
       readLocalInput: async (): Promise<LocalSyncInput> => {
         if (signal.aborted || !this.isAlive(opGen, accountId)) {
           telemetry.cancelled = true
           throw new SyncCancelledError()
         }
+        const local = await workspace?.readLocalInput()
+        await this.refreshThemeAvailability(selection, accountId, opGen)
+        this.assertAlive(opGen, accountId)
         return {
-          settings: pickSafeSyncSettings(this.deps.settings.snapshot()),
+          ...local,
+          settings: pickSafeSyncSettings(this.deps.settings.snapshot(), selection),
         }
       },
-      applyRemoteChanges: async (batch: SyncApplyBatch): Promise<void> => {
+      applyRemoteChanges: async (batch: SyncApplyBatch): Promise<SyncApplyResult | void> => {
         if (signal.aborted || !this.isAlive(opGen, accountId)) {
           telemetry.cancelled = true
           throw new SyncCancelledError()
         }
-        const patch = buildSafeExternalPatch(batch.settings)
-        if (Object.keys(patch).length === 0) return
         try {
-          await this.deps.settings.applyExternalPatch(patch)
+          const changes: SyncApplyBatch = {
+            settings: {},
+            upserts: batch.upserts.filter((v) => v.domain !== 'client-prefs'),
+            deletes: batch.deletes.filter((v) => v.domain !== 'client-prefs'),
+          }
+          let outcome: SyncApplyResult | void = undefined
+          if (changes.upserts.length || changes.deletes.length) {
+            if (!workspace) throw new InternalSyncError('permissions')
+            outcome = await workspace.applyRemoteChanges(changes)
+            const outcomes = [...(outcome?.upserts ?? []), ...(outcome?.deletes ?? [])]
+            if (outcomes.some((item) => item.status === 'failed'))
+              throw new InternalSyncError('storage')
+            telemetry.deferred =
+              (telemetry.deferred ?? 0) +
+              outcomes.filter(
+                (item) =>
+                  item.status === 'deferred' &&
+                  !(
+                    item.domain === 'optional' &&
+                    (item.reason === 'backup_only' || item.reason === 'single_host_remote_owner')
+                  ),
+              ).length
+          }
+          this.assertAlive(opGen, accountId)
+          await this.refreshThemeAvailability(selection, accountId, opGen)
+          this.assertAlive(opGen, accountId)
+          const patch = selection.desktop ? buildSafeExternalPatch(batch.settings, selection) : {}
+          if (selection.client) {
+            for (const upsert of batch.upserts) {
+              if (upsert.domain !== 'client-prefs' || upsert.itemId !== CLIENT_PREFS_ID) continue
+              const mobile = buildSafeExternalPatch(clientFields(upsert.value), selection)
+              // As in DesktopLocalSyncAdapter, explicit desktop changes win over
+              // the lightweight copy for a section in the same transaction.
+              for (const [section, fields] of Object.entries(mobile)) {
+                if (!Object.hasOwn(patch, section)) patch[section] = fields
+              }
+            }
+          }
+          if (Object.keys(patch).length) await this.deps.settings.applyExternalPatch(patch)
+          return outcome
         } catch (error) {
           telemetry.applyError = error
           throw new InternalSyncError(isPermissionErrno(error) ? 'permissions' : 'storage')
@@ -986,7 +1384,7 @@ export class LiveConfigSync {
           telemetry.cancelled = true
           throw new SyncCancelledError()
         }
-        const patch = buildSafeExternalPatch(snapshotState.settings)
+        const patch = buildSafeExternalPatch(snapshotState.settings, selection)
         if (Object.keys(patch).length === 0) return
         try {
           await this.deps.settings.applyExternalPatch(patch)
@@ -1032,6 +1430,275 @@ export class LiveConfigSync {
         }
       }
     })
+  }
+
+  private preferencesFile(accountId: string): string {
+    return join(this.accountDataDir(accountId), 'desktop-preferences.json')
+  }
+
+  private stopListening(): void {
+    this.detachHandoff?.()
+    this.detachHandoff = undefined
+    const previous = this.binding
+    this.binding = undefined
+    this.pendingPeer = undefined
+    this.relayFailed = false
+    previous?.detach?.()
+  }
+
+  private activate(
+    accountId: string,
+    opGen: number,
+    preferences: SyncPreferences,
+    deviceId: string | null,
+  ): void {
+    this.assertAlive(opGen, accountId)
+    const previous = this.binding?.accountId === accountId ? this.binding : undefined
+    const replayDesktop =
+      !previous ||
+      previous.replayDesktop ||
+      !previous.preferences.settings ||
+      (preferences.layout && !previous.preferences.layout) ||
+      (preferences.usage && !previous.preferences.usage) ||
+      (preferences.terminal && !previous.preferences.terminal)
+    this.stopListening()
+    this.binding = { accountId, preferences, replayDesktop }
+    const binding = this.binding
+    const { relay } = this.deps
+    const active = () => this.binding === binding && this.isAlive(opGen, accountId)
+    if (preferences.enabled && relay?.handoff) {
+      this.detachHandoff = relay.handoff.offer({
+        accountId,
+        active,
+        autoTrust: preferences.autoTrustHandoff === true,
+        publish: () => {
+          if (!active()) return
+          void this.handleStatus().then(
+            (snapshot) => {
+              if (active() && this.revision === snapshot.revision) this.deps.publish?.(snapshot)
+            },
+            () => {
+              if (active())
+                this.deps.publish?.(
+                  this.issueSnapshot(opGen, accountId, true, {
+                    state: 'error',
+                    hasKey: true,
+                    problem: 'storage',
+                  }),
+                )
+            },
+          )
+        },
+        readKey: async () => {
+          if (!active() || !(await isCipherReady(this.cipher))) return null
+          const id = await this.resolveDeviceId(accountId, opGen)
+          if (!active() || !id) return null
+          await this.checkPathsReadOnly(accountId)
+          const key = await this.inspectKeyReadOnly(accountId)
+          if (key.kind !== 'present') return null
+          if (!active()) {
+            key.masterKey.fill(0)
+            return null
+          }
+          return { deviceId: id, masterKey: key.masterKey }
+        },
+      })
+    }
+    if (
+      !preferences.enabled ||
+      !preferences.relayPush ||
+      !relay ||
+      !deviceId ||
+      (!preferences.settings && !preferences.clientPrefs && !preferences.collections)
+    )
+      return
+    const selection = selectedKeys(configuredExtras(preferences), preferences)
+    const receive = () => {
+      if (!active() || this.lastClientReview || this.workspaceReview?.review.pending) return
+      // Coalesce notifications while a manual operation owns the manager. It
+      // may finish with a review, sign out, or replace this device's grant.
+      if (this.activeOperation) {
+        this.pendingPeer = receive
+        return
+      }
+      void this.runMutation({
+        action: 'syncNow',
+        revision: this.revision,
+        extras: configuredExtras(preferences),
+      }).then(
+        (snapshot) => {
+          if (this.isAlive(opGen, accountId) && snapshot.revision === this.revision)
+            this.deps.publish?.(snapshot)
+        },
+        () => {
+          if (active()) {
+            this.deps.publish?.(
+              this.issueSnapshot(opGen, accountId, true, {
+                state: 'error',
+                hasKey: true,
+                problem: 'sync',
+              }),
+            )
+          }
+        },
+      )
+    }
+    binding.detach = relay.listen(
+      {
+        accountId,
+        deviceId,
+        groups: new Set(
+          selection.desktop ? [...selection.fields.values()].map(({ section }) => section) : [],
+        ),
+        client: selection.client,
+        collections: selection.collections,
+        active,
+      },
+      receive,
+    )
+  }
+
+  /** Reinstall an explicitly approved listener without polling or uploading at startup. */
+  async resume(): Promise<void> {
+    const accountId = normalizeAccountId(this.deps.accountId())
+    if (!accountId || !this.deps.cloud() || this.closed || this.activeOperation || this.binding)
+      return
+    const opGen = this.generation
+    await checkDirectoryChain(this.deps.profile, [
+      this.syncDir(),
+      this.accountsRootDir(),
+      this.accountDataDir(accountId),
+    ])
+    if (!(await checkProfileEntry(this.deps.profile, this.preferencesFile(accountId), false)))
+      return
+    if (!this.isAlive(opGen, accountId) || this.activeOperation || this.binding) return
+    const snapshot = await this.handleStatus()
+    if (snapshot.state !== 'ready' && this.isAlive(opGen, accountId)) this.deps.publish?.(snapshot)
+  }
+
+  private async configure(
+    accountId: string,
+    opGen: number,
+    op: ActiveOperation,
+    preferences: SyncPreferences,
+  ): Promise<WireSyncSnapshot> {
+    const previous =
+      this.binding?.accountId === accountId ? this.binding.preferences : defaultSyncPreferences
+    if (
+      collections.some(
+        (c) =>
+          preferences.collections?.[c] &&
+          !previous.collections?.[c] &&
+          !this.deps.workspace?.supported.includes(c),
+      )
+    )
+      throw new PreviewError('operation_restricted')
+    if (preferences.relayPush && !previous.relayPush && !this.deps.relay)
+      throw new PreviewError('operation_restricted')
+    const retryBots =
+      previous.enabled &&
+      preferences.enabled &&
+      previous.collections?.botPersonasBackupOnly &&
+      preferences.collections?.botPersonas &&
+      !preferences.collections.botPersonasBackupOnly
+    if (retryBots && (this.lastClientReview || this.workspaceReview?.review.pending))
+      throw new PreviewError('conflict')
+    let meta: LocalMetaInspection | LocalMetaCorrupt
+    let deviceId: string | null = null
+    try {
+      await this.checkPathsReadOnly(accountId)
+      const key = await this.inspectKeyReadOnly(accountId)
+      if (key.kind !== 'present') return this.handleStatus()
+      key.masterKey.fill(0)
+      meta = await this.inspectLocalMetaReadOnly(accountId)
+      if (meta.kind !== 'ok') {
+        this.stopListening()
+        return this.issueSnapshot(opGen, accountId, true, {
+          state: 'error',
+          hasKey: true,
+          problem: meta.problem,
+        })
+      }
+      if (preferences.enabled && preferences.relayPush) {
+        deviceId = await this.resolveDeviceId(accountId, opGen)
+        if (!deviceId) throw new InternalSyncError('storage')
+      }
+      await ensurePrivateDir(this.deps.profile, this.accountsRootDir())
+      await ensurePrivateDir(this.deps.profile, this.accountDataDir(accountId))
+      const file = this.preferencesFile(accountId)
+      this.assertAlive(opGen, accountId)
+      await saveSyncPreferences(file, this.cipher, accountId, preferences, async () => {
+        await this.checkPathsReadOnly(accountId)
+        this.assertAlive(opGen, accountId)
+      })
+      this.workspaceReview = undefined
+      this.activate(accountId, opGen, preferences, deviceId)
+    } catch (error) {
+      this.assertAlive(opGen, accountId)
+      const problem =
+        error instanceof InternalSyncError
+          ? error.problem
+          : isPermissionErrno(error)
+            ? 'permissions'
+            : 'storage'
+      return this.issueSnapshot(opGen, accountId, true, { state: 'error', hasKey: true, problem })
+    }
+    if (retryBots) {
+      return this.syncBotPersonas(accountId, opGen, op, preferences)
+    }
+    if (
+      preferences.enabled &&
+      !previous.enabled &&
+      (preferences.settings || preferences.clientPrefs || preferences.collections)
+    ) {
+      return this.executeSyncNow(
+        accountId,
+        opGen,
+        op,
+        selectedKeys(configuredExtras(preferences), preferences),
+      )
+    }
+    return this.issueSnapshot(opGen, accountId, true, {
+      state: 'ready',
+      hasKey: true,
+      meta,
+      ...(meta.lastSyncAt !== undefined ? { lastSyncAt: meta.lastSyncAt } : {}),
+      ...(this.lastClientReview && preferences.clientPrefs
+        ? ({ state: 'error', problem: 'conflict', review: this.lastClientReview } as const)
+        : {}),
+    })
+  }
+
+  private syncBotPersonas(
+    accountId: string,
+    opGen: number,
+    op: ActiveOperation,
+    preferences: SyncPreferences,
+  ): Promise<WireSyncSnapshot> {
+    this.assertAlive(opGen, accountId)
+    if (
+      this.binding?.accountId !== accountId ||
+      this.binding.preferences !== preferences ||
+      !preferences.enabled ||
+      !preferences.collections?.botPersonas
+    )
+      throw new PreviewError('conflict')
+    // An explicit Bot action never widens a run to other selected domains.
+    const choices: SyncPreferences = {
+      ...defaultSyncPreferences,
+      enabled: true,
+      settings: false,
+      collections: {
+        botPersonas: true,
+        ...(preferences.collections.botPersonasBackupOnly ? { botPersonasBackupOnly: true } : {}),
+      },
+    }
+    return this.executeSyncNow(
+      accountId,
+      opGen,
+      op,
+      selectedKeys(configuredExtras(choices), choices),
+    )
   }
 
   private async handleStatus(): Promise<WireSyncSnapshot> {
@@ -1124,7 +1791,7 @@ export class LiveConfigSync {
         ...(meta.kind === 'ok'
           ? {
               ...(meta.lastSyncAt !== undefined ? { lastSyncAt: meta.lastSyncAt } : {}),
-              backupCount: meta.backupCount,
+              meta,
             }
           : {}),
         problem: inspectedKey.problem,
@@ -1139,11 +1806,32 @@ export class LiveConfigSync {
       })
     }
 
+    if (hasKey && !this.activeOperation && this.binding?.accountId !== accountId) {
+      try {
+        const saved = await readSyncPreferences(
+          this.preferencesFile(accountId),
+          this.cipher,
+          accountId,
+        )
+        if (saved) {
+          const deviceId =
+            saved.enabled && saved.relayPush ? await this.resolveDeviceId(accountId, opGen) : null
+          if (saved.enabled && saved.relayPush && !deviceId) throw new InternalSyncError('storage')
+          if (!this.activeOperation && this.binding?.accountId !== accountId)
+            this.activate(accountId, opGen, saved, deviceId)
+        }
+      } catch (error) {
+        if (!this.isAlive(opGen, accountId)) throw new PreviewError('operation_restricted')
+        const problem = isPermissionErrno(error) ? 'permissions' : 'storage'
+        return this.issueSnapshot(opGen, accountId, true, { state: 'error', hasKey, meta, problem })
+      }
+    }
+
     return this.issueSnapshot(opGen, accountId, true, {
       state: hasKey ? 'ready' : 'no-key',
+      meta,
       hasKey,
       ...(meta.lastSyncAt !== undefined ? { lastSyncAt: meta.lastSyncAt } : {}),
-      backupCount: meta.backupCount,
     })
   }
 
@@ -1230,15 +1918,108 @@ export class LiveConfigSync {
 
       await this.waitForDrainingAccount(accountId, opGen, done.promise)
 
+      if (req.action !== 'syncHandoff') this.outgoing = undefined
       switch (req.action) {
+        case 'syncHandoff':
+          return await this.transferKey(accountId, opGen, op, req.choice, req.index)
+        case 'syncResetReview':
+        case 'syncResetVault':
+          return await this.executeReset(accountId, opGen, op, req)
+        case 'syncConfigure':
+          return await this.configure(accountId, opGen, op, req.preferences)
+        case 'syncEnableFresh': {
+          if (
+            currentAccount !== accountId ||
+            (req.starter.themes && !this.deps.workspace?.supported.includes('themes'))
+          )
+            throw new PreviewError('operation_restricted')
+          await this.checkPathsReadOnly(accountId)
+          const previous = await readSyncPreferences(
+            this.preferencesFile(accountId),
+            this.cipher,
+            accountId,
+          )
+          this.assertAlive(opGen, accountId)
+          if (this.revision !== req.revision) throw new PreviewError('conflict')
+          const initialRelayPush = !!this.deps.relay && this.deps.initialRelayPush?.() === true
+          const created = await this.executeCreate(accountId, opGen, op, true)
+          if (created.state !== 'ready' || !created.hasKey || created.problem) return created
+          await op.manager?.dispose()
+          op.manager = undefined
+          this.assertAlive(opGen, accountId)
+          if (!op.fresh || this.revision !== created.revision) throw new PreviewError('conflict')
+          return await this.configure(
+            accountId,
+            opGen,
+            op,
+            freshPreferences(req.starter, initialRelayPush, previous),
+          )
+        }
         case 'syncCreate':
           return await this.executeCreate(accountId, opGen, op)
         case 'syncCopy':
           return await this.executeCopy(accountId, opGen, op)
         case 'syncRestore':
           return await this.executeRestore(accountId, req.recoveryCode, opGen, op)
-        case 'syncNow':
-          return await this.executeSyncNow(accountId, opGen, op)
+        case 'syncReview': {
+          const pending = this.workspaceReview
+          if (
+            !pending ||
+            pending.accountId !== accountId ||
+            (!pending.review.pending && req.response.choice !== 'takeover')
+          )
+            throw new PreviewError('conflict')
+          if (
+            req.response.choice === 'takeover' &&
+            (pending.review.pending ||
+              this.lastClientReview ||
+              !this.binding?.preferences.enabled ||
+              !this.binding.preferences.collections?.botPersonas)
+          )
+            throw new PreviewError('conflict')
+          if (req.response.choice === 'cancel') {
+            if (!pending.review.summary.changes) throw new PreviewError('conflict')
+            this.workspaceReview = undefined
+            return await this.handleStatus()
+          }
+          if (req.response.choice === 'apply') pending.review.accept()
+          else if (pending.review.summary.changes) throw new PreviewError('conflict')
+          return await this.executeSyncNow(
+            accountId,
+            opGen,
+            op,
+            { ...pending.selection, review: pending.review, response: req.response },
+            pending.backup,
+          )
+        }
+        case 'syncNow': {
+          const selection = selectedKeys(
+            req.extras,
+            this.binding?.accountId === accountId ? this.binding.preferences : undefined,
+          )
+          if (
+            selection.decision &&
+            (!this.lastClientReview ||
+              !!this.lastClientReview.conflict.clientOnly === selection.desktop ||
+              this.lastClientReview.conflict.usage !== selection.fields.has('usage.tokenUnit'))
+          )
+            throw new PreviewError('conflict')
+          return await this.executeSyncNow(accountId, opGen, op, selection)
+        }
+        case 'syncRollback': {
+          const requested = this.lastRevisionBackups[req.backup]
+          if (!requested) throw new PreviewError('conflict')
+          return await this.executeSyncNow(
+            accountId,
+            opGen,
+            op,
+            selectedKeys(
+              req.extras,
+              this.binding?.accountId === accountId ? this.binding.preferences : undefined,
+            ),
+            requested,
+          )
+        }
         default: {
           const exhaustive: never = req
           void exhaustive
@@ -1266,17 +2047,212 @@ export class LiveConfigSync {
         this.activeOperation = null
       }
       done.resolve()
+      if (!this.activeOperation && this.pendingPeer) {
+        const run = this.pendingPeer
+        this.pendingPeer = undefined
+        run()
+      }
+    }
+  }
+
+  private async resetScope(
+    accountId: string,
+    opGen: number,
+    deviceId: string,
+    backend: SyncStorageBackend,
+  ): Promise<ResetScope> {
+    this.assertAlive(opGen, accountId)
+    await this.checkPathsReadOnly(accountId)
+    const file = this.keyFilePath(accountId)
+    const info = await lstat(file, { bigint: true })
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n)
+      throw new PreviewError('operation_restricted')
+    this.assertAlive(opGen, accountId)
+    return {
+      accountId,
+      generation: opGen,
+      deviceId,
+      backendId: backend.id,
+      localKey: [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('/'),
+    }
+  }
+
+  private async executeReset(
+    accountId: string,
+    opGen: number,
+    op: ActiveOperation,
+    request: Extract<ParsedRequest, { action: 'syncResetReview' | 'syncResetVault' }>,
+  ): Promise<WireSyncSnapshot> {
+    const review = this.vaultReset
+    const ticket = request.action === 'syncResetVault' ? review.take(request.revision) : null
+    const binding = this.binding
+    if (binding?.accountId !== accountId || !binding.preferences.enabled)
+      throw new PreviewError('operation_restricted')
+    const current = () => {
+      this.assertAlive(opGen, accountId)
+      if (this.revision !== request.revision) throw new PreviewError('conflict')
+    }
+    const telemetry: RunTelemetry = {
+      cancelled: false,
+      applyError: null,
+      storageError: null,
+      backendFailure: null,
+      unresolvedPutFailures: new Map(),
+    }
+    let sent = false
+    let completed = false
+    let paused = false
+    try {
+      const deviceId = await this.resolveDeviceId(accountId, opGen)
+      if (!deviceId) throw new InternalSyncError('storage')
+      const backend = this.deps.backend(deviceId, accountId, op.abort.signal)
+      const checked = this.createGuardedBackend(
+        backend,
+        accountId,
+        opGen,
+        op.abort.signal,
+        telemetry,
+      )
+      const readScope = () => this.resetScope(accountId, opGen, deviceId, backend)
+      const scope = await readScope()
+      const key = await this.inspectKeyReadOnly(accountId)
+      if (key.kind !== 'present') throw new PreviewError('conflict')
+      key.masterKey.fill(0)
+      const meta = await this.inspectLocalMetaReadOnly(accountId)
+      if (meta.kind !== 'ok') throw new InternalSyncError(meta.problem)
+      const file = this.preferencesFile(accountId)
+      const saved = await readSyncPreferences(file, this.cipher, accountId)
+      if (!saved?.enabled || !isDeepStrictEqual(saved, binding.preferences))
+        throw new PreviewError('conflict')
+      current()
+      const status = await checked.status()
+      current()
+      if (!ticket) {
+        const snapshot = this.issueSnapshot(opGen, accountId, true, {
+          state: 'ready',
+          hasKey: true,
+          resetReview: true,
+          meta: {
+            ...meta,
+            usedBytes: status.usedBytes,
+            quotaBytes: status.quotaBytes ?? undefined,
+          },
+          lastSyncAt: meta.lastSyncAt,
+        })
+        review.review(backend, scope, status, snapshot.revision, this.now())
+        return snapshot
+      }
+
+      review.check(ticket, scope, status, this.now())
+      // Persist the pause before submitting: a lost response must never
+      // restart the listener or repopulate the vault on the next launch.
+      const disabled = { ...saved, enabled: false }
+      await saveSyncPreferences(file, this.cipher, accountId, disabled, async () => {
+        const scopeBeforeWrite = await readScope()
+        current()
+        review.check(ticket, scopeBeforeWrite, status, this.now())
+      })
+      paused = true
+      this.assertAlive(opGen, accountId)
+      this.activate(accountId, opGen, disabled, null)
+      this.lastClientReview = undefined
+      this.workspaceReview = undefined
+      this.handoffPeers = []
+      this.outgoing = undefined
+      current()
+
+      const manager = this.createManager(
+        accountId,
+        deviceId,
+        opGen,
+        op.abort.signal,
+        {
+          ...checked,
+          reset: async () => {
+            const currentDevice = await this.resolveDeviceId(accountId, opGen)
+            if (currentDevice !== deviceId) throw new PreviewError('conflict')
+            const currentScope = await readScope()
+            const remote = await checked.status()
+            current()
+            const result = await review.submit(
+              ticket,
+              backend,
+              currentScope,
+              remote,
+              this.now(),
+              () => {
+                sent = true
+              },
+            )
+            if (
+              !Number.isSafeInteger(result.vaultGeneration) ||
+              result.vaultGeneration <= remote.vaultGeneration ||
+              result.usedBytes !== 0
+            )
+              throw new PreviewError('request_failed')
+            completed = true
+            this.assertAlive(opGen, accountId)
+            return result
+          },
+        },
+        telemetry,
+      )
+      op.manager = manager
+      await manager.resetVault({ rotateKey: false })
+
+      // Only the key belonging to this reviewed storage account can go.
+      // Never remove a replacement key created while the POST was in flight.
+      const after = await readScope()
+      if (after.localKey !== scope.localKey || after.backendId !== scope.backendId)
+        throw new PreviewError('conflict')
+      this.assertAlive(opGen, accountId)
+      const store = new SafeStorageSyncKeyStore(
+        this.syncDir(),
+        createStrictIdentityCipher(this.cipher),
+      )
+      await store.deleteKey(accountId)
+      this.assertAlive(opGen, accountId)
+      if (await checkProfileEntry(this.deps.profile, this.keyFilePath(accountId), false))
+        throw new PreviewError('conflict')
+      this.assertAlive(opGen, accountId)
+      return this.issueSnapshot(opGen, accountId, true, {
+        state: 'no-key',
+        hasKey: false,
+        resetCompleted: true,
+      })
+    } catch (error) {
+      this.assertAlive(opGen, accountId)
+      if (!paused && error instanceof PreviewError) throw error
+      const problem: WireSyncProblem = completed
+        ? 'reset-local'
+        : sent
+          ? 'reset-unknown'
+          : paused
+            ? 'reset-cancelled'
+            : (telemetry.backendFailure ??
+              (error instanceof InternalSyncError
+                ? error.problem
+                : isPermissionErrno(error)
+                  ? 'permissions'
+                  : 'storage'))
+      return this.issueSnapshot(opGen, accountId, true, {
+        state: 'error',
+        hasKey: true,
+        problem,
+      })
+    } finally {
+      if (ticket) review.clear()
     }
   }
 
   private async readMetaSnapshotFields(
     accountId: string,
-  ): Promise<{ lastSyncAt?: number; backupCount?: number }> {
+  ): Promise<{ lastSyncAt?: number; meta?: LocalMetaInspection }> {
     const meta = await this.inspectLocalMetaReadOnly(accountId).catch(() => null)
     if (!meta || meta.kind !== 'ok') return {}
     return {
       ...(meta.lastSyncAt !== undefined ? { lastSyncAt: meta.lastSyncAt } : {}),
-      backupCount: meta.backupCount,
+      meta,
     }
   }
 
@@ -1284,6 +2260,7 @@ export class LiveConfigSync {
     accountId: string,
     opGen: number,
     op: ActiveOperation,
+    fresh = false,
   ): Promise<WireSyncSnapshot> {
     let inspectedKey: KeyInspection
     let meta: LocalMetaInspection | LocalMetaCorrupt
@@ -1310,7 +2287,7 @@ export class LiveConfigSync {
       meta.kind === 'ok'
         ? {
             ...(meta.lastSyncAt !== undefined ? { lastSyncAt: meta.lastSyncAt } : {}),
-            backupCount: meta.backupCount,
+            meta,
           }
         : {}
 
@@ -1390,6 +2367,19 @@ export class LiveConfigSync {
 
       const listed = await guardedBackend.list({ since: 0, includeDeleted: false })
       this.assertAlive(opGen, accountId)
+      if (fresh) {
+        op.fresh = {
+          backendId: guardedBackend.id,
+          deviceId,
+          vaultGeneration: remoteStatus.vaultGeneration,
+          cursor: remoteStatus.cursor,
+        }
+        if (
+          !sameEmptyVault(op.fresh, guardedBackend, deviceId, remoteStatus) ||
+          listed.vaultGeneration !== remoteStatus.vaultGeneration
+        )
+          throw new InternalSyncError('generation')
+      }
       if (listed.items.some((item) => !item.deleted)) {
         return this.issueSnapshot(opGen, accountId, true, {
           state: 'error',
@@ -1448,6 +2438,16 @@ export class LiveConfigSync {
         telemetry,
       )
       op.manager = manager
+      if (op.fresh) {
+        const selected = this.deps.backend(deviceId, accountId, op.abort.signal)
+        const current = await guardedBackend.status()
+        this.assertAlive(opGen, accountId)
+        if (
+          !sameEmptyVault(op.fresh, selected, deviceId, current) ||
+          (await this.resolveDeviceId(accountId, opGen)) !== deviceId
+        )
+          throw new InternalSyncError('generation')
+      }
       await ensurePrivateDir(this.deps.profile, this.syncDir())
       await manager.initializeNewKey()
     } catch (error) {
@@ -1507,7 +2507,7 @@ export class LiveConfigSync {
       meta.kind === 'ok'
         ? {
             ...(meta.lastSyncAt !== undefined ? { lastSyncAt: meta.lastSyncAt } : {}),
-            backupCount: meta.backupCount,
+            meta,
           }
         : {}
 
@@ -1559,6 +2559,75 @@ export class LiveConfigSync {
     })
   }
 
+  private finishTransfer(status: 'failed' | 'completed') {
+    if (this.outgoing) this.outgoing.status = status
+  }
+
+  private async transferKey(
+    accountId: string,
+    opGen: number,
+    op: ActiveOperation,
+    choice: HandoffChoice,
+    index: number,
+  ): Promise<WireSyncSnapshot> {
+    const transport = this.deps.relay?.handoff
+    if (!transport) throw new PreviewError('operation_restricted')
+    if (choice !== 'request') {
+      transport.answer(accountId, choice === 'approve')
+      return this.handleStatus()
+    }
+    const peer = this.handoffPeers[index]
+    if (!peer) throw new PreviewError('conflict')
+    const active = () =>
+      this.isAlive(opGen, accountId) && this.activeOperation === op && !op.abort.signal.aborted
+    const ensureMissing = async () => {
+      await this.checkPathsReadOnly(accountId)
+      const old = await this.inspectKeyReadOnly(accountId)
+      if (old.kind === 'present') old.masterKey.fill(0)
+      if (old.kind !== 'missing' || !active()) throw new PreviewError('conflict')
+    }
+    await ensureMissing()
+    const deviceId = await this.resolveDeviceId(accountId, opGen)
+    if (!deviceId) throw new PreviewError('request_failed')
+    this.outgoing = undefined
+    let key: Uint8Array | undefined
+    let phase: WireSyncProblem = 'key'
+    try {
+      key = await transport.request(
+        peer,
+        accountId,
+        deviceId,
+        op.abort.signal,
+        active,
+        (details) => {
+          this.outgoing = details
+          this.deps.publish?.(
+            this.issueSnapshot(opGen, accountId, true, { state: 'no-key', hasKey: false }),
+          )
+        },
+      )
+      await ensureMissing()
+      if (!transport.peers().some((p) => p.id === peer.id && p.generation === peer.generation))
+        throw new PreviewError('conflict')
+      phase = 'storage'
+      await this.createGuardedKeyStore(accountId, opGen).saveKey(accountId, key)
+      this.assertAlive(opGen, accountId)
+    } catch (error) {
+      this.assertAlive(opGen, accountId)
+      this.finishTransfer('failed')
+      if (error instanceof PreviewError && error.code === 'conflict') return this.handleStatus()
+      return this.issueSnapshot(opGen, accountId, true, {
+        state: 'error',
+        hasKey: false,
+        problem: phase,
+      })
+    } finally {
+      key?.fill(0)
+    }
+    this.finishTransfer('completed')
+    return this.handleStatus()
+  }
+
   private async executeRestore(
     accountId: string,
     recoveryCode: string,
@@ -1590,7 +2659,7 @@ export class LiveConfigSync {
       meta.kind === 'ok'
         ? {
             ...(meta.lastSyncAt !== undefined ? { lastSyncAt: meta.lastSyncAt } : {}),
-            backupCount: meta.backupCount,
+            meta,
           }
         : {}
 
@@ -1812,10 +2881,198 @@ export class LiveConfigSync {
     }
   }
 
+  private async rollbackLocalSettings(
+    accountId: string,
+    opGen: number,
+    meta: LocalMetaInspection,
+    requested: BackupSummary,
+    selection: SyncSelection,
+  ): Promise<WireSyncSnapshot> {
+    const snapshot = meta.backups.find((entry) => entry.id === requested.id)
+    if (
+      !snapshot ||
+      snapshot.createdAt !== requested.createdAt ||
+      snapshot.sizeBytes !== requested.sizeBytes
+    ) {
+      throw new PreviewError('conflict')
+    }
+    const summaries = {
+      meta,
+      hasKey: true,
+      ...(meta.lastSyncAt !== undefined ? { lastSyncAt: meta.lastSyncAt } : {}),
+    }
+    try {
+      // The index is tied to the account and the revision the user reviewed. No backend is
+      // requested and no file name, device identity or stored settings go over the UI wire.
+      const store = new SyncBackupStore<ExportedSyncItems>(
+        join(this.accountDataDir(accountId), 'backups'),
+      )
+      const saved = await store.readBackup(snapshot.id)
+      this.assertAlive(opGen, accountId)
+      if (
+        !saved ||
+        saved.snapshot.createdAt !== snapshot.createdAt ||
+        saved.snapshot.sizeBytes !== snapshot.sizeBytes ||
+        !Array.isArray(saved.snapshot.domains) ||
+        !hasPreferencesDomain(saved.snapshot.domains) ||
+        !isPlainObject(saved.state) ||
+        !isPlainObject(saved.state.settings)
+      ) {
+        throw new InternalSyncError('storage')
+      }
+      const patch =
+        selection.desktop &&
+        saved.snapshot.domains.some((d) => d === 'settings' || d === 'client-prefs')
+          ? buildSafeExternalPatch(saved.state.settings, selection)
+          : {}
+      let restoredCollection = false
+      if (selection.collections && this.deps.workspace && selection.review) {
+        const available = collectionDomains(selection.collections).filter((domain) =>
+          saved.snapshot.domains.includes(domain),
+        )
+        if (available.length) {
+          const deviceId = await this.resolveDeviceId(accountId, opGen)
+          if (!deviceId) throw new InternalSyncError('storage')
+          const restored = { ...selection.collections }
+          delete restored.secrets
+          const adapter = this.deps.workspace.create(restored, deviceId, () =>
+            this.assertAlive(opGen, accountId),
+          )
+          const before = exportPortableWorkspace(await adapter.readLocalInput(), {
+            optionalDomains: optionalChoices(selection.collections),
+          })
+          const incoming = restoreChanges(saved.state, before, selection.collections, {
+            domains: available,
+            optionalDomains: saved.snapshot.optionalDomains,
+          })
+          this.assertAlive(opGen, accountId)
+          if (incoming.upserts.length || incoming.deletes.length) {
+            selection.review.review(
+              {
+                before,
+                incoming,
+                outgoing: { settings: {}, upserts: [], deletes: [] },
+                generation: 0,
+              },
+              true,
+            )
+            const outcome = await adapter.applyRemoteChanges(incoming)
+            if (
+              [...(outcome?.upserts ?? []), ...(outcome?.deletes ?? [])].some(
+                (o) => o.status !== 'applied',
+              )
+            )
+              throw new InternalSyncError('storage')
+          }
+          restoredCollection = true
+        }
+      }
+      this.assertAlive(opGen, accountId)
+      if (Object.keys(patch).length) await this.deps.settings.applyExternalPatch(patch)
+      else if (!restoredCollection) throw new InternalSyncError('storage')
+      this.assertAlive(opGen, accountId)
+      return this.issueSnapshot(opGen, accountId, true, {
+        ...summaries,
+        state: 'ready',
+        rolledBack: true,
+      })
+    } catch (error) {
+      this.assertAlive(opGen, accountId)
+      if (selection.review?.summary.changes) {
+        this.workspaceReview = { accountId, selection, review: selection.review, backup: snapshot }
+        return this.issueSnapshot(opGen, accountId, true, {
+          ...summaries,
+          state: 'error',
+          problem: 'review',
+        })
+      }
+      return this.issueSnapshot(opGen, accountId, true, {
+        ...summaries,
+        state: 'error',
+        problem: isPermissionErrno(error) ? 'permissions' : 'storage',
+      })
+    }
+  }
+
+  private async resolveClientPreferences(
+    manager: ConfigSyncManager,
+    accountId: string,
+    opGen: number,
+    selection: SyncSelection,
+  ): Promise<PendingClientReview | 'resolved' | undefined> {
+    const pending = (await manager.listConflicts()).find(
+      (entry) => entry.domain === 'client-prefs' && entry.itemId === CLIENT_PREFS_ID,
+    )
+    this.assertAlive(opGen, accountId)
+    if (!pending) return undefined
+    // Deletion is never inferred from an absent preferences object.
+    if (pending.remoteValue == null) throw new PreviewError('conflict')
+    const read = () => {
+      const snapshot = exportPortableWorkspace({
+        settings: pickSafeSyncSettings(this.deps.settings.snapshot(), selection),
+      })
+      const local = snapshot['client-prefs'][CLIENT_PREFS_ID]
+      if (!local) throw new PreviewError('conflict')
+      const review = reviewClientConflict(
+        pending.id,
+        local,
+        pending.remoteValue,
+        selection.fields.has('usage.tokenUnit'),
+        !selection.desktop,
+        selection.themeAvailability,
+      )
+      return { snapshot, local, review }
+    }
+    const { snapshot, local, review } = read()
+    if (review.conflict.fields.length > 0) {
+      // Reload the remote side through the normal encrypted sync path before
+      // honoring the previous decision. Any changed side requires a new review.
+      if (!selection.decision || this.lastClientReview?.fingerprint !== review.fingerprint)
+        return review
+      if (selection.decision === 'remote') {
+        const store = new SyncBackupStore<ExportedSyncItems>(
+          join(this.accountDataDir(accountId), 'backups'),
+        )
+        try {
+          await store.createBackup({
+            reason: 'pre-client-prefs-resolution',
+            domains: ['client-prefs'],
+            itemCount: 1,
+            state: snapshot,
+            now: this.now(),
+          })
+        } catch (error) {
+          throw new InternalSyncError(isPermissionErrno(error) ? 'permissions' : 'storage')
+        }
+        this.assertAlive(opGen, accountId)
+        const current = read()
+        if (current.review.fingerprint !== review.fingerprint) {
+          // A simultaneous local edit may have made both copies identical.
+          // There is then no review to display, and the original consent no
+          // longer applies. A fresh sync can reconcile the equal copies.
+          if (current.review.conflict.fields.length === 0) throw new PreviewError('conflict')
+          return current.review
+        }
+        await manager.resolveConflict(pending.id, 'remote')
+        return 'resolved'
+      }
+    }
+    // Unselected mobile fields, including a theme unavailable in this build,
+    // remain unchanged when the reviewed local fields win.
+    await manager.resolveConflict(
+      pending.id,
+      'custom',
+      reviewedClientPrefs(local, pending.remoteValue, selection.themeAvailability),
+    )
+    return 'resolved'
+  }
+
   private async executeSyncNow(
     accountId: string,
     opGen: number,
     op: ActiveOperation,
+    selection: SyncSelection,
+    backup?: BackupSummary,
   ): Promise<WireSyncSnapshot> {
     let inspectedKey: KeyInspection
     let meta: LocalMetaInspection | LocalMetaCorrupt
@@ -1845,7 +3102,7 @@ export class LiveConfigSync {
         ...(meta.kind === 'ok'
           ? {
               ...(meta.lastSyncAt !== undefined ? { lastSyncAt: meta.lastSyncAt } : {}),
-              backupCount: meta.backupCount,
+              meta,
             }
           : {}),
         problem: 'key',
@@ -1858,7 +3115,7 @@ export class LiveConfigSync {
         ...(meta.kind === 'ok'
           ? {
               ...(meta.lastSyncAt !== undefined ? { lastSyncAt: meta.lastSyncAt } : {}),
-              backupCount: meta.backupCount,
+              meta,
             }
           : {}),
         problem: inspectedKey.problem,
@@ -1876,7 +3133,25 @@ export class LiveConfigSync {
 
     const initialMeta = {
       ...(meta.lastSyncAt !== undefined ? { lastSyncAt: meta.lastSyncAt } : {}),
-      backupCount: meta.backupCount,
+      meta,
+    }
+    if (selection.collections) {
+      if (
+        !this.deps.workspace ||
+        collections.some(
+          (c) => selection.collections?.[c] && !this.deps.workspace?.supported.includes(c),
+        )
+      )
+        throw new PreviewError('operation_restricted')
+      selection = {
+        ...selection,
+        review: selection.review ?? new WorkspaceReview(selection.collections, this.deps.workspace),
+      }
+      this.workspaceReview = undefined
+    }
+    if (backup) {
+      await this.refreshThemeAvailability(selection, accountId, opGen)
+      return this.rollbackLocalSettings(accountId, opGen, meta, backup, selection)
     }
 
     const deviceId = await this.resolveDeviceId(accountId, opGen)
@@ -1918,6 +3193,7 @@ export class LiveConfigSync {
       unresolvedPutFailures: new Map(),
     }
     let result: Awaited<ReturnType<ConfigSyncManager['sync']>>
+    let clientReview: PendingClientReview | undefined
     try {
       const rawBackend = this.deps.backend(deviceId, accountId, op.abort.signal)
       const guardedBackend = this.createGuardedBackend(
@@ -1927,6 +3203,11 @@ export class LiveConfigSync {
         op.abort.signal,
         telemetry,
       )
+      if (op.fresh) {
+        const current = await guardedBackend.status()
+        if (!sameEmptyVault(op.fresh, guardedBackend, deviceId, current))
+          throw new InternalSyncError('generation')
+      }
       const manager = this.createManager(
         accountId,
         deviceId,
@@ -1934,9 +3215,70 @@ export class LiveConfigSync {
         op.abort.signal,
         guardedBackend,
         telemetry,
+        selection,
       )
       op.manager = manager
+      if (selection.review && selection.response && selection.response.choice !== 'apply') {
+        await selection.review.decide(manager, selection.response, deviceId, () =>
+          this.assertAlive(opGen, accountId),
+        )
+        this.assertAlive(opGen, accountId)
+        if (telemetry.deferred) selection.review.summary.deferred = telemetry.deferred
+        this.workspaceReview = { accountId, selection, review: selection.review }
+        if (selection.response.choice === 'takeover' && !selection.review.pending && this.binding) {
+          const preferences = this.binding.preferences
+          await manager.dispose()
+          op.manager = undefined
+          return this.syncBotPersonas(accountId, opGen, op, preferences)
+        }
+        await this.collectStatistics(manager, accountId, opGen)
+        const current = await this.readMetaSnapshotFields(accountId)
+        return this.issueSnapshot(opGen, accountId, true, {
+          ...initialMeta,
+          ...current,
+          state: 'ready',
+          hasKey: true,
+          ...(selection.review.pending
+            ? { state: 'error' as const, problem: 'review' as const }
+            : {}),
+        })
+      }
+      if (selection.collections?.botPersonas && !selection.collections.botPersonasBackupOnly) {
+        await manager.retryBackupOnlyBots()
+        this.assertAlive(opGen, accountId)
+      }
       result = await manager.sync({ acceptGenerationReset: false })
+      if (
+        selection.client &&
+        result.status === 'ok' &&
+        telemetry.unresolvedPutFailures.size === 0
+      ) {
+        const resolution = await this.resolveClientPreferences(manager, accountId, opGen, selection)
+        if (resolution === 'resolved') {
+          this.assertAlive(opGen, accountId)
+          const next = await manager.sync({ acceptGenerationReset: false })
+          result = {
+            ...next,
+            pulled: result.pulled + next.pulled,
+            pushed: result.pushed + next.pushed,
+          }
+        } else clientReview = resolution
+      }
+      if (result.status === 'ok') await this.collectStatistics(manager, accountId, opGen)
+      if (selection.review) {
+        if (result.status === 'ok') await selection.review.refresh(manager)
+        this.assertAlive(opGen, accountId)
+        if (telemetry.deferred) selection.review.summary.deferred = telemetry.deferred
+        this.workspaceReview = { accountId, selection, review: selection.review }
+        if (selection.review.summary.changes) {
+          return this.issueSnapshot(opGen, accountId, true, {
+            ...initialMeta,
+            state: 'error',
+            hasKey: true,
+            problem: 'review',
+          })
+        }
+      }
     } catch (error) {
       if (error instanceof CipherUnavailableError) throw error
       if (
@@ -2000,7 +3342,12 @@ export class LiveConfigSync {
       }
       let problem: WireSyncProblem
       if (telemetry.applyError) {
-        problem = isPermissionErrno(telemetry.applyError) ? 'permissions' : 'storage'
+        problem =
+          telemetry.applyError instanceof PreviewError
+            ? classifyBackendError(telemetry.applyError)
+            : isPermissionErrno(telemetry.applyError)
+              ? 'permissions'
+              : 'storage'
       } else if (telemetry.backendFailure) {
         problem = telemetry.backendFailure
       } else if (telemetry.storageError) {
@@ -2041,8 +3388,9 @@ export class LiveConfigSync {
       })
     }
 
-    if (result.conflicts.length > 0) {
+    if (clientReview || result.conflicts.length > 0) {
       return this.issueSnapshot(opGen, accountId, true, {
+        ...(clientReview ? { review: clientReview } : {}),
         state: 'error',
         hasKey: true,
         ...finalMeta,
@@ -2052,6 +3400,17 @@ export class LiveConfigSync {
       })
     }
 
+    if (selection.review?.pending) {
+      return this.issueSnapshot(opGen, accountId, true, {
+        ...finalMeta,
+        state: 'error',
+        hasKey: true,
+        problem: 'review',
+        pulled: result.pulled,
+        pushed: result.pushed,
+      })
+    }
+    if (this.binding?.accountId === accountId) this.binding.replayDesktop = !selection.desktop
     return this.issueSnapshot(opGen, accountId, true, {
       state: 'ready',
       hasKey: true,
@@ -2061,6 +3420,19 @@ export class LiveConfigSync {
     })
   }
 
+  private async collectStatistics(
+    manager: ConfigSyncManager,
+    accountId: string,
+    opGen: number,
+  ): Promise<void> {
+    const binding = this.binding
+    if (binding?.accountId !== accountId || !binding.preferences.enabled) return
+    const { objectCount, syncedDomainCount } = await manager.getObjectStats()
+    this.assertAlive(opGen, accountId)
+    if (this.binding === binding)
+      binding.statistics = { objects: objectCount, domains: syncedDomainCount }
+  }
+
   private createManager(
     accountId: string,
     deviceId: string,
@@ -2068,25 +3440,69 @@ export class LiveConfigSync {
     signal: AbortSignal,
     guardedBackend: SyncStorageBackend,
     telemetry: RunTelemetry,
+    selection: SyncSelection = DEFAULT_SELECTION,
   ): ConfigSyncManager {
-    return new ConfigSyncManager({
+    const optionalDomains = optionalChoices(selection.collections ?? {})
+    const binding = this.binding
+    const push =
+      this.deps.relay &&
+      binding?.accountId === accountId &&
+      binding.preferences.enabled &&
+      binding.preferences.relayPush
+        ? this.deps.relay
+        : undefined
+    if (push) this.relayFailed = false
+    const notifier = push?.sender(
+      {
+        accountId,
+        deviceId,
+        groups: new Set(
+          selection.desktop ? [...selection.fields.values()].map(({ section }) => section) : [],
+        ),
+        client: selection.client,
+        collections: selection.collections,
+        active: () => !signal.aborted && this.binding === binding && this.isAlive(opGen, accountId),
+      },
+      () => {
+        this.relayFailed = true
+      },
+    )
+    const adapter = this.createSafeAdapter(accountId, opGen, signal, telemetry, selection, deviceId)
+    selection.review?.bind(adapter, deviceId)
+    const manager = new ConfigSyncManager({
       accountId,
       deviceId,
       dataDir: this.accountDataDir(accountId),
       keyStore: this.createGuardedKeyStore(accountId, opGen, telemetry),
       backend: guardedBackend,
-      adapter: this.createSafeAdapter(accountId, opGen, signal, telemetry),
-      enabledDomains: ['settings'],
-      optionalDomains: {
-        botPersonas: false,
-        routines: false,
-        sshBookmarks: false,
-        modelProviders: false,
-      },
-      requireExecutableGate: true,
+      adapter,
+      ...(selection.review ? { reviewCollections: (plan) => selection.review!.review(plan) } : {}),
+      enabledDomains: selection.desktop && !binding?.replayDesktop ? ['settings'] : [],
+      optionalDomains,
+      ...(notifier ? { peerNotifier: notifier } : {}),
+      ...(selection.client
+        ? {
+            reviewedClientPrefs: (local, baseline) =>
+              reviewedClientPrefs(local, baseline, selection.themeAvailability),
+          }
+        : {}),
+      canReplaceSetting: (key, baseline) =>
+        supportsThemePreference(selection.themeAvailability, key, baseline),
+      // Legacy desktop grants did not carry a choice. Preserve their explicit review requirement.
+      requireExecutableGate: binding?.preferences.executableGate ?? true,
       isSyncEnabled: () => !signal.aborted && this.isAlive(opGen, accountId),
       now: this.now,
     })
+    if (selection.client || selection.collections || binding?.replayDesktop) {
+      // A single vault cursor may have advanced while a domain was off.
+      // Explicitly restore those domains for the first run after re-enabling.
+      const domains: ConfigSyncDomain[] = []
+      if (selection.desktop) domains.push('settings')
+      if (selection.client) domains.push('client-prefs')
+      if (selection.collections) domains.push(...collectionDomains(selection.collections))
+      manager.updateDomainConfig(domains, optionalDomains)
+    }
+    return manager
   }
 
   private async resolveDeviceId(accountId: string, opGen: number): Promise<string | null> {
@@ -2105,12 +3521,91 @@ export class LiveConfigSync {
     }
   }
 
+  async compare(data: unknown): Promise<CompareResponse> {
+    const request = comparisonRequest(data)
+    if (!request) throw new PreviewError('invalid_request')
+    const gen = this.generation
+    const pending = this.workspaceReview
+    const binding = this.binding
+    const accountId = this.lastRevisionAccountId
+    if (
+      !pending ||
+      !accountId ||
+      !binding ||
+      !binding.preferences.enabled ||
+      accountId !== pending.accountId ||
+      binding.accountId !== accountId
+    )
+      throw new PreviewError('conflict')
+    const check = () => {
+      if (
+        !this.isAlive(gen, accountId) ||
+        this.activeOperation ||
+        this.revision !== request.revision ||
+        this.compareTicket !== request.ticket ||
+        this.workspaceReview !== pending ||
+        this.binding !== binding
+      )
+        throw new PreviewError('conflict')
+    }
+    const grants = async () => {
+      check()
+      await this.checkPathsReadOnly(accountId)
+      check()
+      const prefs = await readSyncPreferences(
+        this.preferencesFile(accountId),
+        this.cipher,
+        accountId,
+      )
+      check()
+      if (!prefs?.enabled || !isDeepStrictEqual(prefs, binding.preferences))
+        throw new PreviewError('conflict')
+      return prefs.collections ?? {}
+    }
+    try {
+      const choices = await grants()
+      const key = await this.inspectKeyReadOnly(accountId)
+      if (key.kind !== 'present') throw new PreviewError('conflict')
+      key.masterKey.fill(0)
+      check()
+      const file = join(this.accountDataDir(accountId), 'state.json')
+      const state = await readJsonFile(file)
+      check()
+      if (
+        state.kind !== 'ok' ||
+        !isPlainObject(state.value) ||
+        state.value.version !== STATE_FILE_VERSION
+      )
+        throw new PreviewError('conflict')
+      const result = await pending.review.compare(request, state.value.conflicts, choices, check)
+      await grants()
+      const current = await readJsonFile(file)
+      check()
+      if (
+        current.kind !== 'ok' ||
+        !isPlainObject(current.value) ||
+        current.value.version !== STATE_FILE_VERSION ||
+        !isDeepStrictEqual(current.value.conflicts, state.value.conflicts)
+      )
+        throw new PreviewError('conflict')
+      return result
+    } catch (error) {
+      if (error instanceof PreviewError) throw error
+      throw new PreviewError('request_failed')
+    }
+  }
+
   async handle(data: unknown): Promise<WireSyncSnapshot> {
     if (this.closed) throw new PreviewError('operation_restricted')
     const req = parseRequest(data)
+    if (req.action !== 'syncResetVault') this.vaultReset.clear()
     if (req.action === 'syncStatus') {
       return this.handleStatus()
     }
-    return this.runMutation(req)
+    try {
+      return await this.runMutation(req)
+    } finally {
+      if (req.action === 'syncResetVault') this.vaultReset.clear()
+    }
   }
 }

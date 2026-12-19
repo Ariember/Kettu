@@ -349,6 +349,8 @@ impl Workbench {
         let label_for_window = label;
         let opening = cx.open_window(window_options, move |remote_window, cx| {
             let options = Options {
+                opened_at_login: false,
+                safe_theme: false,
                 width: 1280.,
                 height: 820.,
                 dark: Some(theme.dark),

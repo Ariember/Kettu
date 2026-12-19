@@ -7,12 +7,16 @@ import type { SessionView, ThreadEntry } from '@shared/thread'
 import type { AgentHost } from '../../../src/agent-host/host'
 import { AccessService } from './live-access'
 import { AccountService } from './live-account'
+import { LiveSyncRelay } from './live-sync-relay'
 import { AdminService } from './live-admin'
+import { LiveArtifactSharing, isArtifactSharingAction } from './live-artifact-sharing'
 import { ArtifactsService } from './live-artifacts'
 import { BoardService } from './live-board'
 import { BotsService } from './live-bots'
 import { CommandsService } from './live-commands'
 import type { LiveDeviceHost } from './live-device-host'
+import type { LiveDiagnostics } from './live-diagnostics'
+import type { LocalComputer } from './live-desktop-preferences'
 import { DevicesService } from './live-devices'
 import { DraftsService, purgeDraftsStore } from './live-drafts'
 import { FilesService } from './live-files'
@@ -64,8 +68,20 @@ export interface DesktopRuntime {
   marketCalls?: LiveMarketCalls
   mcpInstaller?: LiveMcpInstall
   terminalBinding?: LiveTerminalBinding
+  diagnostics?: LiveDiagnostics
+  rebuildSearchIndex?: () => Promise<void>
+  configSync?: ReturnType<AgentHost['localConfigSync']>
+  syncPlugins?: ReturnType<AgentHost['localSyncPlugins']>
+  computer?: LocalComputer
+  publishingHost?: import('../../../src/host-services/sharing').SharingHost
   deviceHost?: LiveDeviceHost
   hostingHost?: Pick<AgentHost, 'connect'>
+  syncNetwork?: HostingService['syncNetwork']
+  syncRelaySecrets?: HostingService['syncRelaySecrets']
+  syncMarketSecrets?: import('./live-credentials').LiveCredentials['syncSecrets']
+  syncCloudflare?: LiveArtifactSharing['syncCloudflare']
+  webRoot?: string
+  browserHost?: string
   native?: LiveNative
   ssh?: LiveSsh
 }
@@ -130,6 +146,7 @@ const DETACHED_INSTALL_LANES: ReadonlySet<string> = new Set([
 
 export class LiveServices {
   private readonly runtime?: DesktopRuntime
+  private readonly syncRelay?: LiveSyncRelay
   private readonly remoteTerminal?: RemoteTerminalPort
   private readonly instances = new Map<ServiceName, Service>()
   private readonly pending = new Map<string, Promise<void>>()
@@ -158,6 +175,7 @@ export class LiveServices {
     this.unsubRestore = localRuntime?.settings?.onRestoreLastSessionDisable?.(() =>
       this.purgeDraftsOnDisable(localRuntime.profile),
     )
+    if (localRuntime?.remoteHub) this.syncRelay = new LiveSyncRelay(localRuntime.remoteHub)
     localRuntime?.marketCalls?.bindAccount(() => this.ensureAccount())
     this.unbindTerminal = localRuntime?.terminalBinding?.bind({
       get: () => this.ensureLocalTerminal(),
@@ -188,6 +206,24 @@ export class LiveServices {
     return run
   }
 
+  resumeSync(): void {
+    if (!this.closing && !this.remote && this.syncRelay && this.runtime) {
+      void this.ensureAccount().resumeSync()
+    }
+  }
+
+  private syncStore<T extends 'settings' | 'hosting'>(
+    name: T,
+  ): T extends 'settings' ? SettingsService : HostingService {
+    if (this.closing || this.remote || !this.runtime) throw new PreviewError('operation_restricted')
+    let instance = this.instances.get(name)
+    if (!instance) {
+      instance = this.create(name)
+      this.instances.set(name, instance)
+    }
+    return instance as T extends 'settings' ? SettingsService : HostingService
+  }
+
   private ensureAccount(): AccountService {
     if (this.closing || this.remote || !this.runtime) {
       throw new PreviewError('operation_restricted')
@@ -198,6 +234,16 @@ export class LiveServices {
       this.instances.set('account', instance)
     }
     return instance as AccountService
+  }
+
+  private searchArchives(query: string) {
+    if (this.closing || this.remote || !this.runtime) throw new PreviewError('operation_restricted')
+    let instance = this.instances.get('sessions')
+    if (!instance) {
+      instance = this.create('sessions')
+      this.instances.set('sessions', instance)
+    }
+    return (instance as SessionsService).searchArchives(query)
   }
 
   private ensureLocalTerminal(): TerminalAgentService | null {
@@ -221,7 +267,11 @@ export class LiveServices {
     if (this.closing || this.remote || !runtime) {
       throw new PreviewError('operation_restricted')
     }
-    const hub = runtime.remoteHub ?? (this.ownedRemoteHub ??= new RemoteHub(runtime.profile))
+    const hub =
+      runtime.remoteHub ??
+      (this.ownedRemoteHub ??= new RemoteHub(runtime.profile, {
+        relayPreference: () => runtime.settings.snapshot().remote.relayPreference,
+      }))
     if (this.boundRelayHub !== hub) {
       this.unbindRelayAccount?.()
       this.unbindRelayAccount = undefined
@@ -277,17 +327,23 @@ export class LiveServices {
           if (!this.remoteTerminal) throw new PreviewError('operation_restricted')
           return new RemoteTerminalService(context, this.remoteTerminal)
         }
-        return new TerminalService(context)
+        return new TerminalService(
+          context,
+          () => runtime?.settings.snapshot().terminal.shellPath ?? null,
+        )
       case 'usage':
         return new UsageService(context)
       case 'search':
-        return new SearchService(context)
+        return new SearchService(
+          context,
+          this.remote || !runtime ? undefined : (query) => this.searchArchives(query),
+        )
       case 'options':
         return new OptionsService(context)
       case 'projects':
         return new ProjectsService(context)
       case 'sessions':
-        return new SessionsService(context)
+        return new SessionsService(context, !this.remote ? runtime?.profile : undefined)
       case 'inbox':
         return new InboxService(context)
       case 'artifacts':
@@ -297,7 +353,7 @@ export class LiveServices {
       case 'market':
         return new MarketService(context, this.remote ? undefined : runtime?.mcpInstaller)
       case 'bots':
-        return new BotsService(context)
+        return new BotsService(context, !this.remote && !!runtime)
       case 'workflows':
         return new WorkflowsService(context)
       case 'tasks':
@@ -317,8 +373,8 @@ export class LiveServices {
       case 'review':
         return new ReviewService(
           context,
-          !this.remote && runtime && localPlatform === 'win32'
-            ? { allowLocalHtmlWindow: true }
+          !this.remote && runtime
+            ? { allowLocalHtmlWindow: localPlatform === 'win32', computer: runtime.computer }
             : undefined,
         )
       case 'handoff':
@@ -328,7 +384,17 @@ export class LiveServices {
       case 'sideagents':
         return new SideagentsService(context)
       case 'admin':
-        return new AdminService(context)
+        return new AdminService(context, {
+          localProjectApproval: !this.remote && !!runtime,
+          ...(runtime &&
+            !this.remote && {
+              storageOwner: {
+                profile: runtime.profile,
+                journal: runtime.diagnostics,
+                rebuildSearchIndex: runtime.rebuildSearchIndex,
+              },
+            }),
+        })
       case 'commands':
         return new CommandsService(context)
       case 'rewind':
@@ -345,16 +411,46 @@ export class LiveServices {
         return new DraftsService(context, runtime.settings, { registerDisableHandler: false })
       case 'settings':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return new SettingsService(context, runtime.settings, runtime.agentsReady)
+        return new SettingsService(
+          context,
+          runtime.settings,
+          runtime.agentsReady,
+          runtime.diagnostics,
+          runtime.computer,
+          runtime.publishingHost
+            ? new LiveArtifactSharing(context, {
+                host: runtime.publishingHost,
+                account: () => this.ensureAccount(),
+              })
+            : undefined,
+          () => this.ensureAccount().reportAccess(),
+          runtime.browserHost,
+        )
       case 'account':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return new AccountService(context, runtime)
+        return new AccountService(
+          context,
+          {
+            ...runtime,
+            syncNetwork: (...args) => this.syncStore('hosting').syncNetwork(...args),
+            syncRelaySecrets: (...args) => this.syncStore('hosting').syncRelaySecrets(...args),
+            syncCloudflare: (...args) => this.syncStore('settings').syncCloudflare(...args),
+          },
+          this.syncRelay,
+        )
       case 'hosts':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return new HostsService(context, this.ensureRemoteHub())
+        return new HostsService(
+          context,
+          this.ensureRemoteHub(),
+          (code, signal) => this.ensureAccount().redeemPairingCode(code, signal),
+          runtime.settings,
+        )
       case 'hosting':
         if (!runtime?.hostingHost) throw new PreviewError('operation_restricted')
         return new HostingService(context, runtime.hostingHost, {
+          ...(runtime.webRoot ? { webRoot: runtime.webRoot } : {}),
+          syncRelay: this.syncRelay,
           settings: runtime.settings,
           prepareSettings: runtime.agentsReady,
           account: () => this.ensureAccount(),
@@ -397,31 +493,55 @@ export class LiveServices {
       Object.prototype.hasOwnProperty.call(data, 'action')
         ? (data as { action?: unknown }).action
         : undefined
+    const archiveSearch =
+      service === 'search' &&
+      ownAction === 'search' &&
+      (data as { includeArchived?: unknown }).includeArchived === true
+    const archiveCancel =
+      service === 'sessions' &&
+      ownAction === 'archives' &&
+      (data as { request?: unknown }).request === 'cancel'
     const agentTask =
       service === 'settings' && (ownAction === 'agentInstall' || ownAction === 'agentUpdate')
     const hostsReconnect = service === 'hosts' && ownAction === 'reconnect'
+    const fleet = service === 'hosts' && ownAction === 'fleetUpdates'
+    const fleetCommand = fleet ? (data as { operation?: unknown }).operation : null
     const hostsRelayTask =
       service === 'hosts' && (ownAction === 'enableRelay' || ownAction === 'refreshRelay')
     const sharingInstall = service === 'sharing' && ownAction === 'install'
     const providerBridgeInstall = service === 'providerBridge' && ownAction === 'install'
     const key =
+      archiveCancel ||
       service === 'account' ||
+      (service === 'settings' && ownAction === 'agentAuthenticate') ||
+      (service === 'settings' && ownAction === 'stopComputer') ||
+      (service === 'bots' && ownAction === 'cancelBotPairing') ||
       service === 'remote' ||
       (service === 'hosting' && ownAction === 'shortCode')
         ? `${service}:${token}`
-        : service === 'terminal'
-          ? `${service}:${id}`
-          : agentTask
-            ? 'settings:agent-task'
-            : hostsReconnect
-              ? 'hosts:reconnect'
-              : hostsRelayTask
-                ? 'hosts:relay'
-                : sharingInstall
-                  ? 'sharing:install'
-                  : providerBridgeInstall
-                    ? 'providerBridge:install'
-                    : service
+        : archiveSearch
+          ? 'sessions'
+          : service === 'terminal'
+            ? `${service}:${id}`
+            : service === 'settings' && isArtifactSharingAction(ownAction)
+              ? 'settings:artifact-sharing'
+              : service === 'settings' && ownAction === 'browserConnection'
+                ? 'settings:browserConnection'
+                : agentTask
+                  ? 'settings:agent-task'
+                  : fleet
+                    ? fleetCommand === 'harnessCancel'
+                      ? 'hosts:fleet-cancel'
+                      : 'hosts:fleet'
+                    : hostsReconnect
+                      ? 'hosts:reconnect'
+                      : hostsRelayTask
+                        ? 'hosts:relay'
+                        : sharingInstall
+                          ? 'sharing:install'
+                          : providerBridgeInstall
+                            ? 'providerBridge:install'
+                            : service
     const header = { v: 1, op: 'service', id, service, token } as const
     const task = (this.pending.get(key) ?? Promise.resolve())
       .then(async () => {
@@ -444,8 +564,16 @@ export class LiveServices {
           instance = this.create(service)
           this.instances.set(service, instance)
         }
-        const result = await instance.handle(id, token, data)
-        if (!this.closing) this.emit({ ...header, data: result ?? null })
+        const start = performance.now()
+        let ok = false
+        try {
+          const result = await instance.handle(id, token, data)
+          ok = true
+          if (!this.closing) this.emit({ ...header, data: result ?? null })
+        } finally {
+          if (!this.remote)
+            this.runtime?.diagnostics?.record(service, ownAction, ok, performance.now() - start)
+        }
       })
       .catch((error: unknown) => {
         if (!this.closing) this.emit({ ...header, error: toSafeErrorCode(error, 'request_failed') })
@@ -510,6 +638,10 @@ export class LiveServices {
       await runClose(hosting.close?.bind(hosting))
     }
     const early: Service[] = []
+    const settings = this.instances.get('settings')
+    if (settings instanceof SettingsService) {
+      await runClose(() => settings.stopAgentSignIn())
+    }
     for (const name of ['account', 'hosts', 'remote', 'rd', 'terminal', 'devices'] as const) {
       const instance = this.instances.get(name)
       if (instance) {

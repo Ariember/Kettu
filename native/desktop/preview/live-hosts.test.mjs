@@ -38,7 +38,7 @@ function assertNoSecrets(value, extraSecrets = []) {
   return value
 }
 
-export async function verifyLiveHosts(HostsService, pairingLink) {
+export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
   const validLink = pairingLink({
     version: 1,
     hostKey: SECRET_HOST_KEY,
@@ -197,6 +197,9 @@ export async function verifyLiveHosts(HostsService, pairingLink) {
   }
 
   const fakeHub = {
+    settingsGeneration() {
+      return null
+    },
     async start() {
       startCount++
       if (failStartOnce) {
@@ -281,11 +284,685 @@ export async function verifyLiveHosts(HostsService, pairingLink) {
   assert.equal(initial.hosts[0].id, HOST_A)
   assert.equal(initial.hosts[0].online, true)
   assert.equal(initial.hosts[0].isSsh, false)
+  assert.deepEqual(initial.hosts[0].directAddresses, ['192.168.1.10:44123'])
+  assert.equal(initial.hosts[0].addedAt, 1_700_000_000_000)
+  assert.equal(initial.hosts[1].sshPort, 2222)
+  assert.equal(initial.hosts[1].directAddresses, undefined)
   assert.equal(initial.hosts[0].systemName, 'studio-mac.local')
   assert.equal(initial.hosts[1].id, HOST_B)
   assert.equal(initial.hosts[1].isSsh, true)
   assert.equal(initial.hosts[1].sshTarget, 'dev@build-box')
   assert.equal(initial.hosts[2].stopReason, 'removed')
+
+  // Expose this device-only preference just for profiles with SSH hosts.
+  {
+    let snapshot = { remote: { autoUpdateSshDaemons: false, relayPreference: 'auto' } }
+    const settings = {
+      snapshot: () => snapshot,
+      mutate: async (change) => {
+        snapshot = change(snapshot)
+      },
+    }
+    const hub = { ...fakeHub, async start() {}, subscribe: () => () => {} }
+    const targets = new HostsService(ctx, hub, undefined, settings)
+    const send = (data, id = 0) => targets.handle(id, ++token, data)
+    const old = await send({ action: 'list' })
+    assert.equal(old.autoUpdateSshDaemons, false)
+    const action = { action: 'sshAutoUpdate', expectedRevision: old.revision, enabled: true }
+    await assert.rejects(() => send(action, 1), { code: 'invalid_session_id' })
+    await assert.rejects(() => send({ ...action, enabled: 1 }), { code: 'invalid_request' })
+    await assert.rejects(() => send({ ...action, extra: true }), { code: 'unexpected_field' })
+    const on = await send(action)
+    assert.equal(on.autoUpdateSshDaemons, true)
+    assert.equal(snapshot.remote.autoUpdateSshDaemons, true)
+    assert.equal(snapshot.remote.relayPreference, 'auto')
+    await assert.rejects(() => send({ ...action, enabled: false }), { code: 'conflict' })
+    assert.equal(
+      (await send({ ...action, expectedRevision: on.revision, enabled: false }))
+        .autoUpdateSshDaemons,
+      false,
+    )
+    const local = new HostsService(
+      ctx,
+      { ...hub, list: () => [hostRows.get(HOST_A)] },
+      undefined,
+      settings,
+    )
+    const without = await local.handle(0, ++token, { action: 'list' })
+    assert.equal(without.autoUpdateSshDaemons, undefined)
+    await assert.rejects(
+      () => local.handle(0, ++token, { ...action, expectedRevision: without.revision }),
+      { code: 'operation_restricted' },
+    )
+    await targets.close()
+    await local.close()
+  }
+
+  // Address changes and relay choices are made locally, against the displayed list.
+  {
+    const peer = {
+      ...hostDetails.get(HOST_A),
+      relay: {
+        id: 'host',
+        urls: ['https://relay.kettu.sh'],
+        groups: ['official', 'community'],
+        policy: { mode: 'priority', order: ['official', 'community'] },
+      },
+    }
+    let writes = 0
+    let persisted = true
+    const client = {
+      ...fakeClient,
+      statusOf: (id) => (id === HOST_A ? peer : fakeClient.statusOf(id)),
+      setAddresses(id, addresses) {
+        assert.equal(id, HOST_A)
+        peer.addresses = addresses
+        return true
+      },
+      setHostRelayRoute(id, next) {
+        assert.equal(id, HOST_A)
+        peer.relayRoute = next
+        return true
+      },
+      options: {
+        hosts: {
+          async flushWritten() {
+            writes++
+            return persisted
+          },
+        },
+      },
+    }
+    const store = new HostsService(ctx, {
+      ...fakeHub,
+      async start() {},
+      subscribe: () => () => {},
+      client: () => client,
+    })
+    const send = (data, id = 0) => store.handle(id, ++token, data)
+    let shown = assertNoSecrets(await send({ action: 'list' }))
+    assert.equal(shown.hosts[0].routes.chain.length, 2)
+    const action = (selection, overrides = {}, id = 0) =>
+      send(
+        {
+          action: 'hostAddresses',
+          hostId: HOST_A,
+          expectedRevision: shown.revision,
+          selection,
+          ...overrides,
+        },
+        id,
+      )
+    await assert.rejects(() => action([], {}, 1), { code: 'invalid_session_id' })
+    await assert.rejects(() => action(['box:4', 'BOX:4']), { code: 'invalid_request' })
+    await assert.rejects(() => action([]), { code: 'invalid_request' })
+    await assert.rejects(() => action(['box:70000']), { code: 'invalid_request' })
+    await assert.rejects(() => action(['https://example.com:80']), { code: 'invalid_request' })
+    await assert.rejects(() => action(['::1:5']), { code: 'invalid_request' })
+    await assert.rejects(() => action(Array(65).fill('box:4')), { code: 'invalid_request' })
+    await assert.rejects(() => action([], { hostId: HOST_B }), { code: 'operation_restricted' })
+    await assert.rejects(() => action([], { hostId: HOST_REMOVED }), {
+      code: 'operation_restricted',
+    })
+    await assert.rejects(() => action({ host: 'box', port: 80 }), { code: 'invalid_request' })
+    await assert.rejects(
+      () => action('prefer:own:https://elsewhere.invalid', { action: 'hostRoute' }),
+      { code: 'invalid_request' },
+    )
+    await assert.rejects(() => action(2, { action: 'hostRoute' }), { code: 'invalid_request' })
+    assert.equal(writes, 0)
+    const old = shown.revision
+    shown = assertNoSecrets(await action(['box:5000', '[2001:db8::2]:443']))
+    assert.deepEqual(shown.hosts[0].directAddresses, ['box:5000', '[2001:db8::2]:443'])
+    await assert.rejects(() => action([], { expectedRevision: old }), { code: 'conflict' })
+    shown = assertNoSecrets(await action(1, { action: 'hostRoute' }))
+    assert.equal(peer.relayRoute, 'prefer:community')
+    assert.equal(shown.hosts[0].routes.mode, 'prefer')
+    assert.equal(shown.hosts[0].routes.chain[1].preferred, true)
+    shown = assertNoSecrets(await action('auto', { action: 'hostRoute' }))
+    assert.equal(shown.hosts[0].routes.mode, 'auto')
+    shown = assertNoSecrets(await action('follow', { action: 'hostRoute' }))
+    assert.equal(shown.hosts[0].routes.mode, 'follow')
+    assert.equal(writes, 4)
+    peer.addresses = []
+    await assert.rejects(() => action(['other:1']), { code: 'conflict' })
+    shown = assertNoSecrets(await send({ action: 'refresh' }))
+    persisted = false
+    await assert.rejects(() => action(['other:2']), { code: 'request_failed' })
+    assert.equal(writes, 5)
+    await store.close()
+  }
+
+  // Rename the host itself, without changing the name of the connecting device.
+  {
+    let generation = 9
+    const writes = []
+    let details = { ...hostDetails.get(HOST_A), displayName: 'Legacy alias' }
+    const deviceRenames = []
+    let drift = false
+    const renamed = new HostsService(ctx, {
+      ...fakeHub,
+      async start() {},
+      subscribe() {
+        return () => {}
+      },
+      settingsGeneration() {
+        return generation
+      },
+      settingsPort(id) {
+        assert.equal(id, HOST_A)
+        return {
+          generation,
+          async update(patch) {
+            writes.push(patch)
+            if (drift) generation++
+            details = { ...details, name: patch.remote.name ?? details.systemName }
+            return { remote: patch.remote }
+          },
+        }
+      },
+      client: () => ({
+        ...fakeClient,
+        statusOf: (id) => (id === HOST_A ? details : hostDetails.get(id)),
+        rename(id, value) {
+          deviceRenames.push([id, value])
+          return true
+        },
+        setDisplayName(id, name) {
+          assert.equal(id, HOST_A)
+          assert.equal(name, null)
+          delete details.displayName
+          return true
+        },
+      }),
+    })
+    const send = (data, id = 0) => renamed.handle(id, ++token, data)
+    let before = await send({ action: 'list' })
+    assert.equal(before.hosts[0].name, 'Legacy alias')
+    const request = (extra = {}, id = 0) =>
+      send(
+        {
+          action: 'rename',
+          hostId: HOST_A,
+          generation: 9,
+          expectedRevision: before.revision,
+          name: 'Studio',
+          ...extra,
+        },
+        id,
+      )
+    await assert.rejects(() => request({}, 1), { code: 'invalid_session_id' })
+    await assert.rejects(() => request({ hostId: HOST_UNKNOWN }), { code: 'operation_restricted' })
+    await assert.rejects(() => request({ generation: 1 }), { code: 'conflict' })
+    await assert.rejects(() => request({ expectedRevision: 2 }), { code: 'conflict' })
+    await assert.rejects(() => request({ name: 'x'.repeat(65) }), { code: 'invalid_request' })
+    await assert.rejects(() => request({ name: 'a\nb' }), { code: 'invalid_request' })
+    await assert.rejects(() => request({ patch: {} }), { code: 'unexpected_field' })
+    assert.deepEqual(writes, [])
+    before = assertNoSecrets(await request())
+    assert.equal(before.hosts[0].name, 'Studio')
+    assert.equal(details.displayName, undefined)
+    assert.equal(details.deviceName, 'My Desktop')
+    before = assertNoSecrets(await request({ name: '' }))
+    assert.equal(before.hosts[0].name, 'studio-mac.local')
+    assert.deepEqual(writes, [{ remote: { name: 'Studio' } }, { remote: { name: null } }])
+    await assert.rejects(() => request({ action: 'renameDevice', name: '' }), {
+      code: 'invalid_request',
+    })
+    before = assertNoSecrets(await request({ action: 'renameDevice', name: 'Laptop' }))
+    assert.equal(before.hosts[0].deviceName, 'My Desktop')
+    assert.deepEqual(deviceRenames, [[HOST_A, 'Laptop']])
+    drift = true
+    await assert.rejects(() => request(), { code: 'session_closed' })
+    await assert.rejects(() => request(), { code: 'conflict' })
+    assert.equal(writes.length, 3)
+    await renamed.close()
+  }
+
+  // A selected computer is a narrow, generation-bound settings scope. The
+  // ordinary host list and the remote workspace must keep their own contracts.
+  {
+    let generation = 5
+    let obsolete = false
+    const writes = []
+    const part = {
+      ...structuredClone(initialPart),
+      general: {
+        ...initialPart.general,
+        sessionTitles: false,
+        promptSuggestions: false,
+        agentPasswords: false,
+        defaultAgent: null,
+      },
+      disabledAgents: [],
+      workflow: { ...initialPart.workflow, enabled: true, maxWorkingSteps: 2 },
+      remote: {
+        ...initialPart.remote,
+        enabled: false,
+        name: null,
+        direct: { enabled: false },
+        preventSleep: 'off',
+      },
+      agentProxies: { private: SECRET_ACCOUNT },
+      proxy: { url: SECRET_KEY_FILE },
+    }
+    const invalidReply = new Map()
+    const memories = {
+      enabled: true,
+      botEnabled: false,
+      providers: { defaultBackend: 'built-in' },
+      notes: [SECRET_KEY_FILE],
+    }
+    const workflows = {
+      suggest: true,
+      agents: [{ agentId: 'codex', allowed: true, byDefault: true }],
+      autoModelPool: null,
+    }
+    const otherWrites = []
+    const running = [{ agentId: 'codex', status: 'running', title: SECRET_ACCOUNT }]
+    const scoped = new HostsService(ctx, {
+      ...fakeHub,
+      async start() {},
+      subscribe() {
+        return () => {}
+      },
+      updatesPort(hostId) {
+        assert.equal(hostId, HOST_A)
+        return { generation, info: async () => ({ computerUse: true, system: 'Windows 11 x64' }) }
+      },
+      settingsPort(hostId) {
+        assert.equal(hostId, HOST_A)
+        return {
+          generation,
+          async get() {
+            if (obsolete) generation++
+            return structuredClone(part)
+          },
+          async update(patch) {
+            writes.push(patch)
+            for (const [key, value] of Object.entries(patch)) {
+              if (Array.isArray(value)) part[key] = value
+              else Object.assign(part[key], value)
+            }
+            return structuredClone(part)
+          },
+        }
+      },
+      port(hostId) {
+        assert.equal(hostId, HOST_A)
+        return {
+          async request(method, params) {
+            if (invalidReply.has(method)) return invalidReply.get(method)
+            if (method === 'git.tools')
+              return { git: { found: true, version: '2.48.1' }, gh: { state: 'signed-out' } }
+            if (method === 'bots.list')
+              return { bots: [{ name: 'Helper', agentId: 'demo', token: SECRET_ACCOUNT }] }
+            if (method === 'agents.list')
+              return [
+                {
+                  id: 'codex',
+                  name: 'Default',
+                  disabled: part.disabledAgents.includes('codex'),
+                  harnessName: 'Codex',
+                  harnessId: 'codex',
+                  version: '1.0',
+                  account: SECRET_ACCOUNT,
+                },
+              ]
+            if (method === 'memory.overview') return structuredClone(memories)
+            if (method === 'memory.setEnabled' || method === 'memory.setBotEnabled') {
+              otherWrites.push([method, params])
+              memories[method === 'memory.setEnabled' ? 'enabled' : 'botEnabled'] = params.enabled
+              return
+            }
+            if (method === 'workflows.settings') return structuredClone(workflows)
+            if (method === 'sessions.list') {
+              assert.deepEqual(params, { excludeArchived: true })
+              return [
+                ...running,
+                { agentId: 'codex', status: 'idle' },
+                { agentId: 'claude-code', status: 'running' },
+              ]
+            }
+            if (method === 'workflows.setSettings') {
+              otherWrites.push([method, params])
+              if (params.suggest !== undefined) workflows.suggest = params.suggest
+              if (params.autoPick !== undefined) workflows.agents[0].allowed = params.autoPick.codex
+              return structuredClone(workflows)
+            }
+            if (method === 'roles.list')
+              return { roles: [{ title: 'Reviewer', body: SECRET_ACCOUNT }] }
+            if (method === 'usage.status')
+              return { logs: [{ agentId: 'claude', rows: 6, dir: SECRET_KEY_FILE }] }
+            if (method === 'sessions.archivedStats') return { topLevel: 7 }
+            assert.equal(method, 'providers.list')
+            return [
+              {
+                name: 'My provider',
+                kind: 'openai',
+                headers: { Authorization: SECRET_ACCOUNT },
+                endpoints: { url: SECRET_KEY_FILE },
+              },
+            ]
+          },
+        }
+      },
+    })
+    const read = { action: 'hostSettings', hostId: HOST_A, section: 'workflows' }
+    const send = (data, id = 0) => scoped.handle(id, ++token, data)
+    const refused = { name: 'PreviewError', code: 'operation_restricted' }
+    const filePage = { action: 'hostFiles', hostId: HOST_A, generation, page: 1, op: 'dismiss' }
+    await assert.rejects(() => send(filePage), refused)
+    await assert.rejects(() => send(read), refused)
+    await send({ action: 'list' })
+    await assert.rejects(() => send(filePage, 1), { code: 'invalid_session_id' })
+    await assert.rejects(() => send({ ...filePage, hostId: HOST_UNKNOWN }), refused)
+    assert.deepEqual(await send(filePage), { kind: 'closed', hostId: HOST_A, generation, page: 1 })
+    await assert.rejects(() => send({ ...filePage, op: 'open' }), { code: 'session_closed' })
+    await assert.rejects(() => send({ ...read, hostId: HOST_UNKNOWN }), refused)
+    await assert.rejects(() => send(read, 1), { code: 'invalid_session_id' })
+    await assert.rejects(() => send({ ...read, method: 'settings.get' }), {
+      code: 'unexpected_field',
+    })
+    await assert.rejects(() => send({ ...read, section: 'general' }), { code: 'invalid_request' })
+    const shown = assertNoSecrets(await send(read))
+    assert.equal(shown.generation, 5)
+    assert.equal(shown.fields.find((field) => field.key === 'agents.workflow-enabled').value, true)
+    const edit = { generation, key: 'agents.workflow-enabled', before: true, value: false }
+    const change = (overrides) => send({ ...read, edit: { ...edit, ...overrides } })
+    await assert.rejects(() => change({ generation: 4 }), refused)
+    await assert.rejects(() => change({ before: false }), refused)
+    await assert.rejects(() => change({ key: 'remote.remote' }), refused)
+    await assert.rejects(() => change({ value: 1 }), { code: 'invalid_request' })
+    await assert.rejects(() => change({ key: 'agents.workflow-steps', before: 2, value: 13 }), {
+      code: 'invalid_request',
+    })
+    await assert.rejects(() => change({ patch: { remote: { enabled: true } } }), {
+      code: 'unexpected_field',
+    })
+    await assert.rejects(
+      () =>
+        send({
+          ...read,
+          section: 'remote',
+          edit: { ...edit, key: 'remote.remote', before: false, value: true },
+        }),
+      refused,
+    )
+    assert.deepEqual(writes, [])
+    const saved = assertNoSecrets(await change({}))
+    assert.equal(saved.fields.find((field) => field.key === 'agents.workflow-enabled').value, false)
+    assert.deepEqual(writes, [{ workflow: { enabled: false } }])
+    const providers = assertNoSecrets(await send({ ...read, section: 'providers' }))
+    assert.deepEqual(providers.fields, [
+      { key: 'providers.list', label: 'My provider', value: 'openai' },
+    ])
+    for (const section of [
+      'remote',
+      'agents',
+      'harnesses',
+      'roles',
+      'memory',
+      'workflows',
+      'bots',
+      'devtools',
+      'permissions',
+      'artifacts',
+      'usage',
+      'storage',
+      'advanced',
+    ]) {
+      const snapshot = await send({ ...read, section })
+      if (section === 'devtools') {
+        assert.equal(snapshot.fields.find((f) => f.key === 'git.git')?.display, '2.48.1')
+        assert.equal(snapshot.fields.find((f) => f.key === 'git.gh')?.value, 'signed-out')
+        assert.equal(snapshot.fields.find((f) => f.key === 'terminal.shell')?.value, 'windows')
+      }
+      if (section === 'permissions') {
+        assert.deepEqual(
+          snapshot.fields.find((f) => f.key === 'computer-use.allowed-apps'),
+          { key: 'computer-use.allowed-apps', value: false, editable: false },
+        )
+      }
+      if (section === 'advanced') {
+        // This catalog ID includes "detail". Require the entire fixed shape.
+        assert.deepEqual(snapshot, {
+          hostId: HOST_A,
+          generation,
+          section,
+          fields: [{ key: 'advanced.detailed-records', value: false }],
+        })
+      } else assertNoSecrets(snapshot)
+      assert.equal(snapshot.section, section)
+      assert.ok(snapshot.fields.length > 0, 'empty section: ' + section)
+    }
+    for (const [section, method, payload] of [
+      ['memory', 'memory.overview', { enabled: { raw: SECRET_ACCOUNT } }],
+      ['storage', 'sessions.archivedStats', { topLevel: { raw: SECRET_KEY_FILE } }],
+      ['usage', 'usage.status', { logs: [{ agentId: 'codex', rows: { raw: SECRET_KEY_FILE } }] }],
+      ['usage', 'usage.status', { logs: [{ agentId: 'codex', rows: -1 }] }],
+      ['roles', 'roles.list', { roles: [{ title: { raw: SECRET_ACCOUNT } }] }],
+      ['agents', 'agents.list', [{ name: 'Codex', disabled: 'no' }]],
+    ]) {
+      invalidReply.set(method, payload)
+      await assert.rejects(() => send({ ...read, section }), {
+        name: 'PreviewError',
+        code: 'request_failed',
+      })
+      invalidReply.clear()
+    }
+    const bots = { ...read, section: 'bots' }
+    const cap = { generation, key: 'agents.bots-max-concurrent', before: null, value: 5 }
+    await assert.rejects(() => send({ ...bots, edit: { ...cap, value: 51 } }), {
+      code: 'invalid_request',
+    })
+    const updated = assertNoSecrets(await send({ ...bots, edit: cap }))
+    assert.equal(updated.fields.find((field) => field.key === cap.key).value, 5)
+    await send({ ...bots, edit: { ...cap, before: 5, value: null } })
+    await send({
+      ...bots,
+      edit: { generation, key: 'agents.bots-allow-handoff', before: true, value: false },
+    })
+    assert.deepEqual(writes.slice(1), [
+      { bots: { maxConcurrent: 5 } },
+      { bots: { maxConcurrent: null } },
+      { bots: { allowAgentHandoff: false } },
+    ])
+    delete part.bots
+    const older = await send(bots)
+    assert.equal(
+      older.fields.some((field) => field.key === cap.key && field.editable),
+      false,
+    )
+    await assert.rejects(() => send({ ...bots, edit: cap }), refused)
+    const update = (section, key, before, value, extra = {}) =>
+      send({ ...read, section, edit: { generation, key, before, value, ...extra } })
+    const agents = assertNoSecrets(await send({ ...read, section: 'agents' }))
+    const menu = agents.fields.find((f) => f.key === 'general.default-agent')
+    assert.equal(menu.editable, true)
+    assert.deepEqual(
+      menu.choices.map((c) => c.value),
+      [null, 'codex'],
+    )
+    await assert.rejects(update('agents', 'general.default-agent', null, 'claude-code'), refused)
+    await assert.rejects(
+      update('agents', 'agents.agents', true, false, { item: 'missing-account' }),
+      refused,
+    )
+    await assert.rejects(update('memory', 'memory.enabled', false, true), refused)
+    await assert.rejects(
+      update('workflows', 'agents.workflow-auto', true, false, { item: 'claude-code' }),
+      refused,
+    )
+    await assert.rejects(
+      update('workflows', 'agents.workflow-suggest', true, false, { item: 'codex' }),
+      { code: 'unexpected_field' },
+    )
+    assert.deepEqual(otherWrites, [])
+    assert.equal(writes.length, 4)
+    const defaulted = assertNoSecrets(
+      await update('agents', 'general.default-agent', null, 'codex'),
+    )
+    assert.equal(defaulted.fields.find((f) => f.key === menu.key).value, 'codex')
+    await update('agents', menu.key, 'codex', null)
+    const disable = (extra = {}) =>
+      update('agents', 'agents.agents', true, false, { item: 'codex', ...extra })
+    assert.deepEqual(assertNoSecrets(await disable()).confirmDisable, { item: 'codex', running: 1 })
+    await assert.rejects(disable({ confirmedRunning: 0 }), { code: 'invalid_request' })
+    running.push({ agentId: 'codex', status: 'awaiting_permission', title: SECRET_ACCOUNT })
+    assert.deepEqual(assertNoSecrets(await disable({ confirmedRunning: 1 })).confirmDisable, {
+      item: 'codex',
+      running: 2,
+    })
+    assert.equal(writes.length, 6)
+    const disabled = assertNoSecrets(await disable({ confirmedRunning: 2 }))
+    assert.deepEqual(
+      disabled.fields.find((f) => f.key === menu.key).choices.map((c) => c.value),
+      [null],
+    )
+    assert.equal(disabled.fields.find((f) => f.item === 'codex').value, false)
+    await assert.rejects(update('agents', menu.key, null, 'codex'), refused)
+    await update('agents', 'agents.agents', false, true, { item: 'codex' })
+    assert.deepEqual(writes.slice(4), [
+      { general: { defaultAgent: 'codex' } },
+      { general: { defaultAgent: null } },
+      { disabledAgents: ['codex'] },
+      { disabledAgents: [] },
+    ])
+    delete part.general.defaultAgent
+    const legacyAgents = await send({ ...read, section: 'agents' })
+    assert.equal(
+      legacyAgents.fields.some((f) => f.key === menu.key),
+      false,
+    )
+    await assert.rejects(update('agents', menu.key, null, 'codex'), refused)
+    assertNoSecrets(await update('workflows', 'agents.workflow-suggest', true, false))
+    const picking = assertNoSecrets(
+      await update('workflows', 'agents.workflow-auto', true, false, { item: 'codex' }),
+    )
+    assert.equal(picking.fields.find((f) => f.item === 'codex').value, false)
+    const held = assertNoSecrets(await update('memory', 'memory.enabled', true, false))
+    assert.equal(held.fields.find((f) => f.key === 'memory.enabled').value, false)
+    const botMemory = assertNoSecrets(await update('memory', 'memory.botEnabled', false, true))
+    assert.equal(botMemory.fields.find((f) => f.key === 'memory.botEnabled').value, true)
+    assert.deepEqual(otherWrites, [
+      ['workflows.setSettings', { suggest: false }],
+      ['workflows.setSettings', { autoPick: { codex: false } }],
+      ['memory.setEnabled', { enabled: false }],
+      ['memory.setBotEnabled', { enabled: true }],
+    ])
+    delete memories.botEnabled
+    await assert.rejects(update('memory', 'memory.botEnabled', false, true), refused)
+    obsolete = true
+    await assert.rejects(() => change({ before: false, value: true }), { code: 'session_closed' })
+    assert.equal(writes.length, 8)
+    assert.equal(otherWrites.length, 4)
+    await scoped.close()
+  }
+
+  // Code lookup may finish after cancellation, timeout or a change of cloud policy.
+  {
+    let cloud = true
+    let redeemed
+    const syncs = []
+    const paired = []
+    const shortClient = {
+      ...fakeClient,
+      pair(id, payload, _model, expectedHostId) {
+        paired.push({
+          id,
+          valid: payload.secret.length === 32,
+          ...(expectedHostId ? { expectedHostId } : {}),
+        })
+      },
+      closePairing() {},
+    }
+    const short = new HostsService(
+      {
+        ...ctx,
+        cloud: () => cloud,
+        emit(_id, body) {
+          syncs.push(assertNoSecrets(body, [validLink, secretFragment, 'K7M9-P4X2']))
+        },
+      },
+      {
+        ...fakeHub,
+        async start() {},
+        client: () => shortClient,
+        subscribe() {
+          return () => {}
+        },
+      },
+      (code, signal) =>
+        new Promise((resolve) => {
+          redeemed = { code, signal, resolve }
+        }),
+    )
+    const request = (action, body = {}) => short.handle(0, ++token, { action, ...body })
+    const start = async () => {
+      const result = assertNoSecrets(await request('pair', { link: ' k7m9 p4x2 ' }), [
+        validLink,
+        'K7M9-P4X2',
+      ])
+      assert.equal(result.pairing.phase, 'connecting')
+      assert.equal(redeemed.code, 'K7M9-P4X2')
+      return result.pairing.pairId
+    }
+    const tick = () => new Promise((resolve) => queueMicrotask(resolve))
+    await assert.rejects(() => request('pair', { link: 'K7M9-P4X0' }), { code: 'invalid_request' })
+    cloud = false
+    await assert.rejects(() => start(), { code: 'operation_restricted' })
+    assert.equal(redeemed, undefined)
+    cloud = true
+    const id = await start()
+    await request('cancelPairing', { pairId: id })
+    assert(redeemed.signal.aborted)
+    redeemed.resolve({ ok: true, link: validLink, expiresAt: Date.now() + 30000 })
+    await tick()
+    assert.equal(paired.length, 0)
+    for (const [result, reason] of [
+      [{ ok: false, reason: 'rate_limited' }, 'code_rate_limited'],
+      [{ ok: false, reason: 'not_found' }, 'code_not_found'],
+      [{ ok: false, reason: 'unreachable' }, 'code_unavailable'],
+      [{ ok: true, link: validLink, expiresAt: 1 }, 'code_not_found'],
+    ]) {
+      await start()
+      redeemed.resolve(result)
+      await tick()
+      assert.equal(syncs.at(-1).pairing.reason, reason)
+      assert.equal(syncs.at(-1).pairing.phase, 'failed')
+      assert.equal(paired.length, 0)
+    }
+    const accepted = await start()
+    redeemed.resolve({ ok: true, link: validLink, expiresAt: Date.now() + 30000 })
+    await tick()
+    assert.deepEqual(paired, [{ id: accepted, valid: true }])
+    const stopped = await request('cancelPairing', { pairId: accepted })
+    const update = (expectedRevision, hostId = HOST_A, link = validLink) =>
+      request('updateRelay', { hostId, link, expectedRevision })
+    await assert.rejects(() => request('pair', { link: validLink, hostId: HOST_A }), {
+      code: 'unexpected_field',
+    })
+    await assert.rejects(() => update(stopped.revision - 1), { code: 'conflict' })
+    for (const hostId of [HOST_REMOVED, HOST_B]) {
+      await assert.rejects(() => update(stopped.revision, hostId), { code: 'operation_restricted' })
+    }
+    const direct = assertNoSecrets(await update(stopped.revision), [validLink, secretFragment])
+    assert.deepEqual(paired[1], { id: direct.pairing.pairId, valid: true, expectedHostId: HOST_A })
+    const afterDirect = await request('cancelPairing', { pairId: direct.pairing.pairId })
+    await update(afterDirect.revision, HOST_A, 'K7M9-P4X2')
+    hostDetails.get(HOST_A).removed = true
+    redeemed.resolve({ ok: true, link: validLink, expiresAt: Date.now() + 30000 })
+    await tick()
+    hostDetails.get(HOST_A).removed = false
+    assert.equal(syncs.at(-1).pairing.reason, 'other_host')
+    assert.equal(paired.length, 2)
+    const retry = await update(syncs.at(-1).revision, HOST_A, 'K7M9-P4X2')
+    redeemed.resolve({ ok: true, link: validLink, expiresAt: Date.now() + 30000 })
+    await tick()
+    assert.deepEqual(paired[2], { id: retry.pairing.pairId, valid: true, expectedHostId: HOST_A })
+    await short.close()
+  }
 
   // Subsequent list does not restart hub.
   const refreshed = await service.handle(0, ++token, { action: 'refresh' })
@@ -833,6 +1510,9 @@ export async function verifyLiveHosts(HostsService, pairingLink) {
     }
 
     const relayHub = {
+      settingsGeneration() {
+        return null
+      },
       relay: relayController,
       async start() {
         relayStartCount++
@@ -861,6 +1541,101 @@ export async function verifyLiveHosts(HostsService, pairingLink) {
     }
 
     const relayService = new HostsService(relayCtx, relayHub)
+
+    {
+      let settings = { remote: { relayPreference: 'auto', autoUpdateSshDaemons: false } }
+      let ready = true
+      let measured = false
+      const selected = []
+      let relayFailed = false
+      let nodeReads = 0
+      const accountRelay = {
+        ...relayController,
+        snapshot: () => {
+          if (relayFailed) throw new Error('relay failed ' + SECRET_RELAY_TOKEN)
+          return { state: ready ? 'ready' : 'off', enabled: ready, candidates: [] }
+        },
+      }
+      const router = {
+        ...relayClient,
+        options: { relay: { discovered: { measureClientRelays: async () => {} } } },
+        relayNodes: () => {
+          nodeReads++
+          return {
+            preference: 'auto',
+            official: [
+              { id: 'main', url: 'https://relay.kettu.sh', rtt: null, inUse: false },
+              {
+                id: 'us',
+                name: 'Region West',
+                url: 'https://us.kettu.sh',
+                group: 'official',
+                rtt: measured ? 52 : null,
+                inUse: true,
+              },
+            ],
+            own: [{ origin: 'https://private.invalid', rtt: 12, inUse: false }],
+          }
+        },
+        setRelayPreference: (value) => selected.push(value),
+        measureRelays: async () => {
+          measured = true
+        },
+      }
+      const scoped = new HostsService(
+        { ...ctx, cloud: () => true },
+        {
+          ...fakeHub,
+          async start() {},
+          subscribe: () => () => {},
+          client: () => router,
+          relay: accountRelay,
+        },
+        undefined,
+        {
+          snapshot: () => settings,
+          mutate: async (change) => {
+            settings = change(settings)
+          },
+        },
+      )
+      const run = (data) => scoped.handle(0, ++token, data)
+      let view = await run({ action: 'list' })
+      assert.equal(view.relayNodes.length, 2)
+      assert.equal(nodeReads, 1)
+      assert.equal(view.relayNodes[0].id, 'us')
+      assert.doesNotMatch(JSON.stringify(view.relayNodes), /private|https:|kettu\.sh/)
+      const next = (selection) =>
+        run({ action: 'relayPreference', selection, expectedRevision: view.revision })
+      await assert.rejects(() => next('missing'), { code: 'invalid_request' })
+      await assert.rejects(() => next('https://elsewhere.invalid'), { code: 'invalid_request' })
+      view = await next('us')
+      assert.equal(view.relayNodes[0].preferred, true)
+      assert.equal(settings.remote.relayPreference, 'official:us')
+      view = await run({ action: 'measureNodes', expectedRevision: view.revision })
+      assert.equal(view.relayNodes[0].rtt, 52)
+      view = await next(null)
+      assert.deepEqual(selected, ['official:us', 'auto'])
+      settings.remote.relayPreference = 'official:de'
+      view = await run({ action: 'refresh' })
+      assert.equal(view.relayPreferenceUnavailable, true)
+      assert.equal(
+        view.relayNodes.some((node) => node.preferred),
+        false,
+      )
+      assert.equal(settings.remote.relayPreference, 'official:de')
+      relayFailed = true
+      const failed = await run({ action: 'refresh' })
+      assert.equal(failed.relay.state, 'failed')
+      assert.equal(failed.relayNodes, undefined)
+      assert.equal(JSON.stringify(failed).includes(SECRET_RELAY_TOKEN), false)
+      relayFailed = false
+      view = await run({ action: 'refresh' })
+      ready = false
+      await assert.rejects(() => next('us'), { code: 'conflict' })
+      assert.equal((await run({ action: 'refresh' })).relayNodes, undefined)
+      await scoped.close()
+    }
 
     // Strict schema & id=0 checks, and disableRelay before start must not start hub.
     const preStartDisabled = await relayService.handle(0, ++token, { action: 'disableRelay' })
@@ -1139,6 +1914,19 @@ if (import.meta.main) {
     path.resolve(import.meta.dirname, '../../../src/shared/remote/pairing.ts'),
     { resolve: { alias }, logLevel: 'silent' },
   )
-  await verifyLiveHosts(hostsMod.HostsService, pairingMod.pairingLink)
+  const shared = alias['@shared']
+  const { module: admin } = await runnerImport(path.join(shared, 'remote/host-admin.ts'), {
+    resolve: { alias },
+    logLevel: 'silent',
+  })
+  const { module: settings } = await runnerImport(path.join(shared, 'settings.ts'), {
+    resolve: { alias },
+    logLevel: 'silent',
+  })
+  await verifyLiveHosts(
+    hostsMod.HostsService,
+    pairingMod.pairingLink,
+    admin.hostSettingsPart(settings.DEFAULT_SETTINGS),
+  )
   console.log('Live hosts checks passed.')
 }

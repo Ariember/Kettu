@@ -8,8 +8,10 @@ use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
 
 mod forms;
+mod questions;
 use forms::{Answer, note_text};
 pub(crate) use forms::{FieldKind, Question, Reply};
+use questions::Steps;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -304,6 +306,7 @@ impl Review {
 pub(crate) struct Draft {
     pub choices: Vec<usize>,
     pub input: Option<Entity<InputState>>,
+    input_change: Option<gpui::Subscription>,
 }
 
 impl Draft {
@@ -335,6 +338,8 @@ pub(super) struct ReviewState {
     selected: Option<usize>,
     notes: HashMap<usize, Entity<InputState>>,
     step: usize,
+    resume_step: usize,
+    question_focus: Option<gpui::FocusHandle>,
     drafts: HashMap<usize, Draft>,
 }
 
@@ -380,10 +385,10 @@ impl<'a> Card<'a> {
         self.state?.drafts.get(&question)
     }
 
-    fn answers(self, cx: &App) -> Result<Vec<Answer>, &'static str> {
+    fn answers(self, skipped: Option<usize>, cx: &App) -> Result<Vec<Answer>, &'static str> {
         let mut out = Vec::new();
         for (i, question) in self.review.questions.iter().enumerate() {
-            let draft = self.draft(i);
+            let draft = self.draft(i).filter(|_| skipped != Some(i));
             let choices = draft.map_or(&[][..], |d| d.choices.as_slice());
             let text = input_text(draft.and_then(|d| d.input.as_ref()), cx)?;
             if let Some(answer) = question.answer(i, choices, text.as_deref().unwrap_or(""))? {
@@ -527,6 +532,7 @@ pub(crate) enum FormAction {
     Write,
     Clear,
     Go(usize),
+    Skip,
     Submit,
     Decline,
 }
@@ -536,7 +542,7 @@ pub(crate) struct FormTarget {
     pub session: usize,
     pub index: usize,
     pub review: Arc<Review>,
-    pub step: usize,
+    pub steps: Steps,
 }
 
 impl Workbench {
@@ -675,7 +681,7 @@ impl Workbench {
             session: id,
             index,
             ref review,
-            step,
+            steps,
         } = *target;
         if self.page != Page::Chat || self.active != id || self.overlay.is_some() {
             return;
@@ -683,10 +689,11 @@ impl Workbench {
         let Some(host) = self.host.as_mut() else {
             return;
         };
-        let count = review.questions.len();
+        let step = steps.step;
         let Some(card) = host.review_card(id, index).filter(|card| {
             review.structured()
-                && card.step() == step
+                && !card.sending
+                && card.steps(self.settings.guided_questions) == steps
                 && review.can_answer()
                 && host.current(id, index, review)
         }) else {
@@ -704,7 +711,14 @@ impl Workbench {
             );
             return;
         }
-        if matches!(action, FormAction::Submit | FormAction::Decline) {
+        let answered = card.draft(step).is_some_and(|draft| draft.given(cx));
+        let skipping = matches!(action, FormAction::Skip);
+        if skipping && !steps.can_skip(answered) {
+            return;
+        }
+        if matches!(action, FormAction::Submit | FormAction::Decline)
+            || (skipping && steps.finishes())
+        {
             let result = if matches!(action, FormAction::Decline) {
                 review
                     .form_option(false)
@@ -715,20 +729,21 @@ impl Workbench {
                             note: None,
                         })
                     })
-            } else if step == count {
-                card.answers(cx).and_then(|answers| {
-                    review.request(if review.form.is_some() {
-                        let submit = review
-                            .form_option(true)
-                            .ok_or("permission_option_missing")?;
-                        Reply::Form {
-                            option: submit.id.clone(),
-                            fields: answers,
-                        }
-                    } else {
-                        Reply::Questions { answers }
+            } else if skipping || steps.can_submit(answered) {
+                card.answers(skipping.then_some(step), cx)
+                    .and_then(|answers| {
+                        review.request(if review.form.is_some() {
+                            let submit = review
+                                .form_option(true)
+                                .ok_or("permission_option_missing")?;
+                            Reply::Form {
+                                option: submit.id.clone(),
+                                fields: answers,
+                            }
+                        } else {
+                            Reply::Questions { answers }
+                        })
                     })
-                })
             } else {
                 return;
             };
@@ -748,22 +763,25 @@ impl Workbench {
             return;
         };
         if let FormAction::Go(next) = action {
-            if next > count {
+            if !steps.can_go(next) {
                 return;
             }
-            state.step = next;
+            state.go_to(steps, next);
+        } else if skipping {
+            state.drafts.remove(&step);
+            state.go_to(steps, step + 1);
         } else if matches!(action, FormAction::Clear) {
             state.drafts.remove(&step);
         } else {
             let Some(question) = review.questions.get(step) else {
                 return;
             };
-            let draft = state.drafts.entry(step).or_default();
             match action {
                 FormAction::Pick(i) if i < question.options.len() => {
-                    draft.pick(i, question.multi_select);
+                    state.choose_answer(steps, i, question.multi_select);
                 }
                 FormAction::Write if question.allows_text => {
+                    let draft = state.drafts.entry(step).or_default();
                     if !question.multi_select {
                         draft.choices.clear();
                     }
@@ -775,9 +793,22 @@ impl Workbench {
                                 .placeholder(label)
                         })
                     });
+                    if !steps.form && draft.input_change.is_none() {
+                        draft.input_change = Some(cx.observe(input, |_, _, cx| cx.notify()));
+                    }
                     input.update(cx, |s, cx| s.focus(window, cx));
                 }
                 _ => return,
+            }
+        }
+        if !steps.form && state.step != step {
+            if let Some(input) = state.drafts.get(&state.step).and_then(|d| d.input.as_ref()) {
+                input.update(cx, |input, cx| input.focus(window, cx));
+            } else {
+                let handle = state
+                    .question_focus
+                    .get_or_insert_with(|| cx.focus_handle());
+                window.focus(handle, cx);
             }
         }
         self.remeasure_thread_item(index);

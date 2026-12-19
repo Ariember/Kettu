@@ -20,6 +20,7 @@ use std::time::Duration;
 
 const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CONNECT_FILE_ENV: &str = "KETTU_BROWSER_CONNECT_FILE";
+#[cfg(unix)]
 const SOCKET_ENV: &str = "KETTU_BROWSER_SOCKET";
 const CONNECT_FILE_NAME: &str = "browser-host.txt";
 const CONNECT_HEADER: &str = "kettu-browser-host 1";

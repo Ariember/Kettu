@@ -10,6 +10,14 @@ pub(super) struct Drafts {
 }
 
 impl Drafts {
+    pub(super) fn disable_workflows(&mut self) {
+        for draft in std::iter::once(&mut self.current).chain(self.saved.values_mut()) {
+            if draft.launch_mode == super::LaunchMode::Workflow {
+                draft.launch_mode = super::LaunchMode::Chat;
+            }
+        }
+    }
+
     pub(super) fn switch(&mut self, from: usize, to: usize) {
         if from != to {
             let incoming = self.saved.remove(&to).unwrap_or_default();
@@ -92,6 +100,20 @@ mod tests {
             kind: AttachmentKind::File,
             preview: None,
         }
+    }
+
+    #[test]
+    fn disabling_workflows_exits_the_mode_in_all_panes_but_keeps_the_drafts() {
+        let mut drafts = Drafts::default();
+        drafts.current.attachments.push(file(1));
+        drafts.current.launch_mode = LaunchMode::Workflow;
+        drafts.switch(0, 1);
+        drafts.current.launch_mode = LaunchMode::Workflow;
+        drafts.disable_workflows();
+        assert_eq!(drafts.current.launch_mode, LaunchMode::Chat);
+        drafts.switch(1, 0);
+        assert_eq!(drafts.current.launch_mode, LaunchMode::Chat);
+        assert_eq!(drafts.current.attachments, [file(1)]);
     }
 
     #[test]

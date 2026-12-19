@@ -25,6 +25,32 @@ describe('createValidators', () => {
     rejects(() => posix['agents.list']({ extra: 1 }))
   })
 
+  it('keeps workflow update reviews distinct from approval and validates their targets', () => {
+    const workflowId = 'release-notes'
+    const hash = 'a'.repeat(64)
+    const id = 'abcdefgh23'
+    const reviewed = { workflowId, hash, fromVersion: '1.0.0', toVersion: '1.0.1' }
+    const add = posix['market.addCommunityWorkflow']
+    expect(add({ id, reviewed })).toEqual({ id, reviewed })
+    expect(add({ id, approve: true })).toEqual({ id, approve: true })
+    rejects(() => add({ id, reviewed, approve: true }))
+    for (const change of [
+      { hash: 'stale' },
+      { workflowId: '../hidden' },
+      { fromVersion: '' },
+      { toVersion: '1.0.0' },
+      { toVersion: '../hidden' },
+    ]) {
+      rejects(() => add({ id, reviewed: { ...reviewed, ...change } }))
+    }
+    const update = posix['workflows.update']
+    const github = { hash, sourceHash: 'b'.repeat(64) }
+    expect(update({ workflowId })).toEqual({ workflowId })
+    expect(update({ workflowId, reviewed: github })).toEqual({ workflowId, reviewed: github })
+    rejects(() => update({ workflowId, reviewed: { hash } }))
+    rejects(() => update({ workflowId, reviewed: { ...github, hash: 'stale' } }))
+  })
+
   it('takes no repository or anything else for a star, which is always Kettu’s own', () => {
     for (const method of ['star.state', 'star.add', 'star.dismiss', 'star.opened'] as const) {
       expect(posix[method](undefined)).toBeUndefined()
@@ -611,6 +637,17 @@ describe('createValidators', () => {
       rejects(() => posix[method]({ pluginId: '../p0123456789ab' }))
       rejects(() => posix[method]({}))
     }
+    for (const method of [
+      'plugins.applyUpdate',
+      'plugins.declineUpdate',
+      'plugins.rollBack',
+    ] as const) {
+      const request = { pluginId, expectedUpdate: 'f'.repeat(64) }
+      expect(posix[method](request)).toEqual(request)
+      for (const bad of [null, true, 'old', 'z'.repeat(64), '1'.repeat(65)]) {
+        rejects(() => posix[method]({ pluginId, expectedUpdate: bad }))
+      }
+    }
     expect(posix['plugins.checkUpdates'](undefined)).toEqual({})
     expect(posix['plugins.checkUpdates']({ pluginId })).toEqual({ pluginId })
     rejects(() => posix['plugins.checkUpdates']({ pluginId: 'x' }))
@@ -669,6 +706,12 @@ describe('createValidators', () => {
   it('checks where a skill to add comes from', () => {
     expect(posix['market.skills'](undefined)).toEqual({})
     const add = (source: unknown) => posix['market.addSkill']({ source })
+    const source = { kind: 'catalog', id: 'anthropics/skills:pdf' }
+    const reviewed = { id: source.id, current: 'v1', next: 'v2' }
+    expect(posix['market.addSkill']({ source, reviewed })).toEqual({ source, reviewed })
+    rejects(() => posix['market.addSkill']({ source, reviewed: { ...reviewed, next: 'v1' } }))
+    rejects(() => posix['market.addSkill']({ source, reviewed: { ...reviewed, current: 2 } }))
+    rejects(() => posix['market.addSkill']({ source: { kind: 'local', path: '/tmp' }, reviewed }))
     expect(add({ kind: 'catalog', id: 'anthropics/skills:pdf' })).toEqual({
       source: { kind: 'catalog', id: 'anthropics/skills:pdf' },
     })
@@ -3064,6 +3107,10 @@ describe('memory requests', () => {
     )
     rejects(() => posix['memory.import']({ sources, global: [7] }))
     rejects(() => posix['memory.setEnabled']({ enabled: 'yes' }))
+    expect(posix['memory.setBotEnabled']({ enabled: true })).toEqual({ enabled: true })
+    expect(posix['memory.setBotEnabled']({ enabled: false })).toEqual({ enabled: false })
+    rejects(() => posix['memory.setBotEnabled']({ enabled: 'yes' }))
+    rejects(() => posix['memory.setBotEnabled']({}))
   })
 })
 

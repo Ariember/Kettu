@@ -266,10 +266,20 @@ export function guidePrompt(
     'Kettu draws mermaid and svg code blocks in replies as diagrams: draw a flowchart or any other ' +
     'diagram with one of them, never as ASCII art or box-drawing characters.'
   const tieredText = listing === 'tiered' ? tieredReach(flags) : ''
-  const reach =
-    listing === 'core'
-      ? `Only some of Kettu's tools are in your function list: call any other, such as one a topic or your memory names, with ${GATEWAY_TOOL}, its name as tool and its arguments as arguments.`
-      : tieredText
+  const coreReach = (): string => {
+    const hasTopics = guideTopics(flags).length > 0
+    const hasMemory = isGuideGroupEnabled('memory', flags)
+    const sample =
+      hasTopics && hasMemory
+        ? ', such as one a topic or your memory names,'
+        : hasTopics
+          ? ', such as one a topic names,'
+          : hasMemory
+            ? ', such as one your memory names,'
+            : ''
+    return `Only some of Kettu's tools are in your function list: call any other${sample} with ${GATEWAY_TOOL}, its name as tool and its arguments as arguments.`
+  }
+  const reach = listing === 'core' ? coreReach() : tieredText
   const head = skills
     ? list
       ? `${intro}, and its kettu-* skills say when and how to use them. Load the matching skill before you ${list}.`

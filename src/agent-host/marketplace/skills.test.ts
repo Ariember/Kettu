@@ -441,6 +441,41 @@ describe('MarketSkillsService GitHub ref, subfolder, and HEAD updates (#6000, #6
     return gzipSync(tarball(entries, commit))
   }
 
+  it('checks both installed and offered versions before replacing reviewed skill files', async () => {
+    const kept: MarketSkill[] = []
+    let commit = COMMIT_A
+    let calls = 0
+    const service = makeService(kept, async () => {
+      calls++
+      return new Response(
+        gzTar([{ name: 'kit-main/alpha/SKILL.md', data: SKILL_MD('alpha', commit) }], commit),
+      )
+    })
+    const source = {
+      kind: 'github' as const,
+      url: 'https://github.com/example/kit/tree/main/alpha',
+    }
+    const installed = await service.add(source)
+    kept.push(installed)
+    const review = { id: installed.id, current: COMMIT_A, next: COMMIT_B }
+    const read = () => readFile(path.join(service.managedSkillDir(installed), 'SKILL.md'), 'utf8')
+    await expect(service.add(source, { ...review, current: COMMIT_HEAD })).rejects.toMatchObject({
+      code: 'conflict',
+    })
+    await expect(
+      service.add({ ...source, url: source.url + '/other' }, review),
+    ).rejects.toMatchObject({
+      code: 'conflict',
+    })
+    expect(calls).toBe(1)
+    commit = COMMIT_HEAD
+    await expect(service.add(source, review)).rejects.toMatchObject({ code: 'conflict' })
+    expect(await read()).toContain(COMMIT_A)
+    commit = COMMIT_B
+    expect((await service.add(source, review)).version).toBe(COMMIT_B)
+    expect(await read()).toContain(COMMIT_B)
+  })
+
   it('persists ref and subfolder on GitHub installs so multi-skill and non-default branch updates stay pinned', async () => {
     const fetches: string[] = []
     let releaseCommit = COMMIT_A

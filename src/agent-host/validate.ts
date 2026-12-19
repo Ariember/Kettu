@@ -2603,6 +2603,16 @@ function installedPlugin(params: unknown): { pluginId: string } {
   return { pluginId: id }
 }
 
+function reviewedPlugin(params: unknown): HostParams<'plugins.applyUpdate'> {
+  const { pluginId } = installedPlugin(params)
+  const { expectedUpdate } = fields(params)
+  if (expectedUpdate === undefined) return { pluginId }
+  if (typeof expectedUpdate !== 'string' || !/^[0-9a-f]{64}$/.test(expectedUpdate)) {
+    throw invalidParams('expectedUpdate must identify the reviewed plugin version')
+  }
+  return { pluginId, expectedUpdate }
+}
+
 /** The plugin and view a request names, and the parameters the view is opened with. */
 function pluginView(params: unknown): { pluginId: string; viewId: string } {
   const o = fields(params)
@@ -2694,6 +2704,12 @@ function pluginToken(params: unknown): { token: string } {
   const token = string(fields(params), 'token', ID_CHARS)
   if (!PLUGIN_TOKEN.test(token)) throw invalidParams('token must name an inspected plugin')
   return { token }
+}
+
+function reviewedWorkflowHash(o: Fields, key = 'hash'): string {
+  const hash = string(o, key, 64)
+  if (!WORKFLOW_HASH.test(hash)) throw invalidParams(key + ' must be a SHA-256 in hex')
+  return hash
 }
 
 function listingVersion(o: Fields): string {
@@ -3325,7 +3341,18 @@ export function createValidators(platform: Platform): Validators {
       const refresh = optionalFlag(o, 'refresh')
       return { id, ...(refresh === undefined ? {} : { refresh }) }
     },
-    'market.addSkill': (params) => ({ source: skillSource(fields(params).source, platform) }),
+    'market.addSkill': (params) => {
+      const o = fields(params)
+      const source = skillSource(o.source, platform)
+      if (o.reviewed === undefined) return { source }
+      if (source.kind === 'local') throw invalidParams('local skills have no upstream version')
+      const review = fields(o.reviewed)
+      const id = string(review, 'id', ID_CHARS)
+      const current = review.current === null ? null : string(review, 'current', 256)
+      const next = string(review, 'next', 256)
+      if (current === next) throw invalidParams('the offered version has not changed')
+      return { source, reviewed: { id, current, next } }
+    },
     'market.skillFiles': (params) => {
       const o = fields(params)
       const id = string(o, 'id', ID_CHARS)
@@ -3687,6 +3714,22 @@ export function createValidators(platform: Platform): Validators {
     'market.addCommunityWorkflow': (params) => {
       const o = fields(params)
       const approve = optionalFlag(o, 'approve')
+      if (o.reviewed !== undefined) {
+        if (approve) throw invalidParams('updates must wait for approval')
+        const review = fields(o.reviewed)
+        const fromVersion = listingVersion({ version: review.fromVersion })
+        const toVersion = listingVersion({ version: review.toVersion })
+        if (fromVersion === toVersion) throw invalidParams('a new listing version is required')
+        return {
+          id: listingId(o),
+          reviewed: {
+            workflowId: workflowId(review),
+            hash: reviewedWorkflowHash(review),
+            fromVersion,
+            toVersion,
+          },
+        }
+      }
       return { id: listingId(o), ...(approve !== undefined ? { approve } : {}) }
     },
     'market.reportCommunity': (params) => {
@@ -5693,9 +5736,9 @@ export function createValidators(platform: Platform): Validators {
       params === undefined || params === null || fields(params).pluginId === undefined
         ? {}
         : installedPlugin(params),
-    'plugins.applyUpdate': installedPlugin,
-    'plugins.declineUpdate': installedPlugin,
-    'plugins.rollBack': installedPlugin,
+    'plugins.applyUpdate': reviewedPlugin,
+    'plugins.declineUpdate': reviewedPlugin,
+    'plugins.rollBack': reviewedPlugin,
     'plugins.viewData': (params) => ({ ...pluginView(params), params: viewParams(params) }),
     'plugins.viewAction': pluginViewAction,
     'plugins.actionRun': pluginActionRun,
@@ -5739,12 +5782,22 @@ export function createValidators(platform: Platform): Validators {
     'workflows.add': workflowAddSource,
     'workflows.save': workflowSave,
     'workflows.plan': (params) => workflowPlan(params, platform),
-    'workflows.update': (params) => ({ workflowId: workflowId(fields(params)) }),
+    'workflows.update': (params) => {
+      const o = fields(params)
+      const id = workflowId(o)
+      if (o.reviewed === undefined) return { workflowId: id }
+      const review = fields(o.reviewed)
+      return {
+        workflowId: id,
+        reviewed: {
+          hash: reviewedWorkflowHash(review),
+          sourceHash: reviewedWorkflowHash(review, 'sourceHash'),
+        },
+      }
+    },
     'workflows.approve': (params) => {
       const o = fields(params)
-      const hash = string(o, 'hash', 64)
-      if (!WORKFLOW_HASH.test(hash)) throw invalidParams('hash must be a SHA-256 in hex')
-      return { workflowId: workflowId(o), hash }
+      return { workflowId: workflowId(o), hash: reviewedWorkflowHash(o) }
     },
     'workflows.remove': (params) => ({ workflowId: workflowId(fields(params)) }),
     'workflows.pin': (params) => {
@@ -7166,6 +7219,7 @@ export function createValidators(platform: Platform): Validators {
       return { project: absolutePath(o, 'project', platform), id: memoryId(o) }
     },
     'memory.setEnabled': (params) => ({ enabled: flag(fields(params), 'enabled') }),
+    'memory.setBotEnabled': (params) => ({ enabled: flag(fields(params), 'enabled') }),
     'memory.setProviders': (params) => memoryProviders(params),
     'memory.backendStatus': (params) => ({ backendId: memoryBackendId(fields(params)) }),
     'memory.importScan': none,

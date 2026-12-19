@@ -488,6 +488,24 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   })
   assert.equal(got.entry.id, 'build-steps')
   assert.ok(!JSON.stringify(got).includes(SECRET))
+  assert.equal(got.entry.sourceSessionId, undefined)
+  const linked = new MemoryService({
+    ...ctx,
+    listed: (key) => key === 'known-session',
+    sessionDirectory: { has: (key) => key === 'known-session' },
+    port: {
+      async request() {
+        return makeEntry({ source: { agentId: 'codex', sessionId: 'known-session' } })
+      },
+    },
+  })
+  const attribution = await linked.handle(1, 6, {
+    action: 'get',
+    scope: { layer: 'global' },
+    id: 'use-pnpm',
+  })
+  assert.equal(attribution.entry.sourceSessionId, 'known-session')
+  await linked.close()
 
   const missing = await service.handle(1, 7, {
     action: 'get',
@@ -647,6 +665,159 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
     },
   )
   failOverview = false
+
+  // The settings-specific calls must never turn the Bot switch into a Bot entry API.
+  const partial = 'plugin:p0123456789ab:partial'
+  const full = 'plugin:p0123456789ab:full'
+  const metadata = {
+    enabled: false,
+    botEnabled: true,
+    global: [],
+    projects: [
+      { path: AUTHORIZED_PROJECT, name: 'First repo', count: 1 },
+      { path: SECOND_PROJECT, name: 'Second repo', count: 1 },
+      { path: UNAUTHORIZED_PROJECT, name: SECRET, count: 1 },
+    ],
+    providers: { defaultBackend: 'builtin' },
+    availableBackends: [
+      {
+        id: partial,
+        name: 'Personal notes',
+        pluginId: 'p0123456789ab',
+        state: 'ready',
+        layers: ['global'],
+        statusText: SECRET,
+      },
+      {
+        id: full,
+        name: 'All notes',
+        pluginId: 'p0123456789ab',
+        state: 'ready',
+        layers: ['global', 'project', 'bot'],
+        error: SECRET,
+      },
+    ],
+  }
+  const scanSource = {
+    agentId: 'codex',
+    agentName: 'Codex',
+    project: AUTHORIZED_PROJECT,
+    projectName: 'First repo',
+    entries: [
+      { key: SECRET, title: 'My preference', description: 'Answers in Chinese', aboutUser: true },
+      { key: 'repo', title: 'Repo', description: 'TypeScript', aboutUser: false },
+    ],
+  }
+  const applied = []
+  const writes = []
+  const settings = new MemoryService({
+    ...ctx,
+    port: {
+      async request(method, params) {
+        switch (method) {
+          case 'memory.overview':
+            return metadata
+          case 'memory.setBotEnabled':
+            metadata.botEnabled = params.enabled
+            return
+          case 'memory.setProviders':
+            writes.push(params)
+            metadata.providers = params
+            return params
+          case 'memory.list':
+            assert.ok(authorizedProjects.has(params.scope.project))
+            return [makeEntry({ updatedAt: params.scope.project === SECOND_PROJECT ? 4 : 2 })]
+          case 'memory.importScan':
+            return {
+              sources: [
+                scanSource,
+                { ...scanSource, project: UNAUTHORIZED_PROJECT, projectName: SECRET },
+              ],
+            }
+          case 'memory.import':
+            applied.push(params)
+            return { imported: 2, global: 1, skipped: 0, raw: SECRET }
+          default:
+            throw new Error('Unexpected host call')
+        }
+      },
+    },
+  })
+  const submit = (data) => settings.handle(1, 42, data)
+  const initial = await submit({ action: 'overview' })
+  assert.equal(initial.botEnabled, true)
+  assert.equal(initial.routing.backends.length, 2)
+  assert.ok(!JSON.stringify(initial).includes(SECRET))
+  await assert.rejects(submit({ action: 'setBotEnabled', enabled: false }), {
+    code: 'invalid_request',
+  })
+  await submit({ action: 'setBotEnabled', enabled: false, confirmed: true })
+  assert.equal(metadata.botEnabled, false)
+  assert.equal(metadata.enabled, false)
+  const all = await submit({ action: 'queryProjects' })
+  assert.deepEqual(
+    all.items.map((item) => item.project),
+    [SECOND_PROJECT, AUTHORIZED_PROJECT],
+  )
+  assert.ok(!JSON.stringify(all).includes(SECRET))
+  const matched = await submit({ action: 'queryProjects', query: 'First repo' })
+  assert.deepEqual(
+    matched.items.map((item) => item.project),
+    [AUTHORIZED_PROJECT],
+  )
+
+  const change = (layer, backend, other = {}) =>
+    submit({
+      action: 'configureProvider',
+      layer,
+      backend,
+      previous: metadata.providers,
+      confirmed: true,
+      ...other,
+    })
+  await change('default', partial)
+  assert.deepEqual(writes.at(-1), {
+    defaultBackend: 'builtin',
+    layerOverrides: { global: partial },
+  })
+  await assert.rejects(change('bot', partial), { code: 'operation_restricted' })
+  await assert.rejects(change('global', null, { previous: initial.routing.providers }), {
+    code: 'conflict',
+  })
+  await assert.rejects(change('default', 'plugin:p0123456789ab:missing'), { code: 'not_found' })
+  assert.equal(writes.length, 1)
+  await change('default', full)
+  assert.deepEqual(writes.at(-1), { defaultBackend: full, layerOverrides: { global: partial } })
+  await change('global', null)
+  assert.deepEqual(writes.at(-1), { defaultBackend: full })
+  for (const layer of ['bot', 'project', 'global']) await change(layer, 'builtin', { reset: true })
+  assert.deepEqual(writes.at(-1), { defaultBackend: 'builtin' })
+
+  const reviewed = await submit({ action: 'scanImport' })
+  assert.ok(!JSON.stringify(reviewed).includes(SECRET))
+  assert.equal(reviewed.groups.length, 1)
+  assert.equal(reviewed.groups[0].count, 2)
+  assert.deepEqual(
+    reviewed.groups[0].items.map((item) => item.index),
+    [0],
+  )
+  const apply = (scan, global) => submit({ action: 'applyImport', confirmed: true, scan, global })
+  await assert.rejects(apply(reviewed.scan, [1]), { code: 'operation_restricted' })
+  scanSource.entries[0].title = 'Different preference'
+  await assert.rejects(apply(reviewed.scan, [0]), { code: 'conflict' })
+  const secondScan = await submit({ action: 'scanImport' })
+  metadata.layers = { global: { state: 'ready', capabilities: { write: false } } }
+  await assert.rejects(apply(secondScan.scan, [0]), { code: 'operation_restricted' })
+  delete metadata.layers
+  assert.equal(applied.length, 0)
+  const imported = await apply(secondScan.scan, [0])
+  assert.ok(!JSON.stringify(imported).includes(SECRET))
+  assert.equal(imported.imported, 2)
+  assert.deepEqual(applied, [
+    { sources: [{ agentId: 'codex', project: AUTHORIZED_PROJECT }], global: [SECRET] },
+  ])
+  await assert.rejects(apply(secondScan.scan, [0]), { code: 'conflict' })
+  await settings.close()
 
   // 10. Push event `memory.changed` emits revisioned changed notice and stops after close.
   emitted.length = 0

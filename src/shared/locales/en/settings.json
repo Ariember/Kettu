@@ -229,8 +229,8 @@
     },
     "cloud": {
       "name": "Use Kettu cloud",
-      "note": "The services Kettu runs, with a free Kettu account: the relay that reaches this computer from anywhere, iPhone notifications, sharing to Kettu and problem reports.",
-      "keywords": "kettu cloud account sign in relay anywhere push notifications sharing publish reports local self-hosted offline",
+      "note": "The services Kettu runs, with a free Kettu account: the relay that reaches this computer from anywhere, iPhone notifications, the web app, sharing to Kettu and problem reports.",
+      "keywords": "kettu cloud account sign in relay anywhere push notifications web app sharing publish reports local self-hosted offline",
       "signedIn": "Signed in as {{email}}.",
       "signedOut": "Not signed in.",
       "off": "Off. Nothing goes to Kettu’s servers: devices reach this computer over your own network, and artifacts publish to your own Cloudflare.",
@@ -1196,6 +1196,7 @@
     "groups": {
       "use": "Computer use",
       "permissions": "This computer",
+      "permissions_web": "{{host}}",
       "permissionsRemote": "Host",
       "allowedApps": "Always allowed"
     },
@@ -1294,7 +1295,9 @@
     },
     "enabled": {
       "name": "Let agents use this computer",
+      "name_web": "Let agents use {{host}}",
       "description": "Agents read the windows of your apps and click and type in them, in the background, for turns you send from this computer. Each app asks you before its first use in a session.",
+      "description_web": "Agents read the windows of apps on {{host}} and click and type in them, in the background, for turns sent from {{host}}. Each app asks before its first use in a session.",
       "keywords": "computer use desktop apps screen mouse keyboard accessibility automation"
     },
     "allowRemoteAgentAutomation": {
@@ -1552,6 +1555,7 @@
     },
     "groups": {
       "list": "On this computer",
+      "list_web": "On {{host}}",
       "sessions": "Sessions & runtime",
       "commandsAndRoles": "Custom commands",
       "limits": "Plan limits"
@@ -2512,20 +2516,26 @@
     "account": "Your Kettu account, cloud storage, Kettu cloud services and cloud sync.",
     "sync": "End-to-end encrypted workspace sync across official Kettu Cloud, your own self-hosted relay, or storage plugins; keys stay on your own devices.",
     "agents": "An agent runs on a harness with one account and configuration. Kettu adds one for each harness it finds on first start and for each one you install in Kettu; add any other you want to use.",
+    "agents_web": "An agent on {{host}} runs there on a harness with one account and configuration. Kettu adds one there for each harness it finds when {{host}} first starts and for each one you install on it; add any other you want to use.",
     "roles": "Reusable role personas with custom instructions, suggested agent/model defaults, and optional Skills or MCP tools.",
+    "roles_web": "Reusable role personas on {{host}} with custom instructions, suggested agent/model defaults, and optional Skills or MCP tools.",
     "terminal": "Which shell the side panel’s terminal runs, and how it looks.",
     "git": "The top bar’s branch and changes, pull requests and their checks all come from these two tools.",
     "advanced": "Network proxy and diagnostics.",
+    "advanced_web": "Network proxy and diagnostics on {{host}}.",
     "updates": "Manage Kettu and agent harness updates across this computer and paired computers, plus update preferences.",
     "about": "Kettu’s version, repository and how to reach us.",
     "archived": "Off the sidebar but kept. Restore a project or session to put it back where it was.",
     "artifacts": "Pages ask before they read project files or ask your agent. Pages that only keep their own data don’t ask.",
     "sharing": "Publish artifacts to links, on Kettu or through your own Cloudflare account; choose who can open a page on Kettu.",
     "remote": "Let phones and other computers reach this computer: devices, relays, direct connections, port tunnels and the file inbox.",
+    "remote_web": "Let phones and other computers reach {{host}}: devices, relays, direct connections, port tunnels and the file inbox.",
     "browser": "The built-in browser, the desktop browser connection, sign-ins, how links open and site data.",
     "harnesses": "The programs agents run on: Claude Code, Codex and the rest. Kettu uses what is already on your computer, and installs a copy only when there is none.",
     "providers": "Third-party APIs and local proxies live here. Turn one on inside an agent to show its models in the menu.",
+    "providers_web": "Connect third-party APIs or local proxies on {{host}}. Define them once for every agent there; API keys stay encrypted on {{host}}.",
     "memory": "What agents learn about you and about each project, kept on this computer and handed to every agent.",
+    "memory_web": "What agents learn about you and about each project, kept on {{host}} and handed to every agent there.",
     "hosts": "Other computers running Kettu that this one connects to. Their sessions show up in your sidebar.",
     "devices": "Simulators and phones agents may use without asking.",
     "ssh-servers": "Host-local SSH inventory with isolated credentials, host-key pinning, and per-session approval cards.",
@@ -2533,10 +2543,15 @@
     "system-permissions": "What macOS lets Kettu do on this Mac. Agents and terminals in Kettu get the same.",
     "project-config": "Your allow or skip decisions for project-level settings, skills, hooks, and MCP servers in each folder. Switch to allow or reset any time.",
     "workflows": "Whether agents may start workflows, how their steps run, and which agents Auto may pick.",
+    "workflows_web": "Whether agents on {{host}} may start workflows, how their steps run, and which agents Auto may pick.",
     "bots": "The Bots on this computer and the work sessions they start.",
+    "bots_web": "The Bots on {{host}} and the work sessions they start.",
     "devtools": "The Git, worktrees, terminal and SSH servers agents work with.",
+    "devtools_web": "The Git, worktrees, terminal and SSH servers agents work with on {{host}}.",
     "permissions": "What Kettu and its agents may do on this computer, and what they may use without asking.",
+    "permissions_web": "What Kettu and its agents may do on {{host}}, and what they may use without asking.",
     "storage": "Archived sessions, where sessions without a project keep their files, and the space Kettu takes on this computer.",
+    "storage_web": "Archived sessions, where sessions without a project keep their files, and the space Kettu takes on {{host}}.",
     "artifactsSection": "Documents agents write into projects, and pages published to links."
   },
   "archived": {
@@ -3440,6 +3455,7 @@
     },
     "hostName": {
       "name": "This computer’s name",
+      "name_web": "The host’s name",
       "description": "What your devices show for it."
     },
     "remoteDesktop": {
@@ -3485,6 +3501,11 @@
       "description": "Always on while devices have no relay to use. Plain TCP, so a tunnel that only forwards HTTPS can’t carry them.",
       "descriptionFree": "On the same network, a VPN or a port you forward. Plain TCP, so a tunnel that only forwards HTTPS can’t carry them.",
       "keywords": "direct connection port address lan network vpn tailscale frp forward forwarding",
+      "web": {
+        "name": "LAN HTTP web client",
+        "description": "Serve the web client over cleartext HTTP (no HTTPS) on the direct port. Only enable on a trusted private network or VPN such as Tailscale.",
+        "keywords": "lan http web client browser cleartext direct port tailscale vpn"
+      },
       "port": {
         "name": "Port",
         "description": "Picked at random the first time, then kept.",
@@ -3543,6 +3564,16 @@
       "otherComputer": "Or enter the 8-character code or paste the link in the app or Settings › Computers › Add computer.",
       "shortCodeLabel": "8-character pairing code {{code}}",
       "copyCode": "Copy code",
+      "target": "Open with",
+      "targets": {
+        "app": "App",
+        "browser": "Browser"
+      },
+      "browserScan": "Scan this code with the device’s camera to open Kettu in its browser.",
+      "browserHint": "Or open the link in a browser on a device on the same network or VPN.",
+      "browserHintHosted": "Or open the link in a browser on any network, signed in to the Kettu account this computer uses.",
+      "browserHintOwnRelay": "Or open the link in a browser on any network: your relay serves the web client.",
+      "browserUnavailable": "Browser pairing over cleartext LAN HTTP is off by default. Enable a relay for encrypted HTTPS browser access, or turn on “LAN HTTP web client” under Settings › Remote access › Direct connections on a trusted private network or VPN.",
       "address": "Address",
       "copy": "Copy",
       "copied": "Copied",
@@ -3893,12 +3924,14 @@
     "discoverable": {
       "name": "Let devices on your account find this computer",
       "description": "Devices signed in to the same Kettu account, or using the same self-hosted relay link, can list this computer and ask to connect. You still approve each one here.",
+      "description_web": "Devices signed in to the same Kettu account, or using the same self-hosted relay link, can list {{host}} and ask to connect. You still approve each one on {{host}}.",
       "ownDescription": "Devices using the same self-hosted relay link can list this computer and ask to connect — no Kettu account required. You still approve each one here.",
       "keywords": "discover find account devices connect pair list"
     },
     "preventSleep": {
       "name": "Prevent idle sleep",
       "description": "Keep this computer from sleeping while remote access is on so paired devices stay connected after the screen locks. Releases automatically when remote access turns off or Kettu quits.",
+      "description_web": "Keep {{host}} from sleeping while remote access is on so paired devices stay connected after the screen locks. Releases automatically when remote access turns off or Kettu quits.",
       "off": "Off",
       "ac": "On power",
       "always": "Always",
@@ -4090,7 +4123,15 @@
       "name": "Use memory",
       "on": "Every agent is handed memory when its session starts and can add to it. In Kettu’s sessions, each harness’s own memory is turned off.",
       "off": "Off: each agent goes back to its own memory, as its harness keeps it.",
+      "offBotOn": "Off: regular sessions go back to each harness’s own memory. Bot memory stays on below.",
       "keywords": "memory on off auto memory"
+    },
+    "botSwitch": {
+      "name": "Bot memory",
+      "on": "Bots receive their own memory layer across chats and CLIs, and can read and update it.",
+      "onIndependent": "On independently: Bot chats and work sessions keep their own memory layer and tools (scoped to layer bot), while regular sessions keep native CLI memory.",
+      "off": "Off: Bots do not receive or update their own memory layer.",
+      "keywords": "bot memory independent layer on off"
     },
     "providers": {
       "keywords": "memory backend provider storage routing plugin builtin markdown",
@@ -5311,7 +5352,7 @@
       },
       "clientPrefs": {
         "name": "Cross-platform client preferences",
-        "description": "Compact theme, font, language and interaction preferences synced to iOS, Android and HarmonyOS clients."
+        "description": "Compact theme, font, language and interaction preferences synced to Web, iOS, Android and HarmonyOS clients."
       }
     },
     "optional": {

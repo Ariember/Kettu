@@ -123,6 +123,69 @@ export async function verifyLiveAgents(LiveAgents) {
   assert.throws(() => agents.createParams('codex', project + '-other'), unavailable)
   assert.throws(() => agents.createParams(agy.id, project), unavailable)
 
+  // Custom models are scoped to the local agent and admitted only after profile persistence.
+  // A preview may outlive an edit, so recheck the saved list when the user actually chooses.
+  let saved = ['one', 'proxy/Alpha', 'proxy/Alpha', 'kettu-provider:rogue/unsaved', 'kettu_raw']
+  let config = { bindings: [] }
+  const local = new LiveAgents(
+    {
+      async request(method) {
+        if (method === 'agentProviders.get') return config
+        if (method === 'providers.list')
+          return [
+            {
+              id: 'relay',
+              name: 'Relay',
+              endpoints: { responses: 'https://example.invalid/api' },
+              models: [{ id: 'relay-model', enabled: true }],
+            },
+          ]
+        if (method === 'agents.list') return [codex, agy]
+        if (method === 'agents.options') return [freshOptions(), agyOptions]
+        if (method === 'agents.readOptions') return
+        assert.fail(method)
+      },
+    },
+    undefined,
+    undefined,
+    () => saved,
+  )
+  const draft = await local.check('codex', project)
+  assert.equal(draft.customModelStart, 2)
+  assert.deepEqual(draft.models.slice(2), [{ id: 'proxy/Alpha', name: 'Custom/proxy/Alpha' }])
+  const custom = (choice) => local.createParams('codex', project, choice)
+  assert.deepEqual(custom('proxy/Alpha').options, { model: 'proxy/Alpha' })
+  assert.throws(() => custom('proxy/Beta'), invalid)
+  saved = ['proxy/Beta']
+  assert.throws(() => custom('proxy/Alpha'), invalid)
+  assert.deepEqual(custom('proxy/Beta').options, { model: 'proxy/Beta' })
+  assert.throws(() => custom('kettu-provider:rogue/unsaved'), invalid)
+  await local.validateModelSource('codex', project, 'proxy/Beta')
+  config = { officialDisabled: true, bindings: [{ providerId: 'relay' }] }
+  await assert.rejects(local.validateModelSource('codex', project, 'proxy/Beta'), unavailable)
+  const onlyRelay = await local.check('codex', project)
+  assert.equal(onlyRelay.customModelStart, undefined)
+  assert.equal(onlyRelay.models.length, 1)
+  assert.equal(onlyRelay.models[0].name, 'Relay · relay-model')
+  const relayId = onlyRelay.models[0].id
+  await local.validateModelSource('codex', project, relayId)
+  assert.deepEqual(custom(relayId).options, { model: relayId })
+  config = { bindings: [] }
+  await assert.rejects(local.validateModelSource('codex', project, relayId), unavailable)
+  config = { officialDisabled: true, bindings: [] }
+  await assert.rejects(local.check('codex', project), unavailable)
+  assert.throws(() => custom('proxy/Beta'), unavailable)
+  config = { bindings: [] }
+  saved = ['none', 'MODEL_PLACEHOLDER_X', 'proxy/Neon']
+  const customNeon = await local.check(agy.id, project)
+  assert.deepEqual(
+    customNeon.models.map(({ id }) => id),
+    ['neon', 'proxy/Neon'],
+  )
+  assert.deepEqual(local.createParams(agy.id, project, 'proxy/Neon').options, {
+    engine: 'proxy/Neon',
+  })
+
   // Cold binary profile bootstraps via readFirstOptions once without duplicate readOptions.
   calls.length = 0
   responses['agents.options'] = []

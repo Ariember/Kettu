@@ -1,0 +1,741 @@
+use super::*;
+use gpui::{
+    Anchor, Entity, Font, FontFallbacks, KeyDownEvent, ScrollStrategy, Subscription,
+    UniformListScrollHandle, anchored, deferred, font, point, uniform_list,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use std::sync::OnceLock;
+
+// Only the finite list reported by the local text system is interned. Arbitrary typed
+// names, including unavailable faces restored from another machine, stay in Settings.
+static FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
+static MONO: OnceLock<Vec<String>> = OnceLock::new();
+
+#[derive(Default)]
+pub(super) struct FontState {
+    all_pending: bool,
+    mono_pending: bool,
+    menu: Option<FontMenu>,
+}
+
+struct FontMenu {
+    id: &'static str,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+    cursor: Option<usize>,
+    scroll: UniformListScrollHandle,
+}
+
+fn valid_family(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.encode_utf16().count() <= 100
+        && !value.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '"' | '\'' | '\u{60}' | '\\' | ';' | ',' | '{' | '}' | '(' | ')' | '<' | '>'
+                )
+        })
+}
+
+fn list_fonts(system: &gpui::TextSystem, mono: bool) -> Vec<String> {
+    let mut names = system.all_font_names();
+    names.retain(|name| valid_family(name));
+    names.sort_unstable_by_key(|name| name.to_lowercase());
+    if mono {
+        names.retain(|name| {
+            let id = system.resolve_font(&font(name.clone()));
+            match (
+                system.advance(id, px(16.), 'i'),
+                system.advance(id, px(16.), 'W'),
+            ) {
+                (Ok(i), Ok(w)) => (i.width - w.width).as_f32().abs() < 0.001,
+                _ => false,
+            }
+        });
+    }
+    names
+}
+
+impl Settings {
+    pub(crate) fn font_family(&self, key: &str, fallback: &'static str) -> &'static str {
+        let Some(value) = self.fonts.get(key) else {
+            return self.themed_font_family(key).unwrap_or(fallback);
+        };
+        for built_in in ["Inter", "Manrope", "Source Serif 4", "JetBrains Mono"] {
+            if value.eq_ignore_ascii_case(built_in) {
+                return built_in;
+            }
+        }
+        FAMILIES
+            .get()
+            .and_then(|all| all.iter().find(|name| name.eq_ignore_ascii_case(value)))
+            .map_or(fallback, String::as_str)
+    }
+
+    fn face(&self, family: &'static str, cjk_key: &str) -> Font {
+        let mut face = font(family);
+        if let Some(cjk) = self.fonts.get(cjk_key) {
+            face.fallbacks = Some(FontFallbacks::from_fonts(vec![cjk.clone()]));
+        }
+        face
+    }
+
+    pub(crate) fn ui_font(&self) -> Font {
+        self.face(self.ui_family(), "uiCjk")
+    }
+
+    pub(crate) fn code_font(&self) -> Font {
+        self.face(self.code_family(), "codeCjk")
+    }
+
+    pub(crate) fn prose_font(&self) -> Font {
+        self.face(self.prose_family(), "proseCjk")
+    }
+}
+
+impl Workbench {
+    pub(super) fn load_font_families(
+        &mut self,
+        mono: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.settings.appearance.fonts;
+        let pending = if mono {
+            &mut state.mono_pending
+        } else {
+            &mut state.all_pending
+        };
+        let destination = if mono { &MONO } else { &FAMILIES };
+        if destination.get().is_some() || *pending {
+            return;
+        }
+        *pending = true;
+        let system = cx.text_system().clone();
+        let task = cx.background_executor().spawn(async move {
+            FAMILIES.get_or_init(|| list_fonts(&system, false));
+            if mono {
+                MONO.get_or_init(|| list_fonts(&system, true));
+            }
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            task.await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    let fonts = &mut this.settings.appearance.fonts;
+                    if mono {
+                        fonts.mono_pending = false;
+                    } else {
+                        fonts.all_pending = false;
+                    }
+                    if this.settings.fonts.is_empty() {
+                        cx.notify();
+                    } else {
+                        this.apply_theme(window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn open_font_menu(
+        &mut self,
+        id: &'static str,
+        mono: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_font_families(mono, window, cx);
+        let placeholder = self.theme.setting("fonts.search");
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let subscription =
+            cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change)
+                    && this.settings.open_menu == Some(id)
+                    && let Some(menu) = &mut this.settings.appearance.fonts.menu
+                {
+                    menu.cursor = Some(0);
+                    menu.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+            });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.settings.appearance.fonts.menu = Some(FontMenu {
+            id,
+            input,
+            _subscription: subscription,
+            cursor: None,
+            scroll: UniformListScrollHandle::new(),
+        });
+        self.settings.open_menu = Some(id);
+        cx.notify();
+    }
+
+    fn set_font(
+        &mut self,
+        key: &'static str,
+        value: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match value {
+            Some(value) => {
+                self.settings.fonts.insert(key.into(), value);
+            }
+            None => {
+                self.settings.fonts.remove(key);
+            }
+        }
+        self.apply_theme(window, cx);
+        self.sync_live_settings(cx);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Picker {
+    id: &'static str,
+    label: &'static str,
+    default_label: &'static str,
+    mono: bool,
+    cjk: bool,
+    full: bool,
+}
+
+pub(crate) fn font_picker(
+    this: &mut Workbench,
+    id: &'static str,
+    family: Option<String>,
+    default_label: &'static str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+    on_pick: impl Fn(&mut Workbench, Option<String>, &mut Window, &mut Context<Workbench>)
+    + Copy
+    + 'static,
+) -> Div {
+    let options = Picker {
+        id,
+        label: this.theme.setting("terminal.fontFamily.name"),
+        default_label,
+        mono: true,
+        cjk: false,
+        full: false,
+    };
+    picker(this, options, family, window, cx, on_pick)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Choice {
+    value: Option<String>,
+    label: String,
+}
+
+fn choices(
+    names: &[String],
+    current: Option<&str>,
+    query: &str,
+    default_label: &str,
+    custom_label: &str,
+) -> Vec<Choice> {
+    let typed = query.trim();
+    let needle = typed.to_lowercase();
+    let mut rows = Vec::new();
+    if typed.is_empty() {
+        rows.push(Choice {
+            value: None,
+            label: default_label.into(),
+        });
+    }
+    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+    if let Some(current) = current
+        && !names.contains(&current)
+    {
+        let key = current.to_lowercase();
+        let index = names.partition_point(|value| value.to_lowercase() < key);
+        names.insert(index, current);
+    }
+    for name in names {
+        if typed.is_empty() || name.to_lowercase().contains(&needle) {
+            rows.push(Choice {
+                value: Some(name.to_owned()),
+                label: name.to_owned(),
+            });
+        }
+    }
+    if rows.is_empty() && valid_family(typed) {
+        rows.push(Choice {
+            value: Some(typed.into()),
+            label: custom_label.replace("{{name}}", typed),
+        });
+    }
+    rows
+}
+
+fn picker(
+    this: &mut Workbench,
+    options: Picker,
+    family: Option<String>,
+    _window: &mut Window,
+    cx: &mut Context<Workbench>,
+    on_pick: impl Fn(&mut Workbench, Option<String>, &mut Window, &mut Context<Workbench>)
+    + Copy
+    + 'static,
+) -> Div {
+    let t = this.theme;
+    let Picker {
+        id,
+        label,
+        default_label,
+        mono,
+        cjk,
+        full,
+    } = options;
+    let open = this.settings.open_menu == Some(id);
+    let button = row()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_expanded(open)
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .w_full()
+        .min_w_0()
+        .h(px(30.))
+        .px(px(10.))
+        .gap(px(8.))
+        .rounded(px(7.))
+        .bg(t.c("bg-surface"))
+        .border_1()
+        .border_color(t.c("border-default"))
+        .text_size(px(12.5))
+        .text_color(t.c("shell-ink"))
+        .hover(|s| s.bg(t.c("shell-hover")))
+        .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(family.clone().unwrap_or_else(|| default_label.into())),
+        )
+        .child(icon("ArrowDown01Icon", 14., t.c("shell-muted")))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if open {
+                this.settings.open_menu = None;
+                cx.notify();
+            } else {
+                this.open_font_menu(id, mono, window, cx);
+            }
+        }));
+    let shell = div()
+        .relative()
+        .min_w_0()
+        .when(full, |el| el.w_full())
+        .when(!full, |el| el.w(px(200.)).max_w_full())
+        .child(button);
+    let Some(menu) = this
+        .settings
+        .appearance
+        .fonts
+        .menu
+        .as_mut()
+        .filter(|menu| open && menu.id == id)
+    else {
+        return shell;
+    };
+    let catalog = if mono { MONO.get() } else { FAMILIES.get() };
+    let query = menu.input.read(cx).value();
+    let rows = choices(
+        catalog.map_or(&[], Vec::as_slice),
+        family.as_deref(),
+        query.as_str(),
+        default_label,
+        t.setting("fonts.use"),
+    );
+    let current = rows.iter().position(|choice| choice.value == family);
+    let cursor = menu
+        .cursor
+        .unwrap_or_else(|| current.unwrap_or(0))
+        .min(rows.len().saturating_sub(1));
+    if menu.cursor.is_none() && catalog.is_some() {
+        menu.cursor = Some(cursor);
+        menu.scroll.scroll_to_item(cursor, ScrollStrategy::Center);
+    }
+    let scroll = menu.scroll.clone();
+    let input = menu.input.clone();
+    let selected = rows.get(cursor).cloned();
+    let count = rows.len();
+    let weak = cx.weak_entity();
+    let list = uniform_list("settings-font-choices", count, move |range, _, _| {
+        range
+            .map(|i| {
+                let choice = &rows[i];
+                let selected = Some(i) == current;
+                let weak = weak.clone();
+                let next = choice.value.clone();
+                row()
+                    .id(("settings-font-choice", i))
+                    .role(Role::ListBoxOption)
+                    .aria_selected(selected)
+                    .aria_label(choice.label.clone())
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(i == cursor, |el| el.bg(t.c("shell-select")))
+                    .hover(|s| s.bg(t.c("shell-hover")))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .when_some(next.clone(), |d, value| d.font_family(value))
+                            .child(choice.label.clone()),
+                    )
+                    .when(cjk, |el| {
+                        el.child(
+                            div()
+                                .when_some(next.clone(), |d, value| d.font_family(value))
+                                .text_color(t.c("shell-muted"))
+                                .child(t.setting("appearance.fonts.cjkSample")),
+                        )
+                    })
+                    .when(selected, |el| {
+                        el.child(icon("Tick02Icon", 14., t.c("control-on")))
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.settings.open_menu = None;
+                            on_pick(this, next.clone(), window, cx);
+                            cx.notify();
+                        });
+                    })
+            })
+            .collect::<Vec<_>>()
+    })
+    .track_scroll(&scroll)
+    .w_full()
+    .h(px(30. * count.min(7) as f32));
+    let message = if catalog.is_none() {
+        Some(t.setting("fonts.loading"))
+    } else if catalog.is_some_and(Vec::is_empty) {
+        Some(t.setting("fonts.unavailable"))
+    } else if count == 0 {
+        Some(if mono {
+            t.setting("fonts.noMonospaceMatch")
+        } else {
+            t.setting("fonts.noMatch")
+        })
+    } else {
+        None
+    };
+    let popup = col()
+        .id("settings-font-popup")
+        .occlude()
+        .w(px(288.))
+        .p(px(5.))
+        .gap(px(4.))
+        .rounded(px(10.))
+        .bg(t.c("bg-surface"))
+        .shadow(crate::ui::dialog_shadow(t))
+        .border_1()
+        .border_color(t.c("border-default"))
+        .text_size(px(12.5))
+        .text_color(t.c("shell-ink"))
+        .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            let Some(menu) = this.settings.appearance.fonts.menu.as_mut() else {
+                return;
+            };
+            if menu.input.read(cx).is_composing() {
+                return;
+            }
+            match event.keystroke.key.as_str() {
+                "up" | "down" if count > 0 => {
+                    let next = if event.keystroke.key == "down" {
+                        (cursor + 1) % count
+                    } else {
+                        (cursor + count - 1) % count
+                    };
+                    menu.cursor = Some(next);
+                    menu.scroll.scroll_to_item(next, ScrollStrategy::Top);
+                }
+                "enter" if selected.is_some() => {
+                    this.settings.open_menu = None;
+                    on_pick(
+                        this,
+                        selected.as_ref().and_then(|choice| choice.value.clone()),
+                        window,
+                        cx,
+                    );
+                }
+                "escape" => this.settings.open_menu = None,
+                _ => return,
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+            if this.settings.open_menu == Some(id) {
+                this.settings.open_menu = None;
+                cx.notify();
+            }
+        }))
+        .child(Input::new(&input).appearance(false).w_full())
+        .when_some(message, |el, text| {
+            el.child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_color(t.c("shell-muted"))
+                    .child(text),
+            )
+        })
+        .when(count != 0, |el| el.child(list));
+    shell.child(
+        div().absolute().right_0().bottom_0().child(
+            deferred(
+                anchored()
+                    .anchor(Anchor::TopRight)
+                    .offset(point(px(0.), px(6.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(popup),
+            )
+            .with_priority(120),
+        ),
+    )
+}
+
+struct RoleDef {
+    key: &'static str,
+    cjk: &'static str,
+    row: &'static str,
+    cjk_row: &'static str,
+    primary_picker: &'static str,
+    cjk_picker: &'static str,
+}
+
+const ROLES: [RoleDef; 3] = [
+    RoleDef {
+        key: "ui",
+        cjk: "uiCjk",
+        row: "appearance-font-ui",
+        cjk_row: "appearance-font-ui-cjk",
+        primary_picker: "font-ui-primary",
+        cjk_picker: "font-ui-cjk",
+    },
+    RoleDef {
+        key: "prose",
+        cjk: "proseCjk",
+        row: "appearance-font-prose",
+        cjk_row: "appearance-font-prose-cjk",
+        primary_picker: "font-prose-primary",
+        cjk_picker: "font-prose-cjk",
+    },
+    RoleDef {
+        key: "code",
+        cjk: "codeCjk",
+        row: "appearance-font-code",
+        cjk_row: "appearance-font-code-cjk",
+        primary_picker: "font-code-primary",
+        cjk_picker: "font-code-cjk",
+    },
+];
+
+pub(super) fn card_content(
+    this: &mut Workbench,
+    width: f32,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = this.theme;
+    let narrow = width <= 520. || window.viewport_size().width < px(720.);
+    let mut result = card(t, false);
+    let mut preview = col()
+        .p(px(12.))
+        .gap(px(8.))
+        .rounded(px(8.))
+        .bg(t.c("bg-subtle"));
+    for (index, role) in ROLES.iter().enumerate() {
+        let name = |suffix: &str| t.setting(&format!("appearance.fonts.{}.{}", role.key, suffix));
+        let mut pair = if narrow { col() } else { row().items_start() }.gap(px(12.));
+        for cjk in [false, true] {
+            let (key, id, label, default_label, reset_key, field_label) = if cjk {
+                (
+                    role.cjk,
+                    role.cjk_picker,
+                    name("cjkName"),
+                    t.setting("appearance.fonts.cjkDefault"),
+                    t.setting("appearance.fonts.resetCjk"),
+                    t.setting("appearance.fonts.cjkLabel"),
+                )
+            } else {
+                (
+                    role.key,
+                    role.primary_picker,
+                    name("name"),
+                    t.setting("appearance.fonts.default"),
+                    t.setting("appearance.fonts.resetPrimary"),
+                    t.setting("appearance.fonts.primaryLabel"),
+                )
+            };
+            let family = this.settings.fonts.get(key).cloned();
+            let picker = picker(
+                this,
+                Picker {
+                    id,
+                    label,
+                    default_label,
+                    mono: key == "code",
+                    cjk,
+                    full: true,
+                },
+                family.clone(),
+                window,
+                cx,
+                move |this, value, window, cx| this.set_font(key, value, window, cx),
+            );
+            let field = col()
+                .min_w_0()
+                .gap(px(6.))
+                .when(narrow, |el| el.w_full())
+                .when(!narrow, |el| el.flex_1())
+                .child(
+                    row()
+                        .justify_between()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(t.c("shell-muted"))
+                        .child(field_label)
+                        .when(family.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .id(("reset-font", index * 2 + usize::from(cjk)))
+                                    .role(Role::Button)
+                                    .aria_label(reset_key.replace("{{role}}", label))
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(t.c("shell-ink")))
+                                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_font(key, None, window, cx)
+                                    }))
+                                    .child(t.setting("appearance.fonts.reset")),
+                            )
+                        }),
+                )
+                .child(picker);
+            pair = if cjk {
+                pair.child(this.settings.row_state().apply(
+                    field.id(role.cjk_row),
+                    role.cjk_row,
+                    t,
+                    true,
+                    label,
+                ))
+            } else {
+                pair.child(field)
+            };
+        }
+        let content = col()
+            .id(role.row)
+            .px(px(16.))
+            .pt(px(12.))
+            .pb(px(14.))
+            .gap(px(12.))
+            .child(
+                super::super::controls::row_label(t, name("name"), Some(name("description")))
+                    .flex_none(),
+            )
+            .child(pair);
+        result = result.child(this.settings.row_state().apply(
+            content,
+            role.row,
+            t,
+            index == 0,
+            name("name"),
+        ));
+        let (face, size) = match role.key {
+            "code" => (this.settings.code_font(), this.settings.code_px() + 0.5),
+            "prose" => (this.settings.prose_font(), t.prose),
+            _ => (this.settings.ui_font(), t.ui),
+        };
+        preview = preview.child(
+            (if narrow {
+                col().gap(px(2.))
+            } else {
+                row().gap(px(10.))
+            })
+            .child(
+                div()
+                    .w(px(60.))
+                    .flex_none()
+                    .text_color(t.c("shell-muted"))
+                    .text_size(px(11.5))
+                    .child(t.setting(&format!("appearance.fonts.preview.{}Label", role.key))),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .font(face)
+                    .text_size(px(size))
+                    .line_height(px(size + 7.))
+                    .text_color(t.c("shell-ink"))
+                    .child(t.setting(&format!("appearance.fonts.preview.{}", role.key))),
+            ),
+        );
+    }
+    result.child(
+        col()
+            .p(px(14.))
+            .gap(px(6.))
+            .border_t_1()
+            .border_color(t.c("border-subtle"))
+            .text_size(px(11.5))
+            .text_color(t.c("shell-muted"))
+            .child(t.setting("appearance.fonts.previewLabel"))
+            .child(preview),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_uninstalled_face_stays_pickable_and_reset_remains_first() {
+        let list = ["Consolas".to_owned(), "JetBrains Mono".to_owned()];
+        let result = choices(&list, Some("Fira Code"), "", "Default", "Use {{name}}");
+        assert_eq!(result[0].value, None);
+        assert_eq!(result[2].value.as_deref(), Some("Fira Code"));
+        let result = choices(&list, None, "mono", "Default", "");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].value.as_deref(), Some("JetBrains Mono"));
+        let result = choices(&list, None, "  更纱黑体  ", "Default", "Use {{name}}");
+        assert_eq!(result[0].label, "Use 更纱黑体");
+    }
+
+    #[test]
+    fn typed_names_follow_the_shared_font_contract() {
+        for bad in [
+            "",
+            " UI",
+            "Foo, Bar",
+            "Foo\\bar",
+            "'Consolas'",
+            "Family;\n",
+            "F<>",
+            "A{B}",
+        ] {
+            assert!(!valid_family(bad), "{bad:?}");
+        }
+        assert!(!valid_family(&"a".repeat(101)));
+        assert!(valid_family("Maple Mono NF CN"));
+    }
+}

@@ -14,14 +14,28 @@ use std::collections::{BTreeMap, HashMap};
 
 mod agents;
 mod board_view;
+pub(crate) mod browser;
 mod close;
+mod computer;
+mod desktop;
+pub(crate) mod developer;
+mod google;
+pub(crate) mod hotkeys;
 mod onboarding;
+pub(crate) mod preferences;
+pub(crate) mod publishing;
 mod split;
+pub(crate) mod system;
 mod terminal_dock;
 mod updates;
 
 pub(crate) use agents::*;
 use board_view::LiveBoardViewState;
+#[cfg(windows)]
+pub(crate) use desktop::windows::{
+    hide_native_window, native_hwnd, show_native_window, windows_icon,
+};
+pub(crate) use google::{GoogleDialog, GoogleSignIn, GoogleStep};
 pub(crate) use onboarding::LiveOnboardingStep;
 use onboarding::{LiveOnboardingState, WireOnboarding};
 use split::LiveSplitState;
@@ -37,7 +51,6 @@ const PAGES: [&str; 6] = [
 ];
 const INDICATORS: [&str; 3] = ["context", "quota", "reset"];
 const SIDEBAR: [&str; 4] = ["today", "cost", "limit", "off"];
-const SOUND_PRESETS: [&str; 6] = ["glass", "pop", "tink", "chime", "basso", "none"];
 const ZOOM: [u16; 6] = [80, 90, 100, 110, 125, 150];
 
 pub(crate) fn step_zoom(percent: u16, up: bool) -> u16 {
@@ -80,6 +93,12 @@ pub(super) struct General {
     send_key: String,
     running_send: String,
     pub(super) restore_last_session: bool,
+    #[serde(default)]
+    open_at_login: bool,
+    #[serde(default)]
+    background: bool,
+    #[serde(default = "default_true")]
+    tray_icon: bool,
     #[serde(default = "default_new_session_list")]
     new_session_list: String,
     confirm_quit_while_running: bool,
@@ -98,6 +117,8 @@ pub(super) struct General {
     auto_switch_account_on_limit: bool,
     #[serde(default = "default_true")]
     auto_archive_finished_sessions: bool,
+    #[serde(default)]
+    auto_archive_finished_bot_work: bool,
     auto_resume_after_update: bool,
     strict_permissions: bool,
 }
@@ -150,6 +171,23 @@ struct StartedSessions {
 #[serde(rename_all = "camelCase")]
 struct Appearance {
     theme: ColorMode,
+    color_theme: Option<String>,
+    theme_mix: Option<Value>,
+    #[serde(default)]
+    this_computer_name: crate::settings::ComputerName,
+    #[serde(default)]
+    app_icon: crate::settings::AppIcon,
+    tray_icon_style: Option<crate::settings::TrayStyle>,
+    #[serde(default = "default_tray_color")]
+    tray_icon_color: String,
+    #[serde(default)]
+    always_on_top: bool,
+    #[serde(default = "default_sidebar_order")]
+    sidebar_order: [crate::settings::SidebarPage; 6],
+    #[serde(default)]
+    sidebar_pins: String,
+    #[serde(flatten)]
+    toolbar: crate::settings::Toolbar,
     text_size: FontScale,
     code_size: FontScale,
     conversation_width: String,
@@ -165,6 +203,14 @@ struct Appearance {
     effort_glow: bool,
     effort_style: String,
     reduce_motion: String,
+}
+
+fn default_tray_color() -> String {
+    crate::settings::TrayStyle::DEFAULT_COLOR.into()
+}
+
+fn default_sidebar_order() -> [crate::settings::SidebarPage; 6] {
+    crate::settings::SidebarPage::ALL
 }
 
 #[derive(Deserialize)]
@@ -185,6 +231,10 @@ struct Thread {
     #[serde(default = "default_true")]
     auto_hide_floating_board: bool,
     confirm_links: bool,
+    #[serde(default)]
+    open_links_in: crate::links::OpenLinksIn,
+    #[serde(default)]
+    always_open_in: crate::links::RememberedSites,
     thought_expand: String,
     #[serde(default = "default_true")]
     web_link_previews: bool,
@@ -208,12 +258,15 @@ struct Notifications {
     #[serde(default)]
     sound_timing: String,
     #[serde(default)]
-    sounds: BTreeMap<String, String>,
+    sounds: crate::settings::sounds::Sounds,
     badge: bool,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Shortcuts {
+    #[serde(default)]
+    toggle_window: String,
     overrides: BTreeMap<String, String>,
 }
 
@@ -221,6 +274,7 @@ struct Shortcuts {
 #[serde(rename_all = "camelCase")]
 struct Git {
     background_fetch: bool,
+    auto_fix_max_failures: Option<u8>,
     #[serde(default)]
     new_session_workspace: Option<String>,
 }
@@ -229,7 +283,16 @@ struct Git {
 #[serde(rename_all = "camelCase")]
 struct Terminal {
     font_size: u8,
+    font_family: Option<String>,
     ctrl_copy_paste: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtensionUpdates {
+    #[serde(flatten)]
+    release: crate::settings::update_preferences::Release,
+    auto_update_safe_extensions: bool,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +312,12 @@ struct Cloud {
 
 #[derive(Deserialize)]
 pub(super) struct Snapshot {
+    #[serde(default, rename = "customHostName")]
+    custom_host_name: Option<String>,
+    #[serde(default, rename = "computerStopShortcut")]
+    computer_stop_shortcut: Option<String>,
+    #[serde(default, rename = "notificationBadge")]
+    notification_badge: Option<u32>,
     #[serde(default)]
     pub(super) revision: Option<u64>,
     #[serde(default, rename = "lastSession")]
@@ -266,12 +335,20 @@ pub(super) struct Snapshot {
     idle_sessions: IdleSessions,
     #[serde(rename = "startedSessions", default)]
     started_sessions: StartedSessions,
+    #[serde(default)]
+    bots: crate::settings::BotPolicy,
+    #[serde(default)]
+    workflow: crate::settings::workflows::Policy,
     appearance: Appearance,
     thread: Thread,
+    #[serde(default)]
+    browser: crate::links::BrowserPrefs,
     notifications: Notifications,
     shortcuts: Shortcuts,
     git: Git,
     terminal: Terminal,
+    #[serde(default)]
+    updates: ExtensionUpdates,
     usage: Usage,
     cloud: Cloud,
     #[serde(default)]
@@ -280,12 +357,18 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     pub(super) fn install(&self, s: &mut Settings) {
+        if let Some(shortcut) = &self.computer_stop_shortcut {
+            s.computer_stop_shortcut.clone_from(shortcut);
+        }
         let g = &self.general;
         s.language = g.language;
         s.default_agent_id = g.default_agent.clone();
         s.send_with_enter = g.send_key == "enter";
         s.queue_while_running = g.running_send == "queue";
         s.restore_last_session = g.restore_last_session;
+        s.launch_at_login = g.open_at_login;
+        s.keep_in_tray = g.background;
+        s.tray_icon_visible = g.tray_icon;
         s.new_session_list = match g.new_session_list.as_str() {
             "artifacts" => 1,
             "off" => 2,
@@ -314,6 +397,9 @@ impl Snapshot {
         s.plan_limit_fallback = g.continue_after_limit;
         s.auto_switch_account_on_limit = g.auto_switch_account_on_limit;
         s.auto_archive_finished_sessions = g.auto_archive_finished_sessions;
+        s.bot_auto_archive = g.auto_archive_finished_bot_work;
+        s.bot_policy = self.bots;
+        s.workflow.clone_from(&self.workflow);
         s.auto_resume_after_update = g.auto_resume_after_update;
         s.strict_command_guard = g.strict_permissions;
         s.idle_release = match self.idle_sessions.release.as_str() {
@@ -329,6 +415,17 @@ impl Snapshot {
         s.started_unarchived = self.started_sessions.unarchived;
         let a = &self.appearance;
         s.color_mode = a.theme;
+        s.color_theme = a.color_theme.as_deref().unwrap_or("kettu").to_owned();
+        s.theme_mix = a.theme_mix.clone().unwrap_or_else(|| json!({}));
+        s.this_computer_name = a.this_computer_name;
+        s.custom_host_name.clone_from(&self.custom_host_name);
+        s.app_icon_style = a.app_icon;
+        s.tray_icon_style = a.tray_icon_style;
+        s.tray_icon_color.clone_from(&a.tray_icon_color);
+        s.always_on_top = a.always_on_top;
+        s.toolbar.clone_from(&a.toolbar);
+        s.sidebar_order = a.sidebar_order;
+        s.sidebar_pins_global = a.sidebar_pins == "global";
         s.text_scale = a.text_size;
         s.code_scale = a.code_size;
         s.conversation_width = if a.conversation_width == "wide" { 2 } else { 1 };
@@ -336,19 +433,12 @@ impl Snapshot {
         s.expand_long_code_blocks = a.code_block_expand;
         s.zoom_pct = (a.zoom * 100.).round() as u16;
         s.hover_open_sidebar = a.sidebar_hover;
-        s.auto_follow_turns = a.sidebar_auto_follow;
+        s.sidebar_auto_follow = a.sidebar_auto_follow;
         s.collapse_empty_panel = a.close_side_panel_with_last_tab;
         for (i, page) in PAGES.iter().enumerate() {
             s.sidebar_pages[i] = !a.sidebar_hidden.iter().any(|p| p == page);
         }
-        let font = |key: &str| a.fonts.get(key).map(String::as_str);
-        s.ui_font_idx = usize::from(font("ui") == Some("Manrope"));
-        s.prose_font_idx = match font("prose") {
-            Some("Source Serif 4") => 1,
-            Some("Manrope") => 2,
-            _ => 0,
-        };
-        s.code_font_idx = usize::from(font("code") == Some("Consolas"));
+        s.fonts.clone_from(&a.fonts);
         s.effort_ambient_glow = a.effort_glow;
         s.always_reduce_motion = a.reduce_motion == "always";
         s.effort_style = match a.effort_style.as_str() {
@@ -379,6 +469,9 @@ impl Snapshot {
         s.prompt_cache_drop_notice = th.prompt_cache_drop_notice;
         s.auto_hide_floating_board = th.auto_hide_floating_board;
         s.browser_confirm_links = th.confirm_links;
+        s.browser = self.browser;
+        s.browser_open_links_in = th.open_links_in;
+        s.browser_sites = th.always_open_in.clone();
         s.web_link_previews = th.web_link_previews;
         s.thinking_mode = if th.thought_expand == "expanded" {
             1
@@ -395,12 +488,9 @@ impl Snapshot {
         s.notify_plan_limits = n.plan_limits;
         s.notify_sound = n.sound;
         s.notify_sound_always = n.sound_timing == "always";
-        s.notify_sound_preset = n
-            .sounds
-            .get("approval")
-            .and_then(|preset| SOUND_PRESETS.iter().position(|name| *name == preset))
-            .unwrap_or(0);
+        s.notify_sounds = n.sounds;
         s.dock_badge = n.badge;
+        s.shortcuts.set_global_toggle(&self.shortcuts.toggle_window);
         for (binding, def) in s.shortcuts.bindings.iter_mut().zip(SHORTCUT_DEFS) {
             *binding = self
                 .shortcuts
@@ -410,6 +500,9 @@ impl Snapshot {
                 .unwrap_or_else(|| def.default_combo.to_owned());
         }
         s.git_background_fetch = self.git.background_fetch;
+        if let Some(limit) = self.git.auto_fix_max_failures {
+            s.autofix_max_failures = limit;
+        }
         if let Some(policy) = self.git.new_session_workspace.as_deref() {
             s.new_session_workspace = match policy {
                 "worktree" => 1,
@@ -418,7 +511,11 @@ impl Snapshot {
             };
         }
         s.terminal_font_size = self.terminal.font_size;
+        s.terminal_font_family
+            .clone_from(&self.terminal.font_family);
         s.terminal_ctrl_c_copy = self.terminal.ctrl_copy_paste;
+        s.release = self.updates.release;
+        s.auto_update_extensions = self.updates.auto_update_safe_extensions;
         s.usage_local_scan = self.usage.from_computer;
         s.usage_sidebar_mode = SIDEBAR
             .iter()
@@ -467,10 +564,6 @@ pub(crate) fn capture(s: &Settings) -> Value {
             json!({"mode": "pinned", "agentId": agent_id, "model": model})
         }
     };
-    let approval_sound = SOUND_PRESETS
-        .get(s.notify_sound_preset)
-        .copied()
-        .unwrap_or("none");
     json!({
         "general": {
             "language": s.language,
@@ -478,6 +571,9 @@ pub(crate) fn capture(s: &Settings) -> Value {
             "sendKey": if s.send_with_enter {"enter"} else {"mod-enter"},
             "runningSend": if s.queue_while_running {"queue"} else {"steer"},
             "restoreLastSession": s.restore_last_session,
+            "openAtLogin": s.launch_at_login,
+            "background": s.keep_in_tray,
+            "trayIcon": s.tray_icon_visible,
             "newSessionList": match s.new_session_list {
                 1 => "artifacts",
                 2 => "off",
@@ -492,6 +588,7 @@ pub(crate) fn capture(s: &Settings) -> Value {
             "continueAfterLimit": s.plan_limit_fallback,
             "autoSwitchAccountOnLimit": s.auto_switch_account_on_limit,
             "autoArchiveFinishedSessions": s.auto_archive_finished_sessions,
+            "autoArchiveFinishedBotWork": s.bot_auto_archive,
             "autoResumeAfterUpdate": s.auto_resume_after_update,
             "strictPermissions": s.strict_command_guard
         },
@@ -505,21 +602,34 @@ pub(crate) fn capture(s: &Settings) -> Value {
             "inView": s.idle_in_view,
             "limit": s.idle_limit
         },
+        "bots": s.bot_policy,
+        "workflow": s.workflow,
         "startedSessions": {
             "working": s.started_working,
             "reports": s.started_reports,
             "unarchived": s.started_unarchived
         },
         "appearance": {
+            "colorTheme": &s.color_theme, "themeMix": &s.theme_mix,
             "theme": s.color_mode, "textSize": s.text_scale, "codeSize": s.code_scale,
+            "appIcon": s.app_icon_style,
+            "thisComputerName": s.this_computer_name,
+            "trayIconStyle": s.tray_icon_style,
+            "trayIconColor": s.tray_icon_color,
+            "alwaysOnTop": s.always_on_top,
+            "sidebarOrder": s.sidebar_order,
+            "sidebarPins": if s.sidebar_pins_global { "global" } else { "byHost" },
+            "toolbarLeft": s.toolbar.left,
+            "toolbarRight": s.toolbar.right,
+            "toolbarHidden": s.toolbar.hidden,
             "conversationWidth": if s.conversation_width == 2 {"wide"} else {"standard"},
             "codeBlockWrap": s.wrap_code_blocks,
             "codeBlockExpand": s.expand_long_code_blocks,
             "zoom": f64::from(s.zoom_pct) / 100.,
             "reduceMotion": if s.always_reduce_motion {"always"} else {"system"},
-            "sidebarHover": s.hover_open_sidebar, "sidebarAutoFollow": s.auto_follow_turns,
+            "sidebarHover": s.hover_open_sidebar, "sidebarAutoFollow": s.sidebar_auto_follow,
             "closeSidePanelWithLastTab": s.collapse_empty_panel, "sidebarHidden": hidden,
-            "fonts": {"ui": s.ui_family(), "prose": s.prose_family(), "code": s.code_family()},
+            "fonts": s.fonts,
             "effortGlow": s.effort_ambient_glow, "effortStyle": match s.effort_style {
                 EffortStyle::Dial => "morph",
                 EffortStyle::Vernier => "vernier",
@@ -528,6 +638,7 @@ pub(crate) fn capture(s: &Settings) -> Value {
                 EffortStyle::Classic => "classic",
             },
         },
+        "browser": s.browser,
         "thread": {
             "restorePromptOnCancel": s.restore_cancelled_prompt,
             "restoreAttachmentsOnCancel": s.restore_cancelled_attachments,
@@ -548,6 +659,8 @@ pub(crate) fn capture(s: &Settings) -> Value {
             "promptCacheDropNotice": s.prompt_cache_drop_notice,
             "autoHideFloatingBoard": s.auto_hide_floating_board,
             "confirmLinks": s.browser_confirm_links,
+            "openLinksIn": s.browser_open_links_in,
+            "alwaysOpenIn": s.browser_sites,
             "thoughtExpand": if s.thinking_mode == 1 {"expanded"} else {"collapsed"},
             "webLinkPreviews": s.web_link_previews
         },
@@ -559,20 +672,30 @@ pub(crate) fn capture(s: &Settings) -> Value {
             "planLimits": s.notify_plan_limits,
             "sound": s.notify_sound,
             "soundTiming": if s.notify_sound_always {"always"} else {"background"},
-            // Send only the approval scenario so host mergeSettings preserves other scenarios.
-            "sounds": {"approval": approval_sound},
+            "sounds": s.notify_sounds,
             "badge": s.dock_badge
         },
-        "shortcuts": {"overrides": overrides},
+        "shortcuts": {"overrides": overrides, "toggleWindow": s.shortcuts.global_toggle().unwrap_or_default()},
         "git": {
             "backgroundFetch": s.git_background_fetch,
+            "autoFixMaxFailures": s.autofix_max_failures,
             "newSessionWorkspace": match s.new_session_workspace {
                 1 => "worktree",
                 2 => "remember",
                 _ => "local",
             },
         },
-        "terminal": {"fontSize": s.terminal_font_size, "ctrlCopyPaste": s.terminal_ctrl_c_copy},
+        "terminal": {
+            "fontSize": s.terminal_font_size,
+            "fontFamily": s.terminal_font_family,
+            "ctrlCopyPaste": s.terminal_ctrl_c_copy,
+        },
+        "updates": {
+            "autoUpdateSafeExtensions": s.auto_update_extensions,
+            "automatic": s.release.automatic,
+            "source": s.release.source,
+            "channel": s.release.channel,
+        },
         "usage": {
             "fromComputer": s.usage_local_scan, "sidebar": SIDEBAR[s.usage_sidebar_mode],
             "limits": if s.usage_show_left {"left"} else {"used"},
@@ -590,8 +713,31 @@ pub(super) fn delta(previous: &Value, current: &Value) -> Option<Value> {
     for (section, fields) in current.as_object()? {
         let mut changes = serde_json::Map::new();
         for (key, value) in fields.as_object()? {
-            if previous[section][key] != *value {
-                changes.insert(key.clone(), value.clone());
+            if previous[section][key] == *value {
+                continue;
+            }
+            // Each sound has its own host merge key. A concurrent edit on a
+            // different scenario must survive this patch.
+            let change = if section == "notifications" && key == "sounds" {
+                Value::Object(
+                    value
+                        .as_object()?
+                        .iter()
+                        .filter(|(name, tone)| previous[section][key][*name] != **tone)
+                        .map(|(name, tone)| (name.clone(), tone.clone()))
+                        .collect(),
+                )
+            } else {
+                value.clone()
+            };
+            changes.insert(key.clone(), change);
+        }
+        // The host validates both sides together, including reorders within one side.
+        if section == "appearance"
+            && (changes.contains_key("toolbarLeft") || changes.contains_key("toolbarRight"))
+        {
+            for side in ["toolbarLeft", "toolbarRight"] {
+                changes.insert(side.into(), fields[side].clone());
             }
         }
         if !changes.is_empty() {
@@ -613,6 +759,16 @@ pub(crate) struct LogStatus {
     pub(crate) agent_id: String,
     pub(crate) rows: u64,
     pub(crate) failed: bool,
+    pub(crate) found: Option<bool>,
+    pub(crate) first: Option<i64>,
+    pub(crate) synced_at: Option<i64>,
+    pub(crate) shared_with: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ScanProgress {
+    pub(crate) bytes: u64,
+    pub(crate) done: u64,
 }
 
 #[derive(Deserialize)]
@@ -621,6 +777,7 @@ pub(crate) struct Today {
     cost: Option<f64>,
     unpriced: u64,
     pub(crate) scanning: bool,
+    pub(crate) progress: Option<ScanProgress>,
     pub(crate) recorded: bool,
     pub(crate) logs: Vec<LogStatus>,
 }
@@ -648,6 +805,8 @@ pub(crate) struct LiveSettingsLimit {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LiveSettingsAgent {
     pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) proxy: Option<system::network::Proxy>,
     pub(crate) name: String,
     pub(crate) harness_id: String,
     pub(crate) harness_name: String,
@@ -673,13 +832,21 @@ pub(crate) struct LiveSettingsAgent {
     pub(crate) api_key_set: Option<bool>,
     pub(crate) can_logout: bool,
     pub(crate) signed_in: bool,
+    #[serde(default)]
+    pub(crate) shares_sign_in: bool,
+    #[serde(default)]
+    pub(crate) sign_in_methods: Vec<AgentSignInMethod>,
+    pub(crate) google_sign_in: Option<GoogleSignIn>,
     pub(crate) isolation_mode: Option<String>,
+    pub(crate) isolation_shared_config: Option<bool>,
     pub(crate) takes_start_mode: bool,
     pub(crate) start_mode: Option<String>,
     #[serde(default)]
     pub(crate) modes: Vec<LiveSettingsChoice>,
     #[serde(default)]
     pub(crate) models: Vec<LiveSettingsChoice>,
+    #[serde(default)]
+    pub(crate) role_efforts: HashMap<String, Vec<LiveSettingsChoice>>,
     #[serde(default)]
     pub(crate) pinned_models: Vec<String>,
     #[serde(default)]
@@ -721,6 +888,14 @@ pub(crate) struct LiveAddableHarness {
     pub(crate) version: Option<String>,
     pub(crate) can_use_default: bool,
     pub(crate) multi_agent: bool,
+    pub(crate) isolation_minimum: Option<String>,
+    #[serde(default)]
+    pub(crate) takes_key: bool,
+    #[serde(default)]
+    pub(crate) providers: bool,
+    #[serde(default)]
+    pub(crate) native_sources: bool,
+    pub(crate) command: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -744,6 +919,8 @@ pub(crate) struct LiveIdleReleaseState {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LiveAgentsOverview {
+    #[serde(default)]
+    pub(crate) harnesses: Vec<crate::settings::harnesses::Harness>,
     pub(crate) agents: Vec<LiveSettingsAgent>,
     #[serde(default)]
     pub(crate) addable: Vec<LiveAddableHarness>,
@@ -780,6 +957,11 @@ pub(crate) struct State {
     desired_project: Option<Option<String>>,
     remembering_project: Option<(u32, Option<String>)>,
     close_prompt: bool,
+    desktop: desktop::State,
+    pub(crate) removing_link_site: Option<String>,
+    pub(crate) site_visit_requests: crate::links::VisitRequests,
+    pub(crate) browser_connection: browser::State,
+    pub(crate) hotkeys: hotkeys::State,
     startup_language: Option<bool>,
     welcome_language: Option<LanguagePref>,
     startup_dark: Option<bool>,
@@ -794,6 +976,7 @@ pub(crate) struct State {
     today_token: Option<u32>,
     refresh_again: bool,
     pub(crate) agents_overview: Option<LiveAgentsOverview>,
+    pub(crate) workflow_choices: crate::settings::workflows::Service,
     pub(crate) agents_overview_failed: bool,
     pub(crate) agents_overview_token: Option<u32>,
     agents_refresh_again: bool,
@@ -806,17 +989,45 @@ pub(crate) struct State {
     pub(super) split: LiveSplitState,
     board_view: LiveBoardViewState,
     terminal_dock: LiveTerminalDockState,
+    pub(crate) developer: developer::State,
+    computer: computer::State,
+    pub(crate) preferences: preferences::State,
+    pub(crate) publishing: publishing::State,
+    pub(crate) system: system::State,
 }
 
 impl State {
+    pub(crate) fn launch_language(&self) -> Option<bool> {
+        self.startup_language
+    }
+
     pub(crate) fn select_welcome_language(&mut self, language: LanguagePref) {
+        self.startup_language = None;
         self.welcome_language = Some(language);
+    }
+
+    pub(crate) fn select_language(&mut self, language: LanguagePref) {
+        // Re-selecting the visible CLI override is an explicit edit too.
+        // Otherwise a matching launch flag would prevent the preference
+        // from ever reaching the persisted profile.
+        // Keep the effective startup language until its write succeeds so
+        // a failed patch restores the same locale on both sides of the pipe.
+        if self.startup_language.is_some()
+            && let (Some(baseline), Some(saved)) = (&mut self.baseline, &self.server_baseline)
+            && baseline["general"]["language"] == json!(language)
+        {
+            if saved["general"]["language"] == json!(language) {
+                self.startup_language = None;
+            } else {
+                baseline["general"]["language"] = saved["general"]["language"].clone();
+            }
+        }
     }
 
     fn apply_startup(&mut self, s: &mut Settings) {
         // CLI flags apply to this launch. An explicit choice on the welcome
         // screen is an edit, including a choice to follow the system again.
-        if let Some(zh) = self.startup_language.take()
+        if let Some(zh) = self.startup_language
             && self.welcome_language.is_none()
         {
             s.language = if zh {
@@ -841,6 +1052,7 @@ impl State {
     pub(crate) fn new(options: &Options) -> Self {
         Self {
             startup: true,
+            desktop: desktop::State::new(options.opened_at_login),
             startup_language: options.zh,
             startup_dark: options.dark,
             onboarding: LiveOnboardingState::new(options.scene == crate::Scene::Live),
@@ -861,12 +1073,17 @@ impl State {
         self.server_baseline = None;
         self.confirmed_revision = None;
         self.pending = None;
+        self.removing_link_site = None;
+        self.site_visit_requests = Default::default();
+        self.browser_connection = Default::default();
+        self.desktop.disconnected();
         self.failed = true;
         self.today = None;
         self.today_token = None;
         self.refresh_again = false;
         self.maintenance = None;
         self.agents_overview = None;
+        self.workflow_choices = Default::default();
         self.agents_overview_failed = false;
         self.agents_overview_token = None;
         self.agents_refresh_again = false;
@@ -879,6 +1096,11 @@ impl State {
         self.split.disconnected();
         self.board_view.disconnected();
         self.terminal_dock.disconnected();
+        self.developer = developer::State::default();
+        self.computer = computer::State::default();
+        self.preferences = preferences::State::default();
+        self.publishing = publishing::State::default();
+        self.system = system::State::default();
     }
 
     pub(crate) fn active_agent_action(&self) -> Option<&'static str> {
@@ -1119,22 +1341,6 @@ impl Workbench {
         self.live_settings.today_failed = self.live_settings.today_token.is_none();
     }
 
-    pub(crate) fn maintain_usage(&mut self, clear: bool, cx: &mut Context<Self>) {
-        if self.live_settings.maintenance.is_some() {
-            return;
-        }
-        let data = if clear {
-            if !std::mem::take(&mut self.settings.confirm_clear_usage) {
-                return;
-            }
-            json!({"action":"clearRecord","confirm":true})
-        } else {
-            json!({"action":"sync"})
-        };
-        self.live_settings.maintenance = self.send_service("settings", self.active, data, cx);
-        cx.notify();
-    }
-
     pub(crate) fn refresh_live_agents_overview(&mut self, cx: &mut Context<Self>) {
         if self.live_settings.agents_overview_token.is_some() {
             self.live_settings.agents_refresh_again = true;
@@ -1232,6 +1438,7 @@ impl Workbench {
             });
         } else {
             self.live_settings.disconnected();
+            self.disconnect_native_themes();
         }
     }
 
@@ -1243,11 +1450,14 @@ impl Workbench {
             ColorMode::Dark => true,
             ColorMode::System => system.dark,
         };
+        self.theme.dark = s.theme_dark(self.theme.dark);
+        s.sync_theme_mode(self.theme.dark);
         self.theme.zh = s.language.is_zh(system.zh);
-        self.theme.reduce_motion = system.reduce_motion || s.always_reduce_motion;
+        self.theme.reduce_motion = s.reduce_motion();
         s.last_theme_dark = Some(self.theme.dark);
         s.last_theme_zh = Some(self.theme.zh);
         s.sync_typography_to_theme(&mut self.theme);
+        self.apply_window_appearance(window, cx);
         if let Some(inp) = self.settings.title_rule_input.clone() {
             let val = self.settings.session_title_constraints.clone();
             inp.update(cx, |state, cx| {
@@ -1289,6 +1499,7 @@ impl Workbench {
             ob.sync_language(self.settings.language);
         }
         self.apply_theme(window, cx);
+        self.sync_native_theme(cx);
     }
 
     fn install_preferences(
@@ -1298,9 +1509,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let prev_cloud = self.settings.use_kettu_cloud;
+        let prev_guided = self.settings.guided_questions;
         let s = &mut self.settings;
         saved.install(s);
+        if !s.workflow.enabled {
+            self.composer.disable_workflows();
+        }
         self.live_settings.apply_startup(s);
+        if prev_guided != self.settings.guided_questions {
+            self.refresh_question_steps();
+        }
         if prev_cloud != self.settings.use_kettu_cloud {
             self.invalidate_live_sync(Some(window), cx);
         }
@@ -1315,12 +1533,55 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_theme_response(token) {
+            self.receive_native_theme(token, result, window, cx);
+            return;
+        }
+        if self.live_settings.workflow_choices.receive(token, &result) {
+            cx.notify();
+            return;
+        }
+        if self.receive_browser_connection(token, &result, cx) {
+            return;
+        }
+        if self.receive_site_visits(token, &result, cx) {
+            return;
+        }
+        if self.receive_star(token, &result, cx) {
+            return;
+        }
+        if self.receive_publishing(token, &result, window, cx) {
+            return;
+        }
+        if self.receive_desktop_preferences(token, &result, window, cx) {
+            return;
+        }
+        if self.receive_computer_status(token, &result, cx) {
+            return;
+        }
+        if token == 0
+            && let Ok(message) = &result
+            && message["event"] == "diagnostics"
+        {
+            self.diagnostics_changed(message["autoReport"] == true, window, cx);
+            return;
+        }
         if token == 0 {
             if let Ok(data) = result
                 && self.live_settings.loaded()
             {
-                if data["event"] == "usage" {
+                if matches!(
+                    data["event"].as_str(),
+                    Some("attention" | "badge" | "sound")
+                ) {
+                    self.handle_host_notification(data, window, cx);
+                } else if data["event"] == "usage" {
                     self.refresh_today(cx);
+                } else if data["event"] == "gitTools" {
+                    self.live_settings.developer.update_tools(&data);
+                } else if data["event"] == "themes" {
+                    self.live_settings.system.extensions.invalidate();
+                    self.refresh_native_themes(cx);
                 } else if data["event"] == "agents" {
                     self.refresh_live_agents_overview(cx);
                 } else if data["event"] == "updated" {
@@ -1337,13 +1598,20 @@ impl Workbench {
                         &data,
                     );
                     let prev_cloud = self.settings.use_kettu_cloud;
+                    let prev_guided = self.settings.guided_questions;
                     if updates::apply_external_update(
                         &mut self.live_settings,
                         &mut self.settings,
                         &data,
                     ) {
+                        if data["marketplaceChanged"] == true {
+                            self.refresh_installed_items(cx);
+                        }
                         if prev_cloud != self.settings.use_kettu_cloud {
                             self.invalidate_live_sync(Some(window), cx);
+                        }
+                        if prev_guided != self.settings.guided_questions {
+                            self.refresh_question_steps();
                         }
                         self.sync_ui_from_settings(window, cx);
                         if self.page == Page::Usage && self.live_usage.dirty {
@@ -1416,6 +1684,12 @@ impl Workbench {
         if self.handle_remember_terminal_dock_response(token, &result, cx) {
             return;
         }
+        if self.receive_developer_service(token, &result, cx) {
+            return;
+        }
+        if self.receive_system_settings(token, &result, window, cx) {
+            return;
+        }
         if self.live_settings.today_token == Some(token) {
             self.live_settings.today_token = None;
             self.live_settings.today = result.ok().and_then(|v| serde_json::from_value(v).ok());
@@ -1434,6 +1708,9 @@ impl Workbench {
                 }
                 Ok(data) if data["synced"] == true => {
                     t.tr("Usage sync requested.", "已请求同步用量。")
+                }
+                Ok(data) if data["reimported"] == true => {
+                    t.tr("Logs re-imported.", "已重新导入日志。")
                 }
                 _ => t.tr("Usage operation failed.", "用量操作失败。"),
             };
@@ -1470,7 +1747,10 @@ impl Workbench {
             }
             return;
         }
-        if self.handle_agents_extra_response(token, &result, cx)
+        if self.receive_add_sources(token, &result, cx)
+            || self.receive_agent_folder(token, &result, cx)
+            || self.receive_google_login(token, &result, window, cx)
+            || self.handle_agents_extra_response(token, &result, cx)
             || self.handle_task_confirm_response(token, &result, cx)
             || self.handle_task_lifecycle_response(token, &result, cx)
         {
@@ -1480,6 +1760,15 @@ impl Workbench {
             self.live_settings.agents_action_token = None;
             let kind = self.live_settings.agents_action_kind.take();
             let target = self.live_settings.agents_extra.action_target.take();
+            if kind == Some("copySignIn") {
+                let label = if result.is_ok() {
+                    "agents.signInCopied"
+                } else {
+                    "agents.signInCopyFailed"
+                };
+                self.notice(self.theme.setting(label), cx);
+                return;
+            }
             if let Some(task_kind @ ("skipUpdate" | "unskipUpdate")) = kind {
                 self.handle_agent_task_action_result(task_kind, target, result, cx);
                 return;
@@ -1494,17 +1783,45 @@ impl Workbench {
                             self.live_settings.agents_overview = Some(overview);
                             self.live_settings.agents_overview_failed = false;
                         }
-                        self.settings.add_agent_open = false;
-                        self.settings.add_agent_error = None;
+                        if let Some(issue) = data.get("issue").and_then(Value::as_str) {
+                            let message = match issue {
+                                "site" => self.theme.tr("Agent added. Choose its Codebuddy site before entering the key.", "智能体已添加。请先选择 Codebuddy 站点，再输入密钥。"),
+                                "key" => self.theme.tr("Agent added. Set its API key on the account page.", "智能体已添加。请在账户设置中重新设置 API 密钥。"),
+                                "bridge" => self.theme.tr("Agent added. The protocol bridge could not be installed.", "智能体已添加。协议转换桥安装失败。"),
+                                "sources" => self.theme.tr("Agent added. Check its model sources and try again.", "智能体已添加。请检查模型来源并重试。"),
+                                _ => self.theme.tr("Agent added, but the agent list could not be refreshed.", "智能体已添加，但刷新智能体列表失败。"),
+                            };
+                            self.notice(message, cx);
+                            if data.get("overview").is_none_or(Value::is_null) {
+                                self.refresh_live_agents_overview(cx);
+                            }
+                        }
+                        let active = self.settings.agent_dialog.is_some();
+                        self.close_add_agent(window, cx);
+                        if !active {
+                            return;
+                        }
                         if let Some(id) = data.get("agentId").and_then(Value::as_str) {
                             self.settings.subpage =
                                 Some(crate::settings::SubPage::AgentDetail(id.to_owned()));
                             self.settings.scroll_epoch += 1;
                             self.load_live_agent_details(id, cx);
                             self.load_live_agent_auto_compact(id, cx);
+                            if data.get("login").and_then(Value::as_bool) == Some(true) {
+                                self.open_google_login(id, window, cx);
+                            }
                         }
                     } else if let Ok(overview) = serde_json::from_value::<LiveAgentsOverview>(data)
                     {
+                        if kind == Some("agentKey") {
+                            self.close_agent_key(window, cx);
+                            if let Some(id) = target.as_deref() {
+                                self.load_live_agent_details(id, cx);
+                            }
+                        }
+                        if kind == Some("agentProxy") {
+                            self.accept_agent_proxy(target.as_deref());
+                        }
                         if kind == Some("checkUpdates") {
                             self.live_settings.agents_extra.last_updates_note =
                                 Some(summarize_update_check(&overview, self.theme));
@@ -1519,7 +1836,18 @@ impl Workbench {
                         }
                         self.live_settings.agents_overview = Some(overview);
                         self.live_settings.agents_overview_failed = false;
-                        if kind == Some("remove") {
+                        if matches!(
+                            kind,
+                            Some("harnessUninstall" | "harnessReinstall" | "harnessUpdateCli")
+                        ) {
+                            if self.settings.section == crate::settings::SectionId::Harnesses
+                                && kind == Some("harnessUninstall")
+                            {
+                                self.settings
+                                    .open_section(crate::settings::SectionId::Harnesses);
+                            }
+                            self.refresh_admin_harnesses(cx);
+                        } else if kind == Some("remove") {
                             self.settings.confirm_remove_agent = false;
                             self.settings.subpage = None;
                             self.settings.scroll_epoch += 1;
@@ -1542,8 +1870,16 @@ impl Workbench {
                 }
                 Err(code) => {
                     let msg = localize_agent_error(&code, kind, self.theme);
-                    if kind == Some("add") {
+                    if kind == Some("harnessUninstall") {
+                        self.refresh_live_agents_overview(cx);
+                        self.refresh_admin_harnesses(cx);
+                        self.notice(msg, cx);
+                    } else if kind == Some("add") {
                         self.settings.add_agent_error = Some(msg);
+                    } else if kind == Some("agentKey")
+                        && let Some(editor) = &mut self.settings.agent_key
+                    {
+                        editor.error = Some(msg);
                     } else if matches!(kind, Some("check" | "reloadEnv" | "checkUpdates")) {
                         if kind == Some("checkUpdates") && code == "agent_unavailable" {
                             self.live_settings.agents_extra.last_updates_note = Some(msg);
@@ -1581,11 +1917,13 @@ impl Workbench {
             .and_then(|v| serde_json::from_value::<Snapshot>(v).ok());
         match (pending.sent, saved) {
             (None, Some(saved)) => {
+                self.set_host_notification_badge(saved.notification_badge);
                 self.live_settings.server_baseline = Some(updates::canonical_snapshot(&saved));
                 if let Some(rev) = saved.revision {
                     self.live_settings.confirmed_revision = Some(rev);
                 }
                 self.install_preferences(&saved, window, cx);
+                self.load_site_visits(cx);
                 self.apply_initial_live_board_view(&saved, cx);
                 self.apply_initial_live_terminal_dock(&saved, cx);
                 self.sync_live_settings(cx);
@@ -1599,6 +1937,7 @@ impl Workbench {
             (Some(sent), Some(saved)) => {
                 self.live_settings.failed = false;
                 let prev_cloud = self.settings.use_kettu_cloud;
+                let prev_guided = self.settings.guided_questions;
                 if updates::apply_patch_ack(
                     &mut self.live_settings,
                     &mut self.settings,
@@ -1609,9 +1948,25 @@ impl Workbench {
                     if prev_cloud != self.settings.use_kettu_cloud {
                         self.invalidate_live_sync(Some(window), cx);
                     }
+                    if prev_guided != self.settings.guided_questions {
+                        self.refresh_question_steps();
+                    }
                     self.sync_ui_from_settings(window, cx);
                 }
                 // Edits made during the write form the next patch.
+                if let Some(site) = self
+                    .live_settings
+                    .removing_link_site
+                    .take_if(|site| !saved.thread.always_open_in.contains(site))
+                {
+                    self.notice(
+                        self.theme
+                            .setting("browser.rememberedSites.removed")
+                            .replace("{{site}}", &site),
+                        cx,
+                    );
+                    self.forget_site_visits(&site, cx);
+                }
                 self.sync_live_settings(cx);
                 self.remember_live_selection(cx);
                 if self.page == Page::Usage && self.live_usage.dirty {
@@ -1620,6 +1975,7 @@ impl Workbench {
                 self.flush_live_project(cx);
             }
             (_, None) => {
+                self.live_settings.removing_link_site = None;
                 let changed = self.live_settings.baseline.take();
                 self.live_settings.failed = true;
                 if let Some(baseline) = changed
@@ -1634,12 +1990,56 @@ impl Workbench {
                 );
             }
         }
+        self.resolve_custom_draft_model(window, cx);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_language_survives_reconnect_until_an_explicit_choice() {
+        for (zh, chosen) in [
+            (true, LanguagePref::Chinese),
+            (false, LanguagePref::English),
+        ] {
+            let mut s = Settings::default();
+            let saved = capture(&s);
+            let mut state = State {
+                startup_language: Some(zh),
+                server_baseline: Some(saved),
+                ..State::default()
+            };
+            for _ in 0..2 {
+                s.language = LanguagePref::System;
+                state.apply_startup(&mut s);
+                assert_eq!(s.language, chosen);
+                assert_eq!(state.launch_language(), Some(zh));
+                assert!(delta(state.baseline.as_ref().unwrap(), &capture(&s)).is_none());
+            }
+            state.select_language(chosen);
+            let sent = capture(&s);
+            let patch = delta(state.baseline.as_ref().unwrap(), &sent).unwrap();
+            assert_eq!(patch, json!({"general":{"language":chosen}}));
+
+            // A rejected write reloads the baseline and must restore the CLI locale.
+            let rejected: Snapshot =
+                serde_json::from_value(state.baseline.clone().unwrap()).unwrap();
+            rejected.install(&mut s);
+            state.apply_startup(&mut s);
+            assert_eq!(s.language, chosen);
+            assert_eq!(state.launch_language(), Some(zh));
+
+            state.select_language(chosen);
+            let accepted = serde_json::from_value(sent.clone()).unwrap();
+            updates::apply_patch_ack(&mut state, &mut s, &sent, Some(&patch), &accepted);
+            assert_eq!(state.launch_language(), None);
+            s.language = LanguagePref::System;
+            state.apply_startup(&mut s);
+            assert_eq!(s.language, LanguagePref::System);
+        }
+    }
 
     #[test]
     fn welcome_language_is_saved_but_launch_flags_are_temporary() {
@@ -1779,13 +2179,18 @@ mod tests {
         assert!(!settings.notify_updates);
         assert!(!settings.notify_plan_limits);
         assert!(settings.notify_sound_always);
-        assert_eq!(settings.notify_sound_preset, 3);
+        use crate::settings::sounds::{Preset, Scenario};
+        assert_eq!(settings.notify_sounds[Scenario::Approval], Preset::Chime);
+        assert_eq!(settings.notify_sounds[Scenario::TurnEnded], Preset::Tink);
+        assert_eq!(settings.notify_sounds[Scenario::Bot], Preset::Basso);
+        assert_eq!(settings.notify_sounds[Scenario::Subtask], Preset::Pop);
+        assert_eq!(settings.notify_sounds[Scenario::Error], Preset::None);
 
         let baseline = updates::canonical_snapshot(&saved);
         assert_eq!(delta(&baseline, &capture(&settings)), None);
 
         // Changing approval tone emits only the approval key so other scenarios stay intact.
-        settings.notify_sound_preset = 5;
+        settings.notify_sounds[Scenario::Approval] = Preset::None;
         settings.new_session_list = 2;
         settings.auto_expand_depth = 0;
         assert_eq!(

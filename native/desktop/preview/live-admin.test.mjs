@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import console from 'node:console'
 import path from 'node:path'
 import { verifyLiveAdminStorage } from './live-admin-storage.test.mjs'
+import { verifyArchivedSettings } from './live-admin-archives.test.mjs'
 
 const SECRET_HOME = '/Users/secret-owner-991/private-vault'
 const SECRET_API_KEY = 'sk-admin-canary-44810'
@@ -121,6 +122,15 @@ export async function verifyLiveAdmin(AdminService) {
             return detectedPrograms
           case 'projectConfig.consents':
             return projectConsents
+          case 'projectConfig.allow': {
+            const target = projectConsents.find((row) => row.folder === params.folder)
+            assert.ok(target)
+            target.status = 'allowed'
+            target.all = true
+            target.allowedCount += target.skippedCount
+            target.skippedCount = 0
+            return undefined
+          }
           case 'projectConfig.reset': {
             const folder = params?.folder
             projectConsents = projectConsents.filter((row) => row.folder !== folder)
@@ -212,6 +222,43 @@ export async function verifyLiveAdmin(AdminService) {
   )
   assert.deepEqual(calls[1].params, { folder: `${SECRET_HOME}/work/alpha` })
 
+  // Granting host project permissions requires an explicitly enabled local context.
+  const local = new AdminService(ctx, { localProjectApproval: true })
+  const review = await local.handle(0, ++token, { action: 'projectConsents' })
+  const grant = {
+    action: 'allowProjectConsent',
+    id: review.items[0].id,
+    expectedRevision: review.revision,
+    confirmed: true,
+  }
+  await assert.rejects(
+    () => service.handle(0, ++token, { ...grant, expectedRevision: pcAfterReset.revision }),
+    { code: 'operation_restricted' },
+  )
+  await assert.rejects(() => local.handle(0, ++token, { ...grant, confirmed: false }), {
+    name: 'PreviewError',
+  })
+  await assert.rejects(
+    () => local.handle(0, ++token, { ...grant, folder: projectConsents[0].folder }),
+    { name: 'PreviewError' },
+  )
+  projectConsents[0].skippedCount = 3
+  await assert.rejects(() => local.handle(0, ++token, grant), { code: 'conflict' })
+  projectConsents[0].skippedCount = 2
+  local.receive({ type: 'projectConfig.consentsChanged' })
+  await assert.rejects(() => local.handle(0, ++token, grant), { code: 'conflict' })
+  assert.equal(calls.filter((c) => c.method === 'projectConfig.allow').length, 0)
+  grant.expectedRevision = (await local.handle(0, ++token, { action: 'projectConsents' })).revision
+  const granted = assertNoSecrets(await local.handle(0, ++token, grant))
+  assert.equal(granted.items[0].status, 'allowed')
+  assert.deepEqual(
+    calls.filter((c) => c.method === 'projectConfig.allow').map((c) => c.params),
+    [{ folder: projectConsents[0].folder }],
+  )
+  await assert.rejects(() => local.handle(0, ++token, grant), { code: 'conflict' })
+  await local.close()
+  emitted.length = 0
+
   // If the folder disappeared on host before reset, re-verification rejects with not_found and never resets.
   const remainingId = pcAfterReset.items[0].id
   projectConsents = []
@@ -250,6 +297,26 @@ export async function verifyLiveAdmin(AdminService) {
     capabilities: ['files'],
     agent: null,
   })
+
+  // An old button cannot revoke newly changed permissions for the same ID.
+  const other = new AdminService(ctx)
+  const read = await other.handle(0, ++token, { action: 'artifactConsents' })
+  const revoke = {
+    action: 'revokeArtifactConsent',
+    id: ART_1,
+    confirmed: true,
+    expectedRevision: read.revision,
+  }
+  const previous = artifactConsents[0].capabilities
+  artifactConsents[0].capabilities = ['files']
+  await assert.rejects(() => other.handle(0, ++token, revoke), { code: 'conflict' })
+  artifactConsents[0].capabilities = previous
+  const pending = other.handle(0, ++token, revoke)
+  other.receive({ type: 'artifacts.consentsChanged' })
+  await assert.rejects(pending, { code: 'conflict' })
+  await assert.rejects(() => other.handle(0, ++token, revoke), { code: 'conflict' })
+  assert.equal(calls.filter((call) => call.method === 'artifacts.revokeConsent').length, 0)
+  await other.close()
 
   // Unknown artifact id not in last-read snapshot is rejected with not_found.
   await assert.rejects(
@@ -369,5 +436,22 @@ if (import.meta.main) {
     logLevel: 'silent',
   })
   await verifyLiveAdmin(module.AdminService)
+  const sessions = await runnerImport(path.join(import.meta.dirname, 'live-sessions.ts'), {
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+  })
+  const search = await runnerImport(path.join(import.meta.dirname, 'live-search.ts'), {
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+  })
+  const services = await runnerImport(path.join(import.meta.dirname, 'live-services.ts'), {
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+  })
+  await verifyArchivedSettings({
+    ...sessions.module,
+    SearchService: search.module.SearchService,
+    LiveServices: services.module.LiveServices,
+  })
   console.log('Live admin checks passed.')
 }

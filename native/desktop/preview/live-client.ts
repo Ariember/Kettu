@@ -1,7 +1,7 @@
 import { realpath, stat } from 'node:fs/promises'
 import { platform as localPlatform } from 'node:process'
 import type { AgentStatus, HostEvent, SessionSummary } from '@shared/agent-host'
-import { harnessOf } from '@shared/agents'
+import { harnessOf, type AgentId } from '@shared/agents'
 import type { Platform } from '@shared/platform'
 import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
 import { sendLiveMessage } from './live-attachments'
@@ -32,6 +32,7 @@ export { SearchService } from './live-search'
 export { SessionsService } from './live-sessions'
 export { LiveSettings } from './live-settings'
 export { TerminalService } from './live-terminal'
+export { signInMethods } from './live-agent-signin'
 export { UsageService } from './live-usage'
 
 type Command = Exclude<LiveRequest, PanelRequest | { op: 'service' }>
@@ -76,6 +77,7 @@ const REMOTE_ALLOWED_SERVICES: ReadonlySet<ServiceName> = new Set([
 // hold a replica. Each new subscription gets its own epoch, even for the same row.
 export class LiveClient {
   private readonly agentCatalog = new LiveAgentCatalog(() => this.emitAgents())
+  private readonly savedModels?: (id: AgentId) => readonly string[]
   private readonly drafts = new Map<number, LiveAgents>()
   private readonly activeDraftChecks = new Map<number, AgentCheck>()
   // Only one picker can be open. Browsing it leaves the draft and its effort intact.
@@ -111,6 +113,9 @@ export class LiveClient {
     private readonly remoteTerminal?: RemoteTerminalPort,
   ) {
     this.projects = new ProjectDirectory(this.hostPlatform, this.remote)
+    if (!this.remote && runtime?.settings) {
+      this.savedModels = (id) => runtime.settings.snapshot().workflow.customModels[id] ?? []
+    }
     this.services = new LiveServices(
       {
         port,
@@ -230,6 +235,7 @@ export class LiveClient {
       this.remote,
       this.remote ? this.remoteTerminal : undefined,
     )
+    const computer = !this.remote ? runtime?.computer : undefined
     const marketCalls = !this.remote ? runtime?.marketCalls : undefined
     const openAuthorization =
       typeof marketCalls?.openBrowser === 'function'
@@ -243,6 +249,7 @@ export class LiveClient {
       projectPath: null,
       live: true,
       ...(openAuthorization ? { openAuthorization } : {}),
+      ...(computer ? { computerGeneration: (id: string) => computer.generation(id) } : {}),
       emit: (frame) => {
         if (this.closing || (frame.op !== 'thread' && frame.op !== 'side' && frame.op !== 'error'))
           return
@@ -298,6 +305,7 @@ export class LiveClient {
     })
     this.catalogSent = true
     this.emitAgents()
+    this.services.resumeSync()
   }
 
   async loadAgents(): Promise<void> {
@@ -455,7 +463,7 @@ export class LiveClient {
     const draft =
       req.accept !== undefined && preview
         ? preview.draft
-        : new LiveAgents(this.port, this.agentCatalog, this.hostPlatform)
+        : new LiveAgents(this.port, this.agentCatalog, this.hostPlatform, this.savedModels)
     if (req.preview) {
       this.preview = { req, draft }
     } else {
@@ -478,8 +486,9 @@ export class LiveClient {
           if (preview.agent.models.length && req.model === undefined)
             throw new PreviewError('invalid_request')
           // Revalidate identity, project, login and the model against the original choices.
+          await draft.validateModelSource(req.agent, project, req.model)
           draft.createParams(req.agent, project, req.model)
-          agent = { ...preview.agent, model: req.model }
+          agent = { ...preview.agent, model: req.model, models: draft.modelChoices() }
         } else {
           agent = await draft.check(req.agent, project, { stale: () => !current() })
         }
@@ -588,18 +597,17 @@ export class LiveClient {
         if (this.activeDraftChecks.has(id)) throw new PreviewError('agent_unavailable')
         const draft = this.drafts.get(id)
         if (!draft) throw new PreviewError('agent_unavailable')
-        const options = draft.createParams(
-          req.agent,
-          this.projectOrScratch(req.project),
-          req.model,
-          req.mode,
-        )
+        const project = this.projectOrScratch(req.project)
+        const options = draft.createParams(req.agent, project, req.model, req.mode)
         const session = await sendLiveMessage(
           this.port,
           req,
           () => this.project(req.project),
-          (prompt) => {
+          async (prompt) => {
+            await draft.validateModelSource(req.agent, project, req.model)
             if (this.closing) throw new PreviewError('session_closed')
+            if (this.drafts.get(id) !== draft || this.activeDraftChecks.has(id))
+              throw new PreviewError('agent_unavailable')
             this.agentCatalog.assertUsable(options.agentId)
             return this.port.request('sessions.create', {
               ...options,

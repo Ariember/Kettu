@@ -998,6 +998,88 @@ export async function verifyLiveReview(ReviewService, projectReviewEntry, PortRe
     { sessionId, entryId: 'entry-capp-1', decision: 'deny' },
   ])
 
+  // Only the host's local projection may offer control. Recheck the active turn,
+  // permission epoch and exact pending card after asynchronous driver checks.
+  {
+    const app = entries.get(computerApp.anchor)
+    assert.deepEqual(
+      computerApp.projected.review.actions.map((action) => action.id),
+      ['decline'],
+    )
+    let epoch = 7
+    let ready = true
+    let afterProbe = () => {}
+    const computer = {
+      generation: () => epoch,
+      async canApprove() {
+        afterProbe()
+        return ready
+      },
+    }
+    const local = new ReviewService(ctx, { computer })
+    const scope = { sessionId, generation: epoch }
+    const projected = projectReviewEntry(app, scope)
+    assert.deepEqual(
+      projected.review.actions.map((a) => a.id),
+      ['use', 'all', 'decline'],
+    )
+    assert.ok(!JSON.stringify(projected).includes(app.appId))
+    for (const restricted of [
+      { device: { id: 'remote' } },
+      { decision: 'timeout' },
+      { workSessionId: 'other' },
+    ]) {
+      const restrictedActions = projectReviewEntry({ ...app, ...restricted }, scope).review.actions
+      assert.ok(!restrictedActions.some((a) => ['use', 'all'].includes(a.id)))
+    }
+    const answer = {
+      action: 'decide',
+      anchor: computerApp.anchor,
+      digest: projected.review.digest,
+      decision: 'use',
+      confirmed: true,
+    }
+    const before = calls.length
+    await assert.rejects(() => service.handle(0, 34, answer), { name: 'PreviewError' })
+    await assert.rejects(() => local.handle(0, 34, { ...answer, confirmed: false }), {
+      code: 'operation_restricted',
+    })
+    epoch = undefined
+    await assert.rejects(() => local.handle(0, 34, answer), { code: 'conflict' })
+    epoch = 7
+    ready = false
+    await assert.rejects(() => local.handle(0, 34, answer), { code: 'operation_restricted' })
+    ready = true
+    afterProbe = () => {
+      epoch++
+    }
+    await assert.rejects(() => local.handle(0, 34, answer), { code: 'conflict' })
+    epoch = 7
+    for (const stale of [
+      { decision: 'timeout' },
+      { requestId: app.requestId + 1 },
+      { appId: 'different' },
+    ]) {
+      afterProbe = () => entries.set(answer.anchor, { ...app, ...stale })
+      await assert.rejects(() => local.handle(0, 34, answer), { code: 'conflict' })
+      entries.set(answer.anchor, app)
+    }
+    assert.equal(calls.length, before)
+    afterProbe = () => {}
+    for (const [choice, decision] of [
+      ['use', 'session'],
+      ['all', 'always'],
+    ]) {
+      await local.handle(0, 34, { ...answer, decision: choice })
+      assert.deepEqual(calls.at(-1), [
+        'computer.answerApp',
+        { sessionId, entryId: app.id, decision },
+      ])
+    }
+    await local.close()
+    await assert.rejects(() => local.handle(0, 34, answer), { name: 'PreviewError' })
+  }
+
   const sshAccess = register({
     kind: 'ssh_access',
     id: 'entry-ssha-1',

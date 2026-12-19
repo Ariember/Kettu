@@ -2,6 +2,8 @@
 // real host `roles.listEditable`, `roles.save`, and `roles.delete` calls, checks user-role
 // ownership and duplicate slugs before writing, preserves existing role dependencies on partial
 // edits, requires explicit confirmation before deleting, and projects path-free payloads.
+import { lstat, mkdir, realpath } from 'node:fs/promises'
+import path from 'node:path'
 import type {
   EditableKettuRole,
   RoleNeeds,
@@ -10,6 +12,7 @@ import type {
 } from '@shared/agent-host'
 import { PLUGIN_ITEM_NAME } from '@shared/plugins'
 import type { ServiceContext } from './live-services'
+import { revealLocalPath } from './live-file-actions'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 
 const ROLE_FILE_BYTES = 32 * 1024
@@ -21,6 +24,7 @@ const ROLE_NEEDS_LIMIT = 20
 const ROLE_NEED_ITEM_CHARS = 200
 
 const LIST_KEYS = new Set(['action'])
+const SHOW_KEYS = new Set(['action', 'slug'])
 const SAVE_KEYS = new Set([
   'action',
   'mode',
@@ -85,6 +89,7 @@ export type WireRoleDeleteResult =
 
 type ParsedRequest =
   | { action: 'list' }
+  | { action: 'show'; slug?: string }
   | {
       action: 'save'
       mode: 'create' | 'edit'
@@ -224,6 +229,9 @@ function parseRequest(data: unknown): ParsedRequest {
     throw new PreviewError('invalid_request')
   }
   switch (data.action) {
+    case 'show':
+      assertAllowedKeys(data, SHOW_KEYS)
+      return { action: 'show', ...(data.slug !== undefined && { slug: parseSlug(data.slug) }) }
     case 'list':
       assertAllowedKeys(data, LIST_KEYS)
       return { action: 'list' }
@@ -390,7 +398,40 @@ function projectListEnvelope(raw: unknown): WireRole[] {
 export class RolesService {
   private closed = false
 
-  constructor(private readonly ctx: ServiceContext) {}
+  constructor(
+    private readonly ctx: ServiceContext,
+    private readonly reveal = revealLocalPath,
+  ) {}
+
+  // Resolve inside the local profile, never from a renderer path or a plugin's file name.
+  // The folder may not exist until the first role has been saved.
+  private async show(slug: string | undefined): Promise<void> {
+    const profile = this.ctx.profile
+    if (!path.isAbsolute(profile)) throw new PreviewError('operation_restricted')
+    const entry = await this.ctx.port.request('roles.listEditable', undefined)
+    const directory = path.join(profile, 'marketplace', 'roles')
+    if (typeof entry?.rolesDir !== 'string' || path.resolve(entry.rolesDir) !== directory) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (
+      slug !== undefined &&
+      !projectListEnvelope(entry).some((role) => role.origin.kind === 'user' && role.slug === slug)
+    )
+      throw new PreviewError('not_found')
+
+    let parent = await realpath(profile)
+    for (const part of ['marketplace', 'roles']) {
+      const child = path.join(parent, part)
+      if (!slug) await mkdir(child, { recursive: true })
+      const stat = await lstat(child)
+      if (!stat.isDirectory() || stat.isSymbolicLink())
+        throw new PreviewError('operation_restricted')
+      parent = child
+    }
+    const target = slug === undefined ? parent : path.join(parent, `${slug}.md`)
+    if (slug && !(await lstat(target)).isFile()) throw new PreviewError('operation_restricted')
+    if (!(await this.reveal(target, !slug))) throw new PreviewError('request_failed')
+  }
 
   private async fetchList(): Promise<WireRole[]> {
     let raw: unknown
@@ -418,6 +459,14 @@ export class RolesService {
     const req = parseRequest(data)
 
     switch (req.action) {
+      case 'show': {
+        try {
+          await this.show(req.slug)
+          return { shown: true }
+        } catch (error) {
+          throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+        }
+      }
       case 'list': {
         const roles = await this.fetchList()
         return { roles } satisfies WireRoleListResult

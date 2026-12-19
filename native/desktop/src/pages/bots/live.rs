@@ -230,6 +230,7 @@ impl Workbench {
         }
 
         self.ensure_live_bots_inputs(window, cx);
+        self.ensure_bot_channels(cx);
         self.sync_live_bot_chat_input(window, cx);
         let loaded = self.live_bots.is_loaded_for(self.active);
 
@@ -1008,7 +1009,7 @@ impl Workbench {
         let tab_body = match self.live_bots.detail_tab {
             LiveDetailTab::Chat => self.render_live_bot_chat_tab(bot, cx),
             LiveDetailTab::Work => self.render_live_bot_work_tab(bot, cx),
-            LiveDetailTab::Overview => self.render_live_bot_overview_tab(bot),
+            LiveDetailTab::Overview => self.render_live_bot_overview_tab(bot, cx),
         };
 
         col()
@@ -2159,7 +2160,7 @@ impl Workbench {
         wrap
     }
 
-    fn render_live_bot_overview_tab(&self, bot: &LiveBot) -> Div {
+    fn render_live_bot_overview_tab(&self, bot: &LiveBot, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
         let agent_name = self.live_bot_agent_label(&bot.agent_id);
         let model_line: SharedString = match (bot.model.as_deref(), bot.effort.as_deref()) {
@@ -2352,9 +2353,9 @@ impl Workbench {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.c("text-primary"))
-                            .child(t.tr("Channels (read-only)", "渠道状态（只读）")),
+                            .child(t.tr("Channels", "渠道")),
                     )
-                    .child(channels_list),
+                    .child(self.render_bot_channels(bot, channels_list, cx)),
             )
             .child(
                 surface_card(t)

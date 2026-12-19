@@ -237,6 +237,8 @@ pub(crate) struct Panel {
     pub search: Option<Search>,
     pub focus_requested: bool,
     pub new_requested: bool,
+    /// A selection in Settings. The actual command never leaves the local host.
+    pub sign_in: Option<(String, String)>,
     pub size: Option<(u16, u16)>,
     pub preserved_drafts: usize,
     pub reclaimed_notice: usize,
@@ -276,6 +278,7 @@ impl Panel {
         self.search = None;
         self.focus_requested = false;
         self.new_requested = false;
+        self.sign_in = None;
         self.preserved_drafts = 0;
         self.reclaimed_notice = 0;
         self.held_input_notice = None;
@@ -289,6 +292,7 @@ impl Panel {
         self.restricted = false;
         self.error = None;
         self.new_requested = false;
+        self.sign_in = None;
         self.focus_requested = false;
         self.session = (!self.draft).then(|| session.map(str::to_owned)).flatten();
         true
@@ -489,6 +493,9 @@ impl Panel {
                 {
                     search.pending = false;
                 }
+                if request.action == Action::List {
+                    self.sign_in = None;
+                }
                 self.error = Some(request.action);
                 return Some(request.action);
             }
@@ -516,6 +523,7 @@ impl Panel {
                 Action::List => {
                     let Ok(tabs) = serde_json::from_value::<Vec<Info>>(value["tabs"].clone())
                     else {
+                        self.sign_in = None;
                         self.error = Some(Action::List);
                         return Some(Action::List);
                     };
@@ -872,6 +880,7 @@ impl Workbench {
         if !visible && !reply_active_ok {
             panel.focus_requested = false;
             panel.new_requested = false;
+            panel.sign_in = None;
         }
         for input in dropped_inputs {
             input.update(cx, |state, _| state.marked.clear());
@@ -1096,6 +1105,21 @@ mod tests {
             },
         );
         panel
+    }
+
+    #[test]
+    fn failed_terminal_discovery_drops_pending_sign_in() {
+        for failure in [
+            Err("request_failed".into()),
+            Ok(json!({"action":"list","project":"/repo","session":"s","tabs":"invalid"})),
+        ] {
+            let mut panel = panel_with_list_request();
+            panel.sign_in = Some(("trae".into(), "login".into()));
+            assert_eq!(panel.receive(1, failure), Some(Action::List));
+            assert_eq!(panel.error, Some(Action::List));
+            assert!(panel.sign_in.is_none());
+            assert!(!panel.new_requested);
+        }
     }
 
     fn loaded() -> Panel {
@@ -1420,6 +1444,7 @@ mod tests {
         panel.right = true;
         panel.confirm = Some((tab_id, true));
         panel.new_requested = true;
+        panel.sign_in = Some(("trae".into(), "stale".into()));
         panel.focus_requested = true;
         panel.preserved_drafts = 1;
         panel.reclaimed_notice = 1;
@@ -1443,6 +1468,7 @@ mod tests {
         assert!(!panel.right);
         assert_eq!(panel.confirm, None);
         assert!(!panel.new_requested);
+        assert!(panel.sign_in.is_none());
         assert!(!panel.focus_requested);
         assert_eq!(panel.error, None);
         assert_eq!(panel.preserved_drafts, 0);

@@ -2841,7 +2841,7 @@ fn render_floating_chip(
 }
 
 fn render_agent_mark(kind: AgentKind, size: f32, turn_deg: f32, t: Theme) -> AnyElement {
-    let rotate_svg = |svg: gpui::Svg| {
+    let rotate_svg = |svg: crate::ui::Glyph| {
         if turn_deg.abs() > 0.01 {
             svg.with_transformation(Transformation::rotate(radians(turn_deg.to_radians())))
         } else {

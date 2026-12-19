@@ -18,7 +18,7 @@ pub(super) struct Prefix {
 struct Layout {
     width: Pixels,
     viewport: Pixels,
-    fonts: [&'static str; 3],
+    fonts: [&'static str; 6],
     sizes: [f32; 3],
     wrap: bool,
     expand_code: bool,
@@ -52,6 +52,9 @@ impl Layout {
                 settings.prose_family(),
                 settings.code_family(),
                 settings.ui_family(),
+                settings.font_family("proseCjk", ""),
+                settings.font_family("codeCjk", ""),
+                settings.font_family("uiCjk", ""),
             ],
             sizes: [ctx.theme.prose, settings.code_px(), ctx.theme.ui],
             wrap: settings.wrap_code_blocks,

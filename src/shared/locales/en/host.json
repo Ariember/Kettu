@@ -1008,6 +1008,14 @@
       }
     }
   },
+  "trae": {
+    "auth": {
+      "personal": "Sign in with a TRAE account",
+      "personalDescription": "Runs `traecli login --personal` in a terminal",
+      "fromApp": "Use the TRAE app's sign-in",
+      "fromAppDescription": "Runs `traecli login --from-app` in a terminal, which takes the account the TRAE app is signed in with"
+    }
+  },
   "claude": {
     "mode": {
       "default": {
@@ -2068,6 +2076,7 @@
     "notHttps": "not https"
   },
   "marketSkills": {
+    "updateChanged": "The installed skill or its update changed. Check for updates again.",
     "nameTaken": "You’ve already added a skill named {{name}}, from {{from}}. Remove that one first: an agent keeps only one of two skills with the same name.",
     "badName": "\"{{name}}\" is not a skill name: lowercase letters, digits and hyphens",
     "noDescription": "The skill {{name}} has no description",

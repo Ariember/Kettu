@@ -1721,7 +1721,12 @@ export class ThemeStore {
    */
   async installMarketplace(
     listingId: unknown,
-    options?: { update?: boolean; use?: boolean },
+    options?: {
+      update?: boolean
+      use?: boolean
+      /** Versions shown on the installed-theme confirmation, when launched from Updates. */
+      reviewed?: { installed: string; offered: string }
+    },
     select: ThemeSelect = this.deps.select,
   ): Promise<ThemeMarketplaceInstallResult> {
     this.pending = null
@@ -1757,6 +1762,11 @@ export class ThemeStore {
     }
     if (listing.id !== listingId || listing.kind !== 'theme' || !VERSION.test(listing.version)) {
       return { status: 'failed', error: { code: 'not-found' } }
+    }
+
+    const reviewed = options?.reviewed
+    if (reviewed && (options?.update !== true || listing.version !== reviewed.offered)) {
+      return { status: 'failed', error: { code: 'mismatch' } }
     }
 
     const versionRes = await ask({ kind: 'version', id: listing.id, version: listing.version })
@@ -1811,6 +1821,9 @@ export class ThemeStore {
     const id = existingForListing ? existingForListing[0] : themeId(read.theme.name)
     const installed = this.find(id)
     const sameListing = this.sources.marketplace.get(id)?.listingId === listing.id
+    if (reviewed && (!installed || existingForListing?.[1].version !== reviewed.installed)) {
+      return { status: 'failed', error: { code: 'mismatch' } }
+    }
     const marketplace: ThemeMarketplaceSource = {
       listingId: listing.id,
       version: listing.version,

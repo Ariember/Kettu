@@ -26,6 +26,88 @@ export async function verifyLiveAccountSync(mod) {
   const reqFailed = { name: 'PreviewError', code: 'request_failed' }
   const restricted = { name: 'PreviewError', code: 'operation_restricted' }
 
+  const preferences = {
+    enabled: true,
+    relayPush: true,
+    settings: false,
+    clientPrefs: true,
+    layout: false,
+    usage: false,
+    terminal: false,
+  }
+  const configure = { action: 'syncConfigure', confirmed: true, revision: 7, preferences }
+  assert.equal(validateSyncWireRequest(configure), 'syncConfigure')
+  for (const invalid of [
+    { ...configure, confirmed: false },
+    { ...configure, preferences: undefined },
+    { ...configure, preferences: { ...preferences, credentials: true } },
+    { ...configure, preferences: { ...preferences, clientRemote: true } },
+    { ...configure, preferences: { ...preferences, terminal: true } },
+    { ...configure, preferences: { ...preferences, enabled: 1 } },
+    { ...configure, hostId: 'peer' },
+  ])
+    assert.throws(() => validateSyncWireRequest(invalid), invalidReq)
+
+  const starter = { settings: true, clientPrefs: true, themes: false }
+  const fresh = { action: 'syncEnableFresh', revision: 3, confirmed: true, starter }
+  assert.equal(validateSyncWireRequest(fresh), 'syncEnableFresh')
+  for (const change of [
+    { confirmed: false },
+    { starter: { ...starter, secrets: true } },
+    { account: secretAccountId },
+  ])
+    assert.throws(() => validateSyncWireRequest({ ...fresh, ...change }), invalidReq)
+  for (const action of ['syncResetReview', 'syncResetVault']) {
+    const command = { action, confirmed: true, revision: 8 }
+    assert.equal(validateSyncWireRequest(command), action)
+    for (const extra of [
+      { confirmed: false },
+      { revision: undefined },
+      { force: true },
+      { accountId: secretAccountId },
+      { backendId: 'kettu-cloud' },
+      { vaultGeneration: 2 },
+    ])
+      assert.throws(() => validateSyncWireRequest({ ...command, ...extra }), invalidReq)
+  }
+  const reset = {
+    action: 'sync',
+    state: 'ready',
+    revision: 9,
+    hasKey: true,
+    preferences,
+    resetReview: true,
+  }
+  assert.deepEqual(projectWireSyncSnapshot(reset), reset)
+  const stats = { objects: 6, domains: 2 }
+  assert.deepEqual(
+    projectWireSyncSnapshot({ ...reset, statistics: { ...stats, secretAccountId } }).statistics,
+    stats,
+  )
+  assert.throws(
+    () => projectWireSyncSnapshot({ ...reset, statistics: { objects: 2, domains: 3 } }),
+    reqFailed,
+  )
+  for (const extra of [
+    { preferences: undefined },
+    { hasKey: false },
+    { problem: 'storage' },
+    { resetReview: 'true' },
+    { resetCompleted: true },
+    { state: 'no-key' },
+  ])
+    assert.throws(() => projectWireSyncSnapshot({ ...reset, ...extra }), reqFailed)
+  const completed = {
+    action: 'sync',
+    state: 'no-key',
+    revision: 10,
+    hasKey: false,
+    resetCompleted: true,
+  }
+  assert.deepEqual(projectWireSyncSnapshot(completed), completed)
+  for (const extra of [{ problem: 'reset-local' }, { hasKey: true }, { resetCompleted: 'true' }])
+    assert.throws(() => projectWireSyncSnapshot({ ...completed, ...extra }), reqFailed)
+
   // 1. Wire request validation
   assert.equal(validateSyncWireRequest(null), null)
   assert.equal(validateSyncWireRequest([]), null)
@@ -69,6 +151,27 @@ export async function verifyLiveAccountSync(mod) {
     { action: 'syncCreate', confirmed: true, revision: 1, extra: 1 },
     { action: 'syncCopy', confirmed: true, revision: 1, recoveryCode: secretCode },
     { action: 'syncNow', confirmed: true, revision: 1, acceptReset: true },
+    { action: 'syncNow', confirmed: true, revision: 1, extras: ['unknown'] },
+    { action: 'syncNow', confirmed: true, revision: 1, extras: ['clientLocal'] },
+    { action: 'syncNow', confirmed: true, revision: 1, extras: ['clientOnly'] },
+    {
+      action: 'syncNow',
+      confirmed: true,
+      revision: 1,
+      extras: ['clientOnly', 'clientPrefs', 'layout'],
+    },
+    {
+      action: 'syncNow',
+      confirmed: true,
+      revision: 1,
+      extras: ['clientPrefs', 'clientRemote', 'clientLocal'],
+    },
+    { action: 'syncRollback', confirmed: true, revision: 1, backup: 0, extras: ['clientPrefs'] },
+    { action: 'syncNow', confirmed: true, revision: 1, extras: ['usage', 'usage'] },
+    { action: 'syncCopy', confirmed: true, revision: 1, extras: ['layout'] },
+    { action: 'syncRollback', confirmed: true, revision: 1, backup: '../path' },
+    { action: 'syncRollback', confirmed: true, revision: 1, backup: 10 },
+    { action: 'syncRollback', confirmed: true, revision: 1 },
     { action: 'syncRestore', confirmed: true, revision: 1 },
     { action: 'syncRestore', confirmed: true, revision: 1, recoveryCode: 123 },
     { action: 'syncRestore', confirmed: true, revision: 1, recoveryCode: 'A'.repeat(1025) },
@@ -106,6 +209,83 @@ export async function verifyLiveAccountSync(mod) {
     problem: 'clipboard',
     copied: true,
   })
+  const configured = { ...projected, preferences, relayAvailable: true, relayFailed: false }
+  assert.deepEqual(projectWireSyncSnapshot({ ...configured, token: secretToken }), configured)
+  for (const bad of [
+    { ...configured, hasKey: false },
+    { ...configured, relayAvailable: secretCode },
+    { ...configured, preferences: { ...preferences, accountId: secretAccountId } },
+    { ...configured, preferences: { ...preferences, clientLocal: true } },
+  ])
+    assert.throws(() => projectWireSyncSnapshot(bad), reqFailed)
+  const rollback = {
+    action: 'syncRollback',
+    confirmed: true,
+    revision: 7,
+    backup: 0,
+    extras: ['layout', 'usage'],
+  }
+  assert.equal(validateSyncWireRequest(rollback), 'syncRollback')
+  const reviewed = {
+    action: 'sync',
+    revision: 8,
+    state: 'error',
+    hasKey: true,
+    problem: 'conflict',
+    clientConflict: { fields: ['general.language', 'appearance.zoom'], usage: false },
+  }
+  assert.deepEqual(
+    projectWireSyncSnapshot({
+      ...reviewed,
+      clientConflict: { ...reviewed.clientConflict, remoteValue: secretCode },
+    }),
+    reviewed,
+  )
+  for (const fields of [
+    ['general.strictPermissions'],
+    ['usage.tokenUnit'],
+    ['appearance.zoom', 'appearance.zoom'],
+    [],
+  ]) {
+    assert.throws(
+      () =>
+        projectWireSyncSnapshot({
+          ...reviewed,
+          clientConflict: { fields, usage: false },
+        }),
+      reqFailed,
+    )
+  }
+  assert.throws(() => projectWireSyncSnapshot({ ...reviewed, state: 'ready' }), reqFailed)
+  assert.equal(
+    validateSyncWireRequest({
+      action: 'syncNow',
+      confirmed: true,
+      revision: 8,
+      extras: ['terminal', 'clientPrefs', 'clientLocal'],
+    }),
+    'syncNow',
+  )
+  const rawMeta = {
+    ...projected,
+    backupCount: 1,
+    backups: [{ createdAt: 12345, sizeBytes: 222, id: secretToken, path: secretAccountId }],
+    usedBytes: 125,
+    quotaBytes: 130,
+    rolledBack: true,
+  }
+  const projectedMeta = projectWireSyncSnapshot(rawMeta)
+  assert.deepEqual(projectedMeta.backups, [{ createdAt: 12345, sizeBytes: 222 }])
+  assert.equal(projectedMeta.rolledBack, true)
+  assert.equal(projectedMeta.usedBytes, 125)
+  assert.equal(projectedMeta.quotaBytes, 130)
+  assert.throws(() => projectWireSyncSnapshot({ ...rawMeta, usedBytes: -1 }), reqFailed)
+  assert.throws(() => projectWireSyncSnapshot({ ...rawMeta, backupCount: 2 }), reqFailed)
+  assert.throws(
+    () =>
+      projectWireSyncSnapshot({ ...rawMeta, backups: [{ createdAt: secretCode, sizeBytes: 1 }] }),
+    reqFailed,
+  )
   const projectedJson = JSON.stringify(projected)
   assert.ok(!projectedJson.includes(secretCode))
   assert.ok(!projectedJson.includes(secretAccountId))
