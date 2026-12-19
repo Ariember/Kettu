@@ -2,7 +2,7 @@ mod access;
 mod agents_page;
 mod catalog;
 mod client_pages;
-mod controls;
+pub(crate) mod controls;
 mod host_pages;
 mod local;
 mod memory;
@@ -929,7 +929,7 @@ impl Settings {
         (base * factor * 2.0).round() / 2.0
     }
 
-    fn row_state(&self) -> RowState<'_> {
+    pub(crate) fn row_state(&self) -> RowState<'_> {
         RowState {
             flashed: self.flashed_row,
             focused: None,

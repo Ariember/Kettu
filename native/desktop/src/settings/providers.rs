@@ -1,20 +1,24 @@
 //! Live Settings > Model providers page backed by `providers_live::State`.
 //! Displays only credential-free metadata from the local host and gates every
-//! agent routing or binding mutation behind an explicit destination confirmation.
+//! provider, credential, model, and routing mutation behind explicit confirmation.
+mod bridge;
+mod forms;
+
 use gpui::{BoxShadow, Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
 
 use super::controls::{
     PillTone, card, danger_btn, empty_state_card, first_group_head, ghost_btn, group_head,
-    page_header, primary_btn, secondary_btn, segmented, status_pill,
+    page_header, primary_btn, secondary_btn, segmented, status_pill, switch_btn,
 };
 use crate::{
     Workbench,
     host::live::mark,
     providers_live::{
-        AgentBinding, ApplySyncMutation, AuthKind, ConnectionState, DefaultSelection, ErrorKind,
-        ModelFilter, ModelSource, ModelSyncPreview, Mutation, ProbeStatus, Protocol,
-        ProviderBalance, ProviderItem, ProviderKind, ProviderModel, ProviderRoute,
-        RouteUnavailableReason, Snapshot, SyncSelection, safe_error_message,
+        AgentBinding, ApplySyncMutation, AuthKind, ConnectionState, DefaultSelection,
+        EndpointKeyPolicy, ErrorKind, ModelFilter, ModelSource, ModelSyncPreview, Mutation,
+        PartialWriteNotice, ProbeStatus, Protocol, ProviderBalance, ProviderItem, ProviderKind,
+        ProviderModel, ProviderRoute, RouteUnavailableReason, Snapshot, SyncSelection,
+        partial_write_message, safe_error_message,
     },
     ui::{Theme, col, icon, row},
 };
@@ -258,7 +262,31 @@ fn destination_label(t: Theme, provider: &ProviderItem) -> String {
     }
 }
 
-fn render_error_banner(t: Theme, code: &str, busy: bool, cx: &mut Context<Workbench>) -> Div {
+fn render_error_banner(
+    t: Theme,
+    code: Option<&str>,
+    partial_write: Option<&PartialWriteNotice>,
+    snapshot: &Snapshot,
+    busy: bool,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let message = if let Some(notice) = partial_write {
+        let target_name = snapshot
+            .providers
+            .iter()
+            .find(|p| p.id == notice.provider_id)
+            .map_or(notice.provider_id.as_str(), |p| p.name.as_str());
+        format!("[{target_name}] {}", partial_write_message(t, notice))
+    } else if let Some(err_code) = code {
+        safe_error_message(t, err_code).to_owned()
+    } else {
+        t.tr(
+            "Could not complete the model provider request on this host.",
+            "无法在本机宿主上完成此模型 API 请求。",
+        )
+        .to_owned()
+    };
+
     let mut actions = row().gap(px(6.)).flex_shrink_0();
     if !busy {
         actions = actions
@@ -301,7 +329,7 @@ fn render_error_banner(t: Theme, code: &str, busy: bool, cx: &mut Context<Workbe
                         .text_size(px(t.ui - 0.5))
                         .line_height(px(18.))
                         .text_color(t.c("settings-warn-ink"))
-                        .child(safe_error_message(t, code)),
+                        .child(SharedString::from(message)),
                 ),
         )
         .child(actions)
@@ -672,16 +700,341 @@ fn render_confirmation_card(
             };
             (heading, summary, warning, false)
         }
+        Mutation::CreateProvider(create) => {
+            let hosts = create.destinations.join(", ");
+            let protos: Vec<Protocol> = create.endpoints.iter().map(|(p, _)| *p).collect();
+            let proto_line = format_protocols_line(&protos);
+            let auth_line = auth_kind_label(t, create.auth_kind);
+            let key_line = if create.has_api_key {
+                t.tr("With masked API key", "附带单向掩码密钥")
+            } else {
+                t.tr("No API key", "无密钥")
+            };
+            let heading = if t.zh {
+                format!("确认添加模型 API「{}」", create.name)
+            } else {
+                format!("Confirm adding model provider \"{}\"", create.name)
+            };
+            let summary = if t.zh {
+                format!(
+                    "目标主机：{hosts} · 协议：{proto_line} · 鉴权：{auth_line} · {key_line} · 初始模型 {} 个",
+                    create.models.len()
+                )
+            } else {
+                format!(
+                    "Destination: {hosts} · Protocols: {proto_line} · Auth: {auth_line} · {key_line} · {} initial models",
+                    create.models.len()
+                )
+            };
+            let dest_kind = if create.is_local {
+                t.tr("local host", "本机地址")
+            } else {
+                t.tr("external host", "外部主机")
+            };
+            let warning = if t.zh {
+                format!(
+                    "确认后将写入本机宿主服务商库（{dest_kind}）；输入的密钥仅通过私有管道提交一次并立即清空输入框，不会自动发起探测或更改智能体绑定。"
+                )
+            } else {
+                format!(
+                    "Saves into the local host provider library ({dest_kind}). Any entered API key is sent once over the private host pipe and cleared from the UI immediately. Does not auto-probe or change agent bindings."
+                )
+            };
+            (heading, summary, warning, false)
+        }
+        Mutation::UpdateProvider(update) => {
+            let p = provider?;
+            let heading = if t.zh {
+                format!("确认保存对「{}」的更改", p.name)
+            } else {
+                format!("Confirm saving changes to \"{}\"", p.name)
+            };
+            let mut summary_parts = Vec::new();
+            if let Some(name) = &update.name {
+                summary_parts.push(if t.zh {
+                    format!("新名称：{name}")
+                } else {
+                    format!("New name: {name}")
+                });
+            }
+            if let Some(auth) = update.auth_kind {
+                summary_parts.push(if t.zh {
+                    format!("鉴权：{}", auth_kind_label(t, auth))
+                } else {
+                    format!("Auth: {}", auth_kind_label(t, auth))
+                });
+            }
+            if let Some(eps) = &update.endpoints {
+                let hosts = update.destinations.join(", ");
+                let protos: Vec<Protocol> = eps.iter().map(|(proto, _)| *proto).collect();
+                let scope = if update.is_local == Some(true) {
+                    t.tr("local", "本机")
+                } else {
+                    t.tr("external", "外部")
+                };
+                summary_parts.push(if t.zh {
+                    format!(
+                        "目标主机（{scope}）：{hosts}（{}）",
+                        format_protocols_line(&protos)
+                    )
+                } else {
+                    format!(
+                        "Target hosts ({scope}): {hosts} ({})",
+                        format_protocols_line(&protos)
+                    )
+                });
+            }
+            let summary = summary_parts.join(" · ");
+            let warning = if update.endpoints.is_some() {
+                let mut notes = Vec::new();
+                match update.endpoint_key_policy {
+                    Some(EndpointKeyPolicy::Clear) if update.had_stored_key => {
+                        notes.push(t.tr(
+                            "The previous stored API key will be cleared BEFORE saving the new address so it is never sent to a different host.",
+                            "为杜绝将旧凭据发往新地址，宿主会先清除旧密钥再保存新地址。",
+                        ));
+                    }
+                    Some(EndpointKeyPolicy::Replace) => {
+                        notes.push(t.tr(
+                            "If the address changed, the old key is cleared before saving the new address and storing your newly entered masked key; in-place replacement keeps the old key intact until the new key succeeds.",
+                            "若地址有变更，宿主会先清除旧密钥、保存新地址再写入新密钥；未更换地址时不会先清空旧密钥。",
+                        ));
+                    }
+                    _ => {}
+                }
+                if update.clear_address_bound_config {
+                    if update.had_custom_headers && update.had_balance_spec {
+                        notes.push(t.tr(
+                            "Existing custom headers and balance endpoint settings will be cleared so old tokens are never reused across addresses.",
+                            "已有自定义请求头与余额接口配置将随地址变更自动清除，防止旧令牌跨地址复用。",
+                        ));
+                    } else if update.had_custom_headers {
+                        notes.push(t.tr(
+                            "Existing custom headers will be cleared so old tokens are never reused across addresses.",
+                            "已有自定义请求头将随地址变更自动清除，防止旧令牌跨地址复用。",
+                        ));
+                    } else if update.had_balance_spec {
+                        notes.push(t.tr(
+                            "Existing balance endpoint configuration will be cleared on address change.",
+                            "已有余额接口配置将随地址变更自动清除。",
+                        ));
+                    }
+                }
+                if notes.is_empty() {
+                    t.tr(
+                        "Updates endpoint configuration on the local host without auto-probing.",
+                        "将更新本机宿主中的接口配置，不会自动发起探测。",
+                    )
+                    .to_owned()
+                } else {
+                    notes.join(" ")
+                }
+            } else {
+                t.tr(
+                    "Updates metadata on the local host while keeping existing endpoints and stored credentials unchanged.",
+                    "仅更新本机宿主中的服务商元信息，保留现有地址与已存凭据不变。",
+                )
+                .to_owned()
+            };
+            (heading, summary, warning, false)
+        }
+        Mutation::SetKey { .. } => {
+            let p = provider?;
+            let host = destination_label(t, p);
+            let heading = if p.key_configured {
+                if t.zh {
+                    format!("确认替换「{}」的 API 密钥", p.name)
+                } else {
+                    format!("Confirm replacing API key for \"{}\"", p.name)
+                }
+            } else if t.zh {
+                format!("确认为「{}」保存 API 密钥", p.name)
+            } else {
+                format!("Confirm saving API key for \"{}\"", p.name)
+            };
+            let summary = if t.zh {
+                format!(
+                    "目标主机：{host} · 鉴权：{}",
+                    auth_kind_label(t, p.auth_kind)
+                )
+            } else {
+                format!(
+                    "Target host: {host} · Auth: {}",
+                    auth_kind_label(t, p.auth_kind)
+                )
+            };
+            let warning = t
+                .tr(
+                    "Sends the masked API key once over the private host pipe and clears the input immediately. Replacing an existing key without changing the address never clears the old key beforehand.",
+                    "单向掩码密钥仅通过私有管道提交一次并立即清空输入框。未变更地址的纯替换流程不会先清空旧密钥。",
+                )
+                .to_owned();
+            (heading, summary, warning, false)
+        }
+        Mutation::ClearKey { .. } => {
+            let p = provider?;
+            let host = destination_label(t, p);
+            let heading = if t.zh {
+                format!("确认清除「{}」的已存密钥", p.name)
+            } else {
+                format!("Confirm clearing stored API key for \"{}\"", p.name)
+            };
+            let summary = if t.zh {
+                format!("目标主机：{host}")
+            } else {
+                format!("Target host: {host}")
+            };
+            let warning = t
+                .tr(
+                    "Removes the stored credential from the local host. Requests to endpoints that require authentication will fail until a new key is set.",
+                    "将从本机宿主中移除已存储的密钥。若上游接口需要鉴权，重新设置密钥前请求将失败。",
+                )
+                .to_owned();
+            (heading, summary, warning, true)
+        }
+        Mutation::ToggleModel {
+            model_id, enabled, ..
+        } => {
+            let p = provider?;
+            let heading = if *enabled {
+                if t.zh {
+                    format!("确认在「{}」中启用模型 {model_id}", p.name)
+                } else {
+                    format!("Confirm enabling model {model_id} on \"{}\"", p.name)
+                }
+            } else if t.zh {
+                format!("确认在「{}」中停用模型 {model_id}", p.name)
+            } else {
+                format!("Confirm disabling model {model_id} on \"{}\"", p.name)
+            };
+            let summary = if t.zh {
+                format!("服务商：{} · 模型：{model_id}", p.name)
+            } else {
+                format!("Provider: {} · Model: {model_id}", p.name)
+            };
+            let warning = if *enabled {
+                t.tr(
+                    "This model will appear in session model menus for compatible bound agents.",
+                    "启用后，该模型会出现在已绑定兼容智能体的模型菜单中。",
+                )
+                .to_owned()
+            } else {
+                t.tr(
+                    "Hides this model from session model menus. Models referenced by active bindings or defaults remain protected.",
+                    "停用后将从会话模型菜单中隐藏；已被默认或绑定引用的模型受保护。",
+                )
+                .to_owned()
+            };
+            (heading, summary, warning, false)
+        }
+        Mutation::UpsertModel(upsert) => {
+            let p = provider?;
+            let heading = if upsert.is_edit {
+                if t.zh {
+                    format!("确认保存「{}」模型 {} 的修改", p.name, upsert.model.id)
+                } else {
+                    format!(
+                        "Confirm updating model {} on \"{}\"",
+                        upsert.model.id, p.name
+                    )
+                }
+            } else if t.zh {
+                format!("确认为「{}」添加模型 {}", p.name, upsert.model.id)
+            } else {
+                format!("Confirm adding model {} to \"{}\"", upsert.model.id, p.name)
+            };
+            let ctx_text = upsert
+                .model
+                .context_window
+                .map(format_context_tokens)
+                .unwrap_or_else(|| t.tr("auto", "默认").to_owned());
+            let summary = if t.zh {
+                format!(
+                    "模型 ID：{} · 上下文：{ctx_text} · {}",
+                    upsert.model.id,
+                    if upsert.model.enabled {
+                        "已启用"
+                    } else {
+                        "未启用"
+                    }
+                )
+            } else {
+                format!(
+                    "Model ID: {} · Context: {ctx_text} · {}",
+                    upsert.model.id,
+                    if upsert.model.enabled {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
+                )
+            };
+            let warning = t
+                .tr(
+                    "Updates the provider’s model catalog on the local host without changing active agent defaults.",
+                    "将更新本机宿主中该服务商的模型列表，不会更改当前智能体默认路由。",
+                )
+                .to_owned();
+            (heading, summary, warning, false)
+        }
+        Mutation::RemoveModel { model_id, .. } => {
+            let p = provider?;
+            let heading = if t.zh {
+                format!("确认从「{}」移除模型 {model_id}", p.name)
+            } else {
+                format!("Confirm removing model {model_id} from \"{}\"", p.name)
+            };
+            let summary = if t.zh {
+                format!("服务商：{} · 模型：{model_id}", p.name)
+            } else {
+                format!("Provider: {} · Model: {model_id}", p.name)
+            };
+            let warning = t
+                .tr(
+                    "Removes this model entry from the local host provider configuration. You can add or sync it again later.",
+                    "将从本机宿主的服务商配置中移除此模型条目，后续仍可手动添加或同步恢复。",
+                )
+                .to_owned();
+            (heading, summary, warning, true)
+        }
+        Mutation::RemoveProvider { .. } => {
+            let p = provider?;
+            let host = destination_label(t, p);
+            let heading = if t.zh {
+                format!("确认移除模型 API「{}」", p.name)
+            } else {
+                format!("Confirm removing model provider \"{}\"", p.name)
+            };
+            let summary = if t.zh {
+                format!("目标主机：{host} · 模型 {} 个", p.total_model_count)
+            } else {
+                format!("Target host: {host} · {} models", p.total_model_count)
+            };
+            let warning = t
+                .tr(
+                    "Permanently removes this provider and any stored API key for it from the local host.",
+                    "将从本机宿主中永久移除该服务商及其已存储的 API 密钥。",
+                )
+                .to_owned();
+            (heading, summary, warning, true)
+        }
     };
 
     let confirm_btn = if destructive {
+        let destructive_label = match mutation {
+            Mutation::Unbind { .. } => t.tr("Confirm unbind", "确认解绑"),
+            Mutation::ClearKey { .. } => t.tr("Confirm clear key", "确认清除密钥"),
+            Mutation::RemoveModel { .. } => t.tr("Confirm remove model", "确认移除模型"),
+            Mutation::RemoveProvider { .. } => t.tr("Confirm remove", "确认移除"),
+            _ => t.tr("Confirm", "确认"),
+        };
         danger_btn(
             t,
             "live-providers-confirm-mutation",
-            t.tr("Confirm unbind", "确认解绑"),
+            destructive_label,
             true,
             cx,
-            |this, _, cx| this.confirm_provider_mutation(cx),
+            |this, window, cx| this.confirm_provider_mutation(window, cx),
         )
     } else {
         primary_btn(
@@ -690,7 +1043,7 @@ fn render_confirmation_card(
             t.tr("Confirm change", "确认更改"),
             Some("CheckmarkCircle02Icon"),
             cx,
-            |this, _, cx| this.confirm_provider_mutation(cx),
+            |this, window, cx| this.confirm_provider_mutation(window, cx),
         )
     };
 
@@ -702,7 +1055,7 @@ fn render_confirmation_card(
             "live-providers-cancel-mutation",
             t.tr("Cancel", "取消"),
             cx,
-            |this, _, cx| this.cancel_provider_mutation(cx),
+            |this, window, cx| this.cancel_provider_mutation(window, cx),
         ))
         .child(confirm_btn);
 
@@ -762,7 +1115,26 @@ fn render_confirmation_card(
     )
 }
 
-fn render_model_row(t: Theme, first: bool, model: &ProviderModel) -> Div {
+struct ModelRowCtx<'a> {
+    provider_idx: usize,
+    model_idx: usize,
+    provider: &'a ProviderItem,
+    model: &'a ProviderModel,
+    protected_by: &'a [&'a str],
+    provider_bound: bool,
+}
+
+fn render_model_row(view: ViewCtx, row_ctx: ModelRowCtx<'_>, cx: &mut Context<Workbench>) -> Div {
+    let t = view.t;
+    let ModelRowCtx {
+        provider_idx,
+        model_idx,
+        provider,
+        model,
+        protected_by,
+        provider_bound,
+    } = row_ctx;
+    let first = model_idx == 0;
     let display_name = model.name.as_deref().unwrap_or(&model.id);
     let mut tags = row().gap(px(6.)).flex_wrap();
     if model.missing_upstream {
@@ -778,6 +1150,13 @@ fn render_model_row(t: Theme, first: bool, model: &ProviderModel) -> Div {
             t,
             PillTone::Neutral,
             t.tr("Disabled", "未启用"),
+        ));
+    }
+    if !protected_by.is_empty() {
+        tags = tags.child(status_pill(
+            t,
+            PillTone::Warning,
+            t.tr("Protected", "受保护"),
         ));
     }
     if model.recommended {
@@ -806,41 +1185,112 @@ fn render_model_row(t: Theme, first: bool, model: &ProviderModel) -> Div {
         );
     }
 
-    row()
-        .py(px(8.))
-        .px(px(12.))
-        .gap(px(10.))
-        .justify_between()
-        .when(!first, |el| {
-            el.border_t_1().border_color(t.c("border-subtle"))
-        })
+    let mut right = row().gap(px(6.)).flex_wrap().child(tags);
+    if !provider.is_read_only() && !view.busy {
+        let key = provider_idx * 512 + model_idx;
+        let can_toggle = !model.enabled || protected_by.is_empty();
+        let toggle_pid = provider.id.clone();
+        let toggle_mid = model.id.clone();
+        let next_enabled = !model.enabled;
+        right = right.child(switch_btn(
+            t,
+            ("live-model-toggle", key),
+            model.enabled,
+            !can_toggle,
+            cx,
+            move |this, _, cx| {
+                this.stage_provider_mutation(
+                    Mutation::ToggleModel {
+                        provider_id: toggle_pid.clone(),
+                        model_id: toggle_mid.clone(),
+                        enabled: next_enabled,
+                    },
+                    cx,
+                );
+            },
+        ));
+
+        let edit_pid = provider.id.clone();
+        let edit_mid = model.id.clone();
+        right = right.child(ghost_btn(
+            t,
+            ("live-model-edit", key),
+            t.tr("Edit", "编辑"),
+            cx,
+            move |this, window, cx| {
+                this.open_model_editor(edit_pid.clone(), Some(edit_mid.clone()), window, cx);
+            },
+        ));
+
+        let can_remove = protected_by.is_empty() && (!provider_bound || provider.models.len() > 1);
+        if can_remove {
+            let rm_pid = provider.id.clone();
+            let rm_mid = model.id.clone();
+            right = right.child(ghost_btn(
+                t,
+                ("live-model-remove", key),
+                t.tr("Remove", "移除"),
+                cx,
+                move |this, _, cx| {
+                    this.stage_provider_mutation(
+                        Mutation::RemoveModel {
+                            provider_id: rm_pid.clone(),
+                            model_id: rm_mid.clone(),
+                        },
+                        cx,
+                    );
+                },
+            ));
+        }
+    }
+
+    let info = col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
         .child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(px(t.ui - 0.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("shell-ink"))
-                        .truncate()
-                        .child(SharedString::from(display_name.to_owned())),
-                )
-                .child(
-                    div()
-                        .font_family("JetBrains Mono")
-                        .text_size(px(t.ui - 2.))
-                        .text_color(t.c("shell-muted"))
-                        .truncate()
-                        .child(SharedString::from(format!(
-                            "{} · {}",
-                            model.id,
-                            meta_parts.join(" · ")
-                        ))),
-                ),
+            div()
+                .text_size(px(t.ui - 0.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.c("shell-ink"))
+                .truncate()
+                .child(SharedString::from(display_name.to_owned())),
         )
-        .child(div().flex_shrink_0().child(tags))
+        .child(
+            div()
+                .font_family("JetBrains Mono")
+                .text_size(px(t.ui - 2.))
+                .text_color(t.c("shell-muted"))
+                .truncate()
+                .child(SharedString::from(format!(
+                    "{} · {}",
+                    model.id,
+                    meta_parts.join(" · ")
+                ))),
+        );
+
+    if view.narrow {
+        col()
+            .py(px(8.))
+            .px(px(12.))
+            .gap(px(6.))
+            .when(!first, |el| {
+                el.border_t_1().border_color(t.c("border-subtle"))
+            })
+            .child(info)
+            .child(right)
+    } else {
+        row()
+            .py(px(8.))
+            .px(px(12.))
+            .gap(px(10.))
+            .justify_between()
+            .when(!first, |el| {
+                el.border_t_1().border_color(t.c("border-subtle"))
+            })
+            .child(info)
+            .child(div().flex_shrink_0().child(right))
+    }
 }
 
 fn render_sync_preview_panel(
@@ -1279,6 +1729,13 @@ fn render_provider_detail(
                 t.tr("No key stored", "未存储密钥")
             },
         ));
+    if provider.is_read_only() {
+        meta_pills = meta_pills.child(status_pill(
+            t,
+            PillTone::Warning,
+            t.tr("Read-only (plugin)", "只读（插件托管）"),
+        ));
+    }
     if let Some(ms) = provider.latency_ms {
         meta_pills = meta_pills.child(status_pill(t, PillTone::Neutral, &format!("{ms} ms")));
     }
@@ -1289,8 +1746,54 @@ fn render_provider_detail(
             &format_balance(t, balance),
         ));
     }
+    let bound_agents = snapshot.provider_bound_agents(&provider.id);
     let detail_actions = (!view.busy).then(|| {
         let mut btns = row().gap(px(6.)).flex_wrap();
+        if !provider.is_read_only() {
+            let edit_id = provider.id.clone();
+            btns = btns.child(secondary_btn(
+                t,
+                ("live-provider-edit", provider_idx),
+                t.tr("Edit", "编辑"),
+                Some("PencilEdit02Icon"),
+                cx,
+                move |this, window, cx| {
+                    this.open_edit_provider_editor(edit_id.clone(), window, cx);
+                },
+            ));
+            let key_id = provider.id.clone();
+            btns = btns.child(secondary_btn(
+                t,
+                ("live-provider-key", provider_idx),
+                if provider.key_configured {
+                    t.tr("Replace key", "替换密钥")
+                } else {
+                    t.tr("Set key", "设置密钥")
+                },
+                Some("SquareLock02Icon"),
+                cx,
+                move |this, window, cx| {
+                    this.open_key_editor(key_id.clone(), window, cx);
+                },
+            ));
+            if provider.key_configured {
+                let clear_id = provider.id.clone();
+                btns = btns.child(ghost_btn(
+                    t,
+                    ("live-provider-clear-key", provider_idx),
+                    t.tr("Clear key", "清除密钥"),
+                    cx,
+                    move |this, _, cx| {
+                        this.stage_provider_mutation(
+                            Mutation::ClearKey {
+                                provider_id: clear_id.clone(),
+                            },
+                            cx,
+                        );
+                    },
+                ));
+            }
+        }
         if !provider.protocols.is_empty() {
             let sync_id = provider.id.clone();
             btns = btns.child(secondary_btn(
@@ -1428,6 +1931,24 @@ fn render_provider_detail(
             provider.enabled_model_count, provider.total_model_count
         )
     };
+    let add_model_btn = (!provider.is_read_only() && !view.busy).then(|| {
+        let pid = provider.id.clone();
+        secondary_btn(
+            t,
+            ("live-provider-add-model", provider_idx),
+            t.tr("Add model", "添加模型"),
+            Some("Add01Icon"),
+            cx,
+            move |this, window, cx| {
+                this.open_model_editor(pid.clone(), None, window, cx);
+            },
+        )
+    });
+    let models_controls = row()
+        .gap(px(8.))
+        .flex_wrap()
+        .child(filter_bar)
+        .when_some(add_model_btn, |el, btn| el.child(btn));
     let models_head = if narrow {
         col()
             .gap(px(8.))
@@ -1438,7 +1959,7 @@ fn render_provider_detail(
                     .text_color(t.c("shell-strong"))
                     .child(SharedString::from(models_title)),
             )
-            .child(filter_bar)
+            .child(models_controls)
     } else {
         row()
             .justify_between()
@@ -1450,7 +1971,7 @@ fn render_provider_detail(
                     .text_color(t.c("shell-strong"))
                     .child(SharedString::from(models_title)),
             )
-            .child(filter_bar)
+            .child(models_controls)
     };
     detail = detail.child(models_head);
 
@@ -1493,7 +2014,19 @@ fn render_provider_detail(
             .border_color(t.c("border-subtle"))
             .overflow_hidden();
         for (idx, model) in filtered.iter().take(MAX_VISIBLE_MODELS).enumerate() {
-            list = list.child(render_model_row(t, idx == 0, model));
+            let protected_by = snapshot.model_protected_by(&provider.id, &model.id);
+            list = list.child(render_model_row(
+                view,
+                ModelRowCtx {
+                    provider_idx,
+                    model_idx: idx,
+                    provider,
+                    model,
+                    protected_by: &protected_by,
+                    provider_bound: !bound_agents.is_empty(),
+                },
+                cx,
+            ));
         }
         if filtered.len() > MAX_VISIBLE_MODELS {
             let rest = filtered.len() - MAX_VISIBLE_MODELS;
@@ -1514,6 +2047,45 @@ fn render_provider_detail(
             );
         }
         detail = detail.child(list);
+    }
+
+    if !provider.is_read_only() && !view.busy {
+        let remove_row = if bound_agents.is_empty() {
+            let rm_pid = provider.id.clone();
+            row().justify_end().pt(px(4.)).child(danger_btn(
+                t,
+                ("live-provider-remove", provider_idx),
+                t.tr("Remove provider", "移除服务商"),
+                false,
+                cx,
+                move |this, _, cx| {
+                    this.stage_provider_mutation(
+                        Mutation::RemoveProvider {
+                            provider_id: rm_pid.clone(),
+                        },
+                        cx,
+                    );
+                },
+            ))
+        } else {
+            let agents_list = bound_agents.join(if t.zh { "、" } else { ", " });
+            let hint = if t.zh {
+                format!("已绑定智能体（{agents_list}），请先在下方解绑后再移除服务商。")
+            } else {
+                format!("Bound to {agents_list}. Unbind below before removing this provider.")
+            };
+            row()
+                .pt(px(4.))
+                .gap(px(6.))
+                .child(icon("Shield01Icon", 13., t.c("shell-muted")))
+                .child(
+                    div()
+                        .text_size(px(t.ui - 1.5))
+                        .text_color(t.c("shell-muted"))
+                        .child(SharedString::from(hint)),
+                )
+        };
+        detail = detail.child(remove_row);
     }
 
     detail
@@ -2214,10 +2786,14 @@ fn render_agent_card(
 impl Workbench {
     pub(crate) fn render_live_providers_settings(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         self.load_live_providers(cx);
+        self.load_provider_bridge(cx);
+        if self.live_providers.editor.is_some() {
+            self.ensure_provider_inputs(window, cx);
+        }
         let t = self.theme;
         let narrow = self.settings.narrow_page;
         let ready = self.services_ready();
@@ -2242,15 +2818,24 @@ impl Workbench {
             )
             .into_any_element()
         } else {
-            secondary_btn(
-                t,
-                "live-providers-refresh",
-                t.tr("Refresh", "刷新"),
-                Some("RefreshIcon"),
-                cx,
-                |this, _, cx| this.refresh_live_providers(cx),
-            )
-            .into_any_element()
+            row()
+                .gap(px(8.))
+                .flex_wrap()
+                .child(forms::add_provider_button(
+                    t,
+                    "live-providers-add-header",
+                    true,
+                    cx,
+                ))
+                .child(secondary_btn(
+                    t,
+                    "live-providers-refresh",
+                    t.tr("Refresh", "刷新"),
+                    Some("RefreshIcon"),
+                    cx,
+                    |this, _, cx| this.refresh_live_providers(cx),
+                ))
+                .into_any_element()
         };
 
         let header_text = page_header(
@@ -2300,11 +2885,17 @@ impl Workbench {
         let snapshot = self.live_providers.snapshot.clone();
         let failed = self.live_providers.failed;
         let last_error = self.live_providers.last_error.clone();
+        let partial_write = self.live_providers.partial_write.clone();
         let selected_id = self.live_providers.selected_provider_id.clone();
         let model_filter = self.live_providers.model_filter;
         let confirm = self.live_providers.confirm.clone();
+        let editor = self.live_providers.editor.clone();
+        let form_inputs = editor
+            .as_ref()
+            .map(|_| forms::FormInputs::from_workbench(self));
         let sync_selection = self.live_providers.sync_selection.clone();
         let dismissed_sync_token = self.live_providers.dismissed_sync_token.clone();
+        let bridge_state = bridge::BridgeCardState::from_workbench(self);
 
         let Some(snapshot) = snapshot else {
             if failed {
@@ -2347,8 +2938,15 @@ impl Workbench {
             ));
         };
 
-        if let Some(code) = last_error.as_deref() {
-            page = page.child(render_error_banner(t, code, busy, cx));
+        if last_error.is_some() || partial_write.is_some() {
+            page = page.child(render_error_banner(
+                t,
+                last_error.as_deref(),
+                partial_write.as_ref(),
+                &snapshot,
+                busy,
+                cx,
+            ));
         }
 
         if let Some(mutation) = confirm.as_ref()
@@ -2357,12 +2955,24 @@ impl Workbench {
             page = page.child(banner);
         }
 
+        if let (Some(ed), Some(inputs)) = (editor.as_ref(), form_inputs.as_ref())
+            && let Some(card_el) = forms::render_editor_card(view, &snapshot, ed, inputs, cx)
+        {
+            page = page.child(card_el);
+        }
+
         if snapshot.providers.is_empty() {
             let empty_actions = (!busy).then(|| {
                 row()
                     .gap(px(8.))
                     .flex_wrap()
-                    .child(primary_btn(
+                    .child(forms::add_provider_button(
+                        t,
+                        "live-providers-add-empty",
+                        true,
+                        cx,
+                    ))
+                    .child(secondary_btn(
                         t,
                         "live-providers-scan-empty",
                         t.tr("Scan agent configs", "扫描已有智能体配置"),
@@ -2385,14 +2995,15 @@ impl Workbench {
                 "PlugSocketIcon",
                 t.tr("No model providers configured", "尚未配置模型 API"),
                 t.tr(
-                    "No model providers are configured on this host yet. Scan existing local agent config files to import safely without entering keys here.",
-                    "当前本机宿主中尚未配置模型 API。可按需扫描已有本机智能体配置文件安全导入，无需在此输入密钥。",
+                    "Add a third-party API or local gateway manually, or scan existing local agent config files to import safely.",
+                    "可手动添加第三方模型 API 或本地反代，也可以按需扫描已有本机智能体配置文件安全导入。",
                 ),
                 empty_actions,
             ));
             if snapshot.discovered_checked {
                 page = page.child(render_discovered_section(view, &snapshot, cx));
             }
+            page = page.child(bridge::render_bridge_card(t, narrow, &bridge_state, cx));
             return page;
         }
 
@@ -2420,6 +3031,8 @@ impl Workbench {
                 "将已有服务商绑定到兼容智能体或切换其默认路由。每次更改都会提示目标主机并需要你确认。",
             )),
         ));
+
+        page = page.child(bridge::render_bridge_card(t, narrow, &bridge_state, cx));
 
         if snapshot.agents.is_empty() {
             page = page.child(empty_state_card(

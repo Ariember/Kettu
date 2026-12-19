@@ -1,17 +1,19 @@
-use gpui::{Context, Div, div, prelude::*, px};
+use gpui::{Context, Div, Window, div, prelude::*, px};
 
 use crate::{
     Page, Pane, Workbench,
     settings::controls::{
-        PillTone, card, first_group_head, ghost_btn, group_head, page_header, segmented,
-        setting_block_row, setting_row, switch_btn,
+        card, first_group_head, ghost_btn, group_head, page_header, segmented, setting_block_row,
+        setting_row, switch_btn,
     },
     ui::{col, row},
 };
 
-use super::controls::status_row;
-
-pub(super) fn render(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
+pub(super) fn render(
+    this: &mut Workbench,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
     let t = this.theme;
     let state = this.settings.row_state();
     let term_pt = this.settings.terminal_font_size;
@@ -212,23 +214,5 @@ pub(super) fn render(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
                     ))
                 }),
         )
-        .child(group_head(
-            t,
-            t.tr("SSH servers", "SSH 服务器"),
-            None,
-            None,
-            None,
-        ))
-        .child(card(t, false).child(status_row(
-            this,
-            "devtools-ssh-enabled",
-            true,
-            t.tr("Managed SSH servers", "托管 SSH 服务器"),
-            t.tr(
-                "Adding SSH servers, storing credentials, and viewing audit logs are not available here yet.",
-                "暂不支持在此管理 SSH 服务器、凭据与审计日志。",
-            ),
-            PillTone::Neutral,
-            t.tr("Unavailable", "暂不可用"),
-        )))
+        .child(this.render_live_ssh_section(window, cx))
 }

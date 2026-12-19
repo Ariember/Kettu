@@ -51,6 +51,7 @@ mod sideagents_live;
 mod sidebar;
 mod sidechat;
 mod split;
+mod ssh_live;
 mod surfaces;
 mod tasks_live;
 mod terminal_live;
@@ -289,6 +290,7 @@ struct Workbench {
     live_routines: routines_live::State,
     live_settings: settings_live::State,
     live_sideagents: sideagents_live::State,
+    live_ssh: ssh_live::State,
     live_tasks: tasks_live::State,
     live_terminal: terminal_live::State,
     live_turnundo: turnundo_live::State,
@@ -436,6 +438,7 @@ impl Workbench {
             live_routines: Default::default(),
             live_settings: settings_live::State::new(options),
             live_sideagents: Default::default(),
+            live_ssh: Default::default(),
             live_tasks: Default::default(),
             live_terminal: Default::default(),
             live_turnundo: Default::default(),

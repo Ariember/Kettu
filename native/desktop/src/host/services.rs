@@ -26,6 +26,8 @@ enum Service {
     Memory,
     Options,
     Projects,
+    #[serde(rename = "providerBridge")]
+    ProviderBridge,
     Providers,
     Queueundo,
     Recovery,
@@ -37,6 +39,7 @@ enum Service {
     Sessions,
     Settings,
     Sideagents,
+    Ssh,
     Tasks,
     Terminal,
     Turnundo,
@@ -121,6 +124,7 @@ impl Workbench {
             Service::Memory => self.receive_memory(id, token, result, window, cx),
             Service::Options => self.receive_options(id, token, result, window, cx),
             Service::Projects => self.receive_projects(id, token, result, cx),
+            Service::ProviderBridge => self.receive_provider_bridge(id, token, result, window, cx),
             Service::Providers => self.receive_providers(id, token, result, window, cx),
             Service::Queueundo => self.receive_queueundo(id, token, result, window, cx),
             Service::Recovery => self.receive_recovery(id, token, result, window, cx),
@@ -132,6 +136,7 @@ impl Workbench {
             Service::Sessions => self.receive_sessions(id, token, result, window, cx),
             Service::Settings => self.receive_settings(id, token, result, window, cx),
             Service::Sideagents => self.receive_sideagents(id, token, result, window, cx),
+            Service::Ssh => self.receive_ssh(id, token, result, window, cx),
             Service::Tasks => self.receive_tasks(id, token, result, window, cx),
             Service::Terminal => self.receive_terminal(id, token, result, window, cx),
             Service::Turnundo => self.receive_turnundo(id, token, result, window, cx),
@@ -164,6 +169,7 @@ impl Workbench {
         self.live_roles = Default::default();
         self.live_memory = Default::default();
         self.live_providers = Default::default();
+        self.disconnect_provider_bridge();
         self.live_access = Default::default();
         self.live_worktrees = Default::default();
         self.live_recovery = Default::default();
@@ -178,6 +184,7 @@ impl Workbench {
         self.live_queueundo = Default::default();
         self.live_board = Default::default();
         self.live_linkpreview = Default::default();
+        self.live_ssh = Default::default();
     }
 }
 
@@ -250,6 +257,8 @@ mod tests {
             ("board", Service::Board),
             ("drafts", Service::Drafts),
             ("linkpreview", Service::Linkpreview),
+            ("ssh", Service::Ssh),
+            ("providerBridge", Service::ProviderBridge),
         ] {
             let frame: Response = serde_json::from_value(json!({
                 "v": 1,
@@ -286,6 +295,9 @@ mod tests {
             "sessions.taskOutput",
             "sessions.stopTask",
             "links.preview",
+            "ssh.probe",
+            "providerBridge.install",
+            "providerbridge",
         ] {
             assert!(
                 serde_json::from_value::<Response>(json!({

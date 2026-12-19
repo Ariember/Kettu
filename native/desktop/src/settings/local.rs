@@ -124,7 +124,7 @@ pub(super) fn section(
         LiveRoute::Remote => Some(this.render_live_access_settings(window, cx)),
         LiveRoute::Workflows => Some(workflows(this, cx)),
         LiveRoute::Bots => Some(bots(this, cx)),
-        LiveRoute::Devtools => Some(devtools::render(this, cx)),
+        LiveRoute::Devtools => Some(devtools::render(this, window, cx)),
         LiveRoute::Advanced => Some(system::advanced(this, cx)),
         LiveRoute::Updates => Some(system::updates(this, cx)),
         LiveRoute::About => Some(system::about(this, cx)),

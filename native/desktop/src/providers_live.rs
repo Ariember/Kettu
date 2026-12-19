@@ -1,12 +1,30 @@
 //! Live model providers state and host service bridge for GPUI `--live` mode.
-//! Only safe, credential-free provider metadata crosses the pipe; all binding and
-//! default-route changes require explicit user confirmation before dispatch.
-use crate::{Workbench, ui::Theme};
-use gpui::{Context, Window};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+//! Only safe, credential-free provider metadata crosses back from the host; optional API keys
+//! are accepted strictly through a one-way masked input on explicit confirmation and never
+//! persisted in UI state, logs, or responses.
+mod bridge;
+mod draft;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+use std::collections::BTreeMap;
+
+use crate::{Workbench, ui::Theme};
+use gpui::{AppContext as _, Context, Entity, Subscription, Window};
+use gpui_component::input::{InputEvent, InputState};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+pub(crate) use bridge::{
+    BridgeInstallConfirm, BridgePhase, BridgeSnapshot, BridgeState, progress_percent,
+    safe_bridge_reason,
+};
+pub(crate) use draft::{
+    CreateProviderMutation, DraftError, EndpointKeyPolicy, ModelDraftInput, ModelInput,
+    ProtocolFlags, UpdateProviderMutation, UpsertModelMutation, endpoints_to_wire,
+    parse_initial_models, validate_api_key, validate_endpoints_draft, validate_model_draft,
+    validate_provider_name,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Protocol {
     Anthropic,
@@ -16,6 +34,17 @@ pub(crate) enum Protocol {
 }
 
 impl Protocol {
+    pub(crate) const ALL: [Self; 4] = [Self::Anthropic, Self::Chat, Self::Responses, Self::Gemini];
+
+    pub(crate) fn wire_key(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Chat => "chat",
+            Self::Responses => "responses",
+            Self::Gemini => "gemini",
+        }
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Anthropic => "Anthropic",
@@ -44,7 +73,7 @@ pub(crate) enum ProviderKind {
     Plugin,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum AuthKind {
     Bearer,
@@ -139,13 +168,21 @@ pub(crate) struct ProviderItem {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) kind: ProviderKind,
+    #[serde(default)]
+    pub(crate) read_only: bool,
     pub(crate) is_local: bool,
     #[serde(default)]
     pub(crate) host_label: Option<String>,
     #[serde(default)]
+    pub(crate) protocol_hosts: BTreeMap<Protocol, String>,
+    #[serde(default)]
     pub(crate) protocols: Vec<Protocol>,
     pub(crate) auth_kind: AuthKind,
     pub(crate) key_configured: bool,
+    #[serde(default)]
+    pub(crate) has_custom_headers: bool,
+    #[serde(default)]
+    pub(crate) has_balance_spec: bool,
     pub(crate) status: ConnectionState,
     #[serde(default)]
     pub(crate) error_kind: Option<ErrorKind>,
@@ -159,6 +196,12 @@ pub(crate) struct ProviderItem {
     pub(crate) total_model_count: usize,
     #[serde(default)]
     pub(crate) models: Vec<ProviderModel>,
+}
+
+impl ProviderItem {
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only || self.kind == ProviderKind::Plugin
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -197,6 +240,10 @@ pub(crate) struct AgentBinding {
     pub(crate) provider_id: String,
     #[serde(default)]
     pub(crate) main_model: Option<String>,
+    #[serde(default)]
+    pub(crate) fast_model: Option<String>,
+    #[serde(default)]
+    pub(crate) subagent_model: Option<String>,
     pub(crate) convert: bool,
     pub(crate) terminal_enabled: bool,
     pub(crate) route: ProviderRoute,
@@ -310,6 +357,20 @@ pub(crate) struct ApplySyncMutation {
     pub(crate) remove_ids: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PartialWriteStage {
+    EndpointsFailed,
+    NewKeyFailed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PartialWriteNotice {
+    pub(crate) provider_id: String,
+    pub(crate) stage: PartialWriteStage,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
@@ -324,6 +385,56 @@ pub(crate) struct Snapshot {
     pub(crate) discovered: Vec<DiscoveredProvider>,
     #[serde(default)]
     pub(crate) sync_preview: Option<ModelSyncPreview>,
+    #[serde(default)]
+    pub(crate) partial_write: Option<PartialWriteNotice>,
+}
+
+impl Snapshot {
+    pub(crate) fn provider_bound_agents(&self, provider_id: &str) -> Vec<&str> {
+        let mut names = Vec::new();
+        for agent in &self.agents {
+            let referenced = agent.bindings.iter().any(|b| b.provider_id == provider_id)
+                || matches!(
+                    &agent.default_selection,
+                    Some(DefaultSelection::Provider { provider_id: pid, .. }) if pid == provider_id
+                );
+            if referenced && !names.contains(&agent.name.as_str()) {
+                names.push(agent.name.as_str());
+            }
+        }
+        names
+    }
+
+    pub(crate) fn model_protected_by(&self, provider_id: &str, model_id: &str) -> Vec<&str> {
+        let mut names = Vec::new();
+        for agent in &self.agents {
+            let mut hits = false;
+            if let Some(DefaultSelection::Provider {
+                provider_id: pid,
+                model: Some(m),
+            }) = &agent.default_selection
+                && pid == provider_id
+                && m == model_id
+            {
+                hits = true;
+            }
+            for binding in &agent.bindings {
+                if binding.provider_id != provider_id {
+                    continue;
+                }
+                if binding.main_model.as_deref() == Some(model_id)
+                    || binding.fast_model.as_deref() == Some(model_id)
+                    || binding.subagent_model.as_deref() == Some(model_id)
+                {
+                    hits = true;
+                }
+            }
+            if hits && !names.contains(&agent.name.as_str()) {
+                names.push(agent.name.as_str());
+            }
+        }
+        names
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -366,10 +477,63 @@ pub(crate) enum Mutation {
         provider_id: String,
     },
     ApplyModelSync(Box<ApplySyncMutation>),
+    CreateProvider(Box<CreateProviderMutation>),
+    UpdateProvider(Box<UpdateProviderMutation>),
+    SetKey {
+        provider_id: String,
+    },
+    ClearKey {
+        provider_id: String,
+    },
+    ToggleModel {
+        provider_id: String,
+        model_id: String,
+        enabled: bool,
+    },
+    UpsertModel(Box<UpsertModelMutation>),
+    RemoveModel {
+        provider_id: String,
+        model_id: String,
+    },
+    RemoveProvider {
+        provider_id: String,
+    },
 }
 
 impl Mutation {
+    pub(crate) fn needs_secret_input(&self) -> bool {
+        match self {
+            Self::CreateProvider(c) => c.has_api_key,
+            Self::UpdateProvider(u) => u.endpoint_key_policy == Some(EndpointKeyPolicy::Replace),
+            Self::SetKey { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_editor_mutation(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateProvider(_)
+                | Self::UpdateProvider(_)
+                | Self::SetKey { .. }
+                | Self::UpsertModel(_)
+        )
+    }
+
     pub(crate) fn payload(&self) -> Value {
+        self.build_payload(None)
+    }
+
+    pub(crate) fn payload_with_secret(&self, api_key: Option<&str>) -> Option<Value> {
+        if self.needs_secret_input() {
+            let validated = validate_api_key(api_key.unwrap_or_default(), true).ok()??;
+            Some(self.build_payload(Some(&validated)))
+        } else {
+            Some(self.build_payload(None))
+        }
+    }
+
+    fn build_payload(&self, api_key: Option<&str>) -> Value {
         match self {
             Self::Bind {
                 agent_id,
@@ -445,6 +609,98 @@ impl Mutation {
                 "removeIds": apply.remove_ids,
                 "confirmed": true,
             }),
+            Self::CreateProvider(create) => {
+                let mut map = Map::new();
+                map.insert("action".to_owned(), json!("createProvider"));
+                map.insert("name".to_owned(), json!(create.name));
+                map.insert("endpoints".to_owned(), endpoints_to_wire(&create.endpoints));
+                map.insert("authKind".to_owned(), json!(create.auth_kind));
+                if !create.models.is_empty() {
+                    let models: Vec<Value> =
+                        create.models.iter().map(ModelInput::to_wire).collect();
+                    map.insert("models".to_owned(), Value::Array(models));
+                }
+                if create.has_api_key
+                    && let Some(secret) = api_key
+                {
+                    map.insert("apiKey".to_owned(), Value::String(secret.to_owned()));
+                }
+                map.insert("confirmed".to_owned(), Value::Bool(true));
+                Value::Object(map)
+            }
+            Self::UpdateProvider(update) => {
+                let mut map = Map::new();
+                map.insert("action".to_owned(), json!("updateProvider"));
+                map.insert("providerId".to_owned(), json!(update.provider_id));
+                if let Some(name) = &update.name {
+                    map.insert("name".to_owned(), json!(name));
+                }
+                if let Some(endpoints) = &update.endpoints {
+                    map.insert("endpoints".to_owned(), endpoints_to_wire(endpoints));
+                }
+                if let Some(auth_kind) = update.auth_kind {
+                    map.insert("authKind".to_owned(), json!(auth_kind));
+                }
+                if let Some(policy) = update.endpoint_key_policy {
+                    map.insert("endpointKeyPolicy".to_owned(), json!(policy.as_wire()));
+                    if policy == EndpointKeyPolicy::Replace
+                        && let Some(secret) = api_key
+                    {
+                        map.insert("apiKey".to_owned(), Value::String(secret.to_owned()));
+                    }
+                }
+                if update.clear_address_bound_config {
+                    map.insert("clearAddressBoundConfig".to_owned(), Value::Bool(true));
+                }
+                map.insert("confirmed".to_owned(), Value::Bool(true));
+                Value::Object(map)
+            }
+            Self::SetKey { provider_id } => {
+                let mut map = Map::new();
+                map.insert("action".to_owned(), json!("setKey"));
+                map.insert("providerId".to_owned(), json!(provider_id));
+                if let Some(secret) = api_key {
+                    map.insert("apiKey".to_owned(), Value::String(secret.to_owned()));
+                }
+                map.insert("confirmed".to_owned(), Value::Bool(true));
+                Value::Object(map)
+            }
+            Self::ClearKey { provider_id } => json!({
+                "action": "clearKey",
+                "providerId": provider_id,
+                "confirmed": true,
+            }),
+            Self::ToggleModel {
+                provider_id,
+                model_id,
+                enabled,
+            } => json!({
+                "action": "toggleModel",
+                "providerId": provider_id,
+                "modelId": model_id,
+                "enabled": enabled,
+                "confirmed": true,
+            }),
+            Self::UpsertModel(upsert) => json!({
+                "action": "upsertModel",
+                "providerId": upsert.provider_id,
+                "model": upsert.model.to_wire(),
+                "confirmed": true,
+            }),
+            Self::RemoveModel {
+                provider_id,
+                model_id,
+            } => json!({
+                "action": "removeModel",
+                "providerId": provider_id,
+                "modelId": model_id,
+                "confirmed": true,
+            }),
+            Self::RemoveProvider { provider_id } => json!({
+                "action": "removeProvider",
+                "providerId": provider_id,
+                "confirmed": true,
+            }),
         }
     }
 
@@ -458,7 +714,15 @@ impl Mutation {
             Self::ImportDiscovered { .. }
             | Self::ProbeProvider { .. }
             | Self::SyncModels { .. }
-            | Self::ApplyModelSync(_) => None,
+            | Self::ApplyModelSync(_)
+            | Self::CreateProvider(_)
+            | Self::UpdateProvider(_)
+            | Self::SetKey { .. }
+            | Self::ClearKey { .. }
+            | Self::ToggleModel { .. }
+            | Self::UpsertModel(_)
+            | Self::RemoveModel { .. }
+            | Self::RemoveProvider { .. } => None,
         }
     }
 
@@ -469,14 +733,99 @@ impl Mutation {
             | Self::SetDefaultProvider { provider_id, .. }
             | Self::SetConvert { provider_id, .. }
             | Self::ProbeProvider { provider_id }
-            | Self::SyncModels { provider_id } => Some(provider_id),
+            | Self::SyncModels { provider_id }
+            | Self::SetKey { provider_id }
+            | Self::ClearKey { provider_id }
+            | Self::ToggleModel { provider_id, .. }
+            | Self::RemoveModel { provider_id, .. }
+            | Self::RemoveProvider { provider_id } => Some(provider_id),
             Self::ApplyModelSync(apply) => Some(&apply.provider_id),
-            Self::SetDefaultOfficial { .. } | Self::ImportDiscovered { .. } => None,
+            Self::UpdateProvider(update) => Some(&update.provider_id),
+            Self::UpsertModel(upsert) => Some(&upsert.provider_id),
+            Self::SetDefaultOfficial { .. }
+            | Self::ImportDiscovered { .. }
+            | Self::CreateProvider(_) => None,
         }
     }
 
     fn still_valid_for(&self, snapshot: &Snapshot) -> bool {
         match self {
+            Self::CreateProvider(_) => true,
+            Self::UpdateProvider(update) => {
+                let Some(provider) = snapshot
+                    .providers
+                    .iter()
+                    .find(|p| p.id == update.provider_id)
+                else {
+                    return false;
+                };
+                if provider.is_read_only() {
+                    return false;
+                }
+                if update.endpoints.is_some() {
+                    if provider.key_configured && update.endpoint_key_policy.is_none() {
+                        return false;
+                    }
+                    if (provider.has_custom_headers || provider.has_balance_spec)
+                        && !update.clear_address_bound_config
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            Self::SetKey { provider_id } => snapshot
+                .providers
+                .iter()
+                .any(|p| p.id == *provider_id && !p.is_read_only()),
+            Self::ClearKey { provider_id } => snapshot
+                .providers
+                .iter()
+                .any(|p| p.id == *provider_id && !p.is_read_only() && p.key_configured),
+            Self::ToggleModel {
+                provider_id,
+                model_id,
+                enabled,
+            } => snapshot.providers.iter().any(|p| {
+                p.id == *provider_id
+                    && !p.is_read_only()
+                    && p.models.iter().any(|m| m.id == *model_id)
+                    && (*enabled
+                        || snapshot
+                            .model_protected_by(provider_id, model_id)
+                            .is_empty())
+            }),
+            Self::UpsertModel(upsert) => snapshot.providers.iter().any(|p| {
+                p.id == upsert.provider_id
+                    && !p.is_read_only()
+                    && upsert
+                        .model
+                        .protocols
+                        .iter()
+                        .all(|proto| p.protocols.contains(proto))
+                    && (upsert.model.enabled
+                        || snapshot
+                            .model_protected_by(&upsert.provider_id, &upsert.model.id)
+                            .is_empty())
+            }),
+            Self::RemoveModel {
+                provider_id,
+                model_id,
+            } => snapshot.providers.iter().any(|p| {
+                p.id == *provider_id
+                    && !p.is_read_only()
+                    && p.models.iter().any(|m| m.id == *model_id)
+                    && snapshot
+                        .model_protected_by(provider_id, model_id)
+                        .is_empty()
+                    && (snapshot.provider_bound_agents(provider_id).is_empty()
+                        || p.models.len() > 1)
+            }),
+            Self::RemoveProvider { provider_id } => snapshot.providers.iter().any(|p| {
+                p.id == *provider_id
+                    && !p.is_read_only()
+                    && snapshot.provider_bound_agents(provider_id).is_empty()
+            }),
             Self::ImportDiscovered { opaque_id } => snapshot
                 .discovered
                 .iter()
@@ -561,10 +910,7 @@ impl Mutation {
                             None => true,
                         }
                     }
-                    Self::ImportDiscovered { .. }
-                    | Self::ProbeProvider { .. }
-                    | Self::SyncModels { .. }
-                    | Self::ApplyModelSync(_) => false,
+                    _ => false,
                 }
             }
         }
@@ -585,17 +931,111 @@ struct Pending {
     kind: PendingKind,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProviderEditor {
+    Create {
+        auth_kind: AuthKind,
+        protocols: ProtocolFlags,
+        validation_error: Option<DraftError>,
+    },
+    Edit {
+        provider_id: String,
+        auth_kind: AuthKind,
+        edit_endpoints: bool,
+        protocols: ProtocolFlags,
+        key_policy: EndpointKeyPolicy,
+        validation_error: Option<DraftError>,
+    },
+    UpdateKey {
+        provider_id: String,
+        validation_error: Option<DraftError>,
+    },
+    Model {
+        provider_id: String,
+        editing_model_id: Option<String>,
+        reasoning: bool,
+        enabled: bool,
+        protocols: ProtocolFlags,
+        validation_error: Option<DraftError>,
+    },
+}
+
+impl ProviderEditor {
+    pub(crate) fn clear_validation_error(&mut self) {
+        match self {
+            Self::Create {
+                validation_error, ..
+            }
+            | Self::Edit {
+                validation_error, ..
+            }
+            | Self::UpdateKey {
+                validation_error, ..
+            }
+            | Self::Model {
+                validation_error, ..
+            } => *validation_error = None,
+        }
+    }
+
+    pub(crate) fn set_validation_error(&mut self, err: DraftError) {
+        match self {
+            Self::Create {
+                validation_error, ..
+            }
+            | Self::Edit {
+                validation_error, ..
+            }
+            | Self::UpdateKey {
+                validation_error, ..
+            }
+            | Self::Model {
+                validation_error, ..
+            } => *validation_error = Some(err),
+        }
+    }
+
+    pub(crate) fn provider_id(&self) -> Option<&str> {
+        match self {
+            Self::Create { .. } => None,
+            Self::Edit { provider_id, .. }
+            | Self::UpdateKey { provider_id, .. }
+            | Self::Model { provider_id, .. } => Some(provider_id),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProviderInputs {
+    pub(crate) name: Option<Entity<InputState>>,
+    pub(crate) url_anthropic: Option<Entity<InputState>>,
+    pub(crate) url_chat: Option<Entity<InputState>>,
+    pub(crate) url_responses: Option<Entity<InputState>>,
+    pub(crate) url_gemini: Option<Entity<InputState>>,
+    pub(crate) initial_models: Option<Entity<InputState>>,
+    pub(crate) secret_key: Option<Entity<InputState>>,
+    pub(crate) model_id: Option<Entity<InputState>>,
+    pub(crate) model_name: Option<Entity<InputState>>,
+    pub(crate) model_context: Option<Entity<InputState>>,
+    subscriptions: Vec<Subscription>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) snapshot: Option<Snapshot>,
     pending: Option<Pending>,
     pub(crate) failed: bool,
     pub(crate) last_error: Option<String>,
+    pub(crate) partial_write: Option<PartialWriteNotice>,
     pub(crate) selected_provider_id: Option<String>,
     pub(crate) model_filter: ModelFilter,
     pub(crate) confirm: Option<Mutation>,
     pub(crate) sync_selection: Option<SyncSelection>,
     pub(crate) dismissed_sync_token: Option<String>,
+    pub(crate) editor: Option<ProviderEditor>,
+    pub(crate) inputs: ProviderInputs,
+    clearing_inputs: bool,
+    pub(crate) bridge: BridgeState,
 }
 
 impl State {
@@ -626,6 +1066,7 @@ impl State {
         project: Option<&str>,
         result: Result<Value, String>,
     ) -> bool {
+        let mut was_mutation_reply = false;
         if token == 0 {
             if id != 0 || (self.snapshot.is_none() && self.pending.is_none()) {
                 return false;
@@ -634,13 +1075,16 @@ impl State {
             let Some(pending) = self.pending.take_if(|p| p.token == token && p.id == id) else {
                 return false;
             };
+            was_mutation_reply = pending.kind == PendingKind::Mutation;
             if project != Some(pending.project.as_str()) {
                 // Active row or project changed while in flight: discard stale reply
                 // and let the new view perform a fresh read. Never replay a write.
                 self.snapshot = None;
                 self.failed = false;
                 self.last_error = None;
+                self.partial_write = None;
                 self.confirm = None;
+                self.editor = None;
                 self.sync_selection = None;
                 self.dismissed_sync_token = None;
                 return true;
@@ -669,7 +1113,7 @@ impl State {
             return token != 0;
         }
 
-        self.apply_snapshot(snapshot);
+        self.apply_snapshot(snapshot, was_mutation_reply);
         true
     }
 
@@ -680,12 +1124,44 @@ impl State {
         }
     }
 
-    fn apply_snapshot(&mut self, snapshot: Snapshot) {
+    fn apply_snapshot(&mut self, snapshot: Snapshot, close_editor_on_success: bool) {
+        let prev_ids: Vec<String> = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.providers.iter().map(|p| p.id.clone()).collect())
+            .unwrap_or_default();
+
         if let Some(selected) = &self.selected_provider_id
             && !snapshot.providers.iter().any(|p| p.id == *selected)
         {
             self.selected_provider_id = None;
         }
+
+        if let Some(notice) = snapshot.partial_write.clone() {
+            self.partial_write = Some(notice);
+        } else if close_editor_on_success {
+            self.partial_write = None;
+        }
+
+        if close_editor_on_success && snapshot.partial_write.is_none() {
+            if matches!(self.editor, Some(ProviderEditor::Create { .. }))
+                && let Some(added) = snapshot
+                    .providers
+                    .iter()
+                    .find(|p| !prev_ids.iter().any(|id| id == &p.id))
+            {
+                self.selected_provider_id = Some(added.id.clone());
+            }
+            self.editor = None;
+        } else if let Some(target_id) = self.editor.as_ref().and_then(ProviderEditor::provider_id)
+            && !snapshot
+                .providers
+                .iter()
+                .any(|p| p.id == target_id && !p.is_read_only())
+        {
+            self.editor = None;
+        }
+
         match &snapshot.sync_preview {
             Some(preview) => {
                 let provider = snapshot
@@ -741,9 +1217,25 @@ impl State {
         {
             self.confirm = None;
         }
+        let is_partial_push = snapshot.partial_write.is_some();
         self.snapshot = Some(snapshot);
         self.failed = false;
-        self.last_error = None;
+        if !is_partial_push {
+            self.last_error = None;
+        }
+    }
+}
+
+pub(crate) fn partial_write_message(t: Theme, notice: &PartialWriteNotice) -> &'static str {
+    match notice.stage {
+        PartialWriteStage::EndpointsFailed => t.tr(
+            "Partial write: the previous API key was cleared for safety, but saving the new endpoint address failed. State has been refreshed; review and retry.",
+            "部分写入：为防止旧凭据发往新地址已先清除旧密钥，但保存新地址失败。状态已刷新，请核对后重试。",
+        ),
+        PartialWriteStage::NewKeyFailed => t.tr(
+            "Partial write: endpoint changes were saved (and any old key was cleared when the address changed), but saving the new API key failed. State has been refreshed; set the new key to finish.",
+            "部分写入：地址变更已保存（地址变动时已先清除旧密钥），但写入新密钥失败。状态已刷新，请重新设置新密钥。",
+        ),
     }
 }
 
@@ -758,8 +1250,8 @@ pub(crate) fn safe_error_message(t: Theme, code: &str) -> &'static str {
             "该智能体当前在本机宿主中不可用。",
         ),
         "operation_restricted" => t.tr(
-            "This route change is not permitted for the current agent configuration.",
-            "当前智能体配置不允许执行此路由更改。",
+            "This change is restricted for the current provider or agent configuration.",
+            "当前服务商或智能体配置不允许执行此更改。",
         ),
         "invalid_request" | "unexpected_field" => t.tr(
             "The provider request was rejected by host validation.",
@@ -792,6 +1284,7 @@ impl Workbench {
             return;
         }
         self.live_providers.confirm = None;
+        self.live_providers.partial_write = None;
         self.request_providers(json!({ "action": "refresh" }), PendingKind::Load, cx);
     }
 
@@ -801,6 +1294,759 @@ impl Workbench {
         }
         self.live_providers.confirm = None;
         self.request_providers(json!({ "action": "discover" }), PendingKind::Discover, cx);
+    }
+
+    fn create_provider_input(
+        &mut self,
+        placeholder: &str,
+        masked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let ph = placeholder.to_owned();
+        let ent = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder(ph);
+            if masked {
+                state = state.masked(true);
+            }
+            state
+        });
+        let sub = cx.subscribe_in(
+            &ent,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if !this.live_providers.clearing_inputs {
+                        if let Some(ed) = this.live_providers.editor.as_mut() {
+                            ed.clear_validation_error();
+                        }
+                        if this
+                            .live_providers
+                            .confirm
+                            .as_ref()
+                            .is_some_and(Mutation::is_editor_mutation)
+                        {
+                            this.live_providers.confirm = None;
+                        }
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                    this.stage_active_provider_editor(window, cx);
+                }
+                _ => {}
+            },
+        );
+        self.live_providers.inputs.subscriptions.push(sub);
+        ent
+    }
+
+    pub(crate) fn ensure_provider_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let t = self.theme;
+        if self.live_providers.inputs.name.is_none() {
+            let ent = self.create_provider_input(
+                t.tr(
+                    "e.g. Company Relay or Local Ollama",
+                    "例如 公司中转站 或 本机 Ollama",
+                ),
+                false,
+                window,
+                cx,
+            );
+            self.live_providers.inputs.name = Some(ent);
+        }
+        if self.live_providers.inputs.url_anthropic.is_none() {
+            let ent = self.create_provider_input("https://api.anthropic.com", false, window, cx);
+            self.live_providers.inputs.url_anthropic = Some(ent);
+        }
+        if self.live_providers.inputs.url_chat.is_none() {
+            let ent = self.create_provider_input("https://api.openai.com/v1", false, window, cx);
+            self.live_providers.inputs.url_chat = Some(ent);
+        }
+        if self.live_providers.inputs.url_responses.is_none() {
+            let ent = self.create_provider_input("https://api.openai.com/v1", false, window, cx);
+            self.live_providers.inputs.url_responses = Some(ent);
+        }
+        if self.live_providers.inputs.url_gemini.is_none() {
+            let ent = self.create_provider_input(
+                "https://generativelanguage.googleapis.com/v1beta",
+                false,
+                window,
+                cx,
+            );
+            self.live_providers.inputs.url_gemini = Some(ent);
+        }
+        if self.live_providers.inputs.initial_models.is_none() {
+            let ent = self.create_provider_input(
+                t.tr(
+                    "Optional: claude-sonnet-4-5, gpt-5 (comma-separated)",
+                    "可选：claude-sonnet-4-5, gpt-5（逗号分隔）",
+                ),
+                false,
+                window,
+                cx,
+            );
+            self.live_providers.inputs.initial_models = Some(ent);
+        }
+        if self.live_providers.inputs.secret_key.is_none() {
+            let ent = self.create_provider_input(
+                t.tr(
+                    "One-way masked input (sent only on confirmation)",
+                    "单向掩码输入（仅确认提交时发送，不留存界面）",
+                ),
+                true,
+                window,
+                cx,
+            );
+            self.live_providers.inputs.secret_key = Some(ent);
+        }
+        if self.live_providers.inputs.model_id.is_none() {
+            let ent = self.create_provider_input(
+                t.tr("e.g. claude-sonnet-4-5", "例如 claude-sonnet-4-5"),
+                false,
+                window,
+                cx,
+            );
+            self.live_providers.inputs.model_id = Some(ent);
+        }
+        if self.live_providers.inputs.model_name.is_none() {
+            let ent = self.create_provider_input(
+                t.tr("Optional display name", "可选显示名称"),
+                false,
+                window,
+                cx,
+            );
+            self.live_providers.inputs.model_name = Some(ent);
+        }
+        if self.live_providers.inputs.model_context.is_none() {
+            let ent = self.create_provider_input("128000", false, window, cx);
+            self.live_providers.inputs.model_context = Some(ent);
+        }
+    }
+
+    fn set_provider_input_value(
+        &mut self,
+        ent: Option<Entity<InputState>>,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ent) = ent {
+            self.live_providers.clearing_inputs = true;
+            ent.update(cx, |s, cx| s.set_value(value, window, cx));
+            self.live_providers.clearing_inputs = false;
+        }
+    }
+
+    pub(crate) fn clear_provider_secret_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let secret = self.live_providers.inputs.secret_key.clone();
+        self.set_provider_input_value(secret, String::new(), window, cx);
+    }
+
+    pub(crate) fn open_create_provider_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        self.ensure_provider_inputs(window, cx);
+        self.live_providers.confirm = None;
+        self.live_providers.last_error = None;
+        for ent in [
+            self.live_providers.inputs.name.clone(),
+            self.live_providers.inputs.url_anthropic.clone(),
+            self.live_providers.inputs.url_chat.clone(),
+            self.live_providers.inputs.url_responses.clone(),
+            self.live_providers.inputs.url_gemini.clone(),
+            self.live_providers.inputs.initial_models.clone(),
+            self.live_providers.inputs.secret_key.clone(),
+        ] {
+            self.set_provider_input_value(ent, String::new(), window, cx);
+        }
+        self.live_providers.editor = Some(ProviderEditor::Create {
+            auth_kind: AuthKind::Bearer,
+            protocols: ProtocolFlags {
+                chat: true,
+                ..ProtocolFlags::default()
+            },
+            validation_error: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_edit_provider_editor(
+        &mut self,
+        provider_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        let Some(provider) = self
+            .live_providers
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.providers.iter().find(|p| p.id == provider_id))
+            .filter(|p| !p.is_read_only())
+            .cloned()
+        else {
+            return;
+        };
+        self.ensure_provider_inputs(window, cx);
+        self.live_providers.confirm = None;
+        self.live_providers.last_error = None;
+        self.set_provider_input_value(
+            self.live_providers.inputs.name.clone(),
+            provider.name.clone(),
+            window,
+            cx,
+        );
+        for ent in [
+            self.live_providers.inputs.url_anthropic.clone(),
+            self.live_providers.inputs.url_chat.clone(),
+            self.live_providers.inputs.url_responses.clone(),
+            self.live_providers.inputs.url_gemini.clone(),
+            self.live_providers.inputs.secret_key.clone(),
+        ] {
+            self.set_provider_input_value(ent, String::new(), window, cx);
+        }
+        let mut protocols = ProtocolFlags::from_protocols(&provider.protocols);
+        if !protocols.any() {
+            protocols.chat = true;
+        }
+        self.live_providers.selected_provider_id = Some(provider.id.clone());
+        self.live_providers.editor = Some(ProviderEditor::Edit {
+            provider_id: provider.id,
+            auth_kind: provider.auth_kind,
+            edit_endpoints: false,
+            protocols,
+            key_policy: EndpointKeyPolicy::Clear,
+            validation_error: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_key_editor(
+        &mut self,
+        provider_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        let allowed = self.live_providers.snapshot.as_ref().is_some_and(|s| {
+            s.providers
+                .iter()
+                .any(|p| p.id == provider_id && !p.is_read_only())
+        });
+        if !allowed {
+            return;
+        }
+        self.ensure_provider_inputs(window, cx);
+        self.live_providers.confirm = None;
+        self.live_providers.last_error = None;
+        self.clear_provider_secret_input(window, cx);
+        self.live_providers.selected_provider_id = Some(provider_id.clone());
+        self.live_providers.editor = Some(ProviderEditor::UpdateKey {
+            provider_id,
+            validation_error: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_model_editor(
+        &mut self,
+        provider_id: String,
+        model_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        let Some(provider) = self
+            .live_providers
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.providers.iter().find(|p| p.id == provider_id))
+            .filter(|p| !p.is_read_only())
+            .cloned()
+        else {
+            return;
+        };
+        let existing = model_id
+            .as_deref()
+            .and_then(|mid| provider.models.iter().find(|m| m.id == mid))
+            .cloned();
+        if model_id.is_some() && existing.is_none() {
+            return;
+        }
+        self.ensure_provider_inputs(window, cx);
+        self.live_providers.confirm = None;
+        self.live_providers.last_error = None;
+        self.clear_provider_secret_input(window, cx);
+
+        let id_val = existing.as_ref().map(|m| m.id.clone()).unwrap_or_default();
+        let name_val = existing
+            .as_ref()
+            .and_then(|m| m.name.clone())
+            .unwrap_or_default();
+        let ctx_val = existing
+            .as_ref()
+            .and_then(|m| m.context_window)
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        self.set_provider_input_value(
+            self.live_providers.inputs.model_id.clone(),
+            id_val,
+            window,
+            cx,
+        );
+        self.set_provider_input_value(
+            self.live_providers.inputs.model_name.clone(),
+            name_val,
+            window,
+            cx,
+        );
+        self.set_provider_input_value(
+            self.live_providers.inputs.model_context.clone(),
+            ctx_val,
+            window,
+            cx,
+        );
+
+        let protocols = existing
+            .as_ref()
+            .map(|m| ProtocolFlags::from_protocols(&m.protocols))
+            .unwrap_or_default();
+        self.live_providers.selected_provider_id = Some(provider.id.clone());
+        self.live_providers.editor = Some(ProviderEditor::Model {
+            provider_id: provider.id,
+            editing_model_id: existing.as_ref().map(|m| m.id.clone()),
+            reasoning: existing.as_ref().is_some_and(|m| m.reasoning == Some(true)),
+            enabled: existing.as_ref().is_none_or(|m| m.enabled),
+            protocols,
+            validation_error: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_provider_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        self.clear_provider_secret_input(window, cx);
+        self.live_providers.editor = None;
+        if self
+            .live_providers
+            .confirm
+            .as_ref()
+            .is_some_and(Mutation::is_editor_mutation)
+        {
+            self.live_providers.confirm = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_provider_editor_auth(&mut self, auth_kind: AuthKind, cx: &mut Context<Self>) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        match self.live_providers.editor.as_mut() {
+            Some(ProviderEditor::Create {
+                auth_kind: slot,
+                validation_error,
+                ..
+            })
+            | Some(ProviderEditor::Edit {
+                auth_kind: slot,
+                validation_error,
+                ..
+            }) => {
+                *slot = auth_kind;
+                *validation_error = None;
+                if self
+                    .live_providers
+                    .confirm
+                    .as_ref()
+                    .is_some_and(Mutation::is_editor_mutation)
+                {
+                    self.live_providers.confirm = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn toggle_provider_editor_protocol(
+        &mut self,
+        protocol: Protocol,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        match self.live_providers.editor.as_mut() {
+            Some(ProviderEditor::Create {
+                protocols,
+                validation_error,
+                ..
+            })
+            | Some(ProviderEditor::Edit {
+                protocols,
+                validation_error,
+                ..
+            })
+            | Some(ProviderEditor::Model {
+                protocols,
+                validation_error,
+                ..
+            }) => {
+                protocols.toggle(protocol);
+                *validation_error = None;
+                if self
+                    .live_providers
+                    .confirm
+                    .as_ref()
+                    .is_some_and(Mutation::is_editor_mutation)
+                {
+                    self.live_providers.confirm = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn toggle_edit_provider_endpoints(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        let mut turned_off = false;
+        if let Some(ProviderEditor::Edit {
+            edit_endpoints,
+            validation_error,
+            ..
+        }) = self.live_providers.editor.as_mut()
+        {
+            *edit_endpoints = !*edit_endpoints;
+            *validation_error = None;
+            turned_off = !*edit_endpoints;
+        }
+        if turned_off {
+            self.clear_provider_secret_input(window, cx);
+        }
+        if self
+            .live_providers
+            .confirm
+            .as_ref()
+            .is_some_and(Mutation::is_editor_mutation)
+        {
+            self.live_providers.confirm = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_edit_provider_key_policy(
+        &mut self,
+        policy: EndpointKeyPolicy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        if let Some(ProviderEditor::Edit {
+            key_policy,
+            validation_error,
+            ..
+        }) = self.live_providers.editor.as_mut()
+        {
+            *key_policy = policy;
+            *validation_error = None;
+        }
+        if policy == EndpointKeyPolicy::Clear {
+            self.clear_provider_secret_input(window, cx);
+        }
+        if self
+            .live_providers
+            .confirm
+            .as_ref()
+            .is_some_and(Mutation::is_editor_mutation)
+        {
+            self.live_providers.confirm = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_model_editor_reasoning(&mut self, cx: &mut Context<Self>) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        if let Some(ProviderEditor::Model {
+            reasoning,
+            validation_error,
+            ..
+        }) = self.live_providers.editor.as_mut()
+        {
+            *reasoning = !*reasoning;
+            *validation_error = None;
+            if self
+                .live_providers
+                .confirm
+                .as_ref()
+                .is_some_and(Mutation::is_editor_mutation)
+            {
+                self.live_providers.confirm = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_model_editor_enabled(&mut self, cx: &mut Context<Self>) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        if let Some(ProviderEditor::Model {
+            enabled,
+            validation_error,
+            ..
+        }) = self.live_providers.editor.as_mut()
+        {
+            *enabled = !*enabled;
+            *validation_error = None;
+            if self
+                .live_providers
+                .confirm
+                .as_ref()
+                .is_some_and(Mutation::is_editor_mutation)
+            {
+                self.live_providers.confirm = None;
+            }
+            cx.notify();
+        }
+    }
+
+    fn read_provider_input(&self, slot: &Option<Entity<InputState>>, cx: &Context<Self>) -> String {
+        slot.as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn stage_active_provider_editor(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_providers.is_busy() {
+            return;
+        }
+        let Some(editor) = self.live_providers.editor.clone() else {
+            return;
+        };
+
+        let result: Result<Mutation, DraftError> = match editor {
+            ProviderEditor::Create {
+                auth_kind,
+                protocols,
+                ..
+            } => (|| {
+                let name = validate_provider_name(
+                    &self.read_provider_input(&self.live_providers.inputs.name, cx),
+                )?;
+                let u_anth =
+                    self.read_provider_input(&self.live_providers.inputs.url_anthropic, cx);
+                let u_chat = self.read_provider_input(&self.live_providers.inputs.url_chat, cx);
+                let u_resp =
+                    self.read_provider_input(&self.live_providers.inputs.url_responses, cx);
+                let u_gem = self.read_provider_input(&self.live_providers.inputs.url_gemini, cx);
+                let validated = validate_endpoints_draft(
+                    protocols,
+                    [
+                        (Protocol::Anthropic, u_anth.as_str()),
+                        (Protocol::Chat, u_chat.as_str()),
+                        (Protocol::Responses, u_resp.as_str()),
+                        (Protocol::Gemini, u_gem.as_str()),
+                    ],
+                )?;
+                let models = parse_initial_models(
+                    &self.read_provider_input(&self.live_providers.inputs.initial_models, cx),
+                )?;
+                let has_api_key = validate_api_key(
+                    &self.read_provider_input(&self.live_providers.inputs.secret_key, cx),
+                    false,
+                )?
+                .is_some();
+                Ok(Mutation::CreateProvider(Box::new(CreateProviderMutation {
+                    name,
+                    endpoints: validated.endpoints,
+                    destinations: validated.destinations,
+                    is_local: validated.is_local,
+                    auth_kind,
+                    models,
+                    has_api_key,
+                })))
+            })(),
+            ProviderEditor::Edit {
+                provider_id,
+                auth_kind,
+                edit_endpoints,
+                protocols,
+                key_policy,
+                ..
+            } => (|| {
+                let provider = self
+                    .live_providers
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.providers.iter().find(|p| p.id == provider_id))
+                    .cloned()
+                    .ok_or(DraftError::NoChanges)?;
+                let next_name = validate_provider_name(
+                    &self.read_provider_input(&self.live_providers.inputs.name, cx),
+                )?;
+                let name = (next_name != provider.name).then_some(next_name);
+                let auth = (auth_kind != provider.auth_kind).then_some(auth_kind);
+
+                let (
+                    endpoints,
+                    destinations,
+                    is_local,
+                    endpoint_key_policy,
+                    clear_address_bound_config,
+                ) = if edit_endpoints {
+                    let u_anth =
+                        self.read_provider_input(&self.live_providers.inputs.url_anthropic, cx);
+                    let u_chat = self.read_provider_input(&self.live_providers.inputs.url_chat, cx);
+                    let u_resp =
+                        self.read_provider_input(&self.live_providers.inputs.url_responses, cx);
+                    let u_gem =
+                        self.read_provider_input(&self.live_providers.inputs.url_gemini, cx);
+                    let validated = validate_endpoints_draft(
+                        protocols,
+                        [
+                            (Protocol::Anthropic, u_anth.as_str()),
+                            (Protocol::Chat, u_chat.as_str()),
+                            (Protocol::Responses, u_resp.as_str()),
+                            (Protocol::Gemini, u_gem.as_str()),
+                        ],
+                    )?;
+                    let policy = if provider.key_configured {
+                        if key_policy == EndpointKeyPolicy::Replace {
+                            validate_api_key(
+                                &self.read_provider_input(
+                                    &self.live_providers.inputs.secret_key,
+                                    cx,
+                                ),
+                                true,
+                            )?;
+                        }
+                        Some(key_policy)
+                    } else {
+                        let entered = validate_api_key(
+                            &self.read_provider_input(&self.live_providers.inputs.secret_key, cx),
+                            false,
+                        )?;
+                        entered.map(|_| EndpointKeyPolicy::Replace)
+                    };
+                    let clear_extras = provider.has_custom_headers || provider.has_balance_spec;
+                    (
+                        Some(validated.endpoints),
+                        validated.destinations,
+                        Some(validated.is_local),
+                        policy,
+                        clear_extras,
+                    )
+                } else {
+                    (None, Vec::new(), None, None, false)
+                };
+
+                if name.is_none() && auth.is_none() && endpoints.is_none() {
+                    return Err(DraftError::NoChanges);
+                }
+
+                Ok(Mutation::UpdateProvider(Box::new(UpdateProviderMutation {
+                    provider_id,
+                    name,
+                    endpoints,
+                    destinations,
+                    is_local,
+                    auth_kind: auth,
+                    endpoint_key_policy,
+                    clear_address_bound_config,
+                    had_stored_key: provider.key_configured,
+                    had_custom_headers: provider.has_custom_headers,
+                    had_balance_spec: provider.has_balance_spec,
+                })))
+            })(),
+            ProviderEditor::UpdateKey { provider_id, .. } => (|| {
+                validate_api_key(
+                    &self.read_provider_input(&self.live_providers.inputs.secret_key, cx),
+                    true,
+                )?;
+                Ok(Mutation::SetKey { provider_id })
+            })(),
+            ProviderEditor::Model {
+                provider_id,
+                editing_model_id,
+                reasoning,
+                enabled,
+                protocols,
+                ..
+            } => (|| {
+                let provider = self
+                    .live_providers
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.providers.iter().find(|p| p.id == provider_id))
+                    .cloned()
+                    .ok_or(DraftError::NoChanges)?;
+                let raw_id = editing_model_id.clone().unwrap_or_else(|| {
+                    self.read_provider_input(&self.live_providers.inputs.model_id, cx)
+                });
+                let raw_name = self.read_provider_input(&self.live_providers.inputs.model_name, cx);
+                let raw_ctx =
+                    self.read_provider_input(&self.live_providers.inputs.model_context, cx);
+                let model = validate_model_draft(ModelDraftInput {
+                    raw_id: &raw_id,
+                    raw_name: &raw_name,
+                    raw_context: &raw_ctx,
+                    reasoning,
+                    enabled,
+                    selected_protocols: protocols.selected(),
+                    provider_protocols: &provider.protocols,
+                })?;
+                Ok(Mutation::UpsertModel(Box::new(UpsertModelMutation {
+                    provider_id,
+                    is_edit: editing_model_id.is_some(),
+                    model,
+                })))
+            })(),
+        };
+
+        match result {
+            Ok(mutation) => self.stage_provider_mutation(mutation, cx),
+            Err(err) => {
+                if let Some(ed) = self.live_providers.editor.as_mut() {
+                    ed.set_validation_error(err);
+                }
+                self.live_providers.confirm = None;
+                cx.notify();
+            }
+        }
     }
 
     pub(crate) fn stage_provider_mutation(&mut self, mutation: Mutation, cx: &mut Context<Self>) {
@@ -819,13 +2065,20 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn cancel_provider_mutation(&mut self, cx: &mut Context<Self>) {
-        if self.live_providers.confirm.take().is_some() {
+    pub(crate) fn cancel_provider_mutation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(staged) = self.live_providers.confirm.take() {
+            if staged.needs_secret_input() {
+                self.clear_provider_secret_input(window, cx);
+            }
             cx.notify();
         }
     }
 
-    pub(crate) fn confirm_provider_mutation(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_provider_mutation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.live_providers.is_busy() {
             return;
         }
@@ -838,15 +2091,42 @@ impl Workbench {
             .as_ref()
             .is_some_and(|snapshot| mutation.still_valid_for(snapshot));
         if !valid {
+            if mutation.needs_secret_input() {
+                self.clear_provider_secret_input(window, cx);
+            }
             self.live_providers.last_error = Some("not_found".to_owned());
             cx.notify();
             return;
         }
-        self.request_providers(mutation.payload(), PendingKind::Mutation, cx);
+        let payload = if mutation.needs_secret_input() {
+            // Read the masked key strictly once at explicit confirmation time and clear it
+            // from the UI widget immediately so secrets never linger in UI state.
+            let raw_secret = self.read_provider_input(&self.live_providers.inputs.secret_key, cx);
+            self.clear_provider_secret_input(window, cx);
+            let built = mutation.payload_with_secret(Some(&raw_secret));
+            drop(raw_secret);
+            match built {
+                Some(v) => v,
+                None => {
+                    if let Some(ed) = self.live_providers.editor.as_mut() {
+                        ed.set_validation_error(DraftError::ApiKeyRequired);
+                    }
+                    self.live_providers.last_error = Some("invalid_request".to_owned());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            mutation.payload()
+        };
+        self.live_providers.partial_write = None;
+        self.request_providers(payload, PendingKind::Mutation, cx);
     }
 
     pub(crate) fn dismiss_providers_error(&mut self, cx: &mut Context<Self>) {
-        if self.live_providers.last_error.take().is_some() {
+        let cleared_err = self.live_providers.last_error.take().is_some();
+        let cleared_partial = self.live_providers.partial_write.take().is_some();
+        if cleared_err || cleared_partial {
             cx.notify();
         }
     }
@@ -978,7 +2258,7 @@ impl Workbench {
         id: usize,
         token: u32,
         result: Result<Value, String>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let project = self
@@ -987,6 +2267,9 @@ impl Workbench {
             .filter(|_| id == self.active)
             .map(|s| s.project.as_str());
         if self.live_providers.receive(id, token, project, result) {
+            if self.live_providers.editor.is_none() {
+                self.clear_provider_secret_input(window, cx);
+            }
             self.load_live_providers(cx);
             cx.notify();
         }
@@ -1370,5 +2653,206 @@ mod tests {
         state.confirm = Some(import_mut);
         assert!(state.receive(0, 0, Some("/proj/a"), Ok(sample_snapshot_json(2))));
         assert!(state.confirm.is_none());
+    }
+
+    #[test]
+    fn manual_mutations_require_confirmation_and_enforce_one_way_secret_and_readonly_guards() {
+        let mut raw = sample_snapshot_json(1);
+        raw["providers"][0]["hasCustomHeaders"] = json!(true);
+        raw["providers"][0]["hasBalanceSpec"] = json!(true);
+        raw["providers"].as_array_mut().unwrap().push(json!({
+            "id": "plugin-ro",
+            "name": "Plugin Managed",
+            "kind": "plugin",
+            "readOnly": true,
+            "isLocal": false,
+            "hostLabel": "plugin.example",
+            "protocols": ["chat"],
+            "authKind": "bearer",
+            "keyConfigured": true,
+            "status": "connected",
+            "enabledModelCount": 1,
+            "totalModelCount": 1,
+            "models": [
+                {
+                    "id": "plugin-m1",
+                    "enabled": true,
+                    "source": "preset"
+                }
+            ]
+        }));
+        let snapshot: Snapshot = serde_json::from_value(raw).unwrap();
+
+        // Staged Mutation never stores API key; payload() omits apiKey while payload_with_secret() injects once.
+        let create = Mutation::CreateProvider(Box::new(CreateProviderMutation {
+            name: "Manual".to_owned(),
+            endpoints: vec![(Protocol::Chat, "https://api.example.test/v1".to_owned())],
+            destinations: vec!["api.example.test".to_owned()],
+            is_local: false,
+            auth_kind: AuthKind::Bearer,
+            models: vec![],
+            has_api_key: true,
+        }));
+        assert!(create.needs_secret_input());
+        assert!(!create.payload().to_string().contains("apiKey"));
+        assert!(create.payload_with_secret(None).is_none());
+        let sent = create
+            .payload_with_secret(Some("sk-ephemeral-1234"))
+            .unwrap();
+        assert_eq!(sent["confirmed"], json!(true));
+        assert_eq!(sent["apiKey"], json!("sk-ephemeral-1234"));
+
+        // Endpoint update on keyed provider with custom headers/balanceSpec requires both key policy & clear flag.
+        let unsafe_update = Mutation::UpdateProvider(Box::new(UpdateProviderMutation {
+            provider_id: "anthropic-relay".to_owned(),
+            name: None,
+            endpoints: Some(vec![(
+                Protocol::Anthropic,
+                "https://new.example.test/anthropic".to_owned(),
+            )]),
+            destinations: vec!["new.example.test".to_owned()],
+            is_local: Some(false),
+            auth_kind: None,
+            endpoint_key_policy: None,
+            clear_address_bound_config: false,
+            had_stored_key: true,
+            had_custom_headers: true,
+            had_balance_spec: true,
+        }));
+        assert!(!unsafe_update.still_valid_for(&snapshot));
+
+        let safe_update = Mutation::UpdateProvider(Box::new(UpdateProviderMutation {
+            provider_id: "anthropic-relay".to_owned(),
+            name: None,
+            endpoints: Some(vec![(
+                Protocol::Anthropic,
+                "https://new.example.test/anthropic".to_owned(),
+            )]),
+            destinations: vec!["new.example.test".to_owned()],
+            is_local: Some(false),
+            auth_kind: None,
+            endpoint_key_policy: Some(EndpointKeyPolicy::Clear),
+            clear_address_bound_config: true,
+            had_stored_key: true,
+            had_custom_headers: true,
+            had_balance_spec: true,
+        }));
+        assert!(safe_update.still_valid_for(&snapshot));
+        assert_eq!(
+            safe_update.payload()["clearAddressBoundConfig"],
+            json!(true)
+        );
+
+        // Plugin read-only provider rejects all maintenance mutations.
+        assert!(
+            !Mutation::SetKey {
+                provider_id: "plugin-ro".to_owned(),
+            }
+            .still_valid_for(&snapshot)
+        );
+        assert!(
+            !Mutation::RemoveProvider {
+                provider_id: "plugin-ro".to_owned(),
+            }
+            .still_valid_for(&snapshot)
+        );
+
+        // Bound provider cannot be removed and its default/bound model cannot be disabled or removed.
+        assert!(
+            !Mutation::RemoveProvider {
+                provider_id: "anthropic-relay".to_owned(),
+            }
+            .still_valid_for(&snapshot)
+        );
+        assert!(
+            !Mutation::ToggleModel {
+                provider_id: "anthropic-relay".to_owned(),
+                model_id: "claude-sonnet-4-5".to_owned(),
+                enabled: false,
+            }
+            .still_valid_for(&snapshot)
+        );
+        assert!(
+            Mutation::RemoveProvider {
+                provider_id: "local-ollama".to_owned(),
+            }
+            .still_valid_for(&snapshot)
+        );
+    }
+
+    #[test]
+    fn partial_write_push_preserves_refreshed_snapshot_and_notice_across_error_reply() {
+        let mut state = State {
+            pending: Some(Pending {
+                id: 0,
+                project: "/proj/a".to_owned(),
+                token: 10,
+                kind: PendingKind::Mutation,
+            }),
+            ..State::default()
+        };
+        let mut partial = sample_snapshot_json(2);
+        partial["providers"][0]["keyConfigured"] = json!(false);
+        partial["partialWrite"] = json!({
+            "providerId": "anthropic-relay",
+            "stage": "endpoints_failed"
+        });
+        assert!(state.receive(0, 0, Some("/proj/a"), Ok(partial)));
+        assert_eq!(
+            state.partial_write,
+            Some(PartialWriteNotice {
+                provider_id: "anthropic-relay".to_owned(),
+                stage: PartialWriteStage::EndpointsFailed,
+            })
+        );
+        assert!(!state.snapshot.as_ref().unwrap().providers[0].key_configured);
+
+        // Following error reply completes the pending request while preserving refreshed state & partial write notice.
+        assert!(state.receive(0, 10, Some("/proj/a"), Err("request_failed".to_owned())));
+        assert!(!state.is_busy());
+        assert_eq!(state.last_error.as_deref(), Some("request_failed"));
+        assert!(state.partial_write.is_some());
+        assert!(!state.snapshot.as_ref().unwrap().providers[0].key_configured);
+    }
+
+    #[test]
+    fn provider_bridge_state_is_isolated_from_provider_refresh_and_busy_state() {
+        let mut state = State::default();
+        assert!(state.bridge.receive(
+            0,
+            0,
+            Ok(json!({
+                "revision": 1,
+                "supported": true,
+                "installed": false,
+                "version": "1.0.0",
+                "state": "installing",
+                "progress": 0.4
+            }))
+        ));
+        // Provider library is not busy even while protocol bridge is installing.
+        assert!(!state.is_busy());
+        assert!(state.bridge.is_installing());
+
+        // Provider load/error or project switch does not wipe or disturb in-flight bridge state.
+        state.pending = Some(Pending {
+            id: 1,
+            project: "/proj/a".to_owned(),
+            token: 5,
+            kind: PendingKind::Load,
+        });
+        assert!(state.receive(1, 5, Some("/proj/b"), Ok(sample_snapshot_json(1))));
+        assert!(state.bridge.is_installing());
+        assert_eq!(state.bridge.snapshot.as_ref().unwrap().revision, 1);
+
+        // Bridge failure never blocks provider state.
+        assert!(
+            state
+                .bridge
+                .receive(0, 0, Err("download_failed".to_owned()))
+        );
+        assert_eq!(state.bridge.last_error.as_deref(), Some("download_failed"));
+        assert!(state.last_error.is_none());
+        assert!(!state.failed);
     }
 }
