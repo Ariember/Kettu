@@ -1,8 +1,10 @@
+mod control;
+
 use super::{MONO_FONT, TermSide, icon_tool_btn, is_double_click, pane_btn, selection};
 use crate::{
     Workbench,
     keys::matches_binding,
-    terminal_live::{Action, Panel, Search, TextInput, TruncatedReason},
+    terminal_live::{Action, Control, Panel, Search, TextInput, TruncatedReason, reply},
     ui::{Theme, col, icon, row},
 };
 use gpui::{
@@ -192,6 +194,48 @@ impl Workbench {
         self.panes.terminal.selection = None;
         self.terminal_request(Action::Restart, Some(tab), json!({}), cx);
         cx.notify();
+    }
+
+    fn send_live_terminal_control(&mut self, action: Action, tab: usize, cx: &mut Context<Self>) {
+        if unavailable(self).is_some() || self.is_remote_workspace() {
+            return;
+        }
+        let id = self.active;
+        let Some(row) = self.sessions.get(id) else {
+            return;
+        };
+        if row.live.is_draft() || row.live.session_key().is_none() {
+            return;
+        }
+        let Some(workspace) = row.workspace_folder() else {
+            return;
+        };
+        let session = row.live.session_key();
+        let Some(panel) = self.live_terminal.panels.get_mut(&id).filter(|panel| {
+            !panel.remote
+                && !panel.restricted
+                && panel.matches_binding(workspace, false, session, false)
+        }) else {
+            return;
+        };
+        if panel.control_pending(tab).is_some() || panel.tab(tab).is_none() {
+            return;
+        }
+        panel.error = None;
+        self.terminal_request(action, Some(tab), json!({}), cx);
+        cx.notify();
+    }
+
+    pub(super) fn take_over_live_terminal(&mut self, tab: usize, cx: &mut Context<Self>) {
+        self.send_live_terminal_control(Action::TakeOver, tab, cx);
+    }
+
+    pub(super) fn hand_back_live_terminal(&mut self, tab: usize, cx: &mut Context<Self>) {
+        self.send_live_terminal_control(Action::HandBack, tab, cx);
+    }
+
+    pub(super) fn revoke_live_terminal_access(&mut self, tab: usize, cx: &mut Context<Self>) {
+        self.send_live_terminal_control(Action::RevokeAccess, tab, cx);
     }
 
     pub(super) fn focus_live_terminal_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -637,6 +681,13 @@ impl Workbench {
                 cx.notify();
                 return true;
             }
+            if panel.held_input_notice.is_some() {
+                if let Some(panel) = self.live_terminal.panels.get_mut(&self.active) {
+                    panel.held_input_notice = None;
+                }
+                cx.notify();
+                return true;
+            }
             if let Some((_, input, _)) = panel.rename.as_ref() {
                 if input.read(cx).is_composing() {
                     return false;
@@ -763,15 +814,10 @@ fn tabbar(panel: &Panel, t: Theme, width: f32, cx: &mut Context<Workbench>) -> D
                 }))
                 .child(icon("ComputerTerminal01Icon", 13.5, fg))
                 .child(div().min_w_0().truncate().child(name))
-                .when(tab.info.busy, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .size(px(5.))
-                            .rounded_full()
-                            .bg(t.c("control-on")),
-                    )
-                })
+                .when_some(
+                    control::tab_badge(&tab.info, panel.remote, t),
+                    |d, badge| d.child(badge),
+                )
                 .child(
                     row()
                         .id(("live-terminal-close", id))
@@ -1187,10 +1233,31 @@ fn viewport(
 ) -> Div {
     let id = this.active;
     let t = this.theme;
-    let (search_active, search_bar_el, focus, input, screen, exit, restarting, selected) = {
+    let agent = reply::session_agent_label(this, id);
+    let local_started = !this.is_remote_workspace()
+        && this
+            .sessions
+            .get(id)
+            .is_some_and(|row| !row.live.is_draft() && row.live.session_key().is_some());
+    let (
+        search_active,
+        search_bar_el,
+        focus,
+        input,
+        screen,
+        info,
+        restarting,
+        selected,
+        pending_control,
+        held_notice,
+        remote,
+    ) = {
         let panel = this.live_terminal.panels.get_mut(&id).unwrap();
+        let remote = panel.remote;
         let selected = panel.focused() == Some(tab);
         let restarting = panel.restarting(tab);
+        let pending_control = panel.control_pending(tab);
+        let held_notice = panel.held_input_notice == Some(tab);
         let search_focused = panel.search_focused(window, cx);
         let can_autofocus = selected
             && panel.focus_requested
@@ -1229,7 +1296,7 @@ fn viewport(
             })
             .clone();
         let screen = target.screen.clone();
-        let exit = target.info.exit_code;
+        let info = target.info.clone();
         if can_autofocus {
             panel.focus_requested = false;
             focus.focus(window, cx);
@@ -1240,13 +1307,27 @@ fn viewport(
             focus,
             input,
             screen,
-            exit,
+            info,
             restarting,
             selected,
+            pending_control,
+            held_notice,
+            remote,
         )
     };
-    let typing = selected && focus.is_focused(window) && exit.is_none();
-    let marked = input.read(cx).marked.clone();
+    let exit = info.exit_code;
+    let allow_local_control = local_started && !remote;
+    let agent_exclusive = allow_local_control && info.is_agent_exclusive();
+    let agent_locked = allow_local_control && info.blocks_user_input();
+    if agent_locked && !input.read(cx).marked.is_empty() {
+        input.update(cx, |state, _| state.marked.clear());
+    }
+    let typing = selected && focus.is_focused(window) && exit.is_none() && !agent_locked;
+    let marked = if agent_locked {
+        String::new()
+    } else {
+        input.read(cx).marked.clone()
+    };
     let mut output = selection::Output::live(&screen.lines, focus.clone());
     let selection = this.panes.terminal.selection.as_ref().filter(|_| selected);
     let mut buffer = col()
@@ -1361,7 +1442,7 @@ fn viewport(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
-                    if exit.is_none() {
+                    if exit.is_none() && !agent_locked {
                         window.handle_input(
                             &input_focus,
                             ElementInputHandler::new(bounds, input.clone()),
@@ -1373,6 +1454,40 @@ fn viewport(
             .size_full(),
         );
     let body = output.interactive(buffer, handler, project, tab, side, this, cx);
+    let owner_bar = allow_local_control
+        .then(|| {
+            control::owner_strip(
+                tab,
+                &info,
+                agent.as_ref(),
+                pending_control,
+                pane_width,
+                t,
+                cx,
+            )
+        })
+        .flatten();
+    let password_bar = allow_local_control
+        .then(|| control::password_strip(&info, agent.as_ref(), pane_width, t))
+        .flatten();
+    let has_password_bar = password_bar.is_some();
+    let has_control_pill = allow_local_control && exit.is_none() && info.control != Control::Idle;
+    let overlay_bottom = if has_password_bar { 38.0 } else { 10.0 };
+    let control_bar = allow_local_control
+        .then(|| {
+            control::control_overlay(
+                tab,
+                &info,
+                agent.as_ref(),
+                pending_control,
+                held_notice,
+                overlay_bottom,
+                pane_width,
+                t,
+                cx,
+            )
+        })
+        .flatten();
     let mut view = col()
         .relative()
         .flex_1()
@@ -1380,6 +1495,9 @@ fn viewport(
         .h_full()
         .overflow_hidden()
         .bg(t.c("bg-code-block"))
+        .when(agent_exclusive, |d| {
+            d.border_2().border_color(t.c("control-light-1"))
+        })
         .track_focus(&focus)
         .on_mouse_down(
             MouseButton::Left,
@@ -1404,6 +1522,46 @@ fn viewport(
             }),
         )
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            let locked = !this.is_remote_workspace()
+                && this
+                    .live_terminal
+                    .panels
+                    .get(&id)
+                    .filter(|panel| !panel.remote)
+                    .and_then(|panel| panel.tab(tab))
+                    .is_some_and(|target| target.info.blocks_user_input());
+            if locked {
+                if control::is_modifier_only_key(&event.keystroke) {
+                    return;
+                }
+                let has_selection = this.has_terminal_selection(window, cx);
+                if control::is_readonly_terminal_shortcut(
+                    &event.keystroke,
+                    this.settings.terminal_ctrl_c_copy,
+                    has_selection,
+                ) {
+                    if matches_binding(&event.keystroke, "Esc")
+                        && !has_selection
+                        && let Some(panel) = this.live_terminal.panels.get_mut(&id)
+                        && panel.held_input_notice == Some(tab)
+                    {
+                        panel.held_input_notice = None;
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    this.live_terminal_key(id, tab, event, window, cx);
+                    return;
+                }
+                if let Some(panel) = this.live_terminal.panels.get_mut(&id) {
+                    panel.held_input_notice = Some(tab);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             this.live_terminal_key(id, tab, event, window, cx);
         }))
         .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
@@ -1428,10 +1586,23 @@ fn viewport(
                 "bg-subtle"
             })))
         })
-        .child(body);
+        .when_some(owner_bar, |d, bar| d.child(bar))
+        .child(div().relative().flex_1().min_h_0().w_full().child(body))
+        .when_some(password_bar, |d, bar| d.child(bar));
     if screen.top < screen.base {
         let delta = screen.base.saturating_sub(screen.top);
         let jump_lines = delta.min(i32::MAX as usize) as i32;
+        let scroll_bottom = if exit.is_some() {
+            36.
+        } else if has_control_pill && has_password_bar {
+            78.
+        } else if has_control_pill {
+            50.
+        } else if has_password_bar {
+            38.
+        } else {
+            8.
+        };
         view = view.child(
             row()
                 .id(("term-live-scroll-bottom", tab))
@@ -1439,7 +1610,7 @@ fn viewport(
                 .aria_label(t.tr("Jump to bottom", "回到底部"))
                 .absolute()
                 .right(px(10.))
-                .bottom(px(if exit.is_some() { 36. } else { 8. }))
+                .bottom(px(scroll_bottom))
                 .px(px(7.))
                 .h(px(22.))
                 .rounded(px(6.))
@@ -1470,6 +1641,9 @@ fn viewport(
     }
     if let Some(bar) = search_bar_el {
         view = view.child(bar);
+    }
+    if let Some(overlay) = control_bar {
+        view = view.child(overlay);
     }
     if let Some(code) = exit {
         let restart_label = if restarting {
@@ -1572,6 +1746,13 @@ fn error_strip(action: Action, t: Theme, cx: &mut Context<Workbench>) -> Div {
         Action::Restart => t.tr("Could not restart terminal.", "无法重启终端。"),
         Action::Kill { .. } => t.tr("Could not stop terminal.", "无法停止终端。"),
         Action::Rename => t.tr("Could not rename terminal.", "无法重命名终端。"),
+        Action::RunReply => t.tr("Could not run reply command.", "无法运行回复中的命令。"),
+        Action::TakeOver => t.tr("Could not take over terminal.", "无法接管终端。"),
+        Action::HandBack => t.tr("Could not hand back terminal.", "无法交还终端。"),
+        Action::RevokeAccess => t.tr(
+            "Could not revoke terminal access.",
+            "无法撤销终端访问权限。",
+        ),
     };
     let retry = matches!(action, Action::List | Action::Resize | Action::Search);
     row()

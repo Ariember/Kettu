@@ -22,6 +22,7 @@ use super::{
     },
 };
 
+pub(crate) mod command;
 mod tail;
 
 const CODE_FOLD_THRESHOLD: usize = 20;
@@ -193,6 +194,8 @@ type FoldedCode = (SharedString, usize, Arc<[(Range<usize>, SynKind)]>);
 #[derive(Clone)]
 pub(super) struct CodeBlockData {
     pub lang: SharedString,
+    pub raw_lang: SharedString,
+    pub is_fenced: bool,
     pub filename: Option<SharedString>,
     pub code: SharedString,
     pub line_count: usize,
@@ -548,6 +551,7 @@ enum ContainerFrame {
     },
     CodeBlock {
         info: String,
+        is_fenced: bool,
         buf: String,
     },
     Table {
@@ -620,14 +624,15 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                     ));
                 }
                 Tag::CodeBlock(kind) => {
-                    let info = match kind {
-                        CodeBlockKind::Indented => String::new(),
-                        CodeBlockKind::Fenced(s) => s.to_string(),
+                    let (info, is_fenced) = match kind {
+                        CodeBlockKind::Indented => (String::new(), false),
+                        CodeBlockKind::Fenced(s) => (s.to_string(), true),
                     };
                     stack.push((
                         range.start,
                         ContainerFrame::CodeBlock {
                             info,
+                            is_fenced,
                             buf: String::new(),
                         },
                     ));
@@ -780,8 +785,16 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                     }
                 }
                 TagEnd::CodeBlock => {
-                    if let Some((start, ContainerFrame::CodeBlock { info, buf })) = stack.pop() {
-                        let data = build_code_block_data(&info, &buf);
+                    if let Some((
+                        start,
+                        ContainerFrame::CodeBlock {
+                            info,
+                            is_fenced,
+                            buf,
+                        },
+                    )) = stack.pop()
+                    {
+                        let data = build_code_block_data_with_fence(&info, &buf, is_fenced);
                         push_kind(
                             &mut stack,
                             &mut top_blocks,
@@ -959,7 +972,7 @@ fn parse_markdown_slice(slice: &str, base_offset: usize) -> Vec<MdBlock> {
                 }
             }
             Event::DisplayMath(math) => {
-                let data = build_code_block_data("math", &math);
+                let data = build_code_block_data_with_fence("math", &math, false);
                 push_kind(&mut stack, &mut top_blocks, range, MdBlockKind::Code(data));
             }
             Event::SoftBreak => {
@@ -1020,9 +1033,15 @@ fn active_inline(stack: &mut [(usize, ContainerFrame)]) -> Option<&mut InlineAcc
     None
 }
 
+#[cfg(test)]
 pub(super) fn build_code_block_data(info: &str, raw: &str) -> CodeBlockData {
-    let (lang, filename) = parse_fence_info(info);
-    let cleaned = raw.strip_suffix('\n').unwrap_or(raw);
+    build_code_block_data_with_fence(info, raw, true)
+}
+
+fn build_code_block_data_with_fence(info: &str, raw: &str, is_fenced: bool) -> CodeBlockData {
+    let (lang, raw_lang, filename) = parse_fence_info(info);
+    let cleaned_owned = command::normalize_code_newlines(raw);
+    let cleaned = cleaned_owned.as_str();
     let line_count = cleaned.lines().count().max(1);
     let spans: Arc<[(Range<usize>, SynKind)]> = highlight_code_tokens(&lang, cleaned).into();
 
@@ -1057,30 +1076,37 @@ pub(super) fn build_code_block_data(info: &str, raw: &str) -> CodeBlockData {
 
     CodeBlockData {
         lang: lang.into(),
+        raw_lang: raw_lang.into(),
+        is_fenced,
         filename: filename.map(Into::into),
-        code: cleaned.to_string().into(),
+        code: cleaned_owned.into(),
         line_count,
         spans,
         folded_code,
     }
 }
 
-fn parse_fence_info(info: &str) -> (String, Option<String>) {
+fn parse_fence_info(info: &str) -> (String, String, Option<String>) {
     let trimmed = info.trim();
     if trimmed.is_empty() {
-        return (String::new(), None);
+        return (String::new(), String::new(), None);
     }
     let mut parts = trimmed.split_whitespace();
     let first = parts.next().unwrap_or("");
-    let (raw_lang, inline_file) = if let Some((l, f)) = first.split_once(':')
+    let (raw_lang, cmd_lang, inline_file) = if let Some((l, f)) = first.split_once(':')
         && !f.is_empty()
     {
-        (l, Some(f.to_string()))
+        let cmd = if l.contains('/') || l.contains('.') {
+            String::new()
+        } else {
+            l.to_ascii_lowercase()
+        };
+        (l, cmd, Some(f.to_string()))
     } else if first.contains('/') || (first.contains('.') && !first.starts_with('.')) {
         let ext = first.rsplit('.').next().unwrap_or("");
-        (ext, Some(first.to_string()))
+        (ext, String::new(), Some(first.to_string()))
     } else {
-        (first, None)
+        (first, first.to_ascii_lowercase(), None)
     };
 
     let mut meta_file = inline_file;
@@ -1103,7 +1129,7 @@ fn parse_fence_info(info: &str) -> (String, Option<String>) {
         }
     }
 
-    (normalize_lang(raw_lang), meta_file)
+    (normalize_lang(raw_lang), cmd_lang, meta_file)
 }
 
 fn normalize_lang(lang: &str) -> String {
@@ -1400,9 +1426,10 @@ pub(super) fn code_block_is_folded(
     }
 }
 
-pub(super) fn render_markdown_doc(
+pub(super) fn render_markdown_doc_with_reply_commands(
     doc: &CachedMarkdown,
     rctx: &MarkdownRenderCtx<'_>,
+    reply_commands: Option<&command::ReplyCommandContext>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = rctx.theme;
@@ -1433,6 +1460,7 @@ pub(super) fn render_markdown_doc(
         let el = render_block_kind(
             &block.kind,
             rctx,
+            reply_commands,
             &mut seg_ix,
             &mut code_ix,
             is_last_block,
@@ -1448,6 +1476,7 @@ pub(super) fn render_markdown_doc(
 fn render_block_kind(
     kind: &MdBlockKind,
     rctx: &MarkdownRenderCtx<'_>,
+    reply_commands: Option<&command::ReplyCommandContext>,
     seg_ix: &mut usize,
     code_ix: &mut usize,
     is_last_block: bool,
@@ -1510,7 +1539,16 @@ fn render_block_kind(
             let cur_code_ix = *code_ix;
             *code_ix += 1;
             let is_incomplete = rctx.is_streaming_tail && is_last_block && rctx.unclosed_fence;
-            render_code_frame(code, node, cur_code_ix, is_incomplete, rctx, cx).into_any_element()
+            render_code_frame(
+                code,
+                node,
+                cur_code_ix,
+                is_incomplete,
+                rctx,
+                reply_commands,
+                cx,
+            )
+            .into_any_element()
         }
         MdBlockKind::BlockQuote { kind, blocks } => {
             let mut inner = col().w_full().min_w_0().gap(px(6.0));
@@ -1519,6 +1557,7 @@ fn render_block_kind(
                 inner = inner.child(render_block_kind(
                     sub,
                     rctx,
+                    reply_commands,
                     seg_ix,
                     code_ix,
                     is_last_block && idx + 1 == len,
@@ -1602,6 +1641,7 @@ fn render_block_kind(
                     item_body = item_body.child(render_block_kind(
                         sub,
                         rctx,
+                        reply_commands,
                         seg_ix,
                         code_ix,
                         last_item && s_idx + 1 == sub_len,
@@ -1673,20 +1713,37 @@ fn render_code_frame(
     code_ix: usize,
     is_incomplete: bool,
     rctx: &MarkdownRenderCtx<'_>,
+    reply_commands: Option<&command::ReplyCommandContext>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = rctx.theme;
     let key = (rctx.session_ix, rctx.msg_ix, code_ix);
-    let wrap = rctx.settings.wrap_code_blocks ^ rctx.code_wrap.contains(&key);
     let is_copied = rctx.copied == Some(CopiedTarget::CodeBlock(key));
+    let runnable_command = reply_commands
+        .filter(|_| !is_incomplete && !rctx.is_streaming_tail && !rctx.unclosed_fence)
+        .and_then(|_| {
+            command::extract_local_reply_command(
+                code.code.as_ref(),
+                code.raw_lang.as_ref(),
+                code.is_fenced,
+            )
+        });
+    let is_runnable = runnable_command.is_some();
+    // Runnable shell commands stay fully visible and wrapped so no part is hidden before execution.
+    let wrap = if is_runnable {
+        true
+    } else {
+        rctx.settings.wrap_code_blocks ^ rctx.code_wrap.contains(&key)
+    };
 
-    let show_folded = code_block_is_folded(
-        is_incomplete,
-        code.folded_code.is_some(),
-        rctx.settings.expand_long_code_blocks,
-        rctx.started_live,
-        rctx.code_fold_overrides.get(&key).copied(),
-    );
+    let show_folded = !is_runnable
+        && code_block_is_folded(
+            is_incomplete,
+            code.folded_code.is_some(),
+            rctx.settings.expand_long_code_blocks,
+            rctx.started_live,
+            rctx.code_fold_overrides.get(&key).copied(),
+        );
     let (shown_code, hidden_lines, active_spans, shown_line_count) =
         if show_folded && let Some((head, hidden, head_spans)) = &code.folded_code {
             (
@@ -1704,8 +1761,11 @@ fn render_code_frame(
         .map(|(r, k)| (r.clone(), k.style(t)))
         .collect();
 
-    let compact =
-        !is_incomplete && code.filename.is_none() && code.lang.is_empty() && code.line_count <= 2;
+    let compact = !is_runnable
+        && !is_incomplete
+        && code.filename.is_none()
+        && code.lang.is_empty()
+        && code.line_count <= 2;
 
     let digits = shown_line_count.max(1).to_string().len();
     let gutter_w = (digits as f32 * 7.5 + 16.0).max(28.0);
@@ -1719,7 +1779,41 @@ fn render_code_frame(
         let _ = write!(line_nums, "{n}");
     }
 
-    let copy_raw = code.code.clone();
+    let copy_raw: SharedString = runnable_command
+        .clone()
+        .map(Into::into)
+        .unwrap_or_else(|| code.code.clone());
+    let reply_state = reply_commands.map(|cmd_ctx| cmd_ctx.state_for(code_ix));
+    let run_btn = runnable_command
+        .zip(reply_commands)
+        .zip(reply_state.as_ref())
+        .map(|((cmd, cmd_ctx), state)| {
+            command::render_run_button(
+                rctx.session_ix,
+                rctx.msg_ix,
+                code_ix,
+                cmd,
+                state,
+                cmd_ctx.any_pending,
+                t,
+                cx,
+            )
+        });
+    let reply_footer = reply_commands
+        .filter(|_| is_runnable)
+        .zip(reply_state.as_ref())
+        .and_then(|(cmd_ctx, state)| {
+            command::render_reply_footer(
+                rctx.msg_ix,
+                code_ix,
+                cmd_ctx,
+                state,
+                rctx.settings.code_family(),
+                rctx.settings.code_px(),
+                t,
+                cx,
+            )
+        });
     let copy_btn = row()
         .id(("code-copy", ((node.msg_ix as u64) << 16) | (code_ix as u64)))
         .gap(px(4.0))
@@ -1938,13 +2032,18 @@ fn render_code_frame(
                 )
             })
             .child(div().flex_1())
-            .child(wrap_btn)
+            .when_some(run_btn, |d, btn| d.child(btn))
+            .when(!is_runnable, |d| d.child(wrap_btn))
             .child(copy_btn);
 
         frame = frame.child(header).child(body_row);
     }
 
-    if !is_incomplete && code.folded_code.is_some() {
+    if let Some(footer) = reply_footer {
+        frame = frame.child(footer);
+    }
+
+    if !is_runnable && !is_incomplete && code.folded_code.is_some() {
         let fold_label = if show_folded {
             if t.zh {
                 format!("展开其余 {hidden_lines} 行")

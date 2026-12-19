@@ -2,6 +2,7 @@ mod cards;
 mod changes;
 pub(crate) use changes::working::WorkingDiff;
 mod markdown;
+pub(crate) use markdown::command as reply_command;
 mod quote;
 mod selection;
 mod sticky;
@@ -37,7 +38,7 @@ use self::{
         render_tool_group_summary, render_tool_message, render_turn_progress, render_user_message,
         summarize_tool_group, tool_has_real_body,
     },
-    markdown::{CachedMarkdown, MarkdownRenderCtx, render_markdown_doc},
+    markdown::{CachedMarkdown, MarkdownRenderCtx, render_markdown_doc_with_reply_commands},
     selection::{SelectableId, SelectionState, SourceSegment, TextPoint},
 };
 
@@ -1558,6 +1559,13 @@ impl Workbench {
             .host
             .as_ref()
             .and_then(|host| host.message_anchor(session_ix, msg_ix));
+        let is_streaming_tail =
+            matches!(msg, Message::Assistant(_)) && running && !waiting && is_last;
+        let reply_commands = if focused && matches!(msg, Message::Assistant(_)) {
+            self.live_reply_command_context(session_ix, msg_ix, width, is_streaming_tail)
+        } else {
+            None
+        };
 
         let thread = &mut self.thread;
         if thread.sessions.len() <= session_ix {
@@ -1641,7 +1649,6 @@ impl Workbench {
             }
 
             Message::Assistant(raw_md) => {
-                let is_streaming_tail = running && !waiting && is_last;
                 if docs.len() <= msg_ix {
                     docs.resize_with(msg_ix + 1, || None);
                 }
@@ -1663,7 +1670,12 @@ impl Workbench {
                     copied,
                 };
 
-                let md_view = render_markdown_doc(doc, &rctx, cx);
+                let md_view = render_markdown_doc_with_reply_commands(
+                    doc,
+                    &rctx,
+                    reply_commands.as_ref(),
+                    cx,
+                );
                 let mut wrapper = col()
                     .w_full()
                     .min_w_0()

@@ -1155,3 +1155,110 @@ fn expand_pref_changes_clear_matching_overrides_preserve_others_and_anchor_scrol
     assert!(live_change.code_changed);
     assert!(thread.is_live_streamed_msg(0, 3));
 }
+
+#[test]
+fn reply_command_language_and_transcript_extraction_match_platform_rules() {
+    use super::markdown::command::{
+        ReplyCommandProblem, extract_reply_command, extract_reply_command_from_markdown,
+        is_command_language_for_platform,
+    };
+
+    for lang in [
+        "sh",
+        "bash",
+        "zsh",
+        "shell",
+        "console",
+        "shell-session",
+        "shellsession",
+    ] {
+        assert!(
+            is_command_language_for_platform(lang, false),
+            "{lang} should be runnable on POSIX"
+        );
+        assert!(
+            is_command_language_for_platform(lang, true),
+            "{lang} should be runnable on Windows"
+        );
+    }
+    for win_lang in ["powershell", "pwsh", "ps1", "cmd", "bat", "PowerShell"] {
+        assert!(
+            !is_command_language_for_platform(win_lang, false),
+            "{win_lang} should be rejected on non-Windows"
+        );
+        assert!(
+            is_command_language_for_platform(win_lang, true),
+            "{win_lang} should be allowed on Windows"
+        );
+    }
+    for other in ["", "rust", "ts", "python", "json", "deploy.sh"] {
+        assert!(
+            !is_command_language_for_platform(other, true),
+            "{other} should not be runnable"
+        );
+    }
+
+    // Transcripts extract only `$ ` lines and strip at most one trailing newline after CRLF normalization.
+    let transcript = "$ echo hello\r\nhello\r\n$foo ignored\r\n$ ls -la\r\ntotal 0\r\n";
+    assert_eq!(
+        extract_reply_command(transcript, "console", true, false),
+        Ok("echo hello\nls -la".to_owned())
+    );
+    assert_eq!(
+        extract_reply_command(transcript, "shell-session", true, false),
+        Ok("echo hello\nls -la".to_owned())
+    );
+    assert_eq!(
+        extract_reply_command("just output\n$nospace\n", "shellsession", true, false),
+        Err(ReplyCommandProblem::Empty)
+    );
+
+    // Non-transcript shell blocks preserve multiline commands and normalize CRLF.
+    assert_eq!(
+        extract_reply_command("cd app\r\npnpm test\r\n", "bash", true, false),
+        Ok("cd app\npnpm test".to_owned())
+    );
+    // Indented (non-fenced) code blocks are never runnable.
+    assert_eq!(
+        extract_reply_command("echo hi", "sh", false, false),
+        Err(ReplyCommandProblem::UnsupportedLanguage)
+    );
+
+    // Control characters, lone CR, invisible/bidi obfuscation, and >16KiB commands are rejected.
+    assert_eq!(
+        extract_reply_command("echo ok\x1b[31m", "sh", true, false),
+        Err(ReplyCommandProblem::Control)
+    );
+    assert_eq!(
+        extract_reply_command("echo safe\recho evil", "sh", true, false),
+        Err(ReplyCommandProblem::Control)
+    );
+    assert_eq!(
+        extract_reply_command("echo \u{202e}evil", "sh", true, false),
+        Err(ReplyCommandProblem::Invisible)
+    );
+    assert_eq!(
+        extract_reply_command("echo \u{200b}hidden", "sh", true, false),
+        Err(ReplyCommandProblem::Invisible)
+    );
+    let oversized = "a".repeat(16 * 1024 + 1);
+    assert_eq!(
+        extract_reply_command(&oversized, "bash", true, false),
+        Err(ReplyCommandProblem::TooLong)
+    );
+
+    // Re-extracting from markdown locates the exact code_ix across mixed blocks and rejects unclosed fences.
+    let md = "Intro\n\n```rust\nfn main() {}\n```\n\n- step:\n  ```console\n  $ git status\n  clean\n  ```\n\n```deploy.sh\necho not-a-lang\n```\n";
+    assert_eq!(extract_reply_command_from_markdown(md, 0, false), None);
+    assert_eq!(
+        extract_reply_command_from_markdown(md, 1, false),
+        Some("git status".to_owned())
+    );
+    assert_eq!(extract_reply_command_from_markdown(md, 2, true), None);
+
+    let unclosed = "```bash\necho partial";
+    assert_eq!(
+        extract_reply_command_from_markdown(unclosed, 0, false),
+        None
+    );
+}

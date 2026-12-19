@@ -7,10 +7,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, rc::Rc};
 
+pub(crate) mod reply;
+
 #[derive(Default)]
 pub(crate) struct State {
     pub panels: HashMap<usize, Panel>,
     pub background_busy: usize,
+    pub reply: reply::State,
 }
 
 impl State {
@@ -50,6 +53,10 @@ pub(crate) enum Action {
     Restart,
     Kill { close_panel: bool },
     Rename,
+    RunReply,
+    TakeOver,
+    HandBack,
+    RevokeAccess,
 }
 
 impl Action {
@@ -64,8 +71,50 @@ impl Action {
             Self::Restart => "restart",
             Self::Kill { .. } => "kill",
             Self::Rename => "rename",
+            Self::RunReply => "runReply",
+            Self::TakeOver => "takeOver",
+            Self::HandBack => "handBack",
+            Self::RevokeAccess => "revokeAccess",
         }
     }
+
+    fn is_local_agent_action(self) -> bool {
+        matches!(
+            self,
+            Self::RunReply | Self::TakeOver | Self::HandBack | Self::RevokeAccess
+        )
+    }
+
+    fn is_control_action(self) -> bool {
+        matches!(self, Self::TakeOver | Self::HandBack | Self::RevokeAccess)
+    }
+}
+
+fn default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Opener {
+    #[default]
+    User,
+    Reply,
+    Agent,
+}
+
+#[derive(Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Control {
+    #[default]
+    Idle,
+    Agent,
+    You,
+    Asks,
 }
 
 struct Pending {
@@ -73,7 +122,7 @@ struct Pending {
     terminal: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Info {
     pub terminal: String,
@@ -82,6 +131,30 @@ pub(crate) struct Info {
     pub busy: bool,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default, deserialize_with = "default_on_null")]
+    pub opener: Opener,
+    #[serde(default, deserialize_with = "default_on_null")]
+    pub agent_allowed: bool,
+    #[serde(default, deserialize_with = "default_on_null")]
+    pub agent_asks: bool,
+    #[serde(default, deserialize_with = "default_on_null")]
+    pub control: Control,
+    #[serde(default, deserialize_with = "default_on_null")]
+    pub waiting_password: bool,
+}
+
+impl Info {
+    pub(crate) fn is_agent_exclusive(&self) -> bool {
+        self.control == Control::Agent
+    }
+
+    pub(crate) fn blocks_user_input(&self) -> bool {
+        self.control == Control::Agent && !self.waiting_password
+    }
+
+    pub(crate) fn is_shared_user_terminal(&self) -> bool {
+        self.opener == Opener::User && self.agent_allowed
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +240,7 @@ pub(crate) struct Panel {
     pub size: Option<(u16, u16)>,
     pub preserved_drafts: usize,
     pub reclaimed_notice: usize,
+    pub held_input_notice: Option<usize>,
 }
 
 impl Panel {
@@ -204,6 +278,7 @@ impl Panel {
         self.new_requested = false;
         self.preserved_drafts = 0;
         self.reclaimed_notice = 0;
+        self.held_input_notice = None;
         inputs
     }
 
@@ -247,6 +322,26 @@ impl Panel {
         self.pending
             .values()
             .any(|p| p.action == Action::Restart && p.terminal.as_deref() == Some(terminal))
+    }
+
+    pub fn control_pending(&self, id: usize) -> Option<Action> {
+        let terminal = self.tab(id).map(|tab| tab.info.terminal.as_str())?;
+        self.pending
+            .values()
+            .find(|p| p.action.is_control_action() && p.terminal.as_deref() == Some(terminal))
+            .map(|p| p.action)
+    }
+
+    fn upsert_tab(&mut self, info: Info) -> usize {
+        if let Some(existing) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.info.terminal == info.terminal)
+        {
+            existing.info = info;
+            return existing.id;
+        }
+        self.add(info)
     }
 
     pub fn focused(&self) -> Option<usize> {
@@ -341,6 +436,9 @@ impl Panel {
         if self.search.as_ref().is_some_and(|s| s.tab == tab.id) {
             self.search = None;
         }
+        if self.held_input_notice == Some(tab.id) {
+            self.held_input_notice = None;
+        }
         if self.split == Some(tab.id) {
             self.split = None;
             self.right = false;
@@ -356,11 +454,12 @@ impl Panel {
     }
 
     // A row can change project before it becomes a host session. A new list
-    // binds the host identity. Events never create tabs or change a binding.
+    // binds the host identity. Only local loaded sessions accept `opened` pushes.
     #[cfg(test)]
     fn receive(&mut self, token: u32, result: Result<Value, String>) -> Option<Action> {
         let mut dropped_inputs = Vec::new();
-        self.receive_inner(token, result, &mut dropped_inputs)
+        let mut reply_outcome = None;
+        self.receive_inner(token, result, &mut dropped_inputs, &mut reply_outcome)
     }
 
     fn receive_inner(
@@ -368,6 +467,7 @@ impl Panel {
         token: u32,
         result: Result<Value, String>,
         dropped_inputs: &mut Vec<Entity<TextInput>>,
+        reply_outcome: &mut Option<Result<(String, usize, bool), String>>,
     ) -> Option<Action> {
         let value = match result {
             Ok(value) => value,
@@ -379,6 +479,10 @@ impl Panel {
                 if self.remote && code == "operation_restricted" {
                     dropped_inputs.extend(self.clear_restricted_state());
                     return Some(request.action);
+                }
+                if request.action == Action::RunReply {
+                    *reply_outcome = Some(Err(code));
+                    return Some(Action::RunReply);
                 }
                 if request.action == Action::Search
                     && let Some(search) = self.search.as_mut()
@@ -415,6 +519,10 @@ impl Panel {
                         self.error = Some(Action::List);
                         return Some(Action::List);
                     };
+                    let prev_selected = self
+                        .selected
+                        .and_then(|id| self.tab(id))
+                        .map(|tab| tab.info.terminal.clone());
                     self.preserved_drafts = value
                         .get("preservedDraftCount")
                         .and_then(Value::as_u64)
@@ -436,8 +544,18 @@ impl Panel {
                     self.confirm = None;
                     self.rename = None;
                     self.search = None;
+                    self.held_input_notice = None;
+                    let mut restored = None;
                     for info in tabs {
-                        self.selected = Some(self.add(info));
+                        let is_prev = prev_selected.as_deref() == Some(info.terminal.as_str());
+                        let id = self.add(info);
+                        if is_prev {
+                            restored = Some(id);
+                        }
+                        self.selected = Some(id);
+                    }
+                    if let Some(id) = restored {
+                        self.selected = Some(id);
                     }
                     self.focus_requested = !self.tabs.is_empty();
                 }
@@ -446,7 +564,7 @@ impl Panel {
                         self.error = Some(request.action);
                         return Some(request.action);
                     };
-                    let id = self.add(info);
+                    let id = self.upsert_tab(info);
                     if split && self.selected.is_some() {
                         self.split = Some(id);
                         self.right = true;
@@ -455,6 +573,69 @@ impl Panel {
                         self.right = false;
                     }
                     self.focus_requested = true;
+                }
+                Action::RunReply => {
+                    if self.remote || self.draft {
+                        *reply_outcome = Some(Err("operation_restricted".into()));
+                        return Some(Action::RunReply);
+                    }
+                    let Ok(info) = serde_json::from_value::<Info>(value["tab"].clone()) else {
+                        *reply_outcome = Some(Err("invalid_response".into()));
+                        return Some(Action::RunReply);
+                    };
+                    let notified = value
+                        .get("notified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let terminal_id = info.terminal.clone();
+                    self.session = session.map(str::to_owned);
+                    self.loaded = true;
+                    self.restricted = false;
+                    self.error = None;
+                    let id = self.upsert_tab(info);
+                    if self.split == Some(id) {
+                        self.split = self.selected;
+                    }
+                    self.selected = Some(id);
+                    self.right = false;
+                    self.focus_requested = true;
+                    *reply_outcome = Some(Ok((terminal_id, id, notified)));
+                }
+                Action::TakeOver | Action::HandBack | Action::RevokeAccess => {
+                    if self.remote || self.draft {
+                        self.error = Some(request.action);
+                        return Some(request.action);
+                    }
+                    let Ok(info) = serde_json::from_value::<Info>(value["tab"].clone()) else {
+                        self.error = Some(request.action);
+                        return Some(request.action);
+                    };
+                    if Some(info.terminal.as_str()) != terminal {
+                        self.error = Some(request.action);
+                        return Some(request.action);
+                    }
+                    let tab = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| Some(t.info.terminal.as_str()) == terminal)?;
+                    let tab_id = tab.id;
+                    let locked_now = info.blocks_user_input();
+                    tab.info = info;
+                    if locked_now && let Some(input) = tab.input.clone() {
+                        dropped_inputs.push(input);
+                    }
+                    self.error = None;
+                    if self.held_input_notice == Some(tab_id) {
+                        self.held_input_notice = None;
+                    }
+                    if request.action == Action::TakeOver
+                        && self.focused() == Some(tab_id)
+                        && self.rename.is_none()
+                        && self.search.is_none()
+                        && self.confirm.is_none()
+                    {
+                        self.focus_requested = true;
+                    }
                 }
                 Action::Restart => {
                     let Ok(info) = serde_json::from_value::<Info>(value["tab"].clone()) else {
@@ -544,6 +725,17 @@ impl Panel {
             dropped_inputs.extend(self.clear_restricted_state());
             Some(Action::List)
         } else if self.loaded {
+            if action == "opened" {
+                if self.remote || self.draft {
+                    return None;
+                }
+                let info = serde_json::from_value::<Info>(value.get("tab")?.clone()).ok()?;
+                let id = self.upsert_tab(info);
+                if self.selected.is_none() {
+                    self.selected = Some(id);
+                }
+                return Some(Action::Create { split: false });
+            }
             let terminal = terminal?;
             match action {
                 "screen" => {
@@ -558,8 +750,14 @@ impl Panel {
                     let frame = serde_json::from_value::<Frame>(value).ok()?;
                     let tab_id = tab.id;
                     let screen_search = frame.screen.search.clone();
+                    let locked_now = frame.info.blocks_user_input();
                     tab.info = frame.info;
                     tab.screen = Rc::new(frame.screen);
+                    if locked_now && let Some(input) = tab.input.clone() {
+                        dropped_inputs.push(input);
+                    } else if !locked_now && self.held_input_notice == Some(tab_id) {
+                        self.held_input_notice = None;
+                    }
                     if let Some(screen_search) = screen_search
                         && let Some(search) = self.search.as_mut()
                         && search.tab == tab_id
@@ -597,8 +795,28 @@ impl Workbench {
         if self.live_terminal.receive_background_busy(token, &result) {
             return;
         }
-        let visible = id == self.active && self.terminal_visible();
+        let active = self.active;
+        let active_session = self
+            .sessions
+            .get(active)
+            .and_then(|s| s.live.session_key())
+            .map(str::to_owned);
+        let active_project = self
+            .sessions
+            .get(active)
+            .and_then(|s| s.workspace_folder())
+            .map(str::to_owned);
+        let visible = id == active && self.terminal_visible();
         let Some(row) = self.sessions.get(id) else {
+            let _ = self.live_terminal.reply.receive_response(
+                id,
+                token,
+                active,
+                active_session.as_deref(),
+                active_project.as_deref(),
+                self.is_remote_workspace(),
+                Err("stale_reply".into()),
+            );
             return;
         };
         let workspace = row.workspace_folder();
@@ -606,6 +824,15 @@ impl Workbench {
         let session = row.live.session_key();
         let remote = self.is_remote_workspace();
         let Some(panel) = self.live_terminal.panels.get_mut(&id) else {
+            let _ = self.live_terminal.reply.receive_response(
+                id,
+                token,
+                active,
+                active_session.as_deref(),
+                active_project.as_deref(),
+                remote,
+                Err("stale_reply".into()),
+            );
             return;
         };
         let allowed = match workspace {
@@ -616,25 +843,55 @@ impl Workbench {
             None => panel.remote == remote && panel.is_cleanup_response(token, &result),
         };
         if !allowed {
+            let _ = self.live_terminal.reply.receive_response(
+                id,
+                token,
+                active,
+                active_session.as_deref(),
+                active_project.as_deref(),
+                remote,
+                Err("stale_reply".into()),
+            );
             return;
         }
         let mut dropped_inputs = Vec::new();
-        let Some(action) = panel.receive_inner(token, result, &mut dropped_inputs) else {
+        let mut reply_outcome = None;
+        let Some(action) =
+            panel.receive_inner(token, result, &mut dropped_inputs, &mut reply_outcome)
+        else {
             return;
         };
         let restricted = panel.restricted;
         let reclaimed = std::mem::take(&mut panel.reclaimed_notice);
         let empty_tabs = panel.tabs.is_empty();
         let no_error = panel.error.is_none();
-        if !visible {
+        let reply_active_ok = action == Action::RunReply
+            && id == active
+            && !remote
+            && matches!(reply_outcome, Some(Ok(_)));
+        if !visible && !reply_active_ok {
             panel.focus_requested = false;
             panel.new_requested = false;
         }
         for input in dropped_inputs {
             input.update(cx, |state, _| state.marked.clear());
         }
-        if restricted && id == self.active {
+        if restricted && id == active {
             self.clear_terminal_selection(cx);
+        }
+        if let Some(outcome) = reply_outcome {
+            if let Some(event) = self.live_terminal.reply.receive_response(
+                id,
+                token,
+                active,
+                active_session.as_deref(),
+                active_project.as_deref(),
+                remote,
+                outcome,
+            ) {
+                self.handle_reply_receive_event(event, window, cx);
+            }
+            return;
         }
         if !visible {
             return;
@@ -715,21 +972,38 @@ impl Workbench {
         &mut self,
         action: Action,
         tab: Option<usize>,
-        mut data: Value,
+        data: Value,
         cx: &mut Context<Self>,
     ) {
+        let _ = self.terminal_request_token(action, tab, data, cx);
+    }
+
+    pub(super) fn terminal_request_token(
+        &mut self,
+        action: Action,
+        tab: Option<usize>,
+        mut data: Value,
+        cx: &mut Context<Self>,
+    ) -> Option<u32> {
         let id = self.active;
-        let row = &self.sessions[id];
+        let row = self.sessions.get(id)?;
         let workspace = row.workspace_folder();
         let draft = row.live.is_draft();
         let session = row.live.session_key();
         let remote = self.is_remote_workspace();
+        if action.is_local_agent_action()
+            && (self.live.is_none()
+                || remote
+                || draft
+                || session.is_none()
+                || !self.services_ready())
+        {
+            return None;
+        }
         let is_kill = matches!(action, Action::Kill { .. });
-        let Some(panel) = self.live_terminal.panels.get(&id) else {
-            return;
-        };
+        let panel = self.live_terminal.panels.get(&id)?;
         if panel.restricted {
-            return;
+            return None;
         }
         let request_workspace = if let Some(folder) = workspace
             && panel.matches_binding(folder, draft, session, remote)
@@ -741,21 +1015,31 @@ impl Workbench {
         {
             panel.project.clone()
         } else {
-            return;
+            return None;
         };
-        let terminal = if let Some(tab) = tab {
-            let Some(tab) = panel.tab(tab) else { return };
-            if action == Action::Restart && tab.info.exit_code.is_none() {
-                return;
+        let terminal = if let Some(tab_id) = tab {
+            let target = panel.tab(tab_id)?;
+            // Never allow direct terminal writes while the agent holds exclusive control
+            // (unless the program is waiting for the user to type a hidden password).
+            if action == Action::Input && !panel.remote && target.info.blocks_user_input() {
+                if let Some(panel) = self.live_terminal.panels.get_mut(&id) {
+                    panel.held_input_notice = Some(tab_id);
+                }
+                cx.notify();
+                return None;
             }
-            let terminal = &tab.info.terminal;
+            if action == Action::Restart && target.info.exit_code.is_none() {
+                return None;
+            }
+            let terminal = &target.info.terminal;
             if panel.pending.values().any(|p| {
                 p.terminal.as_ref() == Some(terminal)
                     && (matches!(p.action, Action::Kill { .. })
+                        || (action.is_control_action() && p.action.is_control_action())
                         || (matches!(action, Action::Resize | Action::Restart)
                             && p.action == action))
             }) {
-                return;
+                return None;
             }
             data["terminal"] = json!(terminal);
             Some(terminal.clone())
@@ -774,9 +1058,12 @@ impl Workbench {
                 {
                     search.pending = false;
                 }
-                panel.error = Some(action);
+                if action != Action::RunReply {
+                    panel.error = Some(action);
+                }
             }
         }
+        token
     }
 }
 
@@ -1290,5 +1577,246 @@ mod tests {
         let draft_revoked = json!({"action":"restricted","project":"/repo","session":null});
         assert_eq!(draft.receive(0, Ok(draft_revoked)), Some(Action::List));
         assert!(draft.restricted);
+    }
+
+    #[test]
+    fn optional_tab_metadata_defaults_to_user_idle_and_opened_push_deduplicates_local_only() {
+        let mut panel = loaded();
+        let tab = &panel.tabs[0].info;
+        assert_eq!(tab.opener, Opener::User);
+        assert_eq!(tab.control, Control::Idle);
+        assert!(!tab.agent_allowed);
+        assert!(!tab.agent_asks);
+        assert!(!tab.waiting_password);
+
+        // Explicit nulls also safely fall back to user/idle defaults.
+        let opened = json!({
+            "action": "opened",
+            "project": "/repo",
+            "session": "s",
+            "tab": {
+                "terminal": "mcp-1",
+                "name": "tests",
+                "exitCode": null,
+                "busy": true,
+                "cols": 80,
+                "rows": 24,
+                "opener": "agent",
+                "agentAllowed": null,
+                "agentAsks": false,
+                "control": "agent",
+                "waitingPassword": false
+            }
+        });
+        assert_eq!(
+            panel.receive(0, Ok(opened.clone())),
+            Some(Action::Create { split: false })
+        );
+        assert_eq!(panel.tabs.len(), 2);
+        let mcp_tab = panel
+            .tabs
+            .iter()
+            .find(|t| t.info.terminal == "mcp-1")
+            .unwrap();
+        assert_eq!(mcp_tab.info.opener, Opener::Agent);
+        assert_eq!(mcp_tab.info.control, Control::Agent);
+        assert!(!mcp_tab.info.agent_allowed);
+
+        // Duplicate `opened` push updates the same tab in place instead of creating a duplicate.
+        let mut updated = opened.clone();
+        updated["tab"]["control"] = json!("you");
+        assert_eq!(
+            panel.receive(0, Ok(updated)),
+            Some(Action::Create { split: false })
+        );
+        assert_eq!(panel.tabs.len(), 2);
+        assert_eq!(
+            panel
+                .tabs
+                .iter()
+                .find(|t| t.info.terminal == "mcp-1")
+                .unwrap()
+                .info
+                .control,
+            Control::You
+        );
+
+        // Remote and draft panels reject `opened` pushes.
+        let mut remote = loaded();
+        remote.remote = true;
+        assert!(remote.receive(0, Ok(opened)).is_none());
+        assert_eq!(remote.tabs.len(), 1);
+    }
+
+    #[test]
+    fn run_reply_and_control_actions_update_selection_metadata_and_reject_remote() {
+        let mut panel = loaded();
+        panel.pending.insert(
+            10,
+            Pending {
+                action: Action::RunReply,
+                terminal: None,
+            },
+        );
+        let reply_resp = json!({
+            "action": "runReply",
+            "project": "/repo",
+            "session": "s",
+            "notified": false,
+            "tab": {
+                "terminal": "reply-1",
+                "name": "npm test",
+                "exitCode": null,
+                "busy": true,
+                "cols": 80,
+                "rows": 24,
+                "opener": "reply",
+                "agentAllowed": true,
+                "agentAsks": false,
+                "control": "agent",
+                "waitingPassword": false
+            }
+        });
+        let mut dropped = Vec::new();
+        let mut reply_outcome = None;
+        assert_eq!(
+            panel.receive_inner(10, Ok(reply_resp), &mut dropped, &mut reply_outcome),
+            Some(Action::RunReply)
+        );
+        let (term_id, tab_id, notified) = reply_outcome.unwrap().unwrap();
+        assert_eq!(term_id, "reply-1");
+        assert!(!notified);
+        assert_eq!(panel.selected, Some(tab_id));
+        assert!(panel.focus_requested);
+        assert!(panel.tab(tab_id).unwrap().info.is_agent_exclusive());
+
+        // TakeOver transitions control from Agent -> You and clears held_input_notice.
+        panel.held_input_notice = Some(tab_id);
+        panel.focus_requested = false;
+        panel.pending.insert(
+            11,
+            Pending {
+                action: Action::TakeOver,
+                terminal: Some("reply-1".into()),
+            },
+        );
+        let take_over_resp = json!({
+            "action": "takeOver",
+            "project": "/repo",
+            "session": "s",
+            "terminal": "reply-1",
+            "tab": {
+                "terminal": "reply-1",
+                "name": "npm test",
+                "exitCode": null,
+                "busy": true,
+                "cols": 80,
+                "rows": 24,
+                "opener": "reply",
+                "agentAllowed": true,
+                "agentAsks": false,
+                "control": "you",
+                "waitingPassword": true
+            }
+        });
+        assert_eq!(
+            panel.receive(11, Ok(take_over_resp)),
+            Some(Action::TakeOver)
+        );
+        assert_eq!(panel.held_input_notice, None);
+        assert!(panel.focus_requested);
+        let updated = panel.tab(tab_id).unwrap();
+        assert_eq!(updated.info.control, Control::You);
+        assert!(updated.info.waiting_password);
+        assert!(!updated.info.blocks_user_input());
+
+        // HandBack returns control to Agent.
+        panel.pending.insert(
+            12,
+            Pending {
+                action: Action::HandBack,
+                terminal: Some("reply-1".into()),
+            },
+        );
+        let hand_back_resp = json!({
+            "action": "handBack",
+            "project": "/repo",
+            "session": "s",
+            "terminal": "reply-1",
+            "tab": {
+                "terminal": "reply-1",
+                "name": "npm test",
+                "exitCode": null,
+                "busy": true,
+                "cols": 80,
+                "rows": 24,
+                "opener": "reply",
+                "agentAllowed": true,
+                "agentAsks": false,
+                "control": "agent",
+                "waitingPassword": false
+            }
+        });
+        assert_eq!(
+            panel.receive(12, Ok(hand_back_resp)),
+            Some(Action::HandBack)
+        );
+        assert_eq!(panel.tab(tab_id).unwrap().info.control, Control::Agent);
+
+        // RevokeAccess clears agent_allowed on a shared user terminal.
+        let user_id = panel.tabs[0].id;
+        panel.tabs[0].info.agent_allowed = true;
+        panel.pending.insert(
+            13,
+            Pending {
+                action: Action::RevokeAccess,
+                terminal: Some("pty".into()),
+            },
+        );
+        let revoke_resp = json!({
+            "action": "revokeAccess",
+            "project": "/repo",
+            "session": "s",
+            "terminal": "pty",
+            "tab": {
+                "terminal": "pty",
+                "name": "sh",
+                "exitCode": null,
+                "busy": false,
+                "cols": 80,
+                "rows": 24,
+                "opener": "user",
+                "agentAllowed": false,
+                "agentAsks": false,
+                "control": "idle",
+                "waitingPassword": false
+            }
+        });
+        assert_eq!(
+            panel.receive(13, Ok(revoke_resp)),
+            Some(Action::RevokeAccess)
+        );
+        assert!(!panel.tab(user_id).unwrap().info.agent_allowed);
+
+        // Screen push updates waiting_password and clears held_input_notice when agent releases control.
+        panel.held_input_notice = Some(tab_id);
+        let mut frame = screen();
+        frame["terminal"] = json!("reply-1");
+        frame["control"] = json!("idle");
+        frame["waitingPassword"] = json!(true);
+        assert_eq!(panel.receive(0, Ok(frame)), Some(Action::Input));
+        assert_eq!(panel.held_input_notice, None);
+        assert_eq!(panel.tab(tab_id).unwrap().info.control, Control::Idle);
+        assert!(panel.tab(tab_id).unwrap().info.waiting_password);
+
+        // Waiting for a password still allows typing even when control is Agent.
+        let mut pw_agent = screen();
+        pw_agent["terminal"] = json!("reply-1");
+        pw_agent["control"] = json!("agent");
+        pw_agent["waitingPassword"] = json!(true);
+        assert_eq!(panel.receive(0, Ok(pw_agent)), Some(Action::Input));
+        let pw_info = &panel.tab(tab_id).unwrap().info;
+        assert!(pw_info.is_agent_exclusive());
+        assert!(!pw_info.blocks_user_input());
     }
 }
