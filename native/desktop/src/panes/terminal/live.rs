@@ -140,7 +140,7 @@ impl Workbench {
         let Some(panel) = self.live_terminal.panels.get_mut(&self.active) else {
             return;
         };
-        if panel.creating() || panel.error == Some(Action::List) {
+        if panel.restricted || panel.creating() || panel.error == Some(Action::List) {
             return;
         }
         // A keyboard shortcut can precede the pane's first layout and list.
@@ -172,12 +172,11 @@ impl Workbench {
             return;
         };
         let draft = row.live.is_draft();
-        let Some(panel) = self
-            .live_terminal
-            .panels
-            .get_mut(&id)
-            .filter(|panel| panel.matches(workspace, draft))
-        else {
+        let session = row.live.session_key();
+        let remote = self.is_remote_workspace();
+        let Some(panel) = self.live_terminal.panels.get_mut(&id).filter(|panel| {
+            !panel.restricted && panel.matches_binding(workspace, draft, session, remote)
+        }) else {
             return;
         };
         if panel.confirm.is_some()
@@ -206,6 +205,8 @@ impl Workbench {
         };
         let workspace = row.workspace_folder();
         let draft = row.live.is_draft();
+        let session = row.live.session_key();
+        let remote = self.is_remote_workspace();
         let fallback_focus = self
             .terminal_bottom_open()
             .then(|| self.layout.bottom_terminal_focus.clone())
@@ -221,7 +222,9 @@ impl Workbench {
         if panel.search.is_some() || panel.rename.is_some() || panel.confirm.is_some() {
             return;
         }
-        if workspace.is_some_and(|folder| panel.matches(folder, draft)) {
+        if !panel.restricted
+            && workspace.is_some_and(|folder| panel.matches_binding(folder, draft, session, remote))
+        {
             if let Some(focus) = panel
                 .focused()
                 .and_then(|tab| panel.tab(tab))
@@ -242,6 +245,13 @@ impl Workbench {
         } else {
             self.focus.focus(window, cx);
         }
+    }
+
+    fn retry_restricted_terminal(&mut self, cx: &mut Context<Self>) {
+        if unavailable(self).is_some() {
+            return;
+        }
+        self.retry_restricted_terminals(cx);
     }
 
     pub(super) fn close_live_terminal(
@@ -668,6 +678,7 @@ fn empty(t: Theme, label: &'static str) -> Div {
         .justify_center()
         .gap(px(10.))
         .p(px(16.))
+        .text_center()
         .text_size(px(t.ui))
         .text_color(t.c("text-secondary"))
         .child(icon("ComputerTerminal01Icon", 20., t.c("text-disabled")))
@@ -1732,6 +1743,32 @@ pub(super) fn render(
     let Some(panel) = this.live_terminal.panels.get_mut(&id) else {
         return pane.into_any_element();
     };
+    if panel.restricted {
+        let refresh = t.tr("Refresh", "刷新");
+        let body = empty(
+            t,
+            t.tr(
+                "Remote host has not authorized terminal access.",
+                "远端主机未授权终端访问。",
+            ),
+        )
+        .child(
+            pane_btn(
+                "term-live-restricted-refresh",
+                Some("RefreshIcon"),
+                refresh,
+                false,
+                false,
+                t,
+            )
+            .role(Role::Button)
+            .aria_label(refresh)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.retry_restricted_terminal(cx);
+            })),
+        );
+        return pane.child(body).into_any_element();
+    }
     if let Some(error) = panel.error {
         pane = pane.child(error_strip(error, t, cx));
     }

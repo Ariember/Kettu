@@ -148,10 +148,12 @@ pub(crate) struct Tab {
 pub(crate) struct Panel {
     project: String,
     draft: bool,
+    pub remote: bool,
     session: Option<String>,
     pending: HashMap<u32, Pending>,
     next_id: usize,
     pub loaded: bool,
+    pub restricted: bool,
     pub error: Option<Action>,
     pub tabs: Vec<Tab>,
     pub selected: Option<usize>,
@@ -172,6 +174,51 @@ impl Panel {
         self.project == workspace && self.draft == draft
     }
 
+    pub(crate) fn matches_binding(
+        &self,
+        workspace: &str,
+        draft: bool,
+        session: Option<&str>,
+        remote: bool,
+    ) -> bool {
+        self.project == workspace
+            && self.draft == draft
+            && self.remote == remote
+            && (draft || self.session.is_none() || self.session.as_deref() == session)
+    }
+
+    fn clear_restricted_state(&mut self) -> Vec<Entity<TextInput>> {
+        let inputs = self.tabs.drain(..).filter_map(|tab| tab.input).collect();
+        self.loaded = false;
+        self.restricted = true;
+        self.session = None;
+        self.error = None;
+        self.pending.clear();
+        self.selected = None;
+        self.split = None;
+        self.right = false;
+        self.confirm = None;
+        self.rename = None;
+        self.search = None;
+        self.focus_requested = false;
+        self.new_requested = false;
+        self.preserved_drafts = 0;
+        self.reclaimed_notice = 0;
+        inputs
+    }
+
+    fn begin_restricted_retry(&mut self, session: Option<&str>) -> bool {
+        if !self.remote || !self.restricted || !self.pending.is_empty() {
+            return false;
+        }
+        self.restricted = false;
+        self.error = None;
+        self.new_requested = false;
+        self.focus_requested = false;
+        self.session = (!self.draft).then(|| session.map(str::to_owned)).flatten();
+        true
+    }
+
     fn is_cleanup_response(&self, token: u32, result: &Result<Value, String>) -> bool {
         if token != 0 {
             return self
@@ -179,12 +226,12 @@ impl Panel {
                 .get(&token)
                 .is_some_and(|p| matches!(p.action, Action::Kill { .. }));
         }
-        result
+        let action = result
             .as_ref()
             .ok()
             .and_then(|v| v.get("action"))
-            .and_then(Value::as_str)
-            == Some("removed")
+            .and_then(Value::as_str);
+        action == Some("removed") || (self.remote && action == Some("restricted"))
     }
 
     pub fn creating(&self) -> bool {
@@ -310,16 +357,37 @@ impl Panel {
 
     // A row can change project before it becomes a host session. A new list
     // binds the host identity. Events never create tabs or change a binding.
+    #[cfg(test)]
     fn receive(&mut self, token: u32, result: Result<Value, String>) -> Option<Action> {
-        let Ok(value) = result else {
-            let request = self.pending.remove(&token)?;
-            if request.action == Action::Search
-                && let Some(search) = self.search.as_mut()
-            {
-                search.pending = false;
+        let mut dropped_inputs = Vec::new();
+        self.receive_inner(token, result, &mut dropped_inputs)
+    }
+
+    fn receive_inner(
+        &mut self,
+        token: u32,
+        result: Result<Value, String>,
+        dropped_inputs: &mut Vec<Entity<TextInput>>,
+    ) -> Option<Action> {
+        let value = match result {
+            Ok(value) => value,
+            Err(code) => {
+                if token == 0 {
+                    return None;
+                }
+                let request = self.pending.remove(&token)?;
+                if self.remote && code == "operation_restricted" {
+                    dropped_inputs.extend(self.clear_restricted_state());
+                    return Some(request.action);
+                }
+                if request.action == Action::Search
+                    && let Some(search) = self.search.as_mut()
+                {
+                    search.pending = false;
+                }
+                self.error = Some(request.action);
+                return Some(request.action);
             }
-            self.error = Some(request.action);
-            return Some(request.action);
         };
         if value.get("project")?.as_str()? != self.project {
             return None;
@@ -359,6 +427,8 @@ impl Panel {
                         .unwrap_or(0);
                     self.session = session.map(str::to_owned);
                     self.loaded = true;
+                    self.restricted = false;
+                    self.error = None;
                     self.tabs.clear();
                     self.split = None;
                     self.right = false;
@@ -459,6 +529,20 @@ impl Panel {
                 Action::Resize | Action::Scroll | Action::Rename | Action::Input => return None,
             }
             Some(request.action)
+        } else if action == "restricted" {
+            if !self.remote || self.restricted {
+                return None;
+            }
+            let session_matches = if self.draft {
+                session.is_none()
+            } else {
+                self.session.is_some() && self.session.as_deref() == session
+            };
+            if !session_matches {
+                return None;
+            }
+            dropped_inputs.extend(self.clear_restricted_state());
+            Some(Action::List)
         } else if self.loaded {
             let terminal = terminal?;
             match action {
@@ -519,30 +603,46 @@ impl Workbench {
         };
         let workspace = row.workspace_folder();
         let draft = row.live.is_draft();
+        let session = row.live.session_key();
+        let remote = self.is_remote_workspace();
         let Some(panel) = self.live_terminal.panels.get_mut(&id) else {
             return;
         };
         let allowed = match workspace {
             Some(folder) => {
-                panel.matches(folder, draft) || panel.is_cleanup_response(token, &result)
+                panel.matches_binding(folder, draft, session, remote)
+                    || (panel.remote == remote && panel.is_cleanup_response(token, &result))
             }
-            None => panel.is_cleanup_response(token, &result),
+            None => panel.remote == remote && panel.is_cleanup_response(token, &result),
         };
         if !allowed {
             return;
         }
-        let Some(action) = panel.receive(token, result) else {
+        let mut dropped_inputs = Vec::new();
+        let Some(action) = panel.receive_inner(token, result, &mut dropped_inputs) else {
             return;
         };
+        let restricted = panel.restricted;
         let reclaimed = std::mem::take(&mut panel.reclaimed_notice);
+        let empty_tabs = panel.tabs.is_empty();
+        let no_error = panel.error.is_none();
         if !visible {
             panel.focus_requested = false;
             panel.new_requested = false;
+        }
+        for input in dropped_inputs {
+            input.update(cx, |state, _| state.marked.clear());
+        }
+        if restricted && id == self.active {
+            self.clear_terminal_selection(cx);
+        }
+        if !visible {
             return;
         }
         let should_close = matches!(action, Action::Kill { close_panel: true })
-            && panel.tabs.is_empty()
-            && panel.error.is_none();
+            && empty_tabs
+            && no_error
+            && !restricted;
         if should_close {
             if self.terminal_bottom_open() {
                 self.hide_bottom_terminal(window, cx);
@@ -569,17 +669,46 @@ impl Workbench {
             return;
         };
         let draft = row.live.is_draft();
+        let session = row.live.session_key();
+        let remote = self.is_remote_workspace();
         let panel = self.live_terminal.panels.entry(id).or_default();
-        if !panel.matches(workspace, draft) {
+        if !panel.matches_binding(workspace, draft, session, remote) {
             *panel = Panel {
                 project: workspace.to_owned(),
                 draft,
+                remote,
+                session: (!draft).then(|| session.map(str::to_owned)).flatten(),
                 ..Panel::default()
             };
         }
-        if !panel.loaded && panel.error.is_none() && panel.pending.is_empty() {
+        if !panel.loaded && !panel.restricted && panel.error.is_none() && panel.pending.is_empty() {
             self.terminal_request(Action::List, None, json!({}), cx);
         }
+    }
+
+    pub(crate) fn retry_restricted_terminals(&mut self, cx: &mut Context<Self>) {
+        let id = self.active;
+        let Some(row) = self.sessions.get(id) else {
+            return;
+        };
+        let Some(workspace) = row.workspace_folder() else {
+            return;
+        };
+        let draft = row.live.is_draft();
+        let session = row.live.session_key().map(str::to_owned);
+        let remote = self.is_remote_workspace();
+        let Some(panel) =
+            self.live_terminal.panels.get_mut(&id).filter(|panel| {
+                panel.matches_binding(workspace, draft, session.as_deref(), remote)
+            })
+        else {
+            return;
+        };
+        if !panel.begin_restricted_retry(session.as_deref()) {
+            return;
+        }
+        self.terminal_request(Action::List, None, json!({}), cx);
+        cx.notify();
     }
 
     pub(crate) fn terminal_request(
@@ -593,15 +722,23 @@ impl Workbench {
         let row = &self.sessions[id];
         let workspace = row.workspace_folder();
         let draft = row.live.is_draft();
+        let session = row.live.session_key();
+        let remote = self.is_remote_workspace();
         let is_kill = matches!(action, Action::Kill { .. });
         let Some(panel) = self.live_terminal.panels.get(&id) else {
             return;
         };
+        if panel.restricted {
+            return;
+        }
         let request_workspace = if let Some(folder) = workspace
-            && panel.matches(folder, draft)
+            && panel.matches_binding(folder, draft, session, remote)
         {
             folder.to_owned()
-        } else if is_kill && tab.is_some_and(|tab_id| panel.tab(tab_id).is_some()) {
+        } else if is_kill
+            && panel.remote == remote
+            && tab.is_some_and(|tab_id| panel.tab(tab_id).is_some())
+        {
             panel.project.clone()
         } else {
             return;
@@ -972,5 +1109,186 @@ mod tests {
         assert_eq!(right.info.exit_code, None);
         assert!(right.screen.lines.is_empty());
         assert!(panel.focus_requested);
+    }
+
+    #[test]
+    fn remote_restricted_error_and_revocation_clear_state_and_allow_manual_retry() {
+        let mut panel = Panel {
+            project: "/repo".into(),
+            remote: true,
+            ..Panel::default()
+        };
+        panel.pending.insert(
+            1,
+            Pending {
+                action: Action::List,
+                terminal: None,
+            },
+        );
+        let list = json!({"action":"list","project":"/repo","session":"s","tabs":[info("pty")]});
+        assert_eq!(panel.receive(1, Ok(list)), Some(Action::List));
+        assert!(panel.receive(0, Ok(screen())).is_some());
+        let tab_id = panel.selected.unwrap();
+        panel.split = Some(tab_id);
+        panel.right = true;
+        panel.confirm = Some((tab_id, true));
+        panel.new_requested = true;
+        panel.focus_requested = true;
+        panel.preserved_drafts = 1;
+        panel.reclaimed_notice = 1;
+        panel.pending.insert(
+            2,
+            Pending {
+                action: Action::Input,
+                terminal: Some("pty".into()),
+            },
+        );
+
+        // Matching revocation push wipes screens, pending tabs/requests and auto-create flags.
+        let revoked = json!({"action":"restricted","project":"/repo","session":"s"});
+        assert_eq!(panel.receive(0, Ok(revoked)), Some(Action::List));
+        assert!(panel.restricted);
+        assert!(!panel.loaded);
+        assert!(panel.tabs.is_empty());
+        assert!(panel.pending.is_empty());
+        assert_eq!(panel.selected, None);
+        assert_eq!(panel.split, None);
+        assert!(!panel.right);
+        assert_eq!(panel.confirm, None);
+        assert!(!panel.new_requested);
+        assert!(!panel.focus_requested);
+        assert_eq!(panel.error, None);
+        assert_eq!(panel.preserved_drafts, 0);
+        assert_eq!(panel.reclaimed_notice, 0);
+        // Late replies and screens from before revocation are ignored.
+        assert!(panel.receive(2, Err("request_failed".into())).is_none());
+        assert!(panel.receive(0, Ok(screen())).is_none());
+
+        // Manual retry while still unauthorized re-enters restricted cleanly.
+        assert!(panel.begin_restricted_retry(Some("s")));
+        panel.pending.insert(
+            3,
+            Pending {
+                action: Action::List,
+                terminal: None,
+            },
+        );
+        assert_eq!(
+            panel.receive(3, Err("operation_restricted".into())),
+            Some(Action::List)
+        );
+        assert!(panel.restricted);
+        assert!(!panel.loaded);
+        assert_eq!(panel.error, None);
+
+        // Once remote permission is restored, manual retry lists terminals again.
+        assert!(panel.begin_restricted_retry(Some("s")));
+        panel.pending.insert(
+            4,
+            Pending {
+                action: Action::List,
+                terminal: None,
+            },
+        );
+        let recovered =
+            json!({"action":"list","project":"/repo","session":"s","tabs":[info("pty2")]});
+        assert_eq!(panel.receive(4, Ok(recovered)), Some(Action::List));
+        assert!(!panel.restricted);
+        assert!(panel.loaded);
+        assert_eq!(panel.tabs.len(), 1);
+        assert_eq!(panel.tabs[0].info.terminal, "pty2");
+
+        // Pending kill/close request returning operation_restricted enters restricted without error.
+        panel.new_requested = true;
+        panel.pending.insert(
+            5,
+            Pending {
+                action: Action::Kill { close_panel: true },
+                terminal: Some("pty2".into()),
+            },
+        );
+        assert_eq!(
+            panel.receive(5, Err("operation_restricted".into())),
+            Some(Action::Kill { close_panel: true })
+        );
+        assert!(panel.restricted);
+        assert!(!panel.loaded);
+        assert!(panel.tabs.is_empty());
+        assert!(!panel.new_requested);
+        assert_eq!(panel.error, None);
+    }
+
+    #[test]
+    fn restricted_events_ignore_local_panels_stale_tokens_and_mismatched_bindings() {
+        // Local panel keeps standard error semantics and ignores remote revocation pushes.
+        let mut local = loaded();
+        assert!(local.receive(0, Ok(screen())).is_some());
+        local.pending.insert(
+            2,
+            Pending {
+                action: Action::Create { split: false },
+                terminal: None,
+            },
+        );
+        assert_eq!(
+            local.receive(2, Err("operation_restricted".into())),
+            Some(Action::Create { split: false })
+        );
+        assert!(!local.restricted);
+        assert!(local.loaded);
+        assert_eq!(local.error, Some(Action::Create { split: false }));
+        assert_eq!(local.tabs.len(), 1);
+        let revoked = json!({"action":"restricted","project":"/repo","session":"s"});
+        assert!(local.receive(0, Ok(revoked.clone())).is_none());
+        assert!(!local.restricted);
+        assert_eq!(local.tabs.len(), 1);
+
+        // Remote panel rejects stale tokens, wrong workspace, wrong session and draft mismatch.
+        let mut remote = Panel {
+            project: "/repo".into(),
+            remote: true,
+            ..Panel::default()
+        };
+        assert!(remote.receive(0, Ok(revoked.clone())).is_none());
+        remote.pending.insert(
+            1,
+            Pending {
+                action: Action::List,
+                terminal: None,
+            },
+        );
+        let list = json!({"action":"list","project":"/repo","session":"s","tabs":[info("pty")]});
+        assert_eq!(remote.receive(1, Ok(list)), Some(Action::List));
+        assert!(
+            remote
+                .receive(99, Err("operation_restricted".into()))
+                .is_none()
+        );
+        assert!(
+            remote
+                .receive(0, Err("operation_restricted".into()))
+                .is_none()
+        );
+        for bad in [
+            json!({"action":"restricted","project":"/other","session":"s"}),
+            json!({"action":"restricted","project":"/repo","session":"other"}),
+            json!({"action":"restricted","project":"/repo","session":null}),
+        ] {
+            assert!(remote.receive(0, Ok(bad)).is_none());
+        }
+        assert!(!remote.restricted);
+        assert_eq!(remote.tabs.len(), 1);
+
+        // Remote draft panel accepts only matching null-session revocation for its workspace.
+        let mut draft = Panel {
+            project: "/repo".into(),
+            draft: true,
+            remote: true,
+            ..Panel::default()
+        };
+        assert!(draft.receive(0, Ok(revoked)).is_none());
+        let draft_revoked = json!({"action":"restricted","project":"/repo","session":null});
+        assert_eq!(draft.receive(0, Ok(draft_revoked)), Some(Action::List));
+        assert!(draft.restricted);
     }
 }

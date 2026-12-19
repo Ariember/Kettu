@@ -63,6 +63,51 @@ fn detail(reason: Warning, t: Theme) -> &'static str {
     }
 }
 
+fn remote_detail(reason: Warning, t: Theme) -> &'static str {
+    match reason {
+        Warning::Unsaved => t.tr(
+            "Unsaved remote file changes will be lost. Return to the editor to save them.",
+            "关闭此远端窗口后将丢失未保存的文件修改。可返回编辑器保存。",
+        ),
+        Warning::Writing => t.tr(
+            "A remote write is still in progress. Closing this window now may interrupt it.",
+            "远端仍在写入数据，现在关闭此窗口可能中断操作。",
+        ),
+        Warning::UnsavedSettings => t.tr(
+            "Unsaved changes in this remote window will be lost.",
+            "关闭此远端窗口后将丢失未保存的修改。",
+        ),
+        Warning::Running => t.tr(
+            "A remote agent is still running. Closing this window will disconnect your view of it.",
+            "远端智能体仍在运行，关闭此窗口将断开当前视图连接。",
+        ),
+        Warning::Draft => t.tr(
+            "Unsent drafts, stashed prompts or side chat drafts in this remote window will be lost.",
+            "关闭此远端窗口后将丢失未发送的草稿、暂存内容或侧聊草稿。",
+        ),
+    }
+}
+
+fn close_prompt_copy(
+    remote: bool,
+    reason: Warning,
+    t: Theme,
+) -> (&'static str, &'static str, &'static str) {
+    if remote {
+        (
+            t.tr("Close remote window?", "关闭远端窗口？"),
+            remote_detail(reason, t),
+            t.tr("Close", "关闭"),
+        )
+    } else {
+        (
+            t.tr("Quit Kettu?", "退出 Kettu？"),
+            detail(reason, t),
+            t.tr("Quit", "退出"),
+        )
+    }
+}
+
 fn has_unsent_settings_delta(state: &super::State, settings: &Settings) -> bool {
     state
         .baseline
@@ -134,19 +179,24 @@ impl Workbench {
         if self.live_settings.close_prompt {
             return false;
         }
-        let flushed = self.commit_live_settings_inputs(window, cx);
-        let had_unsent_delta =
-            flushed.changed || has_unsent_settings_delta(&self.live_settings, &self.settings);
-        if had_unsent_delta {
-            self.sync_live_settings(cx);
-        }
-        self.flush_all_live_drafts(cx);
-        let (settings_writing, unsaved_settings) = evaluate_settings_close(
-            &self.live_settings,
-            &self.settings,
-            flushed,
-            had_unsent_delta,
-        );
+        let remote = self.is_remote_workspace();
+        let (settings_writing, unsaved_settings) = if remote {
+            (false, false)
+        } else {
+            let flushed = self.commit_live_settings_inputs(window, cx);
+            let had_unsent_delta =
+                flushed.changed || has_unsent_settings_delta(&self.live_settings, &self.settings);
+            if had_unsent_delta {
+                self.sync_live_settings(cx);
+            }
+            self.flush_all_live_drafts(cx);
+            evaluate_settings_close(
+                &self.live_settings,
+                &self.settings,
+                flushed,
+                had_unsent_delta,
+            )
+        };
         let dirty = self
             .live_files
             .projects
@@ -159,22 +209,23 @@ impl Workbench {
                 .values()
                 .any(|workspace| workspace.busy())
             || settings_writing
-            || self.live_drafts.writing();
+            || (!remote && self.live_drafts.writing());
         let running = self.sessions.iter().any(|s| s.running || s.waiting)
-            || self.live_terminal.background_busy > 0
-            || self.live_terminal.panels.iter().any(|(&id, p)| {
-                self.sessions
-                    .get(id)
-                    .and_then(|s| {
-                        s.workspace_folder()
-                            .map(|folder| p.matches(folder, s.live.is_draft()))
-                    })
-                    .unwrap_or(false)
-                    && (p.creating()
-                        || p.tabs
-                            .iter()
-                            .any(|tab| tab.info.exit_code.is_none() && tab.info.busy))
-            });
+            || (!remote
+                && (self.live_terminal.background_busy > 0
+                    || self.live_terminal.panels.iter().any(|(&id, p)| {
+                        self.sessions
+                            .get(id)
+                            .and_then(|s| {
+                                s.workspace_folder()
+                                    .map(|folder| p.matches(folder, s.live.is_draft()))
+                            })
+                            .unwrap_or(false)
+                            && (p.creating()
+                                || p.tabs
+                                    .iter()
+                                    .any(|tab| tab.info.exit_code.is_none() && tab.info.busy))
+                    })));
         let draft = self.has_unsent_draft(cx);
         let Some(reason) = warning(
             dirty,
@@ -184,27 +235,33 @@ impl Workbench {
             draft,
             self.settings.confirm_quit,
         ) else {
+            if remote {
+                self.begin_remote_window_close(cx);
+            }
             return true;
         };
         let t = self.theme;
-        let detail = detail(reason, t);
+        let (title, detail, confirm) = close_prompt_copy(remote, reason, t);
         self.live_settings.close_prompt = true;
         let choice = window.prompt(
             PromptLevel::Warning,
-            t.tr("Quit Kettu?", "退出 Kettu？"),
+            title,
             Some(detail),
             &[
                 PromptButton::cancel(t.tr("Cancel", "取消")),
-                PromptButton::new(t.tr("Quit", "退出")),
+                PromptButton::new(confirm),
             ],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
             let quit = matches!(choice.await, Ok(1));
             let _ = cx.update(|window, cx| {
-                this.update(cx, |this, _| {
+                this.update(cx, |this, cx| {
                     this.live_settings.close_prompt = false;
                     if quit {
+                        if this.is_remote_workspace() {
+                            this.begin_remote_window_close(cx);
+                        }
                         window.remove_window();
                     }
                 })
@@ -381,5 +438,27 @@ mod tests {
         // Archived sessions are unreachable and do not trap window close.
         sessions[1].archived = true;
         assert!(!has_session_unsent_draft(&sessions, 0, false, |_| false));
+    }
+
+    #[test]
+    fn remote_close_prompt_avoids_quitting_kettu_copy_in_both_languages() {
+        for reason in [
+            Warning::Unsaved,
+            Warning::Writing,
+            Warning::Running,
+            Warning::Draft,
+        ] {
+            let (en_title, en_detail, en_confirm) = close_prompt_copy(true, reason, theme(false));
+            let (zh_title, zh_detail, zh_confirm) = close_prompt_copy(true, reason, theme(true));
+            assert!(!en_title.contains("Kettu"));
+            assert!(!en_title.contains("Quit"));
+            assert_eq!(en_confirm, "Close");
+            assert!(!zh_title.contains("Kettu"));
+            assert!(!zh_title.contains("退出"));
+            assert_eq!(zh_confirm, "关闭");
+            assert!(!en_detail.is_empty());
+            assert!(!zh_detail.is_empty());
+            assert_ne!(en_detail, zh_detail);
+        }
     }
 }

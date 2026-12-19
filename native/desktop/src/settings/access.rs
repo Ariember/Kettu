@@ -1,12 +1,11 @@
-//! Live Settings > Remote & access page backed by `access_live::State`.
-//! Displays host-allowed mobile devices, visible-session SSH leases, and visible-session
-//! SSH local port forwards with explicit single-target confirmations and truthful
-//! indication of unsupported external remote pairing.
+//! Live Settings > Remote & access page combining remote computer management
+//! (`hosts_live::State`) with local device & SSH access management (`access_live::State`).
+//! Remote computers load and operate independently of the local device/SSH access snapshot.
 use gpui::{AnyElement, Context, Div, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
 
 use super::controls::{
-    PillTone, card, danger_btn, empty_state_card, first_group_head, ghost_btn, group_head,
-    page_header, secondary_btn, status_pill,
+    PillTone, card, danger_btn, empty_state_card, ghost_btn, group_head, page_header,
+    secondary_btn, status_pill,
 };
 use crate::{
     Workbench,
@@ -424,6 +423,7 @@ fn render_devices_section(
     t: Theme,
     narrow: bool,
     busy: bool,
+    refresh_control: Option<AnyElement>,
     snapshot: &Snapshot,
     confirm: Option<&Mutation>,
     cx: &mut Context<Workbench>,
@@ -432,7 +432,7 @@ fn render_devices_section(
         t,
         t.tr("Allowed mobile devices", "已允许的移动设备"),
         snapshot.devices.count(),
-        None,
+        refresh_control,
         Some(t.tr(
             "Mobile devices agents are always allowed to use on this computer. Remove always-allowed access here, or revoke current-session access separately.",
             "智能体在这台电脑上可长期使用的移动设备。可在此移除长期允许，或在活跃会话中单独撤回当前会话权限。",
@@ -918,7 +918,7 @@ fn render_forward_row(
 impl Workbench {
     pub(crate) fn render_live_access_settings(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         self.sync_live_access_row();
@@ -936,8 +936,8 @@ impl Workbench {
             t,
             t.tr("Remote & access", "远程与访问权限"),
             t.tr(
-                "View and remove always-allowed mobile devices on this computer, or revoke active session grants, SSH leases, and local port forwards.",
-                "查看并移除本机长期允许的移动设备，或撤回当前会话设备权限、活跃 SSH 租约与本地端口转发。",
+                "Connect to other computers and manage access to this one.",
+                "连接其他电脑，管理这台电脑的访问权限。",
             ),
         ));
 
@@ -947,8 +947,8 @@ impl Workbench {
                 "ComputerPhoneSyncIcon",
                 t.tr("Local service disconnected", "本机服务未连接"),
                 t.tr(
-                    "Reconnect to view device access, SSH leases, and active port forwards.",
-                    "重新连接后可查看设备授权、SSH 租约与活跃端口转发。",
+                    "Reconnect to manage remote computers, device access, SSH leases, and active port forwards.",
+                    "重新连接后可管理远程电脑、设备授权、SSH 租约与活跃端口转发。",
                 ),
                 Some(
                     secondary_btn(
@@ -964,6 +964,12 @@ impl Workbench {
             ));
         }
 
+        // Always render remote host management, opt-in local hosting, and local desktop sharing independently of local access state.
+        page = page
+            .child(self.render_live_hosts_section(window, cx))
+            .child(self.render_live_hosting_section(window, cx))
+            .child(self.render_live_sharing_section(cx));
+
         let snapshot = self.live_access.snapshot.clone();
         let failed = self.live_access.failed;
         let last_error = self.live_access.last_error.clone();
@@ -971,6 +977,13 @@ impl Workbench {
         let confirm = self.live_access.confirm.clone();
 
         let Some(snapshot) = snapshot else {
+            page = page.child(group_head(
+                t,
+                t.tr("Local device & SSH access", "本机设备与 SSH 授权"),
+                None,
+                None,
+                None,
+            ));
             if failed {
                 let reason = last_error.as_deref().map_or_else(
                     || {
@@ -1034,59 +1047,6 @@ impl Workbench {
             .into_any_element()
         };
 
-        page = page.child(first_group_head(
-            t,
-            t.tr("Remote pairing & scope", "外部配对与当前范围"),
-            None,
-            Some(refresh_control),
-            None,
-        ));
-
-        let pairing_row = render_item_row(
-            t,
-            narrow,
-            true,
-            col()
-                .gap(px(3.))
-                .child(
-                    div()
-                        .text_size(px(t.ui))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("shell-strong"))
-                        .child(SharedString::from(
-                            t.tr("External remote pairing", "外部远程控制与设备配对")
-                                .to_owned(),
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(px(t.ui - 1.))
-                        .line_height(px(17.))
-                        .text_color(t.c("shell-muted"))
-                        .child(SharedString::from(
-                            if snapshot.remote_pairing_supported {
-                                t.tr(
-                                    "Remote pairing is managed on this computer.",
-                                    "远程配对在这台电脑上管理。",
-                                )
-                            } else {
-                                t.tr(
-                                    "Remote control, relay, and QR/link device pairing are not available here yet. No remote access is enabled on this page.",
-                                    "暂不支持在此开启远程控制、中继与扫码/链接配对；此页不会启用外部远控。",
-                                )
-                            }
-                            .to_owned(),
-                        )),
-                ),
-            status_pill(
-                t,
-                PillTone::Neutral,
-                t.tr("Not supported", "暂不支持"),
-            )
-            .into_any_element(),
-        );
-        page = page.child(card(t, false).child(pairing_row));
-
         if let Some(code) = last_error.as_deref() {
             page = page.child(render_error_banner(t, narrow, code, busy, cx));
         } else if let Some(notice) = last_notice.as_ref() {
@@ -1105,6 +1065,7 @@ impl Workbench {
                 t,
                 narrow,
                 busy,
+                Some(refresh_control),
                 &snapshot,
                 confirm.as_ref(),
                 cx,

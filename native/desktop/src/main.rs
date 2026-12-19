@@ -23,6 +23,7 @@ mod files_live;
 mod git_live;
 mod handoff_live;
 mod host;
+mod hosts_live;
 mod inbox_live;
 mod keys;
 mod layout;
@@ -46,6 +47,7 @@ mod search;
 mod session;
 mod settings;
 mod settings_live;
+mod sharing_live;
 mod shell;
 mod sideagents_live;
 mod sidebar;
@@ -277,6 +279,7 @@ struct Workbench {
     live_files: files_live::State,
     live_git: git_live::State,
     live_handoff: handoff_live::State,
+    live_hosts: hosts_live::State,
     live_inbox: inbox_live::State,
     live_linkpreview: linkpreview_live::State,
     live_market: market_live::State,
@@ -284,11 +287,13 @@ struct Workbench {
     live_providers: providers_live::State,
     live_queueundo: queueundo_live::State,
     live_recovery: recovery_live::State,
+    live_remote: host::remote::State,
     live_review: review_live::State,
     live_rewind: rewind_live::State,
     live_roles: roles_live::State,
     live_routines: routines_live::State,
     live_settings: settings_live::State,
+    live_sharing: sharing_live::State,
     live_sideagents: sideagents_live::State,
     live_ssh: ssh_live::State,
     live_tasks: tasks_live::State,
@@ -425,6 +430,7 @@ impl Workbench {
             live_files: Default::default(),
             live_git: Default::default(),
             live_handoff: Default::default(),
+            live_hosts: Default::default(),
             live_inbox: Default::default(),
             live_linkpreview: Default::default(),
             live_market: Default::default(),
@@ -432,11 +438,13 @@ impl Workbench {
             live_providers: Default::default(),
             live_queueundo: Default::default(),
             live_recovery: Default::default(),
+            live_remote: Default::default(),
             live_review: Default::default(),
             live_rewind: Default::default(),
             live_roles: Default::default(),
             live_routines: Default::default(),
             live_settings: settings_live::State::new(options),
+            live_sharing: Default::default(),
             live_sideagents: Default::default(),
             live_ssh: Default::default(),
             live_tasks: Default::default(),

@@ -1,3 +1,7 @@
+mod hub;
+mod live;
+mod viewer;
+
 use gpui::{AnyElement, Div, FontWeight, Stateful, div, prelude::*, px};
 use gpui_component::scroll::ScrollableElement as _;
 
@@ -10,10 +14,11 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct RemoteDesktopState {
     allow_remote_agent_automation: bool,
+    live: live::LiveRdState,
 }
 
 // All three actions in remote-desktop-hub.tsx use the small affectUI button.
-fn hub_button(
+pub(super) fn hub_button(
     id: &'static str,
     glyph: &'static str,
     label: &'static str,
@@ -68,6 +73,13 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
+        if self.live.is_some() {
+            if self.pages.remote_desktop.live.viewer.is_some() {
+                return self.render_live_rd_viewer(width, height, window, cx);
+            }
+            return self.render_live_rd_hub(width, height, window, cx);
+        }
+
         let t = self.theme;
         let narrow = window.viewport_size().width <= px(780.0);
         // Exact .k-rd-hub__scroll padding: 28px 36px 44px (narrow <=780: 20px 16px 32px)
@@ -219,16 +231,22 @@ impl Workbench {
                             )),
                     )
                     .child(
-                        hub_button("rd-empty-add-computer", "Add01Icon", t.tr("Add computer", "添加电脑"), true, t)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.notice(
-                                    this.theme.tr(
-                                        "Local preview: pairing another computer requires a connected Kettu host.",
-                                        "本地预览：配对添加电脑需要接入 Kettu 远程主机服务。",
-                                    ),
-                                    cx,
-                                );
-                            })),
+                        hub_button(
+                            "rd-empty-add-computer",
+                            "Add01Icon",
+                            t.tr("Add computer", "添加电脑"),
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice(
+                                this.theme.tr(
+                                    "Local preview: pairing another computer requires a connected Kettu host.",
+                                    "本地预览：配对添加电脑需要接入 Kettu 远程主机服务。",
+                                ),
+                                cx,
+                            );
+                        })),
                     ),
             );
 
@@ -296,11 +314,14 @@ impl Workbench {
                                                                 "远程桌面插件与被控状态",
                                                             )),
                                                     )
-                                                    .child(pill_badge(
-                                                        t.tr("Not installed", "未安装"),
-                                                        t.c("bg-subtle"),
-                                                        t.c("text-secondary"),
-                                                    ).text_size(px(11.5))),
+                                                    .child(
+                                                        pill_badge(
+                                                            t.tr("Not installed", "未安装"),
+                                                            t.c("bg-subtle"),
+                                                            t.c("text-secondary"),
+                                                        )
+                                                        .text_size(px(11.5)),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -383,24 +404,26 @@ impl Workbench {
                                     ),
                             )
                             .child(
-                                kettu_switch("rd-allow-remote-cua", auto_on, window.scale_factor(), t)
-                                    .aria_label(automation_label)
-                                    .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.pages.remote_desktop.allow_remote_agent_automation =
-                                            !this
-                                                .pages
-                                                .remote_desktop
-                                                .allow_remote_agent_automation;
-                                        this.notice(
-                                            this.theme.tr(
-                                                "Local preview toggle only: Computer use daemon is inactive.",
-                                                "本地预览状态：仅切换界面开关，未启动本机被控守护进程。",
-                                            ),
-                                            cx,
-                                        );
-                                    }),
-                                ),
+                                kettu_switch(
+                                    "rd-allow-remote-cua",
+                                    auto_on,
+                                    window.scale_factor(),
+                                    t,
+                                )
+                                .aria_label(automation_label)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pages.remote_desktop.allow_remote_agent_automation = !this
+                                        .pages
+                                        .remote_desktop
+                                        .allow_remote_agent_automation;
+                                    this.notice(
+                                        this.theme.tr(
+                                            "Local preview toggle only: Computer use daemon is inactive.",
+                                            "本地预览状态：仅切换界面开关，未启动本机被控守护进程。",
+                                        ),
+                                        cx,
+                                    );
+                                })),
                             ),
                     ),
             );

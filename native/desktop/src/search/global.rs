@@ -85,6 +85,13 @@ impl GlobalScope {
         Self::Settings,
     ];
 
+    const REMOTE_WORKSPACE: [Self; 4] = [
+        Self::All,
+        Self::Sessions,
+        Self::Conversations,
+        Self::Projects,
+    ];
+
     pub(super) fn index(self) -> usize {
         Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
     }
@@ -93,8 +100,23 @@ impl GlobalScope {
         &Self::ALL
     }
 
+    fn available_for(_live: bool, remote_workspace: bool) -> &'static [Self] {
+        if remote_workspace {
+            &Self::REMOTE_WORKSPACE
+        } else {
+            &Self::ALL
+        }
+    }
+
     fn tab_index(self, live: bool) -> usize {
         Self::available(live)
+            .iter()
+            .position(|&s| s == self)
+            .unwrap_or(0)
+    }
+
+    fn tab_index_for(self, live: bool, remote_workspace: bool) -> usize {
+        Self::available_for(live, remote_workspace)
             .iter()
             .position(|&s| s == self)
             .unwrap_or(0)
@@ -288,10 +310,27 @@ impl GlobalAction {
                 | Self::OpenWorkflows
                 | Self::OpenUsage
                 | Self::OpenBots
+                | Self::OpenRemoteDesktop
                 | Self::OpenSettings
                 | Self::ShowShortcuts
                 | Self::ToggleSidebar
         )
+    }
+
+    fn available_in(self, live: bool, demo: bool, remote_workspace: bool) -> bool {
+        if remote_workspace {
+            return matches!(
+                self,
+                Self::NewSession | Self::ShowShortcuts | Self::ToggleSidebar
+            );
+        }
+        if live {
+            return self.available_live();
+        }
+        if !demo && matches!(self, Self::OpenRemoteDesktop) {
+            return false;
+        }
+        true
     }
 
     fn label(self, t: Theme) -> &'static str {
@@ -370,7 +409,9 @@ impl GlobalAction {
                 "open workflows workflow library pipeline flow yaml 打开工作流 工作流 工作流库 编排"
             }
             Self::OpenBots => "open bots bot agent assistant automation 打开机器人 机器人 助手",
-            Self::OpenRemoteDesktop => "computer ssh screen 远程控制",
+            Self::OpenRemoteDesktop => {
+                "open remote desktop computer ssh screen rd 打开远程桌面 远程桌面 远程控制"
+            }
             Self::OpenSettings => {
                 "open settings preferences config options 打开设置 设置 偏好 配置"
             }
@@ -486,6 +527,7 @@ struct SessionMetaStamp {
 struct GlobalCacheKey {
     sessions: Vec<SessionMetaStamp>,
     live: bool,
+    remote_workspace: bool,
     history_token: Option<u32>,
     resources_stamp: LiveResourcesStamp,
     active_session: usize,
@@ -499,6 +541,7 @@ struct GlobalCacheKey {
 #[derive(Default)]
 pub(super) struct GlobalState {
     pub(super) scope: GlobalScope,
+    remote_workspace: bool,
     pub(super) include_archived: bool,
     pub(super) selected: usize,
     pub(super) scopes_scroll: ScrollHandle,
@@ -509,6 +552,22 @@ pub(super) struct GlobalState {
     pub(super) archived_hidden_matches: usize,
     blocks: Vec<FlatBlock>,
     pub(super) rows: Vec<GlobalRow>,
+}
+
+fn coerce_remote_scope(current: GlobalScope, requested: GlobalScope) -> GlobalScope {
+    if GlobalScope::REMOTE_WORKSPACE.contains(&requested) {
+        return requested;
+    }
+    let prev = current.step(-1, true);
+    let delta = if requested == prev { -1 } else { 1 };
+    let mut probe = requested;
+    for _ in 0..GlobalScope::ALL.len() {
+        if GlobalScope::REMOTE_WORKSPACE.contains(&probe) {
+            return probe;
+        }
+        probe = probe.step(delta, true);
+    }
+    GlobalScope::All
 }
 
 impl GlobalState {
@@ -536,11 +595,17 @@ impl GlobalState {
     }
 
     pub(super) fn set_scope(&mut self, scope: GlobalScope, live: bool) {
+        let scope = if self.remote_workspace {
+            coerce_remote_scope(self.scope, scope)
+        } else {
+            scope
+        };
         if self.scope != scope {
             self.scope = scope;
             self.selected = 0;
             self.cache_key = None;
-            self.scopes_scroll.scroll_to_item(scope.tab_index(live));
+            self.scopes_scroll
+                .scroll_to_item(scope.tab_index_for(live, self.remote_workspace));
             self.list_scroll.scroll_to_item(0);
         }
     }
@@ -598,7 +663,9 @@ fn section_keywords(sec: SectionId) -> &'static str {
         SectionId::Shortcuts => "shortcuts hotkeys keybindings 快捷键 热键",
         SectionId::Account => "account cloud sync login 账号 账户 同步 登录",
         SectionId::Browser => "browser links cookies tabs 浏览器 链接 标签",
-        SectionId::Remote => "remote control access devices qr 远程控制 远程访问 设备",
+        SectionId::Remote => {
+            "hosts add host pair ssh remote control access devices qr 电脑 添加电脑 配对 远程控制 远程访问 设备"
+        }
         SectionId::Agents => "agents claude codex model 智能体 模型",
         SectionId::Roles => "roles persona system prompt 角色 提示词",
         SectionId::Harnesses => "harnesses sdk acp cli 驱动器",
@@ -695,6 +762,11 @@ impl Workbench {
     fn sync_global_results(&mut self, raw_query: &str) {
         let t = self.theme;
         let live = self.live.is_some();
+        let remote_workspace = self.is_remote_workspace();
+        self.finder.global.remote_workspace = remote_workspace;
+        if remote_workspace && !GlobalScope::REMOTE_WORKSPACE.contains(&self.finder.global.scope) {
+            self.finder.global.scope = GlobalScope::All;
+        }
         let ready = self.services_ready();
         let trimmed = raw_query.trim().to_owned();
         let session_stamps: Vec<SessionMetaStamp> = self
@@ -728,6 +800,7 @@ impl Workbench {
         let key = GlobalCacheKey {
             sessions: session_stamps,
             live,
+            remote_workspace,
             history_token: self.finder.history.hits().map(|(token, _)| token),
             resources_stamp: self.live_resources_stamp(t),
             active_session: self.active,
@@ -919,7 +992,7 @@ impl Workbench {
             });
         }
         self.finder.global.cache_key = Some(key);
-        if live {
+        if live && !remote_workspace {
             self.collect_live_resource_candidates(t, &mut candidates);
         }
         // In a fresh workspace the built-in templates belong to the marketplace.
@@ -996,33 +1069,34 @@ impl Workbench {
         }
 
         // 4. Settings sections (23 sections)
-        for (sec_ix, &sec) in ALL_SETTINGS_SECTIONS.iter().enumerate() {
-            if live && !sec.available_in_live() {
-                continue;
+        if !remote_workspace {
+            for (sec_ix, &sec) in ALL_SETTINGS_SECTIONS.iter().enumerate() {
+                if live && !sec.available_in_live() {
+                    continue;
+                }
+                let title = sec.title(t).to_owned();
+                let hay = fold_str(&format!("{title} {}", section_keywords(sec)));
+                candidates.push(SearchCandidate {
+                    kind: EntryKind::Section,
+                    visual: LeadingVisual::Glyph(sec.icon()),
+                    title: title.clone(),
+                    meta: Some(t.tr("Settings", "设置").to_owned()),
+                    detail: None,
+                    trailing: None,
+                    shortcut: None,
+                    exact_terms: Vec::new(),
+                    folded_primary: fold_str(&title),
+                    folded_haystack: hay,
+                    recency: 5_000 - sec_ix as i64,
+                    target: GlobalTarget::Section(sec),
+                });
             }
-            let title = sec.title(t).to_owned();
-            let hay = fold_str(&format!("{title} {}", section_keywords(sec)));
-            candidates.push(SearchCandidate {
-                kind: EntryKind::Section,
-                visual: LeadingVisual::Glyph(sec.icon()),
-                title: title.clone(),
-                meta: Some(t.tr("Settings", "设置").to_owned()),
-                detail: None,
-                trailing: None,
-                shortcut: None,
-                exact_terms: Vec::new(),
-                folded_primary: fold_str(&title),
-                folded_haystack: hay,
-                recency: 5_000 - sec_ix as i64,
-                target: GlobalTarget::Section(sec),
-            });
         }
 
-        // The isolated host has no installed remote desktop provider.
+        // The isolated host has no installed remote desktop provider, and remote
+        // workspace child windows stay scoped to chat sessions.
         for (act_ix, act) in GlobalAction::ALL.into_iter().enumerate() {
-            if (live && !act.available_live())
-                || (!self.demo && matches!(act, GlobalAction::OpenRemoteDesktop))
-            {
+            if !act.available_in(live, self.demo, remote_workspace) {
                 continue;
             }
             let title = act.label(t).to_owned();
@@ -1337,8 +1411,16 @@ impl Workbench {
                 self.open_live_search_routine(routine_id, window, cx);
             }
             GlobalTarget::Section(section) => {
-                self.settings.open_section(section);
-                self.navigate(Page::Settings, window, cx);
+                if self.is_remote_workspace() {
+                    self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
+                    return;
+                }
+                if live && section == SectionId::Remote {
+                    self.open_host_settings(window, cx);
+                } else {
+                    self.settings.open_section(section);
+                    self.navigate(Page::Settings, window, cx);
+                }
             }
             GlobalTarget::Action(action) => self.run_global_action(action, window, cx),
         }
@@ -1350,6 +1432,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !action.available_in(self.live.is_some(), self.demo, self.is_remote_workspace()) {
+            self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
+            return;
+        }
         match action {
             GlobalAction::NewSession => {
                 let proj = self
@@ -1450,12 +1536,17 @@ impl Workbench {
     ) -> AnyElement {
         let t = self.theme;
         let live = self.live.is_some();
+        let remote_workspace = self.is_remote_workspace();
+        self.finder.global.remote_workspace = remote_workspace;
+        if remote_workspace && !GlobalScope::REMOTE_WORKSPACE.contains(&self.finder.global.scope) {
+            self.finder.global.scope = GlobalScope::All;
+        }
         let query_raw = input.read(cx).value();
         let trimmed = query_raw.trim();
         let composing = input.read(cx).is_composing();
         let notice = self.sync_history_query(trimmed, composing, cx);
         let scope = self.finder.global.scope;
-        let resource_banner = if notice.is_some_and(Notice::invalid_query) {
+        let resource_banner = if remote_workspace || notice.is_some_and(Notice::invalid_query) {
             None
         } else {
             self.sync_live_search_resources(scope, cx)
@@ -1571,7 +1662,7 @@ impl Workbench {
             .track_scroll(&self.finder.global.scopes_scroll);
 
         let focus_for_scope = input.clone();
-        for &sc in GlobalScope::available(live) {
+        for &sc in GlobalScope::available_for(live, remote_workspace) {
             let i = sc.index();
             let active_tab = sc == scope;
             let count = (sc != GlobalScope::All).then(|| self.finder.global.counts[i]);
@@ -2109,11 +2200,19 @@ impl Workbench {
 
         let subline: Option<String> = if !trimmed.is_empty() && !short_conv {
             Some(if scope == GlobalScope::All {
-                t.tr(
-                    "Searched sessions, Bots, tasks, workflows, conversations, artifacts, routines, projects, settings and actions.",
-                    "已搜索会话、Bot、需求、工作流、对话、产物、定时任务、项目、设置和操作。",
-                )
-                .to_owned()
+                if self.is_remote_workspace() {
+                    t.tr(
+                        "Searched sessions, conversations, projects and actions.",
+                        "已搜索会话、对话、项目和操作。",
+                    )
+                    .to_owned()
+                } else {
+                    t.tr(
+                        "Searched sessions, Bots, tasks, workflows, conversations, artifacts, routines, projects, settings and actions.",
+                        "已搜索会话、Bot、需求、工作流、对话、产物、定时任务、项目、设置和操作。",
+                    )
+                    .to_owned()
+                }
             } else if t.zh {
                 format!("只搜了{}，按 Tab 搜更多。", scope.label(t))
             } else {
@@ -2370,18 +2469,22 @@ mod tests {
             GlobalAction::OpenWorkflows,
             GlobalAction::OpenUsage,
             GlobalAction::OpenBots,
+            GlobalAction::OpenRemoteDesktop,
             GlobalAction::OpenSettings,
         ] {
             assert!(act.available_live(), "{act:?} should be available in live");
         }
-        for act in [GlobalAction::OpenRemoteDesktop, GlobalAction::StarKettu] {
-            assert!(
-                !act.available_live(),
-                "{act:?} should stay disabled in live"
-            );
-        }
+        assert!(
+            !GlobalAction::StarKettu.available_live(),
+            "StarKettu should stay disabled in live"
+        );
+        assert!(GlobalAction::OpenRemoteDesktop.available_in(true, false, false));
+        assert!(GlobalAction::OpenRemoteDesktop.available_in(false, true, false));
+        assert!(!GlobalAction::OpenRemoteDesktop.available_in(false, false, false));
+        assert!(!GlobalAction::OpenRemoteDesktop.available_in(true, false, true));
         assert_eq!(GlobalAction::OpenBots.icon(), "BotIcon");
         assert_eq!(GlobalAction::NewBot.icon(), "Add01Icon");
+        assert_eq!(GlobalAction::OpenRemoteDesktop.icon(), "ComputerIcon");
 
         for zh in [false, true] {
             let t = Theme {
@@ -2425,6 +2528,9 @@ mod tests {
                 (GlobalAction::NewBot, "new bot"),
                 (GlobalAction::NewBot, "新建 bot"),
                 (GlobalAction::NewBot, "创建机器人"),
+                (GlobalAction::OpenRemoteDesktop, "remote desktop"),
+                (GlobalAction::OpenRemoteDesktop, "远程桌面"),
+                (GlobalAction::OpenRemoteDesktop, "远程控制"),
             ] {
                 let hay = fold_str(&format!("{} {}", act.label(t), act.keywords()));
                 let words = query_words(query);
@@ -2433,6 +2539,60 @@ mod tests {
                     "{act:?} should match {query:?} (zh={zh})"
                 );
             }
+            for query in ["hosts", "add host", "添加电脑", "电脑"] {
+                let hay = fold_str(&format!(
+                    "{} {}",
+                    SectionId::Remote.title(t),
+                    section_keywords(SectionId::Remote)
+                ));
+                let words = query_words(query);
+                assert!(
+                    matches_all_words(&hay, &words),
+                    "SectionId::Remote should match {query:?} (zh={zh})"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn remote_workspace_global_search_limits_scopes_and_actions_to_chat() {
+        use GlobalScope::*;
+        assert_eq!(
+            GlobalScope::available_for(true, true),
+            &[All, Sessions, Conversations, Projects]
+        );
+        assert_eq!(coerce_remote_scope(All, All.step(1, true)), Sessions);
+        assert_eq!(
+            coerce_remote_scope(Sessions, Sessions.step(1, true)),
+            Conversations
+        );
+        assert_eq!(
+            coerce_remote_scope(Conversations, Conversations.step(1, true)),
+            Projects
+        );
+        assert_eq!(coerce_remote_scope(Projects, Projects.step(1, true)), All);
+        assert_eq!(coerce_remote_scope(All, All.step(-1, true)), Projects);
+        assert_eq!(
+            coerce_remote_scope(Projects, Projects.step(-1, true)),
+            Conversations
+        );
+        assert_eq!(
+            coerce_remote_scope(Conversations, Conversations.step(-1, true)),
+            Sessions
+        );
+        assert_eq!(coerce_remote_scope(Sessions, Sessions.step(-1, true)), All);
+
+        let remote_actions: Vec<GlobalAction> = GlobalAction::ALL
+            .into_iter()
+            .filter(|act| act.available_in(true, false, true))
+            .collect();
+        assert_eq!(
+            remote_actions,
+            vec![
+                GlobalAction::NewSession,
+                GlobalAction::ShowShortcuts,
+                GlobalAction::ToggleSidebar,
+            ]
+        );
     }
 }

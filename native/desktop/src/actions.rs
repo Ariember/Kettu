@@ -34,12 +34,29 @@ impl Page {
                 | Self::Marketplace
                 | Self::Usage
                 | Self::Settings
+                | Self::RemoteDesktop
                 | Self::Bots
         )
     }
 }
 
+fn page_available(page: Page, live: bool, remote_workspace: bool) -> bool {
+    if remote_workspace {
+        return page == Page::Chat;
+    }
+    !live || page.available_in_live()
+}
+
+fn should_leave_rd(from_page: Page, from_settings: bool, to_page: Page, to_settings: bool) -> bool {
+    from_page == Page::RemoteDesktop
+        && (to_page != Page::RemoteDesktop || (!from_settings && to_settings))
+}
+
 impl Workbench {
+    fn page_available(&self, page: Page) -> bool {
+        page_available(page, self.live.is_some(), self.is_remote_workspace())
+    }
+
     fn current_subpage(&self) -> SubPage {
         if self.live.is_some() {
             match self.page {
@@ -117,8 +134,12 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let live = self.live.is_some();
-        if live && !place.page.available_in_live() {
+        let remote_workspace = self.is_remote_workspace();
+        if !page_available(place.page, live, remote_workspace) {
             place.page = Page::Chat;
+        }
+        if remote_workspace {
+            place.settings = None;
         }
         place.subpage = normalize_subpage(place.page, place.subpage, live);
         place.detail = normalize_detail(place.page, place.subpage, place.detail, live);
@@ -138,7 +159,23 @@ impl Workbench {
     fn restore(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         let was_restoring = self.history.set_restoring(true);
         self.history.clear_landing();
-        if self.live.is_some() && self.page == Page::Overview && self.live_tasks.visible {
+        let live = self.live.is_some();
+        let remote_workspace = self.is_remote_workspace();
+        let page = if !page_available(place.page, live, remote_workspace) {
+            Page::Chat
+        } else {
+            place.page
+        };
+        let settings_section = (!remote_workspace).then_some(place.settings).flatten();
+        if should_leave_rd(
+            self.page,
+            self.overlay == Some(Overlay::Settings),
+            page,
+            settings_section.is_some(),
+        ) {
+            self.leave_rd(cx);
+        }
+        if live && self.page == Page::Overview && self.live_tasks.visible {
             self.flush_live_tasks_for_history(cx);
         }
         self.sidebar.close_popups();
@@ -150,12 +187,6 @@ impl Workbench {
         self.layout.drawer = false;
         self.layout.tabs_menu = false;
         self.layout.maximized = false;
-        let live = self.live.is_some();
-        let page = if live && !place.page.available_in_live() {
-            Page::Chat
-        } else {
-            place.page
-        };
         let subpage = normalize_subpage(page, place.subpage, live);
         let detail = normalize_detail(page, subpage, place.detail, live);
         self.page = page;
@@ -181,7 +212,7 @@ impl Workbench {
         self.reconcile_terminal_dock(self.layout.narrow);
         self.sync_request_panel(cx);
         self.sync_working_diff(cx);
-        if place.settings.is_none() {
+        if settings_section.is_none() {
             self.apply_history_detail(page, subpage, detail, window, cx);
         }
         if self.page == Page::Chat {
@@ -195,7 +226,7 @@ impl Workbench {
         }
         self.sync_live_sessions(cx);
         self.schedule_live_draft_load(self.active, cx);
-        if let Some(section) = place.settings {
+        if let Some(section) = settings_section {
             self.settings.open_section(section);
             self.overlay = Some(Overlay::Settings);
             self.focus.focus(window, cx);
@@ -207,11 +238,19 @@ impl Workbench {
     }
 
     pub(crate) fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        if self.live.is_some() && !page.available_in_live() {
+        if !self.page_available(page) {
             self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
             return;
         }
         if page == Page::Settings {
+            if should_leave_rd(
+                self.page,
+                self.overlay == Some(Overlay::Settings),
+                self.page,
+                true,
+            ) {
+                self.leave_rd(cx);
+            }
             if self.overlay != Some(Overlay::Settings) {
                 let current = self.place();
                 let hint = self.place_title_hint(&current);
@@ -247,7 +286,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_some() && !page.available_in_live() {
+        if !self.page_available(page) {
             self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
             return;
         }
@@ -275,7 +314,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_some() && !page.available_in_live() {
+        if !self.page_available(page) {
             self.notice(crate::host::live::label("unsupported_op", self.theme), cx);
             return;
         }
@@ -847,8 +886,8 @@ mod tests {
     }
 
     #[test]
-    fn live_pages_open_new_surfaces_while_keeping_remote_desktop_closed() {
-        for page in [
+    fn live_pages_include_remote_desktop_while_remote_workspace_stays_in_chat() {
+        let all_pages = [
             Page::Chat,
             Page::Overview,
             Page::Artifacts,
@@ -856,11 +895,78 @@ mod tests {
             Page::Marketplace,
             Page::Usage,
             Page::Settings,
+            Page::RemoteDesktop,
             Page::Bots,
-        ] {
+        ];
+        for page in all_pages {
             assert!(page.available_in_live(), "{page:?} should be open in live");
+            assert!(
+                page_available(page, true, false),
+                "{page:?} should be open in local live"
+            );
+            assert!(
+                page_available(page, false, false),
+                "{page:?} should keep demo/preview navigation semantics"
+            );
+            assert_eq!(
+                page_available(page, true, true),
+                page == Page::Chat,
+                "{page:?} remote workspace availability mismatch"
+            );
         }
-        assert!(!Page::RemoteDesktop.available_in_live());
+    }
+
+    #[test]
+    fn leaving_remote_desktop_triggers_cleanup_for_page_and_settings_transitions() {
+        assert!(should_leave_rd(
+            Page::RemoteDesktop,
+            false,
+            Page::Chat,
+            false
+        ));
+        assert!(should_leave_rd(
+            Page::RemoteDesktop,
+            false,
+            Page::Overview,
+            false
+        ));
+        assert!(should_leave_rd(
+            Page::RemoteDesktop,
+            false,
+            Page::RemoteDesktop,
+            true
+        ));
+        assert!(should_leave_rd(
+            Page::RemoteDesktop,
+            true,
+            Page::Chat,
+            false
+        ));
+        assert!(!should_leave_rd(
+            Page::RemoteDesktop,
+            false,
+            Page::RemoteDesktop,
+            false
+        ));
+        assert!(!should_leave_rd(
+            Page::RemoteDesktop,
+            true,
+            Page::RemoteDesktop,
+            true
+        ));
+        assert!(!should_leave_rd(
+            Page::RemoteDesktop,
+            true,
+            Page::RemoteDesktop,
+            false
+        ));
+        assert!(!should_leave_rd(Page::Chat, false, Page::Settings, true));
+        assert!(!should_leave_rd(
+            Page::Chat,
+            false,
+            Page::RemoteDesktop,
+            false
+        ));
     }
 
     #[test]

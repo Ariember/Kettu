@@ -278,6 +278,28 @@ impl Workbench {
         if self.live.is_none() {
             return;
         }
+        if self.owns_remote_folder_picker_token(id, token) {
+            if let Some(project) = self.receive_remote_folder_picker(token, result, cx) {
+                let path = project.path.clone();
+                if self
+                    .live
+                    .as_mut()
+                    .is_some_and(|live| live.add_project(project).is_ok())
+                {
+                    self.finish_remote_folder_chosen(path, cx);
+                } else {
+                    self.notice(
+                        self.theme.tr(
+                            "Could not add the selected remote folder.",
+                            "无法添加所选远端文件夹。",
+                        ),
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let is_pin = id == 0
             && token != 0
             && self
@@ -306,6 +328,7 @@ impl Workbench {
         if let Some(live) = &mut self.live {
             live.disconnect_projects();
         }
+        self.disconnect_remote_folder_picker();
         self.sidebar.disconnect_projects();
     }
 }

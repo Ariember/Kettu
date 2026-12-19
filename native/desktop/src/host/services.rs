@@ -20,6 +20,8 @@ enum Service {
     Files,
     Git,
     Handoff,
+    Hosting,
+    Hosts,
     Inbox,
     Linkpreview,
     Market,
@@ -30,7 +32,9 @@ enum Service {
     ProviderBridge,
     Providers,
     Queueundo,
+    Rd,
     Recovery,
+    Remote,
     Review,
     Rewind,
     Roles,
@@ -38,6 +42,7 @@ enum Service {
     Search,
     Sessions,
     Settings,
+    Sharing,
     Sideagents,
     Ssh,
     Tasks,
@@ -118,6 +123,8 @@ impl Workbench {
             Service::Files => self.receive_files(id, token, result, window, cx),
             Service::Git => self.receive_git(id, token, result, window, cx),
             Service::Handoff => self.receive_handoff(id, token, result, window, cx),
+            Service::Hosting => self.receive_hosting(id, token, result, window, cx),
+            Service::Hosts => self.receive_hosts(id, token, result, window, cx),
             Service::Inbox => self.receive_inbox(id, token, result, window, cx),
             Service::Linkpreview => self.receive_linkpreview(id, token, result, window, cx),
             Service::Market => self.receive_market(id, token, result, window, cx),
@@ -127,7 +134,9 @@ impl Workbench {
             Service::ProviderBridge => self.receive_provider_bridge(id, token, result, window, cx),
             Service::Providers => self.receive_providers(id, token, result, window, cx),
             Service::Queueundo => self.receive_queueundo(id, token, result, window, cx),
+            Service::Rd => self.receive_rd(id, token, result, window, cx),
             Service::Recovery => self.receive_recovery(id, token, result, window, cx),
+            Service::Remote => self.receive_remote(id, token, result, window, cx),
             Service::Review => self.receive_review(id, token, result, window, cx),
             Service::Rewind => self.receive_rewind(id, token, result, window, cx),
             Service::Roles => self.receive_roles(id, token, result, window, cx),
@@ -135,6 +144,7 @@ impl Workbench {
             Service::Search => self.receive_search(id, token, result, window, cx),
             Service::Sessions => self.receive_sessions(id, token, result, window, cx),
             Service::Settings => self.receive_settings(id, token, result, window, cx),
+            Service::Sharing => self.receive_sharing(id, token, result, window, cx),
             Service::Sideagents => self.receive_sideagents(id, token, result, window, cx),
             Service::Ssh => self.receive_ssh(id, token, result, window, cx),
             Service::Tasks => self.receive_tasks(id, token, result, window, cx),
@@ -184,7 +194,11 @@ impl Workbench {
         self.live_queueundo = Default::default();
         self.live_board = Default::default();
         self.live_linkpreview = Default::default();
+        self.live_hosts = Default::default();
         self.live_ssh = Default::default();
+        self.live_sharing = Default::default();
+        self.disconnect_remote();
+        self.disconnect_rd();
     }
 }
 
@@ -257,7 +271,12 @@ mod tests {
             ("board", Service::Board),
             ("drafts", Service::Drafts),
             ("linkpreview", Service::Linkpreview),
+            ("hosts", Service::Hosts),
+            ("hosting", Service::Hosting),
+            ("remote", Service::Remote),
+            ("rd", Service::Rd),
             ("ssh", Service::Ssh),
+            ("sharing", Service::Sharing),
             ("providerBridge", Service::ProviderBridge),
         ] {
             let frame: Response = serde_json::from_value(json!({
@@ -295,7 +314,12 @@ mod tests {
             "sessions.taskOutput",
             "sessions.stopTask",
             "links.preview",
+            "hosts.pair",
+            "hosting.start",
+            "remote.open",
+            "rd.connect",
             "ssh.probe",
+            "sharing.start",
             "providerBridge.install",
             "providerbridge",
         ] {

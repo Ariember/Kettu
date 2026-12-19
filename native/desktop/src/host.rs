@@ -2,6 +2,7 @@
 //! state. Rust keeps view state such as tool expansion and the scroll anchor.
 pub(crate) mod live;
 mod notifications;
+pub(crate) mod remote;
 pub(crate) mod review;
 mod services;
 mod transport;
@@ -760,6 +761,10 @@ impl Workbench {
     }
 
     pub(crate) fn connect_host(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.is_remote_workspace() {
+            self.reconnect_remote_workspace(window, cx);
+            return;
+        }
         if let Some(live) = &mut self.live {
             live.error = None;
             live.agents = None;
@@ -805,6 +810,15 @@ impl Workbench {
             .stop_isolated(&self.host.as_ref().unwrap().connection)
     }
 
+    fn bind_remote_host(
+        &mut self,
+        connection: transport::Connection,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bind_host_inner(connection, false, false, window, cx);
+    }
+
     fn bind_host(
         &mut self,
         connection: transport::Connection,
@@ -812,7 +826,20 @@ impl Workbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.shutdown.track(&connection);
+        self.bind_host_inner(connection, allow_notifications, true, window, cx);
+    }
+
+    fn bind_host_inner(
+        &mut self,
+        connection: transport::Connection,
+        allow_notifications: bool,
+        track_shutdown: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if track_shutdown {
+            self.shutdown.track(&connection);
+        }
         let events = connection.events.clone();
         self.host = Some(Host {
             connection,
@@ -958,7 +985,11 @@ impl Workbench {
                     _ => None,
                 };
                 let check_summary = matches!(&update, Update::Summary { .. });
+                let is_catalog = matches!(&update, Update::Catalog { .. });
                 self.apply_live_update(update, window, cx)?;
+                if is_catalog {
+                    self.clear_remote_settings_failure();
+                }
                 match notification_seed {
                     Some(None) => self.seed_live_notification_catalog(),
                     Some(Some(id)) => self.seed_live_notification_session(id),
@@ -1168,6 +1199,16 @@ impl Workbench {
         request: Request,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.is_remote_workspace() {
+            match self.check_remote_request(&request) {
+                remote::RemoteGate::Allow => {}
+                remote::RemoteGate::IgnoreSilently => return false,
+                remote::RemoteGate::Deny(message) => {
+                    self.notice(message, cx);
+                    return false;
+                }
+            }
+        }
         let request = match self.live_request(id, request) {
             Ok(request) => request,
             Err(code) => {

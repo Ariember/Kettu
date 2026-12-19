@@ -382,9 +382,10 @@ fn show_top_nav_page(
     enabled: bool,
     live: bool,
     demo: bool,
+    remote_workspace: bool,
     current_page: Page,
 ) -> bool {
-    if !enabled {
+    if !enabled || remote_workspace {
         return false;
     }
     if live {
@@ -395,6 +396,38 @@ fn show_top_nav_page(
         Page::RemoteDesktop => demo && current_page == Page::RemoteDesktop,
         _ => true,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AccountMenuEntries {
+    add_host: bool,
+    remote_desktop: bool,
+    settings: bool,
+    shortcuts: bool,
+    auth: bool,
+}
+
+fn account_menu_entries(live: bool, demo: bool, remote_workspace: bool) -> AccountMenuEntries {
+    if remote_workspace {
+        return AccountMenuEntries {
+            add_host: false,
+            remote_desktop: false,
+            settings: false,
+            shortcuts: true,
+            auth: false,
+        };
+    }
+    AccountMenuEntries {
+        add_host: live || demo,
+        remote_desktop: live || demo,
+        settings: true,
+        shortcuts: true,
+        auth: true,
+    }
+}
+
+fn show_host_menu_add(live: bool, demo: bool, remote_workspace: bool) -> bool {
+    !remote_workspace && (live || demo)
 }
 
 fn overview_badge_count(
@@ -900,9 +933,10 @@ impl Workbench {
     ) -> impl IntoElement {
         let t = self.theme;
         let m = Metrics::new(window.scale_factor());
+        let remote_workspace = self.is_remote_workspace();
 
         let (real_indices, mut total_stats, approvals) = rows::visible_rows(&self.sessions);
-        let live_tasks = if self.live.is_some() {
+        let live_tasks = if self.live.is_some() && !remote_workspace {
             self.live_tasks.sidebar_tasks()
         } else {
             Vec::new()
@@ -913,7 +947,7 @@ impl Workbench {
         let project_task_stats = build_project_task_stats(&live_tasks);
         *self.sidebar.hierarchy.borrow_mut() =
             children::SessionHierarchy::build(&self.sessions, &real_indices);
-        let covered_task_ids: HashSet<&str> = if self.live.is_some() {
+        let covered_task_ids: HashSet<&str> = if self.live.is_some() && !remote_workspace {
             self.live_inbox
                 .open_items(crate::inbox_live::now_millis())
                 .into_iter()
@@ -986,6 +1020,7 @@ impl Workbench {
                 self.settings.sidebar_pages[p_idx],
                 self.live.is_some(),
                 self.demo,
+                remote_workspace,
                 self.page,
             ) {
                 continue;
@@ -1008,8 +1043,9 @@ impl Workbench {
             child_ix += 1;
         }
 
-        let archives = self.live.as_ref().is_some_and(|live| live.archives.visible);
-        if self.live.is_some() {
+        let archives =
+            !remote_workspace && self.live.as_ref().is_some_and(|live| live.archives.visible);
+        if self.live.is_some() && !remote_workspace {
             scroller = scroller.child(self.render_archive_toggle(archives, m, cx));
             child_ix += 1;
         }
@@ -1041,7 +1077,11 @@ impl Workbench {
             self.append_projects_view(scroller, &sidebar_data, m, &mut child_ix, cx)
         };
 
-        let resolved_plan_ring = self.resolve_sidebar_plan_ring(demo_signed_in);
+        let resolved_plan_ring = if remote_workspace {
+            None
+        } else {
+            self.resolve_sidebar_plan_ring(demo_signed_in)
+        };
         let current_plan_key = resolved_plan_ring
             .as_ref()
             .map(|r| r.card.card_key().to_owned());
@@ -1195,7 +1235,8 @@ impl Workbench {
 
     fn render_host_switcher(&self, m: Metrics, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let menu_open = matches!(self.sidebar.popup, Some(SidebarPopup::Host));
+        let remote_workspace = self.is_remote_workspace();
+        let menu_open = !remote_workspace && matches!(self.sidebar.popup, Some(SidebarPopup::Host));
 
         div()
             .w_full()
@@ -1207,28 +1248,30 @@ impl Workbench {
             .child(
                 row()
                     .id("sidebar-host-switcher")
-                    .role(Role::Button)
                     .w_full()
                     .h(m.snap(32.0))
                     .pl(m.snap(4.0))
                     .pr(m.snap(8.0))
                     .gap(m.snap(6.0))
                     .rounded(px(8.))
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                    .when(menu_open, |el| el.bg(t.c("shell-hover")))
-                    .hover(|s| s.bg(t.c("shell-hover")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar.popup =
-                            if matches!(this.sidebar.popup, Some(SidebarPopup::Host)) {
-                                None
-                            } else {
-                                Some(SidebarPopup::Host)
-                            };
-                        cx.notify();
-                    }))
+                    .when(!remote_workspace, |el| {
+                        el.role(Role::Button)
+                            .cursor_pointer()
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                            .when(menu_open, |el| el.bg(t.c("shell-hover")))
+                            .hover(|s| s.bg(t.c("shell-hover")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar.popup =
+                                    if matches!(this.sidebar.popup, Some(SidebarPopup::Host)) {
+                                        None
+                                    } else {
+                                        Some(SidebarPopup::Host)
+                                    };
+                                cx.notify();
+                            }))
+                    })
                     .child(host_tile(t, m.snap(22.0)))
                     .child(
                         div()
@@ -1239,11 +1282,13 @@ impl Workbench {
                             .text_color(t.c("shell-ink"))
                             .child(self.sidebar.host_name.clone()),
                     )
-                    .child(div().ml_auto().flex_shrink_0().child(icon(
-                        "UnfoldMoreIcon",
-                        14.,
-                        t.c("shell-faint"),
-                    ))),
+                    .when(!remote_workspace, |el| {
+                        el.child(div().ml_auto().flex_shrink_0().child(icon(
+                            "UnfoldMoreIcon",
+                            14.,
+                            t.c("shell-faint"),
+                        )))
+                    }),
             )
     }
 
@@ -1804,51 +1849,59 @@ impl Workbench {
                                     )),
                             )
                         })
-                        .when(self.live.is_some() && self.services_ready(), |el| {
+                        .when(
+                            self.live.is_some()
+                                && !self.is_remote_workspace()
+                                && self.services_ready(),
+                            |el| {
+                                el.child(
+                                    icon_btn(
+                                        "section-projects-new-group",
+                                        (24., 24.),
+                                        6.,
+                                        "Layers01Icon",
+                                        14.,
+                                        t.tr("New group", "新建分组"),
+                                        t.c("shell-muted"),
+                                        chip,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.open_create_group_editor(None, window, cx);
+                                        },
+                                    )),
+                                )
+                            },
+                        )
+                        .when(!self.is_remote_workspace(), |el| {
                             el.child(
                                 icon_btn(
-                                    "section-projects-new-group",
+                                    "section-projects-open",
                                     (24., 24.),
                                     6.,
-                                    "Layers01Icon",
-                                    14.,
-                                    t.tr("New group", "新建分组"),
+                                    "FolderAddIcon",
+                                    15.,
+                                    t.tr("Open project", "打开项目"),
                                     t.c("shell-muted"),
                                     chip,
                                     t,
                                 )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
-                                        this.open_create_group_editor(None, window, cx);
+                                        this.sidebar.close_popups();
+                                        this.prompt_open_project(window, cx);
                                     },
                                 )),
                             )
-                        })
-                        .child(
-                            icon_btn(
-                                "section-projects-open",
-                                (24., 24.),
-                                6.,
-                                "FolderAddIcon",
-                                15.,
-                                t.tr("Open project", "打开项目"),
-                                t.c("shell-muted"),
-                                chip,
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.sidebar.close_popups();
-                                    this.prompt_open_project(window, cx);
-                                },
-                            )),
-                        ),
+                        }),
                 ),
         );
         *child_ix += 1;
 
         scroller = self.append_projects_status_and_create_editor(scroller, m, child_ix, cx);
         if self.live.is_some()
+            && !self.is_remote_workspace()
             && self.services_ready()
             && self.live_tasks.list_error_code().is_some()
         {
@@ -3214,6 +3267,8 @@ impl Workbench {
             );
         }));
 
+        let remote_workspace = self.is_remote_workspace();
+
         row()
             .w_full()
             .mt(m.snap(4.0))
@@ -3225,29 +3280,33 @@ impl Workbench {
             .when_some(resolved_plan_ring, |el, resolved| {
                 el.child(self.render_plan_ring_button(resolved, cx))
             })
-            .when(self.live.is_none(), |el| el.child(remote_btn))
-            .child(
-                icon_btn(
-                    "sidebar-open-settings",
-                    (28., 28.),
-                    8.,
-                    "Settings01Icon",
-                    16.,
-                    t.tr("Settings", "设置"),
-                    if settings_active {
-                        t.c("shell-ink")
-                    } else {
-                        muted
-                    },
-                    hover_bg,
-                    t,
+            .when(self.live.is_none() && !remote_workspace, |el| {
+                el.child(remote_btn)
+            })
+            .when(!remote_workspace, |el| {
+                el.child(
+                    icon_btn(
+                        "sidebar-open-settings",
+                        (28., 28.),
+                        8.,
+                        "Settings01Icon",
+                        16.,
+                        t.tr("Settings", "设置"),
+                        if settings_active {
+                            t.c("shell-ink")
+                        } else {
+                            muted
+                        },
+                        hover_bg,
+                        t,
+                    )
+                    .when(settings_active, |b| b.bg(t.c("shell-select")))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.sidebar.close_popups();
+                        this.navigate(Page::Settings, window, cx);
+                    })),
                 )
-                .when(settings_active, |b| b.bg(t.c("shell-select")))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.sidebar.close_popups();
-                    this.navigate(Page::Settings, window, cx);
-                })),
-            )
+            })
     }
 
     fn render_active_popup(
@@ -3281,8 +3340,14 @@ impl Workbench {
                 }))
         };
 
+        let live = self.live.is_some();
+        let remote_workspace = self.is_remote_workspace();
+
         let menu_elem = match popup {
             SidebarPopup::Host => {
+                if remote_workspace {
+                    return None;
+                }
                 let count_line = if t.zh {
                     format!("本机 · {real_session_count} 个会话")
                 } else if real_session_count == 1 {
@@ -3329,26 +3394,33 @@ impl Workbench {
                                             .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.c("shell-muted")).child(count_line)),
                                     ),
                             )
-                            .when(self.live.is_none(), |el| el.child(menu_divider(t))
-                            .child(self.render_popup_item(
-                                "host-menu-add",
-                                "Add01Icon",
-                                t.tr("Add host…", "添加电脑…"),
-                                None,
-                                cx.listener(|this, _, _, cx| {
-                                    this.sidebar.close_popups();
-                                    this.notice(
-                                        this.theme.tr(
-                                            "Local preview runs on this computer only; remote host pairing is not connected.",
-                                            "本地预览仅运行在本机，未接入远程主机连接。",
-                                        ),
-                                        cx,
-                                    );
-                                }),
-                            ))),
+                            .when(show_host_menu_add(live, self.demo, remote_workspace), |el| {
+                                el.child(menu_divider(t)).child(self.render_popup_item(
+                                    "host-menu-add",
+                                    "Add01Icon",
+                                    t.tr("Add host…", "添加电脑…"),
+                                    None,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.sidebar.close_popups();
+                                        if this.live.is_some() {
+                                            this.open_host_settings(window, cx);
+                                            return;
+                                        }
+                                        this.notice(
+                                            this.theme.tr(
+                                                "Local preview runs on this computer only; remote host pairing is not connected.",
+                                                "本地预览仅运行在本机，未接入远程主机连接。",
+                                            ),
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            }),
                     )
             }
             SidebarPopup::Account => {
+                let entries = account_menu_entries(live, self.demo, remote_workspace);
+                let show_host_group = entries.add_host || entries.remote_desktop;
                 let name = self.account_name(signed_in);
                 let initials = account_initials(&name);
                 let email = if signed_in && self.demo {
@@ -3358,7 +3430,7 @@ impl Workbench {
                 };
                 let settings_key = self.settings.shortcuts.label("settings");
                 let shortcuts_key = self.settings.shortcuts.label("showShortcuts");
-                let (auth_icon, auth_label) = if self.live.is_some() && signed_in {
+                let (auth_icon, auth_label) = if live && signed_in {
                     ("UserCircleIcon", t.tr("Manage account", "管理账号"))
                 } else if signed_in {
                     ("Logout01Icon", t.tr("Sign out", "退出登录"))
@@ -3401,74 +3473,90 @@ impl Workbench {
                                             .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.c("shell-muted")).child(email)),
                                     ),
                             )
-                            .when(self.live.is_none(), |el| el.child(self.render_popup_item(
-                                "acc-add-host",
-                                "Add01Icon",
-                                t.tr("Add host…", "添加电脑…"),
-                                None,
-                                cx.listener(|this, _, _, cx| {
-                                    this.sidebar.close_popups();
-                                    this.notice(
-                                        this.theme.tr(
-                                            "Local preview runs on this computer only; remote host pairing is not connected.",
-                                            "本地预览仅运行在本机，未接入远程主机连接。",
-                                        ),
-                                        cx,
-                                    );
-                                }),
-                            ))
-                            .child(self.render_popup_item(
-                                "acc-remote-desktop",
-                                "ComputerIcon",
-                                t.tr("Remote Desktop", "远程桌面"),
-                                None,
-                                cx.listener(|this, _, window, cx| {
-                                    this.sidebar.close_popups();
-                                    this.navigate(Page::RemoteDesktop, window, cx);
-                                }),
-                            )))
-                            .child(self.render_popup_item(
-                                "acc-settings",
-                                "Settings01Icon",
-                                t.tr("Settings", "设置"),
-                                Some(settings_key),
-                                cx.listener(|this, _, window, cx| {
-                                    this.sidebar.close_popups();
-                                    this.navigate(Page::Settings, window, cx);
-                                }),
-                            ))
-                            .child(self.render_popup_item(
-                                "acc-shortcuts",
-                                "HelpCircleIcon",
-                                t.tr("Keyboard shortcuts", "键盘快捷键"),
-                                Some(shortcuts_key),
-                                cx.listener(|this, _, window, cx| {
-                                    this.sidebar.close_popups();
-                                    this.open_shortcuts(window,cx);
-                                }),
-                            ))
-                            .child(menu_divider(t))
-                            .child(self.render_popup_item(
-                                "acc-auth",
-                                auth_icon,
-                                auth_label,
-                                None,
-                                cx.listener(|this, _, window, cx| {
-                                    this.sidebar.close_popups();
-                                    if this.live.is_some() {
-                                        this.settings.open_section(crate::settings::SectionId::Account);
+                            .when(entries.add_host, |el| {
+                                el.child(self.render_popup_item(
+                                    "acc-add-host",
+                                    "Add01Icon",
+                                    t.tr("Add host…", "添加电脑…"),
+                                    None,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.sidebar.close_popups();
+                                        if this.live.is_some() {
+                                            this.open_host_settings(window, cx);
+                                            return;
+                                        }
+                                        this.notice(
+                                            this.theme.tr(
+                                                "Local preview runs on this computer only; remote host pairing is not connected.",
+                                                "本地预览仅运行在本机，未接入远程主机连接。",
+                                            ),
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
+                            .when(entries.remote_desktop, |el| {
+                                el.child(self.render_popup_item(
+                                    "acc-remote-desktop",
+                                    "ComputerIcon",
+                                    t.tr("Remote Desktop", "远程桌面"),
+                                    None,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.sidebar.close_popups();
+                                        this.navigate(Page::RemoteDesktop, window, cx);
+                                    }),
+                                ))
+                            })
+                            .when(show_host_group && (entries.settings || entries.shortcuts), |el| {
+                                el.child(menu_divider(t))
+                            })
+                            .when(entries.settings, |el| {
+                                el.child(self.render_popup_item(
+                                    "acc-settings",
+                                    "Settings01Icon",
+                                    t.tr("Settings", "设置"),
+                                    Some(settings_key),
+                                    cx.listener(|this, _, window, cx| {
+                                        this.sidebar.close_popups();
                                         this.navigate(Page::Settings, window, cx);
-                                        return;
-                                    }
-                                    this.notice(
-                                        this.theme.tr(
-                                            "Account sign-in is not connected in the local GPUI preview.",
-                                            "本地 GPUI 预览未接入账号登录。",
-                                        ),
-                                        cx,
-                                    );
-                                }),
-                            )),
+                                    }),
+                                ))
+                            })
+                            .when(entries.shortcuts, |el| {
+                                el.child(self.render_popup_item(
+                                    "acc-shortcuts",
+                                    "HelpCircleIcon",
+                                    t.tr("Keyboard shortcuts", "键盘快捷键"),
+                                    Some(shortcuts_key),
+                                    cx.listener(|this, _, window, cx| {
+                                        this.sidebar.close_popups();
+                                        this.open_shortcuts(window, cx);
+                                    }),
+                                ))
+                            })
+                            .when(entries.auth, |el| {
+                                el.child(menu_divider(t)).child(self.render_popup_item(
+                                    "acc-auth",
+                                    auth_icon,
+                                    auth_label,
+                                    None,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.sidebar.close_popups();
+                                        if this.live.is_some() {
+                                            this.settings.open_section(crate::settings::SectionId::Account);
+                                            this.navigate(Page::Settings, window, cx);
+                                            return;
+                                        }
+                                        this.notice(
+                                            this.theme.tr(
+                                                "Account sign-in is not connected in the local GPUI preview.",
+                                                "本地 GPUI 预览未接入账号登录。",
+                                            ),
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            }),
                     )
             }
             SidebarPopup::PlanLimits => anchored()
@@ -3769,8 +3857,8 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::{
-        SIDEBAR_PAGES, build_project_task_stats, dot_opacity, overview_badge_count, page_icon,
-        show_top_nav_page,
+        AccountMenuEntries, SIDEBAR_PAGES, account_menu_entries, build_project_task_stats,
+        dot_opacity, overview_badge_count, page_icon, show_host_menu_add, show_top_nav_page,
     };
     use crate::Page;
 
@@ -3803,7 +3891,7 @@ mod tests {
 
         let live_visible: Vec<Page> = SIDEBAR_PAGES
             .into_iter()
-            .filter(|&page| show_top_nav_page(page, true, true, false, Page::Chat))
+            .filter(|&page| show_top_nav_page(page, true, true, false, false, Page::Chat))
             .collect();
         assert_eq!(
             live_visible,
@@ -3813,16 +3901,18 @@ mod tests {
                 Page::Routines,
                 Page::Marketplace,
                 Page::Usage,
+                Page::RemoteDesktop,
                 Page::Bots,
             ]
         );
         for page in SIDEBAR_PAGES {
-            assert!(!show_top_nav_page(page, false, true, false, page));
+            assert!(!show_top_nav_page(page, false, true, false, false, page));
+            assert!(!show_top_nav_page(page, true, true, false, true, page));
         }
 
         let demo_visible: Vec<Page> = SIDEBAR_PAGES
             .into_iter()
-            .filter(|&page| show_top_nav_page(page, true, false, true, Page::Chat))
+            .filter(|&page| show_top_nav_page(page, true, false, true, false, Page::Chat))
             .collect();
         assert_eq!(
             demo_visible,
@@ -3839,15 +3929,74 @@ mod tests {
             true,
             false,
             true,
+            false,
+            Page::RemoteDesktop,
+        ));
+        assert!(show_top_nav_page(
+            Page::RemoteDesktop,
+            true,
+            true,
+            false,
+            false,
             Page::RemoteDesktop,
         ));
         assert!(!show_top_nav_page(
             Page::RemoteDesktop,
             true,
-            true,
+            false,
+            false,
             false,
             Page::RemoteDesktop,
         ));
+    }
+
+    #[test]
+    fn account_and_host_menu_entries_respect_live_demo_isolated_and_remote_modes() {
+        assert_eq!(
+            account_menu_entries(true, false, false),
+            AccountMenuEntries {
+                add_host: true,
+                remote_desktop: true,
+                settings: true,
+                shortcuts: true,
+                auth: true,
+            }
+        );
+        assert_eq!(
+            account_menu_entries(false, true, false),
+            AccountMenuEntries {
+                add_host: true,
+                remote_desktop: true,
+                settings: true,
+                shortcuts: true,
+                auth: true,
+            }
+        );
+        assert_eq!(
+            account_menu_entries(false, false, false),
+            AccountMenuEntries {
+                add_host: false,
+                remote_desktop: false,
+                settings: true,
+                shortcuts: true,
+                auth: true,
+            }
+        );
+        assert_eq!(
+            account_menu_entries(true, false, true),
+            AccountMenuEntries {
+                add_host: false,
+                remote_desktop: false,
+                settings: false,
+                shortcuts: true,
+                auth: false,
+            }
+        );
+
+        assert!(show_host_menu_add(true, false, false));
+        assert!(show_host_menu_add(false, true, false));
+        assert!(!show_host_menu_add(false, false, false));
+        assert!(!show_host_menu_add(true, false, true));
     }
 
     #[test]

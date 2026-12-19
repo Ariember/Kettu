@@ -1560,6 +1560,11 @@ impl Workbench {
         self.composer.open_menu = None;
         cx.notify();
 
+        if self.is_remote_workspace() {
+            self.open_remote_folder_picker(cx);
+            return;
+        }
+
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,

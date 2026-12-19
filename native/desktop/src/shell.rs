@@ -305,6 +305,12 @@ impl Render for Workbench {
             if let Some(prompt) = self.link_dialog(cx) {
                 root = root.child(prompt);
             }
+            if let Some(picker) = self.render_remote_folder_picker(w, h, cx) {
+                root = root.child(picker);
+            }
+        }
+        if let Some(indicator) = self.render_live_sharing_indicator(w, cx) {
+            root = root.child(indicator);
         }
         if let Some(text) = self.toast.as_ref() {
             root = root.child(

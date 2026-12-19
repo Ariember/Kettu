@@ -1,0 +1,2099 @@
+//! Live Remote Desktop state, protocol handling, off-UI-thread JPEG validation/decoding,
+//! and input/focus safety for GPUI `--live` mode.
+use std::{
+    cell::Cell,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    AppContext as _, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
+    Image, ImageFormat, KeyDownEvent, Keystroke, Modifiers, MouseButton, Pixels, Point,
+    Subscription, Task, UTF16Selection, WeakEntity, Window,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    Page, Workbench, base64::decode_base64, keys::is_ime_preedit, pages::kit::px_val, ui::Theme,
+};
+
+pub(super) const MAX_JPEG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_JPEG_BASE64_LEN: usize = MAX_JPEG_BYTES.div_ceil(3) * 4;
+pub(super) const MAX_FRAME_DIM: u32 = 8_192;
+pub(super) const MAX_FRAME_PIXELS: u64 = 16_777_216;
+const MAX_INITIAL_DECODE_FAILURES: u8 = 5;
+const MAX_TEXT_BYTES: usize = 4_096;
+const MOUSE_MOVE_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RdPhase {
+    #[default]
+    Connecting,
+    P2p,
+    Live,
+    Closed,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RdMode {
+    #[default]
+    View,
+    Control,
+}
+
+impl RdMode {
+    pub(super) fn as_wire(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Control => "control",
+        }
+    }
+
+    fn from_wire(value: &str) -> Self {
+        match value {
+            "control" => Self::Control,
+            _ => Self::View,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RdQuality {
+    Smooth,
+    #[default]
+    Auto,
+    Crisp,
+    Native,
+}
+
+impl RdQuality {
+    pub(super) const ALL: [Self; 4] = [Self::Smooth, Self::Auto, Self::Crisp, Self::Native];
+
+    pub(super) fn as_wire(self) -> &'static str {
+        match self {
+            Self::Smooth => "smooth",
+            Self::Auto => "auto",
+            Self::Crisp => "crisp",
+            Self::Native => "native",
+        }
+    }
+
+    fn from_wire(value: &str) -> Self {
+        match value {
+            "smooth" => Self::Smooth,
+            "crisp" => Self::Crisp,
+            "native" => Self::Native,
+            _ => Self::Auto,
+        }
+    }
+
+    pub(super) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Smooth => t.tr("Smooth", "流畅"),
+            Self::Auto => t.tr("Auto", "自动"),
+            Self::Crisp => t.tr("Crisp", "高清"),
+            Self::Native => t.tr("Native", "原画"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RdHost {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub online: bool,
+    pub state: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub via: Option<String>,
+    #[serde(default)]
+    pub supports_data_lane: bool,
+    #[serde(default)]
+    pub supports_p2p: bool,
+    #[serde(default)]
+    pub on_blocked_rd_relay: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RdDisplay {
+    pub index: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RdController {
+    pub viewer_id: String,
+    pub device_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RdAgentOperator {
+    pub agent_name: String,
+    #[serde(default)]
+    pub source_host_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RdViewerError {
+    pub code: String,
+    #[serde(default)]
+    pub official_relay_restricted: bool,
+    #[serde(default)]
+    pub p2p_reason: Option<String>,
+    #[serde(default)]
+    pub retry_after_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct RdStats {
+    pub fps: u32,
+    pub rtt_ms: Option<u32>,
+    pub decode_ms: Option<u32>,
+    pub bitrate_kbps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub dropped_frames: u64,
+    pub hardware: bool,
+    pub encode_ms: Option<f64>,
+    pub estimated_bandwidth_kbps: Option<u32>,
+    pub keyframes_last_minute: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RdCursor {
+    pub x: f32,
+    pub y: f32,
+    pub visible: bool,
+    pub shape: String,
+}
+
+impl Default for RdCursor {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            visible: false,
+            shape: "arrow".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct DecodedFrame {
+    pub seq: u32,
+    pub image: Arc<Image>,
+    pub width: u32,
+    pub height: u32,
+    pub cursor_included: bool,
+}
+
+#[derive(Clone)]
+struct PendingFrameDecode {
+    session_seq: u32,
+    seq: u32,
+    cursor_included: bool,
+    jpeg_base64: String,
+}
+
+/// Hidden IME and paste input sink attached to the viewer stage focus handle.
+pub(super) struct RdImeInput {
+    pub focus: FocusHandle,
+    pub workbench: WeakEntity<Workbench>,
+    pub marked: String,
+}
+
+impl RdImeInput {
+    pub(super) fn has_marked(&self) -> bool {
+        !self.marked.is_empty()
+    }
+
+    fn changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.notify_text_input_changed(&self.focus);
+        if let Some(view) = self.workbench.upgrade() {
+            view.update(cx, |_, cx| cx.notify());
+        }
+    }
+}
+
+impl EntityInputHandler for RdImeInput {
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window)
+            && let Some(text) = item.text()
+            && !text.is_empty()
+            && let Some(view) = self.workbench.upgrade()
+        {
+            view.update(cx, |this, cx| {
+                this.rd_send_text(&text, window, cx);
+            });
+        }
+    }
+
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let units: Vec<u16> = self.marked.encode_utf16().collect();
+        let text = String::from_utf16(units.get(range.clone())?).ok()?;
+        *adjusted = Some(range);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.marked.encode_utf16().count();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        (!self.marked.is_empty()).then(|| 0..self.marked.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked.clear();
+        self.changed(window, cx);
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked.clear();
+        if self.focus.is_focused(window)
+            && !text.is_empty()
+            && let Some(view) = self.workbench.upgrade()
+        {
+            view.update(cx, |this, cx| {
+                this.rd_send_text(text, window, cx);
+            });
+        }
+        self.changed(window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = text.to_owned();
+        self.changed(window, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.marked.encode_utf16().count())
+    }
+}
+
+pub(super) struct RdViewerState {
+    pub session_seq: u32,
+    pub host_id: String,
+    pub host_name: String,
+    pub phase: RdPhase,
+    pub mode: RdMode,
+    pub mode_switching: bool,
+    pub quality: RdQuality,
+    pub route_kind: Option<String>,
+    pub viewer_id: Option<String>,
+    pub displays: Vec<RdDisplay>,
+    pub active_display_index: usize,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub active_controller: Option<RdController>,
+    pub agent_operator: Option<RdAgentOperator>,
+    pub notice_code: Option<String>,
+    pub closed_reason: Option<String>,
+    pub viewer_error: Option<RdViewerError>,
+    pub stats: RdStats,
+    pub cursor: RdCursor,
+    pub frame: Option<DecodedFrame>,
+    pub hud_open: bool,
+    pub capture_shortcuts: bool,
+    pub last_pointer_norm: Option<(f32, f32)>,
+    pub viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    last_received_frame_seq: Option<u32>,
+    consecutive_decode_failures: u8,
+    last_move_sent: Option<Instant>,
+    pending_decode: Option<PendingFrameDecode>,
+    decode_task: Option<Task<()>>,
+}
+
+impl RdViewerState {
+    fn new(session_seq: u32, host_id: String, host_name: String, quality: RdQuality) -> Self {
+        Self {
+            session_seq,
+            host_id,
+            host_name,
+            phase: RdPhase::Connecting,
+            mode: RdMode::View,
+            mode_switching: false,
+            quality,
+            route_kind: None,
+            viewer_id: None,
+            displays: Vec::new(),
+            active_display_index: 0,
+            width: None,
+            height: None,
+            active_controller: None,
+            agent_operator: None,
+            notice_code: None,
+            closed_reason: None,
+            viewer_error: None,
+            stats: RdStats::default(),
+            cursor: RdCursor::default(),
+            frame: None,
+            hud_open: false,
+            capture_shortcuts: false,
+            last_pointer_norm: None,
+            viewport_bounds: Rc::new(Cell::new(None)),
+            last_received_frame_seq: None,
+            consecutive_decode_failures: 0,
+            last_move_sent: None,
+            pending_decode: None,
+            decode_task: None,
+        }
+    }
+
+    pub(super) fn is_controlling(&self) -> bool {
+        self.phase == RdPhase::Live && self.mode == RdMode::Control
+    }
+
+    pub(super) fn resolution(&self) -> Option<(u32, u32)> {
+        if let Some(frame) = &self.frame {
+            return Some((frame.width, frame.height));
+        }
+        match (self.width, self.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+            _ if self.stats.width > 0 && self.stats.height > 0 => {
+                Some((self.stats.width, self.stats.height))
+            }
+            _ => None,
+        }
+    }
+
+    fn cancel_decode(&mut self) {
+        self.decode_task = None;
+        self.pending_decode = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SelectedHostResolution<'a> {
+    Loading,
+    KnownOnline(&'a RdHost),
+    KnownOffline(&'a RdHost),
+    Unknown,
+}
+
+/// Resolves a preselected host intent against the currently loaded host list.
+/// Remembers intent while loading, reports offline status if the target drops offline,
+/// and never substitutes another host when the target is unknown.
+pub(super) fn resolve_selected_host<'a>(
+    selected: Option<&str>,
+    loaded: bool,
+    hosts: &'a [RdHost],
+) -> Option<SelectedHostResolution<'a>> {
+    let target = selected.filter(|id| !id.is_empty())?;
+    if !loaded {
+        return Some(SelectedHostResolution::Loading);
+    }
+    match hosts.iter().find(|h| h.id == target) {
+        Some(host) if host.online => Some(SelectedHostResolution::KnownOnline(host)),
+        Some(host) => Some(SelectedHostResolution::KnownOffline(host)),
+        None => Some(SelectedHostResolution::Unknown),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LiveRdState {
+    pub loaded: bool,
+    pub loading: bool,
+    pub list_error: Option<String>,
+    pub hosts: Vec<RdHost>,
+    pub selected_host_id: Option<String>,
+    pub viewer: Option<RdViewerState>,
+    list_token: Option<u32>,
+    open_token: Option<(u32, String, String, RdQuality)>,
+    mode_token: Option<(u32, u32)>,
+    pub stage_focus: Option<FocusHandle>,
+    pub ime_input: Option<Entity<RdImeInput>>,
+    pub focus_blur_sub: Option<Subscription>,
+    window_was_active: bool,
+}
+
+impl LiveRdState {
+    pub(super) fn reset_all(&mut self) {
+        if let Some(viewer) = self.viewer.as_mut() {
+            viewer.cancel_decode();
+        }
+        self.loaded = false;
+        self.loading = false;
+        self.list_error = None;
+        self.hosts.clear();
+        self.selected_host_id = None;
+        self.viewer = None;
+        self.list_token = None;
+        self.open_token = None;
+        self.mode_token = None;
+        self.window_was_active = false;
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSessionSummary {
+    session_seq: u32,
+    host_id: String,
+    host_name: String,
+    phase: String,
+    mode: String,
+    quality: String,
+    #[serde(default)]
+    route_kind: Option<String>,
+    #[serde(default)]
+    viewer_id: Option<String>,
+    #[serde(default)]
+    displays: Vec<RdDisplay>,
+    #[serde(default)]
+    active_display_index: usize,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    active_controller: Option<RdController>,
+    #[serde(default)]
+    agent_operator: Option<RdAgentOperator>,
+}
+
+fn parse_phase(value: &str) -> RdPhase {
+    match value {
+        "p2p" => RdPhase::P2p,
+        "live" => RdPhase::Live,
+        "closed" => RdPhase::Closed,
+        "error" => RdPhase::Error,
+        _ => RdPhase::Connecting,
+    }
+}
+
+fn apply_summary(viewer: &mut RdViewerState, summary: WireSessionSummary) {
+    viewer.session_seq = summary.session_seq;
+    viewer.host_id = summary.host_id;
+    viewer.host_name = summary.host_name;
+    viewer.phase = parse_phase(&summary.phase);
+    viewer.mode = RdMode::from_wire(&summary.mode);
+    viewer.quality = RdQuality::from_wire(&summary.quality);
+    viewer.route_kind = summary.route_kind;
+    viewer.viewer_id = summary.viewer_id;
+    viewer.displays = summary.displays;
+    viewer.active_display_index = summary.active_display_index;
+    viewer.width = summary.width;
+    viewer.height = summary.height;
+    viewer.active_controller = summary.active_controller;
+    viewer.agent_operator = summary.agent_operator;
+}
+
+/// Validates JPEG magic bytes and parses SOF dimensions with strict dimension & pixel caps.
+pub(super) fn validate_jpeg_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4
+        || bytes.len() > MAX_JPEG_BYTES
+        || bytes[0] != 0xFF
+        || bytes[1] != 0xD8
+        || bytes[2] != 0xFF
+    {
+        return None;
+    }
+    let mut i = 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+            if w == 0
+                || h == 0
+                || w > MAX_FRAME_DIM
+                || h > MAX_FRAME_DIM
+                || u64::from(w) * u64::from(h) > MAX_FRAME_PIXELS
+            {
+                return None;
+            }
+            return Some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+/// Aspect-ratio-preserving (`contain`) viewport fit matching `@shared/remote-desktop`.
+pub(super) fn fit_viewport(
+    stage_w: f32,
+    stage_h: f32,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<(f32, f32)> {
+    if !stage_w.is_finite()
+        || !stage_h.is_finite()
+        || stage_w <= 0.0
+        || stage_h <= 0.0
+        || frame_w == 0
+        || frame_h == 0
+    {
+        return None;
+    }
+    let fw = frame_w as f32;
+    let fh = frame_h as f32;
+    if stage_w * fh <= stage_h * fw {
+        Some((stage_w, (stage_w * fh / fw).min(stage_h)))
+    } else {
+        Some(((stage_h * fw / fh).min(stage_w), stage_h))
+    }
+}
+
+/// Normalizes a window-space pointer position against the rendered viewport bounds into `[0, 1]`.
+pub(super) fn normalize_pointer(
+    bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+) -> Option<(f32, f32)> {
+    let bw = px_val(bounds.size.width);
+    let bh = px_val(bounds.size.height);
+    if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
+        return None;
+    }
+    let x = ((px_val(position.x) - px_val(bounds.origin.x)) / bw).clamp(0.0, 1.0);
+    let y = ((px_val(position.y) - px_val(bounds.origin.y)) / bh).clamp(0.0, 1.0);
+    if x.is_finite() && y.is_finite() {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
+/// Maps a GPUI key name to a DOM `KeyboardEvent.code` accepted by `sanitizeRemoteDesktopInputEvent`.
+pub(super) fn gpui_key_to_dom_code(key: &str) -> Option<String> {
+    if key.len() == 1 {
+        let ch = key.as_bytes()[0];
+        if ch.is_ascii_alphabetic() {
+            return Some(format!("Key{}", (ch as char).to_ascii_uppercase()));
+        }
+        if ch.is_ascii_digit() {
+            return Some(format!("Digit{}", ch as char));
+        }
+    }
+    let code = match key {
+        "enter" | "return" => "Enter",
+        "tab" => "Tab",
+        "escape" => "Escape",
+        "backspace" => "Backspace",
+        "delete" => "Delete",
+        "insert" => "Insert",
+        "space" | " " => "Space",
+        "up" => "ArrowUp",
+        "down" => "ArrowDown",
+        "left" => "ArrowLeft",
+        "right" => "ArrowRight",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "f1" => "F1",
+        "f2" => "F2",
+        "f3" => "F3",
+        "f4" => "F4",
+        "f5" => "F5",
+        "f6" => "F6",
+        "f7" => "F7",
+        "f8" => "F8",
+        "f9" => "F9",
+        "f10" => "F10",
+        "f11" => "F11",
+        "f12" => "F12",
+        "-" | "_" => "Minus",
+        "=" | "+" => "Equal",
+        "[" | "{" => "BracketLeft",
+        "]" | "}" => "BracketRight",
+        "\\" | "|" => "Backslash",
+        ";" | ":" => "Semicolon",
+        "'" | "\"" => "Quote",
+        "`" | "~" => "Backquote",
+        "," | "<" => "Comma",
+        "." | ">" => "Period",
+        "/" | "?" => "Slash",
+        _ => return None,
+    };
+    Some(code.to_owned())
+}
+
+fn modifiers_wire(mods: Modifiers) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(4);
+    if mods.platform {
+        out.push("meta");
+    }
+    if mods.control {
+        out.push("ctrl");
+    }
+    if mods.alt {
+        out.push("alt");
+    }
+    if mods.shift {
+        out.push("shift");
+    }
+    out
+}
+
+/// Decides whether a keystroke should be forwarded via `kind: "key"` (rather than handled as
+/// committed IME/text or reserved for local window/OS shortcuts).
+pub(super) fn plan_key_forward(
+    stroke: &Keystroke,
+    capture_shortcuts: bool,
+) -> Option<(String, Vec<&'static str>)> {
+    if is_ime_preedit(stroke) {
+        return None;
+    }
+    let mods = stroke.modifiers;
+    let has_system_mod = mods.platform || mods.control || mods.alt;
+    let code = gpui_key_to_dom_code(stroke.key.as_str())?;
+
+    // Never forward local app/OS quit/close/paste/palette/settings/app-switch combos when
+    // shortcut capture is disabled, so local shortcuts never misfire or strand modifiers.
+    if !capture_shortcuts {
+        let primary_mod = if cfg!(target_os = "macos") {
+            mods.platform
+        } else {
+            mods.control
+        };
+        if (has_system_mod && matches!(code.as_str(), "KeyW" | "KeyQ"))
+            || (primary_mod && matches!(code.as_str(), "KeyV" | "KeyK" | "Comma"))
+            || ((mods.platform || mods.alt) && code == "Tab")
+        {
+            return None;
+        }
+    }
+
+    // Plain printable text without system modifiers flows through `RdImeInput` (`EntityInputHandler`)
+    // so ASCII typing and CJK IME composition never double-send.
+    if !has_system_mod
+        && stroke
+            .key_char
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+        && !matches!(
+            code.as_str(),
+            "Enter" | "Tab" | "Escape" | "Backspace" | "Delete" | "Insert"
+        )
+    {
+        return None;
+    }
+
+    Some((code, modifiers_wire(mods)))
+}
+
+fn mouse_button_wire(button: MouseButton) -> Option<&'static str> {
+    match button {
+        MouseButton::Left => Some("left"),
+        MouseButton::Right => Some("right"),
+        MouseButton::Middle => Some("middle"),
+        _ => None,
+    }
+}
+
+pub(super) fn route_label(route: &str, t: Theme) -> &'static str {
+    match route {
+        "lan-direct" | "lan" => t.tr("LAN Direct", "局域网直连"),
+        "direct" => t.tr("Direct", "直连"),
+        "p2p" => t.tr("P2P Direct", "P2P 直连"),
+        "own-relay" | "own_relay" => t.tr("Self-Hosted Relay", "自建中继"),
+        "ssh" => "SSH",
+        "local" => t.tr("Local", "本机"),
+        _ => t.tr("Relay", "中继"),
+    }
+}
+
+pub(super) fn p2p_reason_label(reason: Option<&str>, t: Theme) -> &'static str {
+    match reason {
+        Some("symmetric_nat") => t.tr(
+            "Symmetric NAT detected on this network (external port mappings vary across STUN servers), preventing direct P2P hole-punching.",
+            "检测到对称型 NAT（多个 STUN 返回不同外网端口映射），当前网络环境无法完成 P2P UDP 打洞。",
+        ),
+        Some("udp_blocked") => t.tr(
+            "UDP traffic appears to be blocked by a firewall or network policy (no STUN responses were received).",
+            "检测到当前网络可能封锁了 UDP 出站流量（未收到任何 STUN 响应）。",
+        ),
+        Some("timeout") => t.tr(
+            "Direct P2P connection timed out before both sides could reach each other.",
+            "P2P 直连协商超时，两端未能建立直接通道。",
+        ),
+        Some("rate_limited") => t.tr(
+            "Too many P2P attempts in a short period. Wait a moment and try again.",
+            "短时间内 P2P 重试次数过多，请稍后再试。",
+        ),
+        Some("unsupported") => t.tr(
+            "Direct P2P is unavailable on this host or client. Update Kettu on both sides or use another direct path.",
+            "主机或客户端暂不支持 WebRTC P2P，请升级两端 Kettu 或切换其他直连方式。",
+        ),
+        Some("ice_failed") => t.tr(
+            "Could not establish a direct P2P path between this device and the host.",
+            "无法在当前设备与目标主机之间建立 P2P 直连。",
+        ),
+        _ => t.tr(
+            "The Sponsor Relay Pool and main fallback relay do not carry Remote Desktop video traffic. Use Direct/LAN, P2P, the Quality Relay Pool, or a self-hosted relay.",
+            "赞助中继池与主中继不承载远程桌面视频流；请使用直连、P2P、优质中继池或自建中继。",
+        ),
+    }
+}
+
+pub(super) fn viewer_error_label(err: &RdViewerError, t: Theme) -> &'static str {
+    if err.official_relay_restricted || err.code == "restricted" {
+        return p2p_reason_label(err.p2p_reason.as_deref(), t);
+    }
+    match err.code.as_str() {
+        "host_offline" => t.tr(
+            "This computer is currently offline.",
+            "该电脑当前处于离线状态。",
+        ),
+        "not_found" => t.tr("Paired computer not found.", "未找到对应的已配对电脑。"),
+        "permission_denied" => t.tr(
+            "Screen Recording or Accessibility permission is required on the host computer.",
+            "需先在远端电脑授予屏幕录制与辅助功能权限。",
+        ),
+        "busy" => t.tr(
+            "The remote computer is busy and cannot accept another viewer right now.",
+            "远端电脑当前繁忙，暂时无法接受新的远程桌面连接。",
+        ),
+        "timeout" => t.tr(
+            "Timed out waiting for the remote computer to respond.",
+            "等待远端电脑响应超时。",
+        ),
+        "binary_unsupported" => t.tr(
+            "This host does not support the binary Remote Desktop Data Lane. Update Kettu on the host computer.",
+            "该主机不支持远程桌面二进制数据通道，请升级远端电脑上的 Kettu。",
+        ),
+        "unsupported_codec" => t.tr(
+            "The host did not negotiate a JPEG stream supported by the native viewer.",
+            "远端主机未能协商原生查看器所需的 JPEG 帧流。",
+        ),
+        "frame_too_large" => t.tr(
+            "The remote screen frame exceeds the native viewer size limit. Try switching quality to Smooth and reconnecting.",
+            "远端画面帧超出原生查看器尺寸上限，建议切换到「流畅」画质后重新连接。",
+        ),
+        "invalid_frame" => t.tr(
+            "Received malformed JPEG video frames from the remote computer.",
+            "收到远端电脑发来的异常 JPEG 视频帧，已停止等待。",
+        ),
+        "unavailable" => t.tr(
+            "Remote Desktop is unavailable on this computer. Verify the plugin is installed and enabled on the host.",
+            "该电脑暂不可用：请确认远端电脑已安装并开启远程桌面插件。",
+        ),
+        _ => t.tr(
+            "Could not establish a Remote Desktop connection.",
+            "无法建立远程桌面连接。",
+        ),
+    }
+}
+
+pub(super) fn closed_reason_label(reason: Option<&str>, t: Theme) -> &'static str {
+    match reason {
+        Some("host_disconnected") => t.tr(
+            "The remote desktop session was disconnected from the host computer.",
+            "宿主机已断开远程桌面连接。",
+        ),
+        Some("kicked_by_owner") => t.tr(
+            "Disconnected by the computer owner.",
+            "宿主机所有者已终止本次连接。",
+        ),
+        Some("plugin_stopped") => t.tr(
+            "The Remote Desktop helper stopped on the host computer.",
+            "宿主机上的远程桌面辅助进程已停止。",
+        ),
+        Some("disabled") => t.tr(
+            "Remote Desktop was turned off on the host computer.",
+            "宿主机已关闭远程桌面开关。",
+        ),
+        Some("idle_timeout") => t.tr(
+            "Disconnected after 5 minutes of background inactivity.",
+            "后台挂起超过 5 分钟无操作，已自动断开连接。",
+        ),
+        Some("transport_dropped") => t.tr(
+            "The direct connection dropped unexpectedly.",
+            "远程桌面传输通道意外中断。",
+        ),
+        _ => t.tr("Disconnected", "已断开连接"),
+    }
+}
+
+pub(super) fn safe_service_error_label(code: &str, t: Theme) -> &'static str {
+    match code {
+        "not_found" => t.tr("Paired computer not found.", "未找到对应的已配对电脑。"),
+        "operation_restricted" => t.tr(
+            "Action unavailable while offline or in read-only mode.",
+            "当前离线或处于只读模式，无法执行此操作。",
+        ),
+        "session_closed" | "session_not_started" => t.tr(
+            "Remote Desktop session is no longer active.",
+            "远程桌面会话已结束。",
+        ),
+        _ => t.tr(
+            "Remote Desktop service request failed.",
+            "远程桌面服务请求失败。",
+        ),
+    }
+}
+
+impl Workbench {
+    pub(super) fn ensure_rd_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        let rd = &self.pages.remote_desktop.live;
+        if rd.loaded || rd.loading {
+            return;
+        }
+        self.rd_request_list(false, cx);
+    }
+
+    pub(super) fn rd_request_list(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        if let Some(token) =
+            self.send_service("rd", 0, json!({ "action": "list", "refresh": refresh }), cx)
+        {
+            let rd = &mut self.pages.remote_desktop.live;
+            rd.loading = true;
+            rd.list_error = None;
+            rd.list_token = Some(token);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn rd_open_host(
+        &mut self,
+        host_id: String,
+        host_name: String,
+        quality: RdQuality,
+        bypass_p2p_backoff: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() {
+            return;
+        }
+        // Release any active viewer before opening a new host.
+        if let Some(prev) = self.pages.remote_desktop.live.viewer.as_mut() {
+            prev.cancel_decode();
+        }
+        let payload = json!({
+            "action": "open",
+            "hostId": host_id,
+            "quality": quality.as_wire(),
+            "bypassP2pBackoff": bypass_p2p_backoff,
+        });
+        if let Some(token) = self.send_service("rd", 0, payload, cx) {
+            let rd = &mut self.pages.remote_desktop.live;
+            rd.selected_host_id = Some(host_id.clone());
+            rd.open_token = Some((token, host_id.clone(), host_name.clone(), quality));
+            // Reserve session_seq = 0 until the open response confirms the real sessionSeq.
+            rd.viewer = Some(RdViewerState::new(0, host_id, host_name, quality));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn rd_close_viewer(&mut self, return_to_hub: bool, cx: &mut Context<Self>) {
+        let session_seq = self
+            .pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .map(|v| v.session_seq)
+            .filter(|&seq| seq > 0);
+        if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
+            viewer.cancel_decode();
+            viewer.frame = None;
+            viewer.mode = RdMode::View;
+            viewer.mode_switching = false;
+            viewer.hud_open = false;
+            if !return_to_hub {
+                viewer.phase = RdPhase::Closed;
+                viewer.closed_reason = Some("user".to_owned());
+            }
+        }
+        self.pages.remote_desktop.live.open_token = None;
+        self.pages.remote_desktop.live.mode_token = None;
+        if return_to_hub {
+            self.pages.remote_desktop.live.viewer = None;
+        }
+        if let Some(seq) = session_seq {
+            let _ = self.send_service("rd", 0, json!({ "action": "close", "sessionSeq": seq }), cx);
+        } else if self.services_ready() {
+            let _ = self.send_service("rd", 0, json!({ "action": "close" }), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn rd_toggle_mode(&mut self, cx: &mut Context<Self>) {
+        let Some((session_seq, next_mode)) = self
+            .pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .filter(|v| v.session_seq > 0 && v.phase == RdPhase::Live && !v.mode_switching)
+            .map(|v| {
+                (
+                    v.session_seq,
+                    match v.mode {
+                        RdMode::View => RdMode::Control,
+                        RdMode::Control => RdMode::View,
+                    },
+                )
+            })
+        else {
+            return;
+        };
+        if let Some(token) = self.send_service(
+            "rd",
+            0,
+            json!({
+                "action": "setMode",
+                "sessionSeq": session_seq,
+                "mode": next_mode.as_wire(),
+            }),
+            cx,
+        ) {
+            let rd = &mut self.pages.remote_desktop.live;
+            rd.mode_token = Some((token, session_seq));
+            if let Some(viewer) = rd.viewer.as_mut() {
+                if next_mode == RdMode::View {
+                    viewer.mode = RdMode::View;
+                }
+                viewer.mode_switching = true;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn rd_take_over(&mut self, cx: &mut Context<Self>) {
+        let Some(session_seq) = self
+            .pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .filter(|v| v.session_seq > 0 && v.phase == RdPhase::Live && !v.mode_switching)
+            .map(|v| v.session_seq)
+        else {
+            return;
+        };
+        if let Some(token) = self.send_service(
+            "rd",
+            0,
+            json!({ "action": "takeOver", "sessionSeq": session_seq }),
+            cx,
+        ) {
+            let rd = &mut self.pages.remote_desktop.live;
+            rd.mode_token = Some((token, session_seq));
+            if let Some(viewer) = rd.viewer.as_mut() {
+                viewer.mode_switching = true;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn rd_set_quality(&mut self, quality: RdQuality, cx: &mut Context<Self>) {
+        let Some(session_seq) = self
+            .pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .filter(|v| v.session_seq > 0 && v.phase == RdPhase::Live && v.quality != quality)
+            .map(|v| v.session_seq)
+        else {
+            return;
+        };
+        if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
+            viewer.quality = quality;
+        }
+        let _ = self.send_service(
+            "rd",
+            0,
+            json!({
+                "action": "setQuality",
+                "sessionSeq": session_seq,
+                "quality": quality.as_wire(),
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn rd_select_display(&mut self, display_index: usize, cx: &mut Context<Self>) {
+        let Some(session_seq) = self
+            .pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .filter(|v| {
+                v.session_seq > 0
+                    && v.phase == RdPhase::Live
+                    && v.active_display_index != display_index
+                    && v.displays.iter().any(|d| d.index == display_index)
+            })
+            .map(|v| v.session_seq)
+        else {
+            return;
+        };
+        if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
+            viewer.active_display_index = display_index;
+        }
+        let _ = self.send_service(
+            "rd",
+            0,
+            json!({
+                "action": "selectDisplay",
+                "sessionSeq": session_seq,
+                "displayIndex": display_index,
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn rd_release_all(&mut self, cx: &mut Context<Self>) {
+        let Some(session_seq) = self
+            .pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .filter(|v| v.session_seq > 0 && v.phase == RdPhase::Live)
+            .map(|v| v.session_seq)
+        else {
+            return;
+        };
+        let _ = self.send_service(
+            "rd",
+            0,
+            json!({ "action": "releaseAll", "sessionSeq": session_seq }),
+            cx,
+        );
+    }
+
+    fn rd_can_send_input(&self, window: &Window) -> Option<u32> {
+        if self.page != Page::RemoteDesktop || !window.is_window_active() {
+            return None;
+        }
+        self.pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .filter(|v| v.session_seq > 0 && v.is_controlling())
+            .map(|v| v.session_seq)
+    }
+
+    pub(super) fn rd_sync_window_active(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let active = window.is_window_active();
+        let was_active = self.pages.remote_desktop.live.window_was_active;
+        self.pages.remote_desktop.live.window_was_active = active;
+        if was_active && !active {
+            self.rd_release_all(cx);
+        }
+    }
+
+    pub(super) fn rd_ensure_stage_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (FocusHandle, Entity<RdImeInput>) {
+        let handle = if let Some(existing) = self.pages.remote_desktop.live.stage_focus.clone() {
+            existing
+        } else {
+            let created = cx.focus_handle().tab_stop(true);
+            let blur_sub = cx.on_blur(&created, window, |this, _, cx| {
+                this.rd_release_all(cx);
+            });
+            let rd = &mut self.pages.remote_desktop.live;
+            rd.stage_focus = Some(created.clone());
+            rd.focus_blur_sub = Some(blur_sub);
+            created
+        };
+
+        let ime = if let Some(existing) = self.pages.remote_desktop.live.ime_input.clone() {
+            existing
+        } else {
+            let weak = cx.weak_entity();
+            let focus = handle.clone();
+            let entity = cx.new(|_| RdImeInput {
+                focus,
+                workbench: weak,
+                marked: String::new(),
+            });
+            self.pages.remote_desktop.live.ime_input = Some(entity.clone());
+            entity
+        };
+
+        (handle, ime)
+    }
+
+    pub(super) fn rd_handle_mouse_move(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_seq) = self.rd_can_send_input(window) else {
+            return;
+        };
+        let Some(bounds) = self
+            .pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .and_then(|v| v.viewport_bounds.get())
+        else {
+            return;
+        };
+        let Some((x, y)) = normalize_pointer(bounds, position) else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
+            viewer.last_pointer_norm = Some((x, y));
+            if viewer
+                .last_move_sent
+                .is_some_and(|prev| now.duration_since(prev) < MOUSE_MOVE_INTERVAL)
+            {
+                return;
+            }
+            viewer.last_move_sent = Some(now);
+        }
+        let _ = self.send_service(
+            "rd",
+            0,
+            json!({
+                "action": "input",
+                "sessionSeq": session_seq,
+                "event": { "kind": "mouseMove", "x": x, "y": y },
+            }),
+            cx,
+        );
+    }
+
+    pub(super) fn rd_handle_mouse_button(
+        &mut self,
+        button: MouseButton,
+        action: &'static str,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_seq) = self.rd_can_send_input(window) else {
+            return;
+        };
+        let Some(button_wire) = mouse_button_wire(button) else {
+            return;
+        };
+        let Some(bounds) = self
+            .pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .and_then(|v| v.viewport_bounds.get())
+        else {
+            return;
+        };
+        let Some((x, y)) = normalize_pointer(bounds, position) else {
+            return;
+        };
+        if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
+            viewer.last_pointer_norm = Some((x, y));
+            viewer.last_move_sent = Some(Instant::now());
+        }
+        let _ = self.send_service(
+            "rd",
+            0,
+            json!({
+                "action": "input",
+                "sessionSeq": session_seq,
+                "event": {
+                    "kind": "mouseButton",
+                    "button": button_wire,
+                    "action": action,
+                    "x": x,
+                    "y": y,
+                    "modifiers": modifiers_wire(modifiers),
+                },
+            }),
+            cx,
+        );
+    }
+
+    pub(super) fn rd_handle_wheel(
+        &mut self,
+        delta_x: f32,
+        delta_y: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_seq) = self.rd_can_send_input(window) else {
+            return;
+        };
+        if !delta_x.is_finite() || !delta_y.is_finite() || (delta_x == 0.0 && delta_y == 0.0) {
+            return;
+        }
+        let dx = (-delta_x).clamp(-10_000.0, 10_000.0);
+        let dy = (-delta_y).clamp(-10_000.0, 10_000.0);
+        let pos = self
+            .pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .and_then(|v| v.last_pointer_norm);
+        let event = match pos {
+            Some((x, y)) => json!({ "kind": "wheel", "deltaX": dx, "deltaY": dy, "x": x, "y": y }),
+            None => json!({ "kind": "wheel", "deltaX": dx, "deltaY": dy }),
+        };
+        let _ = self.send_service(
+            "rd",
+            0,
+            json!({ "action": "input", "sessionSeq": session_seq, "event": event }),
+            cx,
+        );
+    }
+
+    pub(super) fn rd_handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_seq) = self.rd_can_send_input(window) else {
+            return;
+        };
+        if self
+            .pages
+            .remote_desktop
+            .live
+            .ime_input
+            .as_ref()
+            .is_some_and(|ime| ime.read(cx).has_marked())
+        {
+            return;
+        }
+        let capture = self
+            .pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.capture_shortcuts);
+        let Some((code, modifiers)) = plan_key_forward(&event.keystroke, capture) else {
+            return;
+        };
+        window.prevent_default();
+        cx.stop_propagation();
+        let _ = self.send_service(
+            "rd",
+            0,
+            json!({
+                "action": "input",
+                "sessionSeq": session_seq,
+                "event": {
+                    "kind": "key",
+                    "code": code,
+                    "action": "press",
+                    "modifiers": modifiers,
+                },
+            }),
+            cx,
+        );
+    }
+
+    pub(super) fn rd_send_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
+        let Some(session_seq) = self.rd_can_send_input(window) else {
+            return;
+        };
+        if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+            return;
+        }
+        let _ = self.send_service(
+            "rd",
+            0,
+            json!({
+                "action": "input",
+                "sessionSeq": session_seq,
+                "event": { "kind": "text", "text": text },
+            }),
+            cx,
+        );
+    }
+
+    fn rd_schedule_frame_decode(&mut self, frame: PendingFrameDecode, cx: &mut Context<Self>) {
+        let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() else {
+            return;
+        };
+        if viewer.session_seq != frame.session_seq || viewer.phase != RdPhase::Live {
+            return;
+        }
+        if viewer
+            .last_received_frame_seq
+            .is_some_and(|prev| frame.seq <= prev)
+        {
+            return;
+        }
+        viewer.last_received_frame_seq = Some(frame.seq);
+        if viewer.decode_task.is_some() {
+            // Single-slot coalescing: keep only the newest JPEG while a decode is running.
+            viewer.pending_decode = Some(frame);
+            return;
+        }
+        self.rd_spawn_frame_decode(frame, cx);
+    }
+
+    fn rd_spawn_frame_decode(&mut self, frame: PendingFrameDecode, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        let task = cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = decode_base64(&frame.jpeg_base64, MAX_JPEG_BYTES)?;
+                    let (w, h) = validate_jpeg_bytes(&bytes)?;
+                    let image = Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes));
+                    Some(DecodedFrame {
+                        seq: frame.seq,
+                        image,
+                        width: w,
+                        height: h,
+                        cursor_included: frame.cursor_included,
+                    })
+                })
+                .await;
+            let decode_ms = started.elapsed().as_millis().min(60_000) as u32;
+            let _ = this.update(cx, |this, cx| {
+                let mut next_frame = None;
+                let mut ack_seq = None;
+                let mut fail_session = false;
+                if let Some(viewer) = this.pages.remote_desktop.live.viewer.as_mut() {
+                    viewer.decode_task = None;
+                    if viewer.session_seq == frame.session_seq && viewer.phase == RdPhase::Live {
+                        if let Some(img) = decoded {
+                            viewer.consecutive_decode_failures = 0;
+                            viewer.width = Some(img.width);
+                            viewer.height = Some(img.height);
+                            ack_seq = Some(img.seq);
+                            viewer.frame = Some(img);
+                        } else {
+                            ack_seq = Some(frame.seq);
+                            viewer.consecutive_decode_failures =
+                                viewer.consecutive_decode_failures.saturating_add(1);
+                            if viewer.frame.is_none()
+                                && viewer.consecutive_decode_failures >= MAX_INITIAL_DECODE_FAILURES
+                            {
+                                viewer.cancel_decode();
+                                viewer.phase = RdPhase::Error;
+                                viewer.mode = RdMode::View;
+                                viewer.mode_switching = false;
+                                viewer.hud_open = false;
+                                viewer.viewer_error = Some(RdViewerError {
+                                    code: "invalid_frame".to_owned(),
+                                    official_relay_restricted: false,
+                                    p2p_reason: None,
+                                    retry_after_ms: None,
+                                });
+                                fail_session = true;
+                            }
+                        }
+                        if !fail_session {
+                            next_frame = viewer.pending_decode.take();
+                        }
+                    } else {
+                        viewer.pending_decode = None;
+                    }
+                }
+                if fail_session {
+                    let _ = this.send_service(
+                        "rd",
+                        0,
+                        json!({ "action": "close", "sessionSeq": frame.session_seq }),
+                        cx,
+                    );
+                } else if let Some(seq) = ack_seq {
+                    let _ = this.send_service(
+                        "rd",
+                        0,
+                        json!({
+                            "action": "ack",
+                            "sessionSeq": frame.session_seq,
+                            "seq": seq,
+                            "decodeMs": decode_ms.max(1),
+                        }),
+                        cx,
+                    );
+                }
+                if let Some(pending) = next_frame {
+                    this.rd_spawn_frame_decode(pending, cx);
+                }
+                cx.notify();
+            });
+        });
+        if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
+            viewer.decode_task = Some(task);
+        }
+    }
+
+    pub(crate) fn receive_rd(
+        &mut self,
+        _id: usize,
+        token: u32,
+        result: Result<Value, String>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if token == 0 {
+            if let Ok(value) = result {
+                self.handle_rd_event(value, cx);
+            }
+            return;
+        }
+
+        let t = self.theme;
+        if self.pages.remote_desktop.live.list_token == Some(token) {
+            self.pages.remote_desktop.live.list_token = None;
+            self.pages.remote_desktop.live.loading = false;
+            match result {
+                Ok(val) => {
+                    self.pages.remote_desktop.live.loaded = true;
+                    self.pages.remote_desktop.live.list_error = None;
+                    if let Some(hosts_val) = val.get("hosts")
+                        && let Ok(hosts) = serde_json::from_value::<Vec<RdHost>>(hosts_val.clone())
+                    {
+                        self.pages.remote_desktop.live.hosts = hosts;
+                    }
+                    if let Some(sess_val) = val.get("session")
+                        && !sess_val.is_null()
+                        && let Ok(summary) =
+                            serde_json::from_value::<WireSessionSummary>(sess_val.clone())
+                    {
+                        if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
+                            if viewer.session_seq == summary.session_seq || viewer.session_seq == 0
+                            {
+                                apply_summary(viewer, summary);
+                            }
+                        } else {
+                            let mut viewer = RdViewerState::new(
+                                summary.session_seq,
+                                summary.host_id.clone(),
+                                summary.host_name.clone(),
+                                RdQuality::from_wire(&summary.quality),
+                            );
+                            apply_summary(&mut viewer, summary);
+                            self.pages.remote_desktop.live.viewer = Some(viewer);
+                        }
+                    }
+                }
+                Err(code) => {
+                    self.pages.remote_desktop.live.list_error = Some(code);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some((open_tok, host_id, host_name, quality)) =
+            self.pages.remote_desktop.live.open_token.clone()
+            && open_tok == token
+        {
+            self.pages.remote_desktop.live.open_token = None;
+            match result {
+                Ok(val) => {
+                    if let Some(sess_val) = val.get("session")
+                        && let Ok(summary) =
+                            serde_json::from_value::<WireSessionSummary>(sess_val.clone())
+                    {
+                        if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
+                            apply_summary(viewer, summary);
+                        } else {
+                            let mut viewer = RdViewerState::new(
+                                summary.session_seq,
+                                host_id,
+                                host_name,
+                                quality,
+                            );
+                            apply_summary(&mut viewer, summary);
+                            self.pages.remote_desktop.live.viewer = Some(viewer);
+                        }
+                    }
+                }
+                Err(code) => {
+                    if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
+                        viewer.phase = RdPhase::Error;
+                        viewer.viewer_error = Some(RdViewerError {
+                            code: if code == "operation_restricted" {
+                                "host_offline".to_owned()
+                            } else {
+                                code
+                            },
+                            official_relay_restricted: false,
+                            p2p_reason: None,
+                            retry_after_ms: None,
+                        });
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some((mode_tok, mode_seq)) = self.pages.remote_desktop.live.mode_token
+            && mode_tok == token
+        {
+            self.pages.remote_desktop.live.mode_token = None;
+            if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut()
+                && viewer.session_seq == mode_seq
+            {
+                viewer.mode_switching = false;
+                if let Err(code) = result {
+                    self.notice(safe_service_error_label(&code, t), cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Err(code) = result
+            && code != "session_closed"
+            && code != "operation_restricted"
+        {
+            self.notice(safe_service_error_label(&code, t), cx);
+        }
+    }
+
+    fn handle_rd_event(&mut self, value: Value, cx: &mut Context<Self>) {
+        let Some(event) = value.get("event").and_then(Value::as_str) else {
+            return;
+        };
+        if event == "hosts" {
+            if let Some(hosts_val) = value.get("hosts")
+                && let Ok(hosts) = serde_json::from_value::<Vec<RdHost>>(hosts_val.clone())
+            {
+                self.pages.remote_desktop.live.hosts = hosts;
+                self.pages.remote_desktop.live.list_error = None;
+                cx.notify();
+            }
+            return;
+        }
+        if event == "hostsError" {
+            let code = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("request_failed")
+                .to_owned();
+            self.pages.remote_desktop.live.list_error = Some(code);
+            cx.notify();
+            return;
+        }
+
+        let Some(session_seq) = value
+            .get("sessionSeq")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+        else {
+            return;
+        };
+
+        let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() else {
+            return;
+        };
+        // Accept early events arriving between `open` request and `open` response only when
+        // hostId matches the pending viewer (session_seq == 0).
+        if viewer.session_seq == 0 {
+            let matches_host = value
+                .get("hostId")
+                .and_then(Value::as_str)
+                .is_some_and(|hid| hid == viewer.host_id);
+            if !matches_host {
+                return;
+            }
+            viewer.session_seq = session_seq;
+        } else if viewer.session_seq != session_seq {
+            return;
+        }
+
+        match event {
+            "phase" => {
+                if let Some(phase_str) = value.get("phase").and_then(Value::as_str) {
+                    viewer.phase = parse_phase(phase_str);
+                }
+                if let Some(route) = value.get("routeKind").and_then(Value::as_str) {
+                    viewer.route_kind = Some(route.to_owned());
+                }
+                cx.notify();
+            }
+            "ready" => {
+                viewer.phase = RdPhase::Live;
+                if let Some(vid) = value.get("viewerId").and_then(Value::as_str)
+                    && !vid.is_empty()
+                {
+                    viewer.viewer_id = Some(vid.to_owned());
+                }
+                if let Some(mode_str) = value.get("mode").and_then(Value::as_str) {
+                    viewer.mode = RdMode::from_wire(mode_str);
+                }
+                if let Some(displays_val) = value.get("displays")
+                    && let Ok(displays) =
+                        serde_json::from_value::<Vec<RdDisplay>>(displays_val.clone())
+                {
+                    viewer.displays = displays;
+                }
+                if let Some(idx) = value.get("activeDisplayIndex").and_then(Value::as_u64) {
+                    viewer.active_display_index = idx as usize;
+                }
+                if let Some(w) = value.get("width").and_then(Value::as_u64)
+                    && w > 0
+                {
+                    viewer.width = u32::try_from(w).ok();
+                }
+                if let Some(h) = value.get("height").and_then(Value::as_u64)
+                    && h > 0
+                {
+                    viewer.height = u32::try_from(h).ok();
+                }
+                viewer.active_controller = value
+                    .get("activeController")
+                    .and_then(|v| serde_json::from_value::<RdController>(v.clone()).ok());
+                viewer.agent_operator = value
+                    .get("agentOperator")
+                    .and_then(|v| serde_json::from_value::<RdAgentOperator>(v.clone()).ok());
+                viewer.mode_switching = false;
+                cx.notify();
+            }
+            "displays" => {
+                if let Some(displays_val) = value.get("displays")
+                    && let Ok(displays) =
+                        serde_json::from_value::<Vec<RdDisplay>>(displays_val.clone())
+                {
+                    viewer.displays = displays;
+                }
+                if let Some(idx) = value.get("activeDisplayIndex").and_then(Value::as_u64) {
+                    viewer.active_display_index = idx as usize;
+                }
+                cx.notify();
+            }
+            "mode" => {
+                if let Some(mode_str) = value.get("mode").and_then(Value::as_str) {
+                    viewer.mode = RdMode::from_wire(mode_str);
+                }
+                viewer.active_controller = value
+                    .get("activeController")
+                    .and_then(|v| serde_json::from_value::<RdController>(v.clone()).ok());
+                viewer.mode_switching = false;
+                cx.notify();
+            }
+            "cursor" => {
+                if let Some(x) = value.get("x").and_then(Value::as_f64) {
+                    viewer.cursor.x = (x as f32).clamp(0.0, 1.0);
+                }
+                if let Some(y) = value.get("y").and_then(Value::as_f64) {
+                    viewer.cursor.y = (y as f32).clamp(0.0, 1.0);
+                }
+                if let Some(vis) = value.get("visible").and_then(Value::as_bool) {
+                    viewer.cursor.visible = vis;
+                }
+                if let Some(shape) = value.get("shape").and_then(Value::as_str) {
+                    viewer.cursor.shape = shape.to_owned();
+                }
+                cx.notify();
+            }
+            "notice" => {
+                viewer.notice_code = value
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                cx.notify();
+            }
+            "stats" => {
+                viewer.stats = RdStats {
+                    fps: value.get("fps").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    rtt_ms: value
+                        .get("rttMs")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok()),
+                    decode_ms: value
+                        .get("decodeMs")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok()),
+                    bitrate_kbps: value
+                        .get("bitrateKbps")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32,
+                    width: value.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    height: value.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    dropped_frames: value
+                        .get("droppedFrames")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    hardware: value
+                        .get("hardware")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    encode_ms: value.get("encodeMs").and_then(Value::as_f64),
+                    estimated_bandwidth_kbps: value
+                        .get("estimatedBandwidthKbps")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok()),
+                    keyframes_last_minute: value
+                        .get("keyframesLastMinute")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok()),
+                };
+                cx.notify();
+            }
+            "frame" => {
+                let Some(seq) = value
+                    .get("seq")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                else {
+                    return;
+                };
+                let Some(b64) = value.get("jpegBase64").and_then(Value::as_str) else {
+                    let _ = self.send_service(
+                        "rd",
+                        0,
+                        json!({ "action": "ack", "sessionSeq": session_seq, "seq": seq }),
+                        cx,
+                    );
+                    return;
+                };
+                if b64.is_empty() || b64.len() > MAX_JPEG_BASE64_LEN {
+                    let _ = self.send_service(
+                        "rd",
+                        0,
+                        json!({ "action": "ack", "sessionSeq": session_seq, "seq": seq }),
+                        cx,
+                    );
+                    return;
+                }
+                let cursor_included = value
+                    .get("cursorIncluded")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let frame = PendingFrameDecode {
+                    session_seq,
+                    seq,
+                    cursor_included,
+                    jpeg_base64: b64.to_owned(),
+                };
+                self.rd_schedule_frame_decode(frame, cx);
+            }
+            "error" => {
+                viewer.cancel_decode();
+                viewer.phase = RdPhase::Error;
+                viewer.mode = RdMode::View;
+                viewer.mode_switching = false;
+                viewer.hud_open = false;
+                viewer.viewer_error = value
+                    .get("error")
+                    .and_then(|v| serde_json::from_value::<RdViewerError>(v.clone()).ok())
+                    .or_else(|| {
+                        Some(RdViewerError {
+                            code: "connection_failed".to_owned(),
+                            official_relay_restricted: false,
+                            p2p_reason: None,
+                            retry_after_ms: None,
+                        })
+                    });
+                cx.notify();
+            }
+            "closed" => {
+                viewer.cancel_decode();
+                viewer.phase = RdPhase::Closed;
+                viewer.mode = RdMode::View;
+                viewer.mode_switching = false;
+                viewer.hud_open = false;
+                viewer.closed_reason = value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Preselects a paired host after navigating to `Page::RemoteDesktop` from host settings.
+    /// Remembers the intent while loading, highlights only the matching host (or reports it
+    /// offline), and never auto-connects, enables control, or falls back to another host.
+    pub(crate) fn select_rd_host(&mut self, host_id: String, cx: &mut Context<Self>) {
+        if self.live.is_none() {
+            return;
+        }
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            self.pages.remote_desktop.live.selected_host_id = None;
+            cx.notify();
+            return;
+        }
+        let target = trimmed.to_owned();
+        // If a viewer is open for a different host, close it and return to the hub so the
+        // preselected target is shown without connecting to it automatically.
+        let switching_away_from_viewer = self
+            .pages
+            .remote_desktop
+            .live
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.host_id != target);
+        if switching_away_from_viewer {
+            self.rd_close_viewer(true, cx);
+        }
+        self.pages.remote_desktop.live.selected_host_id = Some(target);
+        if self.services_ready()
+            && !self.pages.remote_desktop.live.loaded
+            && !self.pages.remote_desktop.live.loading
+        {
+            self.rd_request_list(false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Called by the host transport when the live service pipe disconnects.
+    pub(crate) fn disconnect_rd(&mut self) {
+        self.pages.remote_desktop.live.reset_all();
+    }
+
+    /// Called when navigating away from `Page::RemoteDesktop`; releases held inputs and closes
+    /// any active viewer session so remote Data Lanes and frame buffers are freed immediately.
+    pub(crate) fn leave_rd(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() {
+            return;
+        }
+        let has_viewer = self.pages.remote_desktop.live.viewer.is_some();
+        if !has_viewer {
+            return;
+        }
+        self.rd_release_all(cx);
+        self.rd_close_viewer(true, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px, size};
+
+    #[test]
+    fn validates_jpeg_bounds_and_rejects_oversized_or_corrupt_payloads() {
+        let valid = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0x68, 0x02, 0x80, 0x01, 0x01, 0x11,
+            0x00, // 640x360
+            0xFF, 0xD9,
+        ];
+        assert_eq!(validate_jpeg_bytes(&valid), Some((640, 360)));
+
+        // Non-JPEG magic rejected.
+        assert_eq!(validate_jpeg_bytes(b"\x89PNG\r\n\x1a\n12345678"), None);
+
+        // Oversized dimensions (>8192) rejected.
+        let bomb = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x27, 0x10, 0x27, 0x10, 0x01, 0x01, 0x11,
+            0x00, // 10000x10000
+            0xFF, 0xD9,
+        ];
+        assert_eq!(validate_jpeg_bytes(&bomb), None);
+
+        // Oversized pixel count (>16,777,216 pixels, even when each dim <= 8192) rejected.
+        let over_pixels = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x0C, 0xD0, 0x14, 0x00, 0x01, 0x01, 0x11,
+            0x00, // 5120x3280
+            0xFF, 0xD9,
+        ];
+        assert_eq!(validate_jpeg_bytes(&over_pixels), None);
+    }
+
+    #[test]
+    fn fits_viewport_and_normalizes_pointer_within_unit_bounds() {
+        assert_eq!(
+            fit_viewport(1000.0, 500.0, 1920, 1080),
+            Some((888.8889, 500.0))
+        );
+        assert_eq!(
+            fit_viewport(500.0, 1000.0, 1920, 1080),
+            Some((500.0, 281.25))
+        );
+        assert_eq!(fit_viewport(0.0, 500.0, 1920, 1080), None);
+
+        let bounds = Bounds {
+            origin: point(px(100.0), px(50.0)),
+            size: size(px(400.0), px(200.0)),
+        };
+        assert_eq!(
+            normalize_pointer(bounds, point(px(300.0), px(150.0))),
+            Some((0.5, 0.5))
+        );
+        assert_eq!(
+            normalize_pointer(bounds, point(px(0.0), px(999.0))),
+            Some((0.0, 1.0))
+        );
+    }
+
+    #[test]
+    fn key_forwarding_preserves_local_shortcuts_and_routes_plain_text_to_ime() {
+        let plain_a = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "a".to_owned(),
+            key_char: Some("a".to_owned()),
+        };
+        assert_eq!(plan_key_forward(&plain_a, false), None);
+
+        let enter = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "enter".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            plan_key_forward(&enter, false),
+            Some(("Enter".to_owned(), vec![]))
+        );
+
+        let mod_w = Keystroke {
+            modifiers: Modifiers {
+                control: !cfg!(target_os = "macos"),
+                platform: cfg!(target_os = "macos"),
+                ..Modifiers::default()
+            },
+            key: "w".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(plan_key_forward(&mod_w, false), None);
+        assert!(plan_key_forward(&mod_w, true).is_some());
+    }
+
+    #[test]
+    fn select_rd_host_resolves_loading_online_offline_and_never_picks_another_host() {
+        let hosts = vec![
+            RdHost {
+                id: "host_a".to_owned(),
+                name: "Studio Mac".to_owned(),
+                platform: "darwin".to_owned(),
+                online: true,
+                state: "online".to_owned(),
+                version: "1.8.0".to_owned(),
+                via: Some("lan-direct".to_owned()),
+                supports_data_lane: true,
+                supports_p2p: true,
+                on_blocked_rd_relay: false,
+            },
+            RdHost {
+                id: "host_b".to_owned(),
+                name: "Office PC".to_owned(),
+                platform: "win32".to_owned(),
+                online: false,
+                state: "offline".to_owned(),
+                version: "1.8.0".to_owned(),
+                via: None,
+                supports_data_lane: false,
+                supports_p2p: false,
+                on_blocked_rd_relay: false,
+            },
+        ];
+
+        // While loading, intent is preserved without mis-selecting.
+        assert_eq!(
+            resolve_selected_host(Some("host_b"), false, &[]),
+            Some(SelectedHostResolution::Loading)
+        );
+        // Once loaded, online target matches only itself.
+        assert_eq!(
+            resolve_selected_host(Some("host_a"), true, &hosts),
+            Some(SelectedHostResolution::KnownOnline(&hosts[0]))
+        );
+        // Offline target explicitly resolves as KnownOffline.
+        assert_eq!(
+            resolve_selected_host(Some("host_b"), true, &hosts),
+            Some(SelectedHostResolution::KnownOffline(&hosts[1]))
+        );
+        // Unknown target resolves as Unknown and never falls back to host_a.
+        assert_eq!(
+            resolve_selected_host(Some("host_missing"), true, &hosts),
+            Some(SelectedHostResolution::Unknown)
+        );
+        assert_eq!(resolve_selected_host(None, true, &hosts), None);
+    }
+}
