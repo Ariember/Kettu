@@ -751,7 +751,11 @@ export class MarketKeys {
    * Write keys before publishing the library records. After a crash, startup pruning removes
    * keys for records that were never published.
    */
-  async install(entries: readonly McpInstallEntry[], publish: () => void): Promise<void> {
+  async install(
+    entries: readonly McpInstallEntry[],
+    publish: () => Promise<void> | void,
+    options?: { requireEncryption?: boolean },
+  ): Promise<void> {
     await this.run(async () => {
       const keys: Keys = new Map(this.contents.keys)
       let addedKeys = false
@@ -764,9 +768,9 @@ export class MarketKeys {
         addedKeys = true
       }
       const next = { ...this.contents, keys }
-      if (addedKeys) await this.save(next)
+      if (addedKeys) await this.save(next, options?.requireEncryption === true)
       try {
-        publish()
+        await publish()
       } catch (error) {
         if (addedKeys) await this.save(this.contents)
         throw error
@@ -1025,6 +1029,20 @@ export class MarketKeys {
     })
   }
 
+  /** Drops the keys of servers and inputs the settings no longer have, rejecting on write failure. */
+  async pruneStrict(): Promise<void> {
+    await this.run(async () => {
+      const next = pruned(this.contents, this.options.servers())
+      if (sameContents(next, this.contents)) return
+      if (this.readOnly) {
+        this.contents = next
+        this.options.changed(this.contentsForHost())
+        throw new MarketKeysError('unavailable', readOnlyText(this.readOnly))
+      }
+      await this.commit(next, false)
+    })
+  }
+
   /** Resolves once every change asked for so far is written. */
   async flush(): Promise<void> {
     await this.queue
@@ -1041,7 +1059,7 @@ export class MarketKeys {
     if (!writeFirst && !this.readOnly) await this.save(next)
   }
 
-  private async save(contents: Contents): Promise<void> {
+  private async save(contents: Contents, requireEncryption = false): Promise<void> {
     const { file, cipher, plainTextAllowed } = this.options
     if (
       contents.keys.size === 0 &&
@@ -1057,7 +1075,7 @@ export class MarketKeys {
       return
     }
     const encrypted = await cipher.available()
-    if (!encrypted && !plainTextAllowed) {
+    if (!encrypted && (requireEncryption || !plainTextAllowed)) {
       throw new MarketKeysError('unavailable', t('marketKeys.cannotEncrypt'))
     }
     this.storedPlainText = !encrypted

@@ -199,6 +199,7 @@ export async function verifyLiveCredentials({
   createWindowsDpapiCipher,
   MAX_DPAPI_PLAINTEXT_BYTES,
   MAX_DPAPI_CIPHERTEXT_BYTES,
+  PreviewError,
   openProcessLog,
   flushLogSync,
 }) {
@@ -833,6 +834,227 @@ export async function verifyLiveCredentials({
     await assert.rejects(() => stat(cleanFile), { code: 'ENOENT' })
     await cleanCreds.close()
 
+    // 10b. installMarketKeys supports async publish, rolls back on publish failure,
+    //      and pruneMarketKeys removes secrets and surfaces persistence failures visibly.
+    {
+      const mcpProfile = path.join(root, 'profile-mcp-install')
+      await mkdir(mcpProfile)
+      const mcpKeysFile = path.join(mcpProfile, 'market-keys.json')
+      const mcpDummy = createDummyCipher({ available: true })
+      const mcpServerA = {
+        id: 'manual:11111111-1111-4111-8111-111111111111',
+        name: 'alpha',
+        title: 'Alpha',
+        source: 'manual',
+        version: null,
+        spec: {
+          type: 'http',
+          transport: 'streamable-http',
+          url: 'https://mcp.example.com/alpha',
+          headers: [{ name: 'Authorization', input: true, secret: true, required: true }],
+        },
+        agents: 'all',
+        on: true,
+      }
+      const mcpServerB = {
+        id: 'manual:22222222-2222-4222-8222-222222222222',
+        name: 'beta',
+        title: 'Beta',
+        source: 'manual',
+        version: null,
+        spec: {
+          type: 'stdio',
+          command: 'npx',
+          args: ['-y', '@example/mcp-beta'],
+          env: [{ name: 'BETA_TOKEN', input: true, secret: true, required: true }],
+        },
+        agents: 'all',
+        on: true,
+      }
+      let mcpServers = []
+      const mcpCreds = await LiveCredentials.load({
+        profile: mcpProfile,
+        servers: () => mcpServers,
+        cipher: mcpDummy.cipher,
+        plainTextAllowed: false,
+      })
+      const mcpMock = createMockHost()
+      mcpCreds.bind(mcpMock.host)
+
+      // Async publish failure rolls back encrypted file (removes it when store was empty)
+      // and preserves the caller's PreviewError code without pushing secrets to host.
+      const pushesBeforeRollback = mcpMock.pushes.length
+      await assert.rejects(
+        () =>
+          mcpCreds.installMarketKeys(
+            [{ server: mcpServerA, secrets: { Authorization: `Bearer ${CANARY}-rollback` } }],
+            async () => {
+              // Keys must already be sealed on disk before publish runs.
+              const midDisk = await readFile(mcpKeysFile, 'utf8')
+              assert.equal(midDisk.includes(CANARY), false)
+              throw new PreviewError('conflict')
+            },
+          ),
+        { name: 'PreviewError', code: 'conflict' },
+      )
+      assert.equal(mcpMock.pushes.length, pushesBeforeRollback)
+      await assert.rejects(() => stat(mcpKeysFile), { code: 'ENOENT' })
+
+      // Async publish success persists encrypted secrets and pushes them to AgentHost.
+      const tokenA = `Bearer ${CANARY}-alpha`
+      const tokenB = `tok-${CANARY}-beta`
+      await mcpCreds.installMarketKeys(
+        [{ server: mcpServerA, secrets: { Authorization: tokenA } }],
+        async () => {
+          await Promise.resolve()
+          mcpServers = [mcpServerA]
+        },
+      )
+      assert.equal(mcpMock.pushes.at(-1)?.values?.[mcpServerA.id]?.Authorization, tokenA)
+      const encryptedAfterA = await readFile(mcpKeysFile, 'utf8')
+      assert.equal(encryptedAfterA.includes(CANARY), false)
+
+      // Invalid secret rejects with invalid_request before publish runs.
+      let invalidPublishCalled = false
+      await assert.rejects(
+        () =>
+          mcpCreds.installMarketKeys(
+            [{ server: mcpServerB, secrets: { BETA_TOKEN: `${CANARY}\0bad` } }],
+            async () => {
+              invalidPublishCalled = true
+            },
+          ),
+        { name: 'PreviewError', code: 'invalid_request' },
+      )
+      assert.equal(invalidPublishCalled, false)
+
+      // Install second server, then remove server A and test prune failure visibility.
+      await mcpCreds.installMarketKeys(
+        [{ server: mcpServerB, secrets: { BETA_TOKEN: tokenB } }],
+        async () => {
+          mcpServers = [mcpServerA, mcpServerB]
+        },
+      )
+      assert.equal(mcpMock.pushes.at(-1)?.values?.[mcpServerB.id]?.BETA_TOKEN, tokenB)
+
+      // When cipher fails during prune rewrite (server B still remains), pruneMarketKeys
+      // must drop server A from host push AND reject visibly with request_failed.
+      mcpServers = [mcpServerB]
+      mcpDummy.setFailEncrypt(true)
+      await assert.rejects(() => mcpCreds.pruneMarketKeys(), {
+        name: 'PreviewError',
+        code: 'request_failed',
+      })
+      assert.equal(mcpMock.pushes.at(-1)?.values?.[mcpServerA.id], undefined)
+      assert.equal(mcpMock.pushes.at(-1)?.values?.[mcpServerB.id]?.BETA_TOKEN, tokenB)
+      mcpDummy.setFailEncrypt(false)
+
+      // Removing last server prunes cleanly and deletes market-keys.json.
+      mcpServers = []
+      await mcpCreds.pruneMarketKeys()
+      assert.deepEqual(mcpMock.pushes.at(-1)?.values, {})
+      await assert.rejects(() => stat(mcpKeysFile), { code: 'ENOENT' })
+
+      // Keyless server install succeeds even when cipher is unavailable.
+      mcpDummy.setAvailable(false)
+      let keylessPublished = false
+      await mcpCreds.installMarketKeys(
+        [{ server: { ...mcpServerB, spec: { ...mcpServerB.spec, env: [] } }, secrets: {} }],
+        async () => {
+          keylessPublished = true
+        },
+      )
+      assert.equal(keylessPublished, true)
+      await mcpCreds.close()
+
+      // Non-Windows plainTextAllowed: true + unavailable cipher:
+      // - existing credential calls keep plaintext compatibility
+      // - installMarketKeys WITH secrets refuses before publish (and enforces again at save)
+      // - installMarketKeys WITHOUT secrets still succeeds
+      const nonWinProfile = path.join(root, 'profile-nonwin-plain')
+      await mkdir(nonWinProfile)
+      const nonWinKeysFile = path.join(nonWinProfile, 'market-keys.json')
+      let availableCalls = 0
+      let flipAfterPrecheck = false
+      const nonWinCipher = {
+        available: async () => {
+          availableCalls += 1
+          if (flipAfterPrecheck) {
+            // Return true on pre-check, then false when MarketKeys.save checks again.
+            return availableCalls % 2 === 1
+          }
+          return false
+        },
+        plainText: () => true,
+        encrypt: async (text) => xorBytes(Buffer.from(text, 'utf8')),
+        decrypt: async (encrypted) => ({
+          result: xorBytes(encrypted).toString('utf8'),
+          shouldReEncrypt: false,
+        }),
+      }
+      const nonWinCreds = await LiveCredentials.load({
+        profile: nonWinProfile,
+        servers: () => [],
+        cipher: nonWinCipher,
+        plainTextAllowed: true,
+      })
+      const nonWinMock = createMockHost()
+      nonWinCreds.bind(nonWinMock.host)
+
+      // Pre-check refusal with plainTextAllowed: true + no cipher.
+      let nonWinPublished = false
+      await assert.rejects(
+        () =>
+          nonWinCreds.installMarketKeys(
+            [{ server: mcpServerA, secrets: { Authorization: `Bearer ${CANARY}-nonwin` } }],
+            async () => {
+              nonWinPublished = true
+            },
+          ),
+        { name: 'PreviewError', code: 'operation_restricted' },
+      )
+      assert.equal(nonWinPublished, false)
+      await assert.rejects(() => stat(nonWinKeysFile), { code: 'ENOENT' })
+
+      // Actual save() enforcement even if cipher availability flips to false after pre-check.
+      availableCalls = 0
+      flipAfterPrecheck = true
+      await assert.rejects(
+        () =>
+          nonWinCreds.installMarketKeys(
+            [{ server: mcpServerA, secrets: { Authorization: `Bearer ${CANARY}-flip` } }],
+            async () => {
+              nonWinPublished = true
+            },
+          ),
+        { name: 'PreviewError', code: 'operation_restricted' },
+      )
+      flipAfterPrecheck = false
+      assert.equal(nonWinPublished, false)
+      await assert.rejects(() => stat(nonWinKeysFile), { code: 'ENOENT' })
+
+      // Keyless MCP install still succeeds on plainTextAllowed: true without cipher.
+      let nonWinKeyless = false
+      await nonWinCreds.installMarketKeys(
+        [{ server: { ...mcpServerB, spec: { ...mcpServerB.spec, env: [] } }, secrets: {} }],
+        async () => {
+          nonWinKeyless = true
+        },
+      )
+      assert.equal(nonWinKeyless, true)
+
+      // Existing non-MCP credential action preserves plainTextAllowed: true compatibility.
+      nonWinCreds.handle(nonWinMock.host, {
+        type: 'host:provider-key',
+        callId: 601,
+        providerId: 'openai',
+        value: 'sk-plain-compat-test',
+      })
+      assert.equal((await nonWinMock.waitCall(601)).error, null)
+      assert.equal(JSON.parse(await readFile(nonWinKeysFile, 'utf8')).encrypted, false)
+      await nonWinCreds.close()
+    }
+
     // 11. Process log receives fixed safe codes for store/write/OAuth warnings and never leaks secrets,
     // ciphertexts, raw exceptions, profile paths, or URLs.
     flushLogSync()
@@ -880,6 +1102,9 @@ if (import.meta.main) {
         )}\n` +
         `export { liveIdentityCipher, createWindowsDpapiCipher, MAX_DPAPI_PLAINTEXT_BYTES, MAX_DPAPI_CIPHERTEXT_BYTES } from ${JSON.stringify(
           path.join(import.meta.dirname, 'live-identity-cipher.ts'),
+        )}\n` +
+        `export { PreviewError } from ${JSON.stringify(
+          path.join(import.meta.dirname, 'protocol.ts'),
         )}\n` +
         `export { openProcessLog, flushLogSync } from '@shared/log/process-log'\n`,
     )

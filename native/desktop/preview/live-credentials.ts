@@ -7,6 +7,7 @@ import { isAbsolute } from 'node:path'
 import type { HostToMain } from '@shared/host-control'
 import { writeLog } from '@shared/log/process-log'
 import type { MarketServer } from '@shared/marketplace'
+import type { McpInstallEntry } from '@shared/mcp-discovery'
 import type { AgentHost } from '../../../src/agent-host/host'
 import { privateFolder } from '../../../src/daemon/key'
 import type { Logger } from '../../../src/host-services/log'
@@ -77,6 +78,17 @@ function mapCredentialError(error: unknown): CredentialErrorCode {
       : 'credentials_write_failed'
   }
   return 'credentials_write_failed'
+}
+
+function mapCredentialErrorToPreviewError(code: CredentialErrorCode): PreviewError {
+  switch (code) {
+    case 'invalid_credential':
+      return new PreviewError('invalid_request')
+    case 'credentials_unavailable':
+      return new PreviewError('operation_restricted')
+    case 'credentials_write_failed':
+      return new PreviewError('request_failed')
+  }
 }
 
 // Verify the locked profile directory exists and is not redirected, and that neither
@@ -183,6 +195,7 @@ export class LiveCredentials {
     private readonly profile: string,
     private readonly file: string,
     private readonly store: MarketKeys,
+    private readonly cipher: IdentityCipher,
   ) {}
 
   static async load(options: LiveCredentialsOptions): Promise<LiveCredentials> {
@@ -190,10 +203,11 @@ export class LiveCredentials {
     await checkProfileDir(profile)
     const file = marketKeysFile(profile)
     await checkStorePaths(profile, file)
+    const cipher = options.cipher ?? liveIdentityCipher
     let instance: LiveCredentials | null = null
     const store = await MarketKeys.load({
       file,
-      cipher: options.cipher ?? liveIdentityCipher,
+      cipher,
       // Windows has no POSIX 0600 file permissions: never fall back to clear text there.
       plainTextAllowed: options.plainTextAllowed ?? process.platform !== 'win32',
       servers: options.servers,
@@ -204,7 +218,7 @@ export class LiveCredentials {
     })
     // Wait for any startup resave or prune so the initial bind pushes settled contents.
     await store.flush()
-    instance = new LiveCredentials(profile, file, store)
+    instance = new LiveCredentials(profile, file, store, cipher)
     return instance
   }
 
@@ -321,6 +335,87 @@ export class LiveCredentials {
       })
     this.inFlight.add(task)
     this.queue = task
+  }
+
+  private runExclusive<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(work)
+    const tracked = run
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        this.inFlight.delete(tracked)
+      })
+    this.inFlight.add(tracked)
+    this.queue = tracked
+    return run
+  }
+
+  /**
+   * Atomically persists MCP install secrets on the serialized MarketKeys queue before
+   * running `publish`, rolling back the encrypted store if `publish` rejects.
+   */
+  async installMarketKeys(
+    entries: readonly McpInstallEntry[],
+    publish: () => Promise<void> | void,
+  ): Promise<void> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    await this.runExclusive(async () => {
+      if (this.closed) throw new PreviewError('operation_restricted')
+      const needsWrite = entries.some((entry) => Object.keys(entry.secrets).length > 0)
+      let publishFailed = false
+      let publishError: unknown
+      try {
+        if (needsWrite) {
+          if (!(await this.cipher.available())) {
+            throw new MarketKeysError('unavailable', 'cannot encrypt')
+          }
+          await this.prepareWrite()
+          if (this.closed) throw new PreviewError('operation_restricted')
+        }
+        await this.store.install(
+          entries,
+          async () => {
+            try {
+              await publish()
+            } catch (error) {
+              publishFailed = true
+              publishError = error
+              throw error
+            }
+          },
+          { requireEncryption: true },
+        )
+      } catch (error) {
+        if (publishFailed && error === publishError) {
+          throw error instanceof PreviewError ? error : new PreviewError('request_failed')
+        }
+        const code = mapCredentialError(error)
+        logCode('warn', code)
+        throw mapCredentialErrorToPreviewError(code)
+      }
+    })
+  }
+
+  /**
+   * Prunes secrets for removed MCP servers on the serialized MarketKeys queue and surfaces
+   * persistence failures instead of silently swallowing them.
+   */
+  async pruneMarketKeys(): Promise<void> {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    await this.runExclusive(async () => {
+      if (this.closed) throw new PreviewError('operation_restricted')
+      try {
+        await this.prepareWrite()
+        if (this.closed) throw new PreviewError('operation_restricted')
+        await this.store.pruneStrict()
+      } catch (error) {
+        const code = mapCredentialError(error)
+        logCode('warn', code)
+        throw mapCredentialErrorToPreviewError(code)
+      }
+    })
   }
 
   private handleCall(
