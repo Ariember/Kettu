@@ -15,12 +15,43 @@ import { pluginItem } from '@shared/plugins'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
 import { BUILTIN_THEME_ID } from '@shared/themes'
 import type { AgentHost } from '../../../src/agent-host/host'
+import { isLoopbackHost, readOsSystemProxy } from '../../../src/agent-host/proxy-resolve'
 import { PreviewError } from './protocol'
 
 export type DesktopCallHost = Pick<
   AgentHost,
   'browserResult' | 'openBrowserResult' | 'settingsResult' | 'themeResult'
->
+> &
+  Partial<
+    Pick<
+      AgentHost,
+      | 'deviceResult'
+      | 'terminalResult'
+      | 'pluginRemoteResult'
+      | 'decisionRenderResult'
+      | 'trashResult'
+      | 'revealPathResult'
+      | 'fileAccessProbeResult'
+      | 'fileAccessPickCopyResult'
+      | 'fileAccessCopyProtectedResult'
+      | 'fileAccessReopenResult'
+      | 'proxyResult'
+      | 'mcpInstallResult'
+    >
+  >
+
+export interface LiveDesktopCallsOptions {
+  resolveSystemProxy?: (url: string) => Promise<string | null>
+}
+
+const DEVICE_UNAVAILABLE = 'Device tools are unavailable in this desktop build.'
+const TERMINAL_UNAVAILABLE = 'Agent terminal tools are unavailable in this desktop build.'
+const PLUGIN_REMOTE_UNAVAILABLE = 'Plugin remote data calls are unavailable in this desktop build.'
+const TRASH_UNAVAILABLE = 'This computer has no trash that Kettu can use.'
+const FILE_ACCESS_UNAVAILABLE =
+  'Protected file access controls are unavailable in this desktop build.'
+const MCP_INSTALL_UNAVAILABLE = 'MCP server import is unavailable in this desktop build.'
+const MAX_PROXY_URL_LENGTH = 2048
 
 export interface LiveSettingsBridge {
   snapshot(): SettingsFile
@@ -359,27 +390,157 @@ function mapSettingsError(error: unknown): string {
   return 'settings_update_failed'
 }
 
-// Standalone / unbound / demo fallback: always explicitly refuse every desktop call.
-export function answerUnboundDesktopCall(host: DesktopCallHost, message: HostToMain): void {
+function callSafely(fn: () => void): void {
+  try {
+    fn()
+  } catch {
+    // Ignore disconnected host errors.
+  }
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+function sanitizeProxyTargetUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_PROXY_URL_LENGTH) {
+    return null
+  }
+  if (hasControlChar(raw)) return null
+  const parsed = URL.parse(raw)
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return null
+  if (!parsed.hostname || isLoopbackHost(parsed.hostname)) return null
+  // Strip userinfo, path, query and fragment so URL credentials and query
+  // parameters never cross into OS proxy queries or downstream callbacks.
+  return `${parsed.protocol}//${parsed.host}/`
+}
+
+function sanitizeProxyAnswer(raw: unknown): string | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_PROXY_URL_LENGTH) {
+    return null
+  }
+  if (hasControlChar(raw)) return null
+  return raw
+}
+
+// Synchronous exact-once refusals for capabilities unavailable in GPUI desktop,
+// shared between unbound/standalone and live paths so agents never wait for timeouts.
+function answerUnsupportedDesktopCall(host: DesktopCallHost, message: HostToMain): boolean {
   switch (message.type) {
     case 'host:browser-call':
-      if (!Number.isSafeInteger(message.callId)) return
-      host.browserResult(message.callId, undefined, {
-        code: 'unavailable',
-        message: BROWSER_UNAVAILABLE,
-      })
-      break
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() =>
+          host.browserResult(message.callId, undefined, {
+            code: 'unavailable',
+            message: BROWSER_UNAVAILABLE,
+          }),
+        )
+      }
+      return true
     case 'host:open-browser':
-      if (!Number.isSafeInteger(message.callId)) return
-      host.openBrowserResult(message.callId, false)
-      break
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() => host.openBrowserResult(message.callId, false))
+      }
+      return true
+    case 'host:device-call':
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() =>
+          host.deviceResult?.(message.callId, {
+            error: { code: 'unavailable', message: DEVICE_UNAVAILABLE },
+          }),
+        )
+      }
+      return true
+    case 'host:terminal-call':
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() =>
+          host.terminalResult?.(message.callId, {
+            error: { code: 'unavailable', message: TERMINAL_UNAVAILABLE },
+          }),
+        )
+      }
+      return true
+    case 'host:plugin-remote-call':
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() =>
+          host.pluginRemoteResult?.(message.callId, {
+            ok: false,
+            code: 'unavailable',
+            message: PLUGIN_REMOTE_UNAVAILABLE,
+          }),
+        )
+      }
+      return true
+    case 'host:decision-render':
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() => host.decisionRenderResult?.(message.callId, null))
+      }
+      return true
+    case 'host:trash-call':
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() => host.trashResult?.(message.callId, TRASH_UNAVAILABLE))
+      }
+      return true
+    case 'host:reveal-path':
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() => host.revealPathResult?.(message.callId, false))
+      }
+      return true
+    case 'host:file-access-probe':
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() => host.fileAccessProbeResult?.(message.callId, 'unknown'))
+      }
+      return true
+    case 'host:file-access-pick-copy':
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() =>
+          host.fileAccessPickCopyResult?.(message.callId, { error: FILE_ACCESS_UNAVAILABLE }),
+        )
+      }
+      return true
+    case 'host:file-access-copy-protected':
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() =>
+          host.fileAccessCopyProtectedResult?.(message.callId, null, FILE_ACCESS_UNAVAILABLE),
+        )
+      }
+      return true
+    case 'host:file-access-reopen':
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() =>
+          host.fileAccessReopenResult?.(message.callId, false, FILE_ACCESS_UNAVAILABLE),
+        )
+      }
+      return true
+    case 'host:mcp-install':
+      if (Number.isSafeInteger(message.callId)) {
+        callSafely(() => host.mcpInstallResult?.(message.callId, MCP_INSTALL_UNAVAILABLE))
+      }
+      return true
+    default:
+      return false
+  }
+}
+
+// Standalone / unbound / demo fallback: always explicitly refuse every desktop call.
+export function answerUnboundDesktopCall(host: DesktopCallHost, message: HostToMain): void {
+  if (answerUnsupportedDesktopCall(host, message)) return
+  switch (message.type) {
     case 'host:settings-call':
       if (!Number.isSafeInteger(message.callId)) return
-      host.settingsResult(message.callId, { error: 'settings_unavailable' })
+      callSafely(() => host.settingsResult(message.callId, { error: 'settings_unavailable' }))
       break
     case 'host:theme-call':
       if (!Number.isSafeInteger(message.callId)) return
-      host.themeResult(message.callId, { error: 'themes_unavailable' })
+      callSafely(() => host.themeResult(message.callId, { error: 'themes_unavailable' }))
+      break
+    case 'host:resolve-proxy':
+      if (!Number.isSafeInteger(message.callId)) return
+      callSafely(() => host.proxyResult?.(message.callId, null))
       break
   }
 }
@@ -392,31 +553,19 @@ export class LiveDesktopCalls {
   private queue: Promise<void> = Promise.resolve()
   private readonly pending = new Map<string, () => void>()
   private readonly inFlight = new Set<Promise<void>>()
+  private readonly resolveSystemProxy: (url: string) => Promise<string | null>
   private seq = 0
 
-  constructor(private readonly settings: LiveSettingsBridge) {}
+  constructor(
+    private readonly settings: LiveSettingsBridge,
+    options: LiveDesktopCallsOptions = {},
+  ) {
+    this.resolveSystemProxy = options.resolveSystemProxy ?? ((url) => readOsSystemProxy(url))
+  }
 
   handle(host: DesktopCallHost, message: HostToMain): void {
+    if (answerUnsupportedDesktopCall(host, message)) return
     switch (message.type) {
-      case 'host:browser-call':
-        if (!Number.isSafeInteger(message.callId)) return
-        try {
-          host.browserResult(message.callId, undefined, {
-            code: 'unavailable',
-            message: BROWSER_UNAVAILABLE,
-          })
-        } catch {
-          // Ignore disconnected host errors.
-        }
-        break
-      case 'host:open-browser':
-        if (!Number.isSafeInteger(message.callId)) return
-        try {
-          host.openBrowserResult(message.callId, false)
-        } catch {
-          // Ignore disconnected host errors.
-        }
-        break
       case 'host:settings-call':
         if (!Number.isSafeInteger(message.callId)) return
         this.handleSettingsCall(host, message.callId, message.call)
@@ -424,6 +573,10 @@ export class LiveDesktopCalls {
       case 'host:theme-call':
         if (!Number.isSafeInteger(message.callId)) return
         this.handleThemeCall(host, message.callId, message.call)
+        break
+      case 'host:resolve-proxy':
+        if (!Number.isSafeInteger(message.callId)) return
+        this.handleResolveProxy(host, message.callId, message.url)
         break
     }
   }
@@ -466,6 +619,53 @@ export class LiveDesktopCalls {
     }
     this.pending.set(key, () => settle({ error: 'themes_unavailable' }))
     return settle
+  }
+
+  private createProxySettler(
+    host: DesktopCallHost,
+    callId: number,
+  ): (proxy: string | null) => void {
+    const key = `proxy:${callId}:${++this.seq}`
+    let settled = false
+    const settle = (proxy: string | null): void => {
+      if (settled) return
+      settled = true
+      this.pending.delete(key)
+      callSafely(() => host.proxyResult?.(callId, proxy))
+    }
+    this.pending.set(key, () => settle(null))
+    return settle
+  }
+
+  private handleResolveProxy(host: DesktopCallHost, callId: number, url: unknown): void {
+    const settle = this.createProxySettler(host, callId)
+    if (this.closed) {
+      settle(null)
+      return
+    }
+    const safeUrl = sanitizeProxyTargetUrl(url)
+    if (!safeUrl) {
+      settle(null)
+      return
+    }
+    const task = Promise.resolve()
+      .then(() => this.resolveSystemProxy(safeUrl))
+      .then(
+        (proxy) => {
+          if (this.closed) {
+            settle(null)
+            return
+          }
+          settle(sanitizeProxyAnswer(proxy))
+        },
+        () => {
+          settle(null)
+        },
+      )
+      .finally(() => {
+        this.inFlight.delete(task)
+      })
+    this.inFlight.add(task)
   }
 
   private enqueue(work: () => Promise<void>): void {

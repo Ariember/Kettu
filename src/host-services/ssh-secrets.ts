@@ -4,11 +4,13 @@
 
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { utils as sshUtils } from 'ssh2'
+import ssh2 from 'ssh2'
 import type { SshCredentialSecret, SshSecretsPush } from '@shared/ssh-vault'
 import { quarantineFile, readJsonFile, writeFileAtomic } from './json-file'
 import type { Logger } from './log'
 import type { IdentityCipher } from './remote-identity'
+
+const { utils: sshUtils } = ssh2
 
 const VERSION = 1
 const FILE_MODE = 0o600

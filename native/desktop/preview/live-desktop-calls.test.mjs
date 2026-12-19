@@ -1278,6 +1278,330 @@ export async function verifyLiveDesktopCalls({
       await rm(syncProfile, { recursive: true, force: true, maxRetries: 3 })
     }
   }
+
+  // 11. Supplemental host:* callId fallbacks and OS proxy resolution hygiene.
+  {
+    const createExtendedMockHost = () => {
+      const base = createMockHost()
+      const calls = {
+        device: [],
+        terminal: [],
+        pluginRemote: [],
+        decisionRender: [],
+        trash: [],
+        revealPath: [],
+        fileAccessProbe: [],
+        fileAccessPickCopy: [],
+        fileAccessCopyProtected: [],
+        fileAccessReopen: [],
+        mcpInstall: [],
+        proxy: new Map(),
+      }
+      const proxyWaiters = new Map()
+      const recordProxy = (callId, proxy) => {
+        const list = calls.proxy.get(callId) ?? []
+        list.push(proxy)
+        calls.proxy.set(callId, list)
+        const waiter = proxyWaiters.get(callId)
+        if (waiter) {
+          proxyWaiters.delete(callId)
+          waiter(proxy)
+        }
+      }
+      return {
+        ...base,
+        calls,
+        waitProxy(callId) {
+          const existing = calls.proxy.get(callId)?.[0]
+          if (existing !== undefined) return Promise.resolve(existing)
+          return new Promise((resolve) => {
+            proxyWaiters.set(callId, resolve)
+          })
+        },
+        host: {
+          ...base.host,
+          deviceResult(callId, answer) {
+            calls.device.push([callId, answer])
+          },
+          terminalResult(callId, answer) {
+            calls.terminal.push([callId, answer])
+          },
+          pluginRemoteResult(callId, answer) {
+            calls.pluginRemote.push([callId, answer])
+          },
+          decisionRenderResult(callId, pngBase64) {
+            calls.decisionRender.push([callId, pngBase64])
+          },
+          trashResult(callId, error) {
+            calls.trash.push([callId, error])
+          },
+          revealPathResult(callId, ok) {
+            calls.revealPath.push([callId, ok])
+          },
+          fileAccessProbeResult(callId, status) {
+            calls.fileAccessProbe.push([callId, status])
+          },
+          fileAccessPickCopyResult(callId, res) {
+            calls.fileAccessPickCopy.push([callId, res])
+          },
+          fileAccessCopyProtectedResult(callId, copiedPath, error) {
+            calls.fileAccessCopyProtected.push([callId, copiedPath, error])
+          },
+          fileAccessReopenResult(callId, ok, error) {
+            calls.fileAccessReopen.push([callId, ok, error])
+          },
+          mcpInstallResult(callId, error) {
+            calls.mcpInstall.push([callId, error])
+          },
+          proxyResult(callId, proxy) {
+            assert.equal(
+              String(proxy ?? '').includes(CANARY),
+              false,
+              `Canary leaked in proxyResult(${callId})`,
+            )
+            recordProxy(callId, proxy)
+          },
+        },
+      }
+    }
+
+    const unsupportedMessages = (baseId) => [
+      { type: 'host:device-call', callId: baseId + 1, call: { kind: 'list', sessionId: 's1' } },
+      { type: 'host:terminal-call', callId: baseId + 2, call: { kind: 'list', sessionId: 's1' } },
+      {
+        type: 'host:plugin-remote-call',
+        callId: baseId + 3,
+        pluginId: 'demo',
+        call: { kind: 'hosts.list' },
+      },
+      {
+        type: 'host:decision-render',
+        callId: baseId + 4,
+        target: { kind: 'html', html: '<p>x</p>', width: 320, height: 200 },
+      },
+      { type: 'host:trash-call', callId: baseId + 5, paths: ['/tmp/example.txt'] },
+      {
+        type: 'host:reveal-path',
+        callId: baseId + 6,
+        path: '/tmp/example.txt',
+        isDirectory: false,
+      },
+      { type: 'host:file-access-probe', callId: baseId + 7 },
+      {
+        type: 'host:file-access-pick-copy',
+        callId: baseId + 8,
+        sessionId: 's1',
+        defaultPath: '/tmp',
+        destDir: '/tmp/dest',
+      },
+      {
+        type: 'host:file-access-copy-protected',
+        callId: baseId + 9,
+        sourcePath: '/tmp/a',
+        destDir: '/tmp/dest',
+      },
+      {
+        type: 'host:file-access-reopen',
+        callId: baseId + 10,
+        sessionId: 's1',
+        entryId: 'e1',
+        paths: ['/tmp/a'],
+        access: 'read',
+        source: 'tool',
+      },
+      { type: 'host:mcp-install', callId: baseId + 11, entries: [] },
+    ]
+
+    const assertUnsupportedReplies = (rec, baseId) => {
+      assert.equal(rec.device.length, 1)
+      assert.equal(rec.device[0][0], baseId + 1)
+      assert.equal(rec.device[0][1].error.code, 'unavailable')
+
+      assert.equal(rec.terminal.length, 1)
+      assert.equal(rec.terminal[0][0], baseId + 2)
+      assert.equal(rec.terminal[0][1].error.code, 'unavailable')
+
+      assert.equal(rec.pluginRemote.length, 1)
+      assert.equal(rec.pluginRemote[0][0], baseId + 3)
+      assert.equal(rec.pluginRemote[0][1].ok, false)
+      assert.equal(rec.pluginRemote[0][1].code, 'unavailable')
+
+      assert.deepEqual(rec.decisionRender, [[baseId + 4, null]])
+
+      assert.equal(rec.trash.length, 1)
+      assert.equal(rec.trash[0][0], baseId + 5)
+      assert.equal(typeof rec.trash[0][1], 'string')
+      assert(rec.trash[0][1].length > 0)
+
+      assert.deepEqual(rec.revealPath, [[baseId + 6, false]])
+      assert.deepEqual(rec.fileAccessProbe, [[baseId + 7, 'unknown']])
+
+      assert.equal(rec.fileAccessPickCopy.length, 1)
+      assert.equal(rec.fileAccessPickCopy[0][0], baseId + 8)
+      assert.equal(typeof rec.fileAccessPickCopy[0][1].error, 'string')
+      assert(rec.fileAccessPickCopy[0][1].error.length > 0)
+
+      assert.equal(rec.fileAccessCopyProtected.length, 1)
+      assert.equal(rec.fileAccessCopyProtected[0][0], baseId + 9)
+      assert.equal(rec.fileAccessCopyProtected[0][1], null)
+      assert.equal(typeof rec.fileAccessCopyProtected[0][2], 'string')
+
+      assert.equal(rec.fileAccessReopen.length, 1)
+      assert.equal(rec.fileAccessReopen[0][0], baseId + 10)
+      assert.equal(rec.fileAccessReopen[0][1], false)
+      assert.equal(typeof rec.fileAccessReopen[0][2], 'string')
+
+      assert.equal(rec.mcpInstall.length, 1)
+      assert.equal(rec.mcpInstall[0][0], baseId + 11)
+      assert.equal(typeof rec.mcpInstall[0][1], 'string')
+      assert(rec.mcpInstall[0][1].length > 0)
+    }
+
+    // Legacy 4-method mock host still works without throwing for all new messages.
+    const minimalMock = createMockHost()
+    for (const msg of unsupportedMessages(800)) {
+      answerUnboundDesktopCall(minimalMock.host, msg)
+    }
+    answerUnboundDesktopCall(minimalMock.host, {
+      type: 'host:resolve-proxy',
+      callId: 820,
+      url: 'https://api.example.com/v1',
+    })
+
+    // Unbound path answers every newly covered callId promptly with typed refusals
+    // and leaves calls owned by other handlers untouched.
+    const unboundMock = createExtendedMockHost()
+    for (const msg of unsupportedMessages(830)) {
+      answerUnboundDesktopCall(unboundMock.host, msg)
+    }
+    answerUnboundDesktopCall(unboundMock.host, {
+      type: 'host:resolve-proxy',
+      callId: 850,
+      url: `https://user:${CANARY}@api.example.com/v1?token=${CANARY}`,
+    })
+    answerUnboundDesktopCall(unboundMock.host, {
+      type: 'host:device-call',
+      callId: Number.NaN,
+      call: { kind: 'list', sessionId: 's1' },
+    })
+    for (const other of [
+      { type: 'host:market-call', callId: 860, call: {} },
+      { type: 'host:bridge-call', callId: 861, call: {} },
+      { type: 'host:bot-remote-call', callId: 862, call: {} },
+      { type: 'host:protocol-bridge', callId: 863 },
+      { type: 'host:mcp-backup-key', callId: 864 },
+      { type: 'host:plugin-secret', callId: 865, pluginId: 'p', key: 'k', value: null },
+      { type: 'host:provider-key', callId: 866, providerId: 'openai', value: null },
+    ]) {
+      answerUnboundDesktopCall(unboundMock.host, other)
+    }
+    assertUnsupportedReplies(unboundMock.calls, 830)
+    assert.deepEqual(unboundMock.calls.proxy.get(850), [null])
+
+    // LiveDesktopCalls: unsupported calls match unbound refusals, and host:resolve-proxy
+    // validates URLs, strips credentials/query/path, and settles exact-once on close.
+    const seenUrls = []
+    let proxyGate = null
+    let proxyMode = 'ok'
+    const proxyCalls = new LiveDesktopCalls(
+      {
+        snapshot: () => structuredClone(DEFAULT_SETTINGS),
+        handle: async () => ({}),
+      },
+      {
+        resolveSystemProxy: async (url) => {
+          seenUrls.push(url)
+          if (proxyGate) await proxyGate.promise
+          if (proxyMode === 'throw') throw new Error(`proxy error ${CANARY}`)
+          if (proxyMode === 'bad-output') return 'http://127.0.0.1:7890\nEvil: 1'
+          return 'http://127.0.0.1:7890'
+        },
+      },
+    )
+    const liveMock = createExtendedMockHost()
+    for (const msg of unsupportedMessages(900)) {
+      proxyCalls.handle(liveMock.host, msg)
+    }
+    assertUnsupportedReplies(liveMock.calls, 900)
+
+    // Valid URL with credentials, path, query and fragment: only origin reaches resolver.
+    proxyCalls.handle(liveMock.host, {
+      type: 'host:resolve-proxy',
+      callId: 920,
+      url: `https://alice:${CANARY}@api.example.com:8443/v1/chat?api_key=${CANARY}#frag`,
+    })
+    assert.equal(await liveMock.waitProxy(920), 'http://127.0.0.1:7890')
+    assert.deepEqual(seenUrls, ['https://api.example.com:8443/'])
+
+    // Invalid schemes, control chars, oversized URLs, non-strings and loopback never invoke resolver.
+    const invalidUrls = [
+      'file:///etc/passwd',
+      'ftp://example.com/resource',
+      'javascript:alert(1)',
+      'https://example.com\nX-Test: 1',
+      `https://${'a'.repeat(2050)}.example.com/`,
+      'http://127.0.0.1:8080/local',
+      'http://localhost:3000/local',
+      'http://[::1]:8080/local',
+      '',
+      123,
+    ]
+    for (const [idx, badUrl] of invalidUrls.entries()) {
+      const id = 930 + idx
+      proxyCalls.handle(liveMock.host, {
+        type: 'host:resolve-proxy',
+        callId: id,
+        url: badUrl,
+      })
+      assert.deepEqual(liveMock.calls.proxy.get(id), [null])
+    }
+    assert.equal(seenUrls.length, 1)
+
+    // Resolver failure and malformed output settle cleanly with null without leaking CANARY.
+    proxyMode = 'throw'
+    proxyCalls.handle(liveMock.host, {
+      type: 'host:resolve-proxy',
+      callId: 950,
+      url: 'https://api.example.com/v1',
+    })
+    assert.equal(await liveMock.waitProxy(950), null)
+
+    proxyMode = 'bad-output'
+    proxyCalls.handle(liveMock.host, {
+      type: 'host:resolve-proxy',
+      callId: 951,
+      url: 'https://api.example.com/v1',
+    })
+    assert.equal(await liveMock.waitProxy(951), null)
+
+    // In-flight resolve-proxy settles synchronously with null on close() and never double-settles.
+    proxyMode = 'ok'
+    proxyGate = Promise.withResolvers()
+    proxyCalls.handle(liveMock.host, {
+      type: 'host:resolve-proxy',
+      callId: 960,
+      url: 'https://api.example.com/v1',
+    })
+    const closingProxy = proxyCalls.close()
+    assert.deepEqual(liveMock.calls.proxy.get(960), [null])
+    proxyGate.resolve()
+    await closingProxy
+
+    // Post-close resolve-proxy settles synchronously with null without invoking resolver.
+    const countBeforePostClose = seenUrls.length
+    proxyCalls.handle(liveMock.host, {
+      type: 'host:resolve-proxy',
+      callId: 961,
+      url: 'https://api.example.com/v1',
+    })
+    assert.deepEqual(liveMock.calls.proxy.get(961), [null])
+    assert.equal(seenUrls.length, countBeforePostClose)
+
+    // Exact-once settlement across all proxy callIds.
+    for (const id of [920, 950, 951, 960, 961]) {
+      assert.equal(liveMock.calls.proxy.get(id)?.length, 1, `proxy callId ${id} must settle once`)
+    }
+  }
 }
 
 if (import.meta.main) {
