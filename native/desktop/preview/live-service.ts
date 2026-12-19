@@ -26,6 +26,7 @@ import {
 } from './live-desktop-calls'
 import { LiveDeviceHost } from './live-device-host'
 import { answerUnboundMarketCall, LiveMarketCalls, type MarketCallHost } from './live-market-calls'
+import { LiveMcpInstall } from './live-mcp-install'
 import { LiveNative } from './live-native'
 import { answerUnboundRemoteCall, LiveRemoteCalls, type RemoteCallHost } from './live-remote-calls'
 import { RemoteHub } from './live-remote-hub'
@@ -133,6 +134,7 @@ export async function startLiveService(
   let remoteHub: RemoteHub | undefined
   let remoteCalls: LiveRemoteCalls | undefined
   let marketCalls: LiveMarketCalls | undefined
+  let mcpInstaller: LiveMcpInstall | undefined
   let terminalBinding: LiveTerminalBinding | undefined
   let deviceHost: LiveDeviceHost | undefined
   let native: LiveNative | undefined
@@ -155,6 +157,8 @@ export async function startLiveService(
       if (binding) await Promise.allSettled([binding])
       // Stop desktop sharing first so any active viewer/controller disconnects immediately.
       await run(() => native?.close() ?? Promise.resolve())
+      // Wait for in-flight local MCP install callbacks before closing credentials and host.
+      await run(() => mcpInstaller?.close() ?? Promise.resolve())
       // Settle all host callbacks and unbind before closing the shared remote hub or host.
       await Promise.all([
         run(() => desktopCalls?.close() ?? Promise.resolve()),
@@ -197,6 +201,7 @@ export async function startLiveService(
       profile: profile.dir,
       servers: () => settings.snapshot().marketplace.mcp,
     })
+    mcpInstaller = new LiveMcpInstall(settings, credentials)
     // Load managed SSH state lazily inside the locked profile without touching ~/.ssh
     // or running probes/network. Keep the rest of the live session usable if loading fails.
     try {
@@ -241,6 +246,7 @@ export async function startLiveService(
       send(message) {
         if (!host) return
         if (credentials?.handle(host, message)) return
+        if (mcpInstaller?.handle(host, message)) return
         if (ssh?.handleEvent(message)) return
         if (native?.handleEvent(host, message)) return
         if (remoteCalls?.handle(host, message)) return
@@ -291,6 +297,7 @@ export async function startLiveService(
         agentsReady,
         remoteHub,
         marketCalls,
+        mcpInstaller,
         terminalBinding,
         deviceHost,
         hostingHost,

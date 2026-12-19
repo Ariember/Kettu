@@ -53,6 +53,17 @@ import {
   type PluginSetting,
 } from '@shared/plugins'
 import {
+  isMcpImportHandle,
+  isMcpManageOperation,
+  MarketMcpImport,
+  validateMcpPasteText,
+  type McpManageOperation,
+  type WireMcpImportBlocked,
+  type WireMcpImportMode,
+  type WireMcpImportResult,
+  type WireMcpImportRow,
+} from './live-market-import'
+import {
   isDiffReviewHandle,
   MarketMcpLifecycle,
   strictToolName,
@@ -69,10 +80,16 @@ import {
   MarketPluginLifecycle,
   type WirePluginInstallPreview,
 } from './live-market-plugins'
+import type { LiveMcpInstall } from './live-mcp-install'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 
 export type {
+  McpManageOperation,
+  WireMcpImportBlocked,
+  WireMcpImportMode,
+  WireMcpImportResult,
+  WireMcpImportRow,
   WireMcpInstance,
   WireMcpOAuthErrorCode,
   WireMcpOAuthState,
@@ -129,6 +146,12 @@ const CONNECT_MCP_OAUTH_KEYS = new Set(['action', 'serverId'])
 const REOPEN_MCP_OAUTH_KEYS = new Set(['action', 'serverId'])
 const CANCEL_MCP_OAUTH_KEYS = new Set(['action', 'serverId'])
 const DISCONNECT_MCP_OAUTH_KEYS = new Set(['action', 'serverId', 'confirm'])
+const PREVIEW_MCP_KEYS = new Set(['action', 'text'])
+const DISCOVER_MCP_KEYS = new Set(['action', 'confirmed'])
+const ADD_MCP_KEYS = new Set(['action', 'handle', 'confirmed'])
+const MANAGE_MCP_KEYS = new Set(['action', 'handle', 'operation', 'confirmed'])
+const MANUAL_MCP_KEYS = new Set(['action'])
+const DISCARD_MCP_KEYS = new Set(['action'])
 
 const SAFE_KETTU_ORIGIN = /^@[a-z0-9][a-z0-9-]{0,31}\/[a-z0-9][a-z0-9._-]{0,63}$/
 const SAFE_MCP_ID = /^[A-Za-z0-9._:/@-]{1,160}$/
@@ -151,6 +174,12 @@ type ParsedRequest =
   | { action: 'reopenMcpOAuth'; serverId: string }
   | { action: 'cancelMcpOAuth'; serverId: string }
   | { action: 'disconnectMcpOAuth'; serverId: string }
+  | { action: 'previewMcp'; text: string }
+  | { action: 'discoverMcp' }
+  | { action: 'addMcp'; handle: string }
+  | { action: 'manageMcp'; handle: string; operation: McpManageOperation }
+  | { action: 'manualMcp' }
+  | { action: 'discardMcp' }
 
 export interface WireCatalogServer {
   id: string
@@ -1115,8 +1144,12 @@ export class MarketService {
     WireMcpToolInfo,
     WireBuiltinMcp
   >
+  private readonly mcpImport: MarketMcpImport
 
-  constructor(private readonly ctx: ServiceContext) {
+  constructor(
+    private readonly ctx: ServiceContext,
+    mcpInstaller?: LiveMcpInstall,
+  ) {
     this.pluginLifecycle = new MarketPluginLifecycle(ctx, {
       sanitizeText,
       safeTokenLabel,
@@ -1139,6 +1172,7 @@ export class MarketService {
         }
       },
     })
+    this.mcpImport = new MarketMcpImport(ctx, mcpInstaller)
   }
 
   private remoteStates(): WireRemoteStates {
@@ -1404,6 +1438,59 @@ export class MarketService {
         throw new PreviewError('invalid_request')
       }
       return { action: 'disconnectMcpOAuth', serverId: data.serverId }
+    }
+
+    if (action === 'previewMcp') {
+      for (const key of Object.keys(data)) {
+        if (!PREVIEW_MCP_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      return { action: 'previewMcp', text: validateMcpPasteText(data.text) }
+    }
+
+    if (action === 'discoverMcp') {
+      for (const key of Object.keys(data)) {
+        if (!DISCOVER_MCP_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      return { action: 'discoverMcp' }
+    }
+
+    if (action === 'addMcp') {
+      for (const key of Object.keys(data)) {
+        if (!ADD_MCP_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (data.confirmed !== true || !isMcpImportHandle(data.handle)) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'addMcp', handle: data.handle }
+    }
+
+    if (action === 'manageMcp') {
+      for (const key of Object.keys(data)) {
+        if (!MANAGE_MCP_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      if (
+        data.confirmed !== true ||
+        !isMcpImportHandle(data.handle) ||
+        !isMcpManageOperation(data.operation)
+      ) {
+        throw new PreviewError('invalid_request')
+      }
+      return { action: 'manageMcp', handle: data.handle, operation: data.operation }
+    }
+
+    if (action === 'manualMcp') {
+      for (const key of Object.keys(data)) {
+        if (!MANUAL_MCP_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      return { action: 'manualMcp' }
+    }
+
+    if (action === 'discardMcp') {
+      for (const key of Object.keys(data)) {
+        if (!DISCARD_MCP_KEYS.has(key)) throw new PreviewError('unexpected_field')
+      }
+      return { action: 'discardMcp' }
     }
 
     throw new PreviewError('unsupported_op')
@@ -2010,6 +2097,18 @@ export class MarketService {
           return await this.mcpLifecycle.cancelMcpOAuth(req.serverId)
         case 'disconnectMcpOAuth':
           return await this.mcpLifecycle.disconnectMcpOAuth(req.serverId)
+        case 'previewMcp':
+          return await this.mcpImport.previewMcp(id, req.text)
+        case 'discoverMcp':
+          return await this.mcpImport.discoverMcp(id)
+        case 'addMcp':
+          return await this.mcpImport.addMcp(id, req.handle)
+        case 'manageMcp':
+          return await this.mcpImport.manageMcp(id, req.handle, req.operation)
+        case 'manualMcp':
+          return await this.mcpImport.manualMcp(id)
+        case 'discardMcp':
+          return await this.mcpImport.discardMcp(id)
       }
     } catch (error) {
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
@@ -2062,6 +2161,7 @@ export class MarketService {
     this.knownPlugins.clear()
     this.lastEmitAt.clear()
     this.mcpLifecycle.close()
+    await this.mcpImport.close()
     await this.pluginLifecycle.close()
   }
 }

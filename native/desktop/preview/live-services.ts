@@ -23,6 +23,7 @@ import { InboxService } from './live-inbox'
 import { LinkpreviewService } from './live-linkpreview'
 import { MarketService } from './live-market'
 import type { LiveMarketCalls } from './live-market-calls'
+import type { LiveMcpInstall } from './live-mcp-install'
 import { MemoryService } from './live-memory'
 import { ProviderBridgeService, SharingService, type LiveNative } from './live-native'
 import { OptionsService } from './live-options'
@@ -60,6 +61,7 @@ export interface DesktopRuntime {
   agentsReady(): Promise<void>
   remoteHub?: RemoteHub
   marketCalls?: LiveMarketCalls
+  mcpInstaller?: LiveMcpInstall
   terminalBinding?: LiveTerminalBinding
   deviceHost?: LiveDeviceHost
   hostingHost?: Pick<AgentHost, 'connect'>
@@ -292,7 +294,7 @@ export class LiveServices {
       case 'routines':
         return new RoutinesService(context)
       case 'market':
-        return new MarketService(context)
+        return new MarketService(context, this.remote ? undefined : runtime?.mcpInstaller)
       case 'bots':
         return new BotsService(context)
       case 'workflows':

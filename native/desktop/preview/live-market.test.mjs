@@ -897,7 +897,7 @@ export async function verifyLiveMarket(MarketService) {
     [null, 'invalid_request'],
     [[], 'invalid_request'],
     [{}, 'invalid_request'],
-    [{ action: 'addMcp', text: 'npx foo' }, 'unsupported_op'],
+    [{ action: 'addMcp', text: 'npx foo' }, 'unexpected_field'],
     [{ action: 'addSkill', path: LOCAL_PATH }, 'unsupported_op'],
     [{ action: 'setSecret', pluginId, key: 'k', value: SECRET }, 'unsupported_op'],
     [{ action: 'inspectPlugin', url: PRIVATE_URL }, 'unexpected_field'],
@@ -1787,6 +1787,28 @@ export async function verifyLiveMarket(MarketService) {
   const retryBuiltinRes = await service.handle(0, 61, { action: 'retryBuiltinMcp' })
   assertNoCanaries(retryBuiltinRes, 'retryBuiltinMcp result')
   assert.equal(retryBuiltinRes.builtin.running, true)
+
+  // Manual MCP actions require an injected mcpInstaller and never auto-scan client configs.
+  assert.equal(
+    calls.some(([method]) => method === 'market.discoverMcp'),
+    false,
+    'overview/discover/detail must never auto-scan client MCP configs',
+  )
+  await assert.rejects(() => service.handle(0, 62, { action: 'manualMcp' }), {
+    name: 'PreviewError',
+    code: 'operation_restricted',
+  })
+  await assert.rejects(() => service.handle(0, 63, { action: 'discoverMcp', confirmed: true }), {
+    name: 'PreviewError',
+    code: 'operation_restricted',
+  })
+  await assert.rejects(
+    () => service.handle(0, 64, { action: 'previewMcp', text: 'https://mcp.example.com/mcp' }),
+    {
+      name: 'PreviewError',
+      code: 'operation_restricted',
+    },
+  )
 
   // 11. Event coalescing prevents high-frequency refresh storms; close() discards staged plans & finishes cleanly.
   // Also verifies market.mcpToolsChanged invalidates staged MCP diff review handles.
