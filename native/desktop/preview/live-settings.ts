@@ -18,6 +18,7 @@ import {
 } from '@shared/agents'
 import { compactSpec, inCompactRange, takesAutoCompact } from '@shared/auto-compact'
 import { resolveLocale, type Locale } from '@shared/locale'
+import type { MarketServer } from '@shared/marketplace'
 import { pluginItem } from '@shared/plugins'
 import {
   DEFAULT_SETTINGS,
@@ -31,6 +32,7 @@ import { readJsonFile, writeFileAtomic } from '../../../src/host-services/json-f
 import {
   agentName,
   hostSettings,
+  MAX_MARKET_SERVERS,
   mergeSettings,
   validateSettingsPatch,
   withAddedAgent,
@@ -39,6 +41,7 @@ import {
   withRenamedAgent,
   withoutAgent,
 } from '../../../src/host-services/settings-schema'
+import { isManualMcpServer } from './live-manual-mcp'
 import {
   buildAgentsOverview,
   findActiveAgentStatus,
@@ -297,6 +300,42 @@ function checkPluginListEdit(
     clean.remove = [...(raw.remove as string[])]
   }
   return clean
+}
+
+function partitionMarketplaceMcp(
+  servers: readonly MarketServer[],
+  profile: string,
+): { pluginMcp: MarketServer[]; manualMcp: MarketServer[] } {
+  if (!Array.isArray(servers) || servers.length > MAX_MARKET_SERVERS) {
+    throw new PreviewError('invalid_request')
+  }
+  const pluginMcp: MarketServer[] = []
+  const manualMcp: MarketServer[] = []
+  const seenIds = new Set<string>()
+  const seenNames = new Set<string>()
+  for (const item of servers) {
+    const raw: unknown = item
+    if (!isPlainObject(raw) || typeof raw.id !== 'string' || typeof raw.name !== 'string') {
+      throw new PreviewError('invalid_request')
+    }
+    if (seenIds.has(raw.id) || seenNames.has(raw.name) || raw.name === 'kettu') {
+      throw new PreviewError('conflict')
+    }
+    seenIds.add(raw.id)
+    seenNames.add(raw.name)
+    if (raw.source === 'plugin') {
+      const status = checkPluginServerEntry(raw, profile)
+      if (status === 'unsupported') throw new PreviewError('unexpected_field')
+      if (status !== 'ok') throw new PreviewError('invalid_request')
+      pluginMcp.push(item)
+    } else if (raw.source === 'manual') {
+      if (!isManualMcpServer(raw)) throw new PreviewError('invalid_request')
+      manualMcp.push(raw)
+    } else {
+      throw new PreviewError('unexpected_field')
+    }
+  }
+  return { pluginMcp, manualMcp }
 }
 
 function checked(patch: unknown) {
@@ -629,6 +668,8 @@ export class LiveSettings {
     delete patch.addedAgents
     const pluginMarketplace = patch.pluginMarketplace
     delete patch.pluginMarketplace
+    const manualMcp = patch.manualMcp
+    delete patch.manualMcp
     const lastProject = patch.lastProject
     delete patch.lastProject
     const rawLastSplit = patch.lastSplit
@@ -727,6 +768,23 @@ export class LiveSettings {
         next = mergeSettings(next, validateSettingsPatch({ marketplace: marketplacePatch }), {
           plugins: true,
         })
+      } catch {
+        throw new PreviewError('host_start_failed')
+      }
+    }
+    if (manualMcp !== undefined) {
+      if (!Array.isArray(manualMcp) || manualMcp.length > MAX_MARKET_SERVERS) {
+        throw new PreviewError('host_start_failed')
+      }
+      for (const item of manualMcp) {
+        if (!isManualMcpServer(item)) throw new PreviewError('host_start_failed')
+      }
+      try {
+        next = mergeSettings(
+          next,
+          validateSettingsPatch({ marketplace: { mcpEdit: { put: manualMcp } } }),
+        )
+        partitionMarketplaceMcp(next.marketplace.mcp, this.profile)
       } catch {
         throw new PreviewError('host_start_failed')
       }
@@ -958,11 +1016,12 @@ export class LiveSettings {
     const pluginSkills = settings.marketplace.skills.filter(
       (item) => checkPluginSkillEntry(item) === 'ok',
     )
-    const pluginMcp = settings.marketplace.mcp.filter(
-      (item) => checkPluginServerEntry(item, this.profile) === 'ok',
-    )
+    const { pluginMcp, manualMcp } = partitionMarketplaceMcp(settings.marketplace.mcp, this.profile)
     if (pluginSkills.length > 0 || pluginMcp.length > 0) {
       extra.pluginMarketplace = { skills: pluginSkills, mcp: pluginMcp }
+    }
+    if (manualMcp.length > 0) {
+      extra.manualMcp = manualMcp
     }
     await writeFileAtomic(
       this.file,
@@ -997,6 +1056,7 @@ export class LiveSettings {
     } catch (error) {
       throw error instanceof PreviewError ? error : new PreviewError('invalid_request')
     }
+    partitionMarketplaceMcp(next.marketplace.mcp, this.profile)
     const prevRestore = this.current.general.restoreLastSession
     const prevCloud = this.current.cloud.enabled
     if (!prevRestore && next.general.restoreLastSession) {

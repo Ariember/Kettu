@@ -1577,6 +1577,307 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       }
     }
 
+    // Strict manual MCP persistence via settings.mutate() coexists with pluginMarketplace,
+    // validates partitions before applying or saving, reloads cleanly, stays isolated from
+    // settings.patch / plugin entry points / wire projections, and rejects tampered or
+    // conflicting entries on disk.
+    const manualHttpServer = {
+      id: 'manual:11111111-2222-4333-8444-555555555555',
+      name: 'sentry-api',
+      title: 'sentry-api',
+      source: 'manual',
+      version: null,
+      spec: {
+        type: 'http',
+        transport: 'streamable-http',
+        url: 'https://mcp.sentry.dev/mcp',
+        headers: [{ name: 'Authorization', input: true, secret: true, required: true }],
+      },
+      agents: 'all',
+      on: true,
+    }
+    const manualStdioServer = {
+      id: 'manual:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      name: 'memory-pkg',
+      title: 'memory-pkg',
+      source: 'manual',
+      version: null,
+      spec: {
+        type: 'stdio',
+        command: 'npx',
+        args: ['-y', '@modelcontextprotocol/server-memory'],
+        env: [{ name: 'MEMORY_TOKEN', value: '${MEMORY_TOKEN}' }],
+      },
+      agents: 'all',
+      on: true,
+      importedFrom: [
+        {
+          path: join(profile, 'mock-claude.json'),
+          agentId: 'claude-code',
+          entryName: 'memory-pkg',
+        },
+      ],
+    }
+    const mutateManualMcp = (nextList) =>
+      settings.mutate((current) => ({
+        ...current,
+        marketplace: {
+          ...current.marketplace,
+          mcp: typeof nextList === 'function' ? nextList(current.marketplace.mcp) : nextList,
+        },
+      }))
+    await mutateManualMcp((mcp) => [...mcp, manualHttpServer, manualStdioServer])
+    assert.equal(applied.at(-1).marketplace.mcp.length, 3)
+    assert.equal(
+      applied.at(-1).marketplace.mcp.some((s) => s.id === `plugin:${pluginId}:helper-srv`),
+      true,
+    )
+    assert.equal(
+      applied.at(-1).marketplace.mcp.some((s) => s.id === manualHttpServer.id),
+      true,
+    )
+    assert.equal(
+      applied.at(-1).marketplace.mcp.some((s) => s.id === manualStdioServer.id),
+      true,
+    )
+    const diskWithManual = JSON.parse(await readFile(file, 'utf8'))
+    assert.equal(diskWithManual.pluginMarketplace.mcp.length, 1)
+    assert.equal(diskWithManual.manualMcp.length, 2)
+    // Wire get & settings.patch remain completely isolated from manualMcp.
+    const publicAfterManual = (await invoke(get)).data
+    assert.equal('manualMcp' in publicAfterManual, false)
+    assert.equal('marketplace' in publicAfterManual, false)
+    assert.equal(JSON.stringify(publicAfterManual).includes('sentry-api'), false)
+    assert.equal(JSON.stringify(publicAfterManual).includes('memory-pkg'), false)
+    assert.equal(
+      (await invoke({ action: 'patch', patch: { manualMcp: [manualHttpServer] } })).error,
+      'unexpected_field',
+    )
+    assert.equal(
+      (
+        await invoke({
+          action: 'patch',
+          patch: { marketplace: { mcpEdit: { put: [manualHttpServer] } } },
+        })
+      ).error,
+      'unexpected_field',
+    )
+    // Plugin entry point cannot add or remove manual servers.
+    await assert.rejects(
+      () => settings.applyPluginMarketplaceEdit({ mcpEdit: { put: [manualHttpServer] } }),
+      { name: 'PreviewError', code: 'unexpected_field' },
+    )
+    await assert.rejects(
+      () => settings.applyPluginMarketplaceEdit({ mcpEdit: { remove: [manualHttpServer.id] } }),
+      { name: 'PreviewError', code: 'unexpected_field' },
+    )
+    // mutateLocked pre-persist partition guard rejects conflicts, builtin takeover, secret args,
+    // dangerous env vars, and unsupported sources before touching host or disk.
+    const appliedCountBeforeReject = applied.length
+    const diskBeforeReject = await readFile(file, 'utf8')
+    await assert.rejects(
+      () =>
+        mutateManualMcp((mcp) => [
+          ...mcp,
+          {
+            ...manualHttpServer,
+            id: 'manual:99999999-2222-4333-8444-555555555555',
+            name: 'helper-srv',
+            title: 'helper-srv',
+          },
+        ]),
+      { name: 'PreviewError', code: 'conflict' },
+    )
+    await assert.rejects(
+      () =>
+        mutateManualMcp((mcp) => [
+          ...mcp,
+          {
+            ...manualHttpServer,
+            id: 'manual:99999999-2222-4333-8444-555555555555',
+            name: 'kettu',
+            title: 'kettu',
+          },
+        ]),
+      { name: 'PreviewError', code: 'conflict' },
+    )
+    await assert.rejects(
+      () =>
+        mutateManualMcp((mcp) => [
+          ...mcp,
+          {
+            ...manualHttpServer,
+            id: 'manual:99999999-2222-4333-8444-555555555555',
+            name: 'bad-secret-arg',
+            title: 'bad-secret-arg',
+            spec: {
+              type: 'stdio',
+              command: 'npx',
+              args: ['-y', '@scope/pkg', `--token=${canary}`],
+              env: [],
+            },
+          },
+        ]),
+      { name: 'PreviewError', code: 'invalid_request' },
+    )
+    await assert.rejects(
+      () =>
+        mutateManualMcp((mcp) => [
+          ...mcp,
+          {
+            ...manualStdioServer,
+            id: 'manual:88888888-2222-4333-8444-555555555555',
+            name: 'bad-env',
+            title: 'bad-env',
+            spec: {
+              ...manualStdioServer.spec,
+              env: [{ name: 'NODE_OPTIONS', input: true, secret: true, required: true }],
+            },
+          },
+        ]),
+      { name: 'PreviewError', code: 'invalid_request' },
+    )
+    await assert.rejects(
+      () =>
+        mutateManualMcp((mcp) => [
+          ...mcp,
+          {
+            ...manualHttpServer,
+            id: 'io.github.example/srv',
+            source: 'registry',
+            name: 'reg-srv',
+            title: 'reg-srv',
+          },
+        ]),
+      { name: 'PreviewError', code: 'unexpected_field' },
+    )
+    assert.equal(applied.length, appliedCountBeforeReject)
+    assert.equal(await readFile(file, 'utf8'), diskBeforeReject)
+
+    // Toggle and restart recovery preserve both pluginMarketplace and manualMcp together.
+    await mutateManualMcp((mcp) =>
+      mcp.map((s) => (s.id === manualHttpServer.id ? { ...s, on: false } : s)),
+    )
+    const reloadedWithManual = new LiveSettings(profile, 'en')
+    await reloadedWithManual.load()
+    assert.equal(reloadedWithManual.snapshot().marketplace.skills.length, 1)
+    assert.equal(reloadedWithManual.snapshot().marketplace.mcp.length, 3)
+    assert.equal(
+      reloadedWithManual.snapshot().marketplace.mcp.find((s) => s.id === manualHttpServer.id)?.on,
+      false,
+    )
+    assert.deepEqual(
+      reloadedWithManual.snapshot().marketplace.mcp.find((s) => s.id === manualStdioServer.id)
+        ?.importedFrom,
+      manualStdioServer.importedFrom,
+    )
+    await assert.rejects(() => reloadedWithManual.mutate((current) => current), {
+      name: 'PreviewError',
+      code: 'operation_restricted',
+    })
+
+    const baseDiskFor = (targetDir) => {
+      const copy = structuredClone(diskWithManual)
+      const pkgDir = join(targetDir, 'marketplace', 'kettu-plugins', pluginId, 'v-1234567890ab')
+      const dataDir = join(targetDir, 'marketplace', 'kettu-plugins', pluginId, 'data')
+      copy.pluginMarketplace.mcp[0].spec.command = join(pkgDir, 'bin', 'helper.js')
+      copy.pluginMarketplace.mcp[0].spec.args = ['--dir', dataDir]
+      copy.pluginMarketplace.mcp[0].spec.env = [
+        { name: 'PLUGIN_ROOT', value: pkgDir },
+        { name: 'PLUGIN_DATA', value: dataDir },
+      ]
+      return copy
+    }
+
+    // Legacy settings.json without manualMcp still loads cleanly alongside pluginMarketplace.
+    const legacyNoManualProfile = await mkdtemp(join(tmpdir(), 'gpui-legacy-no-manual-'))
+    try {
+      const legacyCopy = baseDiskFor(legacyNoManualProfile)
+      delete legacyCopy.manualMcp
+      await writeFile(join(legacyNoManualProfile, 'settings.json'), JSON.stringify(legacyCopy))
+      const legacyLoader = new LiveSettings(legacyNoManualProfile, 'en')
+      await legacyLoader.load()
+      assert.equal(legacyLoader.snapshot().marketplace.mcp.length, 1)
+      assert.equal(legacyLoader.snapshot().marketplace.mcp[0].source, 'plugin')
+    } finally {
+      await rm(legacyNoManualProfile, { recursive: true, force: true })
+    }
+
+    // Tampered or conflicting manualMcp on disk is rejected strictly on load().
+    const badManualProfile = await mkdtemp(join(tmpdir(), 'gpui-bad-manual-'))
+    try {
+      const validBase = baseDiskFor(badManualProfile)
+      await writeFile(join(badManualProfile, 'settings.json'), JSON.stringify(validBase))
+      const baselineLoader = new LiveSettings(badManualProfile, 'en')
+      await baselineLoader.load()
+      assert.equal(baselineLoader.snapshot().marketplace.mcp.length, 3)
+
+      for (const tamperedManual of [
+        'not-an-array',
+        [{ ...manualHttpServer, source: 'plugin', id: `plugin:${pluginId}:forged` }],
+        [{ ...manualHttpServer, name: 'helper-srv', title: 'helper-srv' }],
+        [{ ...manualHttpServer, name: 'kettu', title: 'kettu' }],
+        [manualHttpServer, manualHttpServer],
+        [{ ...manualHttpServer, agents: ['codex'] }],
+        [{ ...manualHttpServer, extraField: true }],
+        [{ ...manualHttpServer, projects: { mode: 'only', paths: [knownProject] } }],
+        [
+          {
+            ...manualStdioServer,
+            importedFrom: [{ path: join(knownProject, '.mcp.json'), project: knownProject }],
+          },
+        ],
+        [
+          {
+            ...manualHttpServer,
+            spec: {
+              ...manualHttpServer.spec,
+              headers: [{ name: 'Authorization', value: `Bearer ${canary}` }],
+            },
+          },
+        ],
+        [
+          {
+            ...manualHttpServer,
+            spec: {
+              ...manualHttpServer.spec,
+              url: `https://mcp.example.com/mcp?api_key=${canary}`,
+            },
+          },
+        ],
+        [
+          {
+            ...manualStdioServer,
+            spec: {
+              ...manualStdioServer.spec,
+              env: [{ name: 'NODE_OPTIONS', input: true, secret: true, required: true }],
+            },
+          },
+        ],
+      ]) {
+        await writeFile(
+          join(badManualProfile, 'settings.json'),
+          JSON.stringify({ ...validBase, manualMcp: tamperedManual }),
+        )
+        const badLoader = new LiveSettings(badManualProfile, 'en')
+        await assert.rejects(() => badLoader.load(), {
+          name: 'PreviewError',
+          code: 'host_start_failed',
+        })
+      }
+    } finally {
+      await rm(badManualProfile, { recursive: true, force: true })
+    }
+
+    // Removing all manual servers omits manualMcp on disk while keeping pluginMarketplace intact.
+    await mutateManualMcp((mcp) =>
+      mcp.filter((s) => s.id !== manualHttpServer.id && s.id !== manualStdioServer.id),
+    )
+    const diskAfterManualRemove = JSON.parse(await readFile(file, 'utf8'))
+    assert.equal('manualMcp' in diskAfterManualRemove, false)
+    assert.equal(diskAfterManualRemove.pluginMarketplace.mcp.length, 1)
+    assert.equal(settings.snapshot().marketplace.mcp.length, 1)
+
     // External host-confirmed settings updates emit a filtered `updated` event to GPUI
     // with monotonic revision, never leaking plugin/marketplace/agent secrets; failed
     // external writes and plugin marketplace edits do not emit `updated`.
