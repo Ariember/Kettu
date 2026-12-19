@@ -17,7 +17,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-enum PillTone {
+pub(super) enum PillTone {
     Neutral,
     Accent,
     Success,
@@ -113,7 +113,7 @@ fn page_header(t: Theme, title: &str, subtitle: &str) -> Div {
         )
 }
 
-fn group_head(
+pub(super) fn group_head(
     t: Theme,
     first: bool,
     label: &str,
@@ -147,7 +147,7 @@ fn group_head(
         .when_some(right, |el, action| el.child(action))
 }
 
-fn card(t: Theme, first_without_group: bool) -> Div {
+pub(super) fn card(t: Theme, first_without_group: bool) -> Div {
     col()
         .mt(px(if first_without_group { 20. } else { 10. }))
         .rounded(px(12.))
@@ -173,7 +173,7 @@ fn button_base(t: Theme, id: impl Into<ElementId>, label: &str) -> Stateful<Div>
         .cursor_pointer()
 }
 
-fn secondary_btn(
+pub(super) fn secondary_btn(
     t: Theme,
     id: impl Into<ElementId>,
     label: &str,
@@ -218,7 +218,7 @@ fn secondary_btn(
         .child(SharedString::from(label.to_owned()))
 }
 
-fn ghost_btn(
+pub(super) fn ghost_btn(
     t: Theme,
     id: impl Into<ElementId>,
     label: &str,
@@ -237,7 +237,7 @@ fn ghost_btn(
         .child(SharedString::from(label.to_owned()))
 }
 
-fn danger_btn(
+pub(super) fn danger_btn(
     t: Theme,
     id: impl Into<ElementId>,
     label: &str,
@@ -292,7 +292,7 @@ fn danger_btn(
         .child(SharedString::from(label.to_owned()))
 }
 
-fn status_pill(t: Theme, tone: PillTone, label: &str) -> Div {
+pub(super) fn status_pill(t: Theme, tone: PillTone, label: &str) -> Div {
     let (bg, fg) = match tone {
         PillTone::Neutral => (t.c("info-tint"), t.c("shell-muted")),
         PillTone::Accent => (t.c("shell-accent-soft"), t.c("control-on")),
@@ -347,7 +347,7 @@ fn switch_btn(
         )
 }
 
-fn setting_row(
+pub(super) fn setting_row(
     t: Theme,
     narrow: bool,
     first: bool,
@@ -399,7 +399,7 @@ fn setting_row(
     })
 }
 
-fn state_card(
+pub(super) fn state_card(
     t: Theme,
     glyph: &'static str,
     title: &str,
@@ -444,7 +444,7 @@ fn state_card(
         .when_some(action, |el, act| el.child(div().mt(px(4.)).child(act)))
 }
 
-fn banner(
+pub(super) fn banner(
     t: Theme,
     narrow: bool,
     is_error: bool,
@@ -1871,8 +1871,8 @@ fn render_storage(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             t,
             t.tr("Storage", "存储"),
             t.tr(
-                "Archived session overview and safe restoration on this computer.",
-                "本机已归档会话统计与安全恢复入口。",
+                "Archived session overview, on-demand storage scanning, and safe regenerable cache cleanup on this computer.",
+                "本机已归档会话统计、按需存储占用扫描与可再生缓存安全清理。",
             ),
         ))
         .child(group_head(
@@ -1919,6 +1919,7 @@ fn render_storage(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             },
         )
         .child(stats_body)
+        .child(super::storage::render_storage_cleanup_section(this, cx))
         .child(group_head(
             t,
             false,
@@ -1937,8 +1938,8 @@ fn render_storage(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         .child(host_capability_note(
             t,
             t.tr(
-                "Disk space scanning, cache/log cleanup, scratch folder changes, and bulk session deletion are not available here. No files or sessions are deleted from this page.",
-                "本页不支持磁盘扫描清理、缓存/日志删除、无项目目录修改或批量删除会话，不会删除任何本机文件或历史会话。",
+                "Only regenerable caches inside the locked GPUI profile can be cleaned here after confirmation. Conversation history (threads.db), search index files, update packages, process logs, scratch folder settings, and bulk session deletion are never modified or removed here.",
+                "本页仅支持在二次确认后清理受控 GPUI 独立配置目录内的可再生缓存。会话历史（threads.db）、搜索索引、更新包、进程日志、无项目目录修改与批量删除会话均受限，绝不会被改动或删除。",
             ),
         ))
 }

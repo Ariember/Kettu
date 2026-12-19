@@ -1,8 +1,12 @@
 //! Live admin settings state and host service bridge for GPUI `--live` mode.
 //! Handles `SectionId::{Harnesses, Permissions, Storage, Artifacts}` with isolated
 //! per-branch loading/refresh, token+row validation, two-step confirmation for
-//! consent reset/revocation, zero consent grants, and zero storage deletion.
+//! consent reset/revocation and controlled regenerable-cache cleanup, and zero
+//! consent grants or user data deletion.
+mod storage;
 mod view;
+
+use storage::{ConfirmStorageCleanTarget, StorageCategoryId};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -176,6 +180,7 @@ pub(crate) struct State {
     pub(super) project_consents: ConsentBranch<ProjectConsent>,
     pub(super) artifact_consents: ConsentBranch<ArtifactConsent>,
     pub(super) storage_stats: ReadBranch<ArchivedStats>,
+    storage_cleanup: storage::StorageCleanupBranch,
 }
 
 #[derive(Deserialize)]
@@ -300,6 +305,16 @@ impl State {
         if self.storage_stats.data.is_none() {
             self.storage_stats.error = None;
         }
+    }
+
+    fn begin_storage_scan(&mut self, id: usize, token: u32) {
+        self.mark_bound(id);
+        self.storage_cleanup.begin_scan(id, token);
+    }
+
+    fn begin_storage_clean(&mut self, id: usize, token: u32) {
+        self.mark_bound(id);
+        self.storage_cleanup.begin_clean(id, token);
     }
 
     fn verify_project_confirm(&self, target: &ConfirmTarget) -> bool {
@@ -521,7 +536,7 @@ impl State {
             return true;
         }
 
-        false
+        self.storage_cleanup.receive_reply(id, token, result)
     }
 }
 
@@ -642,6 +657,11 @@ impl Workbench {
             return view::render_unavailable(self, cx);
         }
         self.live_admin.sync_row(self.active);
+        if self.settings.section != SectionId::Storage
+            || self.settings.subpage == Some(SubPage::ArchivedSessions)
+        {
+            self.live_admin.storage_cleanup.confirm = None;
+        }
         if self.services_ready() {
             match self.settings.section {
                 SectionId::Harnesses => {
@@ -728,6 +748,7 @@ impl Workbench {
             return;
         }
         self.live_admin.artifact_consents.confirm = None;
+        self.live_admin.storage_cleanup.confirm = None;
         self.live_admin.project_consents.action_error = None;
         self.live_admin.project_consents.confirm = Some(target);
         cx.notify();
@@ -794,6 +815,7 @@ impl Workbench {
             return;
         }
         self.live_admin.project_consents.confirm = None;
+        self.live_admin.storage_cleanup.confirm = None;
         self.live_admin.artifact_consents.action_error = None;
         self.live_admin.artifact_consents.confirm = Some(target);
         cx.notify();
@@ -843,6 +865,98 @@ impl Workbench {
             cx.notify();
         } else {
             self.live_admin.storage_stats.error = Some("agent_unavailable".to_owned());
+            cx.notify();
+        }
+    }
+
+    fn scan_admin_storage(&mut self, cx: &mut Context<Self>) {
+        self.live_admin.sync_row(self.active);
+        if self.live_admin.storage_cleanup.is_busy() || !self.services_ready() {
+            return;
+        }
+        let row = self.active;
+        if let Some(token) = self.send_service("admin", row, json!({"action": "storageScan"}), cx) {
+            self.live_admin.begin_storage_scan(row, token);
+            cx.notify();
+        } else {
+            self.live_admin.storage_cleanup.scan_error = Some("agent_unavailable".to_owned());
+            cx.notify();
+        }
+    }
+
+    fn toggle_admin_storage_category(&mut self, id: StorageCategoryId, cx: &mut Context<Self>) {
+        self.live_admin.sync_row(self.active);
+        if self.live_admin.storage_cleanup.toggle_category(id) {
+            cx.notify();
+        }
+    }
+
+    fn toggle_admin_storage_all(&mut self, cx: &mut Context<Self>) {
+        self.live_admin.sync_row(self.active);
+        if self.live_admin.storage_cleanup.toggle_all() {
+            cx.notify();
+        }
+    }
+
+    fn request_confirm_admin_storage_clean(&mut self, cx: &mut Context<Self>) {
+        self.live_admin.sync_row(self.active);
+        if self.live_admin.bound_row != Some(self.active) {
+            return;
+        }
+        let Some(target) = self
+            .live_admin
+            .storage_cleanup
+            .build_confirm_target(self.active)
+        else {
+            return;
+        };
+        self.live_admin.project_consents.confirm = None;
+        self.live_admin.artifact_consents.confirm = None;
+        self.live_admin.storage_cleanup.clean_error = None;
+        self.live_admin.storage_cleanup.confirm = Some(target);
+        cx.notify();
+    }
+
+    fn cancel_confirm_admin_storage_clean(&mut self, cx: &mut Context<Self>) {
+        if self.live_admin.storage_cleanup.confirm.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn confirm_admin_storage_clean(
+        &mut self,
+        target: ConfirmStorageCleanTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_admin.sync_row(self.active);
+        if self.live_admin.storage_cleanup.is_busy() || !self.services_ready() {
+            return;
+        }
+        let row = self.active;
+        if self.live_admin.bound_row != Some(row)
+            || self.live_admin.storage_cleanup.confirm.as_ref() != Some(&target)
+            || !self.live_admin.storage_cleanup.verify_confirm(row, &target)
+        {
+            self.live_admin.storage_cleanup.confirm = None;
+            self.live_admin.storage_cleanup.clean_error = Some("conflict".to_owned());
+            cx.notify();
+            return;
+        }
+        let categories: Vec<&'static str> =
+            target.categories.iter().map(|id| id.wire_id()).collect();
+        let payload = json!({
+            "action": "storageClean",
+            "categories": categories,
+            "confirmed": true,
+            "expectedRevision": target.revision,
+            "expectedBytes": target.expected_bytes,
+            "expectedFileCount": target.expected_files,
+        });
+        if let Some(token) = self.send_service("admin", row, payload, cx) {
+            self.live_admin.begin_storage_clean(row, token);
+            cx.notify();
+        } else {
+            self.live_admin.storage_cleanup.clean_error = Some("agent_unavailable".to_owned());
             cx.notify();
         }
     }
@@ -995,5 +1109,52 @@ mod tests {
         assert!(state.project_consents.is_busy());
         assert!(!state.artifact_consents.is_busy());
         assert_eq!(state.artifact_consents.data.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn storage_cleanup_branch_is_isolated_and_resets_on_row_switch() {
+        let mut state = State::default();
+        state.begin_storage_stats(0, 31);
+        state.begin_storage_scan(0, 32);
+        assert!(state.storage_stats.is_busy());
+        assert!(state.storage_cleanup.is_busy());
+
+        // Storage scan reply resolves only storage_cleanup without touching storage_stats.
+        assert!(state.receive_reply(
+            0,
+            32,
+            0,
+            Ok(json!({
+                "action": "storageScan",
+                "revision": 1,
+                "scan": {
+                    "scannedAt": 1_700_000_000_000u64,
+                    "totalBytes": 512,
+                    "cleanableBytes": 512,
+                    "protectedBytes": 0,
+                    "unavailableBytes": 0,
+                    "categories": [
+                        {
+                            "id": "caches",
+                            "bytes": 512,
+                            "fileCount": 1,
+                            "protected": false,
+                            "cleanable": true,
+                            "obsoleteFileCount": 0,
+                            "disabledReason": null
+                        }
+                    ]
+                }
+            })),
+        ));
+        assert!(state.storage_stats.is_busy());
+        assert!(!state.storage_cleanup.is_busy());
+        assert_eq!(state.storage_cleanup.revision, 1);
+
+        // Switching rows resets storage_cleanup and rejects stale replies.
+        state.sync_row(1);
+        assert!(state.storage_cleanup.scan.is_none());
+        assert_eq!(state.storage_cleanup.revision, 0);
+        assert!(!state.receive_reply(0, 31, 1, Err("agent_unavailable".to_owned())));
     }
 }

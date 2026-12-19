@@ -1,10 +1,11 @@
 // Live admin settings service for GPUI --live mode (`Harnesses`, `Permissions`,
 // `Storage`, and `Artifacts` settings sections).
 // Connects strictly to `agents.detectedPrograms`, `projectConfig.consents`,
-// `projectConfig.reset`, `artifacts.consents`, `artifacts.revokeConsent`, and
-// `sessions.archivedStats` with isolated per-branch requests, opaque folder handles,
-// whitelist field projection, two-step confirmation + host re-verification before
-// revocation/reset, zero consent grants, and zero storage deletion/cleanup.
+// `projectConfig.reset`, `artifacts.consents`, `artifacts.revokeConsent`,
+// `sessions.archivedStats`, and controlled `storage-cleanup` (regenerable caches
+// inside the locked GPUI profile only) with isolated per-branch requests, opaque
+// folder handles, whitelist field projection, two-step confirmation + host
+// re-verification before revocation/reset/cache cleanup, and zero consent grants.
 import { createHash } from 'node:crypto'
 import type { ArchivedSessionsStats, HostEvent, ProjectConfigConsentRow } from '@shared/agent-host'
 import { isHarnessId } from '@shared/agents'
@@ -14,8 +15,37 @@ import {
   type ConsentCapability,
 } from '@shared/artifact-capabilities'
 import { ARTIFACT_ID } from '@shared/artifacts'
+import {
+  AdminStorageController,
+  parseGpuiCleanCategories,
+  type AdminStorageFactory,
+  type AdminStorageOptions,
+  type GpuiCleanableStorageCategoryId,
+  type StorageFactoryInput,
+  type WireStorageCategory,
+  type WireStorageCleanErrorCode,
+  type WireStorageCleanItem,
+  type WireStorageCleanResult,
+  type WireStorageDisabledReason,
+  type WireStorageScan,
+} from './live-admin-storage'
 import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
+
+export type {
+  AdminStorageFactory,
+  AdminStorageOptions,
+  GpuiCleanableStorageCategoryId,
+  StorageFactoryInput,
+  WireStorageCategory,
+  WireStorageCleanErrorCode,
+  WireStorageCleanItem,
+  WireStorageCleanResult,
+  WireStorageDisabledReason,
+  WireStorageScan,
+}
+
+export type AdminServiceOptions = AdminStorageOptions
 
 const MAX_HARNESSES = 100
 const MAX_CONSENTS = 200
@@ -28,6 +58,14 @@ const MAX_HANDLE_CHARS = 32
 
 const READ_KEYS = new Set(['action'])
 const MUTATION_KEYS = new Set(['action', 'id', 'confirmed', 'expectedRevision'])
+const STORAGE_CLEAN_KEYS = new Set([
+  'action',
+  'categories',
+  'confirmed',
+  'expectedRevision',
+  'expectedBytes',
+  'expectedFileCount',
+])
 const HANDLE_RE = /^pc_[0-9a-f]{16}$/
 const ALLOWED_CONSENT_STATUSES = new Set(['allowed', 'skipped', 'mixed'] as const)
 
@@ -76,6 +114,13 @@ export type WireAdminResponse =
   | { action: 'artifactConsents'; revision: number; items: WireArtifactConsent[] }
   | { action: 'revokeArtifactConsent'; revision: number; items: WireArtifactConsent[] }
   | { action: 'storageStats'; stats: WireArchivedStats }
+  | { action: 'storageScan'; revision: number; scan: WireStorageScan }
+  | {
+      action: 'storageClean'
+      revision: number
+      result: WireStorageCleanResult
+      scan: WireStorageScan
+    }
 
 type ParsedRequest =
   | { action: 'harnesses' }
@@ -84,6 +129,14 @@ type ParsedRequest =
   | { action: 'artifactConsents' }
   | { action: 'revokeArtifactConsent'; id: string; expectedRevision: number }
   | { action: 'storageStats' }
+  | { action: 'storageScan' }
+  | {
+      action: 'storageClean'
+      categories: GpuiCleanableStorageCategoryId[]
+      expectedRevision: number
+      expectedBytes: number
+      expectedFileCount: number
+    }
 
 interface BoundProjectConsent {
   folder: string
@@ -127,6 +180,17 @@ function parseExpectedRevision(data: Record<string, unknown>): number {
   return value
 }
 
+function parseExpectedNonNegInt(data: Record<string, unknown>, key: string): number {
+  if (!Object.hasOwn(data, key)) {
+    throw new PreviewError('invalid_request')
+  }
+  const value = data[key]
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
 function parseProjectHandleParam(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -155,8 +219,19 @@ function parseRequest(data: unknown): ParsedRequest {
     case 'projectConsents':
     case 'artifactConsents':
     case 'storageStats':
+    case 'storageScan':
       checkAllowedKeys(data, READ_KEYS)
       return { action: data.action }
+    case 'storageClean':
+      checkAllowedKeys(data, STORAGE_CLEAN_KEYS)
+      requireConfirmed(data)
+      return {
+        action: 'storageClean',
+        categories: parseGpuiCleanCategories(data.categories),
+        expectedRevision: parseExpectedRevision(data),
+        expectedBytes: parseExpectedNonNegInt(data, 'expectedBytes'),
+        expectedFileCount: parseExpectedNonNegInt(data, 'expectedFileCount'),
+      }
     case 'resetProjectConsent':
       checkAllowedKeys(data, MUTATION_KEYS)
       requireConfirmed(data)
@@ -393,8 +468,14 @@ export class AdminService {
   private projectByHandle = new Map<string, BoundProjectConsent>()
   private artifactRevision = 0
   private artifactById = new Map<string, WireArtifactConsent>()
+  private readonly storage: AdminStorageController
 
-  constructor(private readonly ctx: ServiceContext) {}
+  constructor(
+    private readonly ctx: ServiceContext,
+    options?: AdminServiceOptions,
+  ) {
+    this.storage = new AdminStorageController(options)
+  }
 
   async handle(_id: number, _token: number, data: unknown): Promise<WireAdminResponse> {
     if (this.closed) throw new PreviewError('operation_restricted')
@@ -416,6 +497,22 @@ export class AdminService {
         const raw = await this.ctx.port.request('sessions.archivedStats', undefined)
         return { action: 'storageStats', stats: projectArchivedStats(raw) }
       }
+      case 'storageScan': {
+        const { revision, scan } = await this.storage.scan(this.ctx.profile)
+        return { action: 'storageScan', revision, scan }
+      }
+      case 'storageClean': {
+        const { revision, result, scan } = await this.storage.clean(
+          this.ctx.profile,
+          req.categories,
+          {
+            expectedRevision: req.expectedRevision,
+            expectedBytes: req.expectedBytes,
+            expectedFileCount: req.expectedFileCount,
+          },
+        )
+        return { action: 'storageClean', revision, result, scan }
+      }
     }
   }
 
@@ -432,6 +529,7 @@ export class AdminService {
     this.closed = true
     this.projectByHandle.clear()
     this.artifactById.clear()
+    this.storage.close()
   }
 
   private async loadProjectConsents<T extends 'projectConsents' | 'resetProjectConsent'>(

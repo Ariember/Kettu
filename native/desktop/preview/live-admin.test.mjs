@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import path from 'node:path'
+import { verifyLiveAdminStorage } from './live-admin-storage.test.mjs'
 
 const SECRET_HOME = '/Users/secret-owner-991/private-vault'
 const SECRET_API_KEY = 'sk-admin-canary-44810'
@@ -356,6 +357,9 @@ export async function verifyLiveAdmin(AdminService) {
     name: 'PreviewError',
     code: 'operation_restricted',
   })
+
+  // 8. Controlled GPUI profile storage scan & safe regenerable cache cleanup.
+  await verifyLiveAdminStorage(AdminService)
 }
 
 if (import.meta.main) {
