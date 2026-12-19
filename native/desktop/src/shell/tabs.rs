@@ -922,6 +922,7 @@ mod tests {
             Pane::Swarm,
             Pane::Artifacts,
             Pane::Deck,
+            Pane::Devices,
             Pane::SideChat,
             Pane::Requests,
         ];

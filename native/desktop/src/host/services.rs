@@ -16,6 +16,7 @@ enum Service {
     Board,
     Bots,
     Commands,
+    Devices,
     Drafts,
     Files,
     Git,
@@ -119,6 +120,7 @@ impl Workbench {
             Service::Board => self.receive_board(id, token, result, window, cx),
             Service::Bots => self.receive_bots(id, token, result, window, cx),
             Service::Commands => self.receive_commands(id, token, result, window, cx),
+            Service::Devices => self.receive_devices(id, token, result, window, cx),
             Service::Drafts => self.receive_drafts(id, token, result, window, cx),
             Service::Files => self.receive_files(id, token, result, window, cx),
             Service::Git => self.receive_git(id, token, result, window, cx),
@@ -199,6 +201,7 @@ impl Workbench {
         self.live_sharing = Default::default();
         self.disconnect_remote();
         self.disconnect_rd();
+        self.disconnect_devices();
     }
 }
 
@@ -266,6 +269,7 @@ mod tests {
             ("sideagents", Service::Sideagents),
             ("admin", Service::Admin),
             ("commands", Service::Commands),
+            ("devices", Service::Devices),
             ("rewind", Service::Rewind),
             ("queueundo", Service::Queueundo),
             ("board", Service::Board),

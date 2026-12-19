@@ -52,6 +52,18 @@ fn should_leave_rd(from_page: Page, from_settings: bool, to_page: Page, to_setti
         && (to_page != Page::RemoteDesktop || (!from_settings && to_settings))
 }
 
+fn should_leave_chat_session(
+    from_page: Page,
+    from_settings: bool,
+    from_session: usize,
+    to_page: Page,
+    to_settings: bool,
+    to_session: usize,
+) -> bool {
+    from_session != to_session
+        || (from_page == Page::Chat && (to_page != Page::Chat || (!from_settings && to_settings)))
+}
+
 impl Workbench {
     fn page_available(&self, page: Page) -> bool {
         page_available(page, self.live.is_some(), self.is_remote_workspace())
@@ -175,8 +187,22 @@ impl Workbench {
         ) {
             self.leave_rd(cx);
         }
+        if should_leave_chat_session(
+            self.page,
+            self.overlay == Some(Overlay::Settings),
+            self.active,
+            page,
+            settings_section.is_some(),
+            place.session,
+        ) {
+            self.clear_live_device_view();
+            self.on_active_session_changed();
+        }
         if live && self.page == Page::Overview && self.live_tasks.visible {
             self.flush_live_tasks_for_history(cx);
+        }
+        if self.overlay == Some(Overlay::Settings) {
+            self.cancel_live_sync(Some(window), cx);
         }
         self.sidebar.close_popups();
         self.sidebar.peek.clear();
@@ -250,6 +276,17 @@ impl Workbench {
                 true,
             ) {
                 self.leave_rd(cx);
+            }
+            if should_leave_chat_session(
+                self.page,
+                self.overlay == Some(Overlay::Settings),
+                self.active,
+                self.page,
+                true,
+                self.active,
+            ) {
+                self.clear_live_device_view();
+                self.on_active_session_changed();
             }
             if self.overlay != Some(Overlay::Settings) {
                 let current = self.place();
@@ -343,6 +380,7 @@ impl Workbench {
         let closing_settings = self.overlay == Some(Overlay::Settings);
         if closing_settings {
             self.commit_live_settings_inputs(window, cx);
+            self.cancel_live_sync(Some(window), cx);
             let current = self.place();
             let hint = self.place_title_hint(&current);
             self.history.push(current, hint);
@@ -966,6 +1004,74 @@ mod tests {
             false,
             Page::RemoteDesktop,
             false
+        ));
+    }
+
+    #[test]
+    fn leaving_chat_session_clears_device_preview_and_pending_terminal_confirm() {
+        assert!(should_leave_chat_session(
+            Page::Chat,
+            false,
+            0,
+            Page::Chat,
+            false,
+            1
+        ));
+        assert!(should_leave_chat_session(
+            Page::Chat,
+            false,
+            0,
+            Page::Overview,
+            false,
+            0
+        ));
+        assert!(should_leave_chat_session(
+            Page::Chat,
+            false,
+            0,
+            Page::Chat,
+            true,
+            0
+        ));
+        assert!(!should_leave_chat_session(
+            Page::Chat,
+            false,
+            0,
+            Page::Chat,
+            false,
+            0
+        ));
+        assert!(!should_leave_chat_session(
+            Page::Chat,
+            true,
+            0,
+            Page::Chat,
+            true,
+            0
+        ));
+        assert!(!should_leave_chat_session(
+            Page::Chat,
+            true,
+            0,
+            Page::Chat,
+            false,
+            0
+        ));
+        assert!(!should_leave_chat_session(
+            Page::Overview,
+            false,
+            0,
+            Page::Usage,
+            false,
+            0
+        ));
+        assert!(should_leave_chat_session(
+            Page::Overview,
+            false,
+            0,
+            Page::Chat,
+            false,
+            2
         ));
     }
 

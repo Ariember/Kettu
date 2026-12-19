@@ -87,7 +87,6 @@ impl Item {
             Some(tab) => tab.label(t),
             None => match self.id {
                 "surface-browser" => t.tr("Page", "网页"),
-                "surface-devices" => t.tr("Mobile device", "移动设备"),
                 _ => t.tr("Computer", "电脑"),
             },
         }
@@ -98,7 +97,6 @@ impl Item {
             Some(tab) => tab.icon(),
             None => match self.id {
                 "surface-browser" => "BrowserIcon",
-                "surface-devices" => "ComputerPhoneSyncIcon",
                 _ => "ComputerIcon",
             },
         }
@@ -138,7 +136,17 @@ impl Availability {
         let mut push = |id, tab, key, off| items.push(Item { id, tab, key, off });
         push("surface-terminal", Some(Pane::Terminal), Some("T"), project);
         push("surface-browser", None, None, Some(Unsupported));
-        push("surface-devices", None, None, first.or(Some(Unsupported)));
+        let devices_off = if self.live && !self.remote {
+            first
+        } else {
+            first.or(Some(Unsupported))
+        };
+        push(
+            "surface-devices",
+            Some(Pane::Devices),
+            Some("D"),
+            devices_off,
+        );
         if self.live && !self.remote && !self.project {
             push("surface-open-project", Some(Pane::Files), Some("F"), None);
         } else {
@@ -168,7 +176,7 @@ impl Availability {
         }
         if self.live {
             // Keep the native picker limited to working tools. The preview's
-            // disabled page and device rows have no live panel behind them, and
+            // disabled page and computer rows have no live panel behind them, and
             // remote host windows hide tools that open local machine resources.
             items.retain(|item| {
                 item.tab
@@ -748,11 +756,12 @@ mod tests {
             ..EMPTY
         }
         .items();
-        for tab in [Pane::SideChat, Pane::Requests] {
+        for tab in [Pane::Devices, Pane::SideChat, Pane::Requests] {
             let item = items.iter().find(|i| i.tab == Some(tab)).unwrap();
             assert_eq!(item.off, None);
             assert_eq!(selection(&items, Some(tab), "enter"), Some(tab));
         }
+        assert_eq!(selection(&items, None, "d"), Some(Pane::Devices));
         assert_eq!(selection(&items, None, "r"), Some(Pane::Requests));
         assert!(items.iter().all(|item| item.tab.is_some()));
         assert_eq!(selection(&items, None, "a"), Some(Pane::Artifacts));
@@ -785,9 +794,14 @@ mod tests {
             ..EMPTY
         }
         .items();
-        for tab in [Pane::SideChat, Pane::Requests] {
+        for tab in [Pane::Devices, Pane::SideChat, Pane::Requests] {
             assert_eq!(selection(&draft, Some(tab), "enter"), None);
         }
+        assert_eq!(selection(&draft, None, "d"), None);
+        assert!(
+            draft.iter().any(|item| item.tab == Some(Pane::Devices)
+                && item.off == Some(Unavailable::FirstMessage))
+        );
         assert_eq!(selection(&draft, None, "home"), Some(Pane::Files));
         assert_eq!(selection(&draft, None, "a"), Some(Pane::Artifacts));
         assert_eq!(selection(&draft, None, "end"), Some(Pane::Artifacts));
@@ -879,6 +893,7 @@ mod tests {
                 Pane::Deck
             ]
         );
+        assert_eq!(selection(&demo, None, "d"), None);
         assert_eq!(selection(&demo, None, "r"), None);
         assert_eq!(selection(&demo, None, "end"), Some(Pane::Deck));
         assert_eq!(child_index(&demo, demo.len() - 1), demo.len() + 2);
@@ -948,7 +963,13 @@ mod tests {
         ] {
             assert!(pane.available_in_remote(), "{pane:?} should work in remote");
         }
-        for pane in [Pane::Board, Pane::Swarm, Pane::Artifacts, Pane::Deck] {
+        for pane in [
+            Pane::Board,
+            Pane::Swarm,
+            Pane::Artifacts,
+            Pane::Deck,
+            Pane::Devices,
+        ] {
             assert!(
                 !pane.available_in_remote(),
                 "{pane:?} must be disabled in remote"
@@ -981,8 +1002,10 @@ mod tests {
         assert_eq!(selection(&remote_ready, None, "f"), Some(Pane::Files));
         assert_eq!(selection(&remote_ready, None, "g"), Some(Pane::Git));
         assert_eq!(selection(&remote_ready, None, "r"), Some(Pane::Requests));
+        assert_eq!(selection(&remote_ready, None, "d"), None);
         assert_eq!(selection(&remote_ready, None, "b"), None);
         assert_eq!(selection(&remote_ready, None, "a"), None);
+        assert!(!remote_ready.iter().any(|i| i.tab == Some(Pane::Devices)));
         assert!(!remote_ready.iter().any(|i| i.tab == Some(Pane::Deck)));
         assert!(!remote_ready.iter().any(|i| i.tab == Some(Pane::Diff)));
         assert_eq!(selection(&remote_ready, None, "home"), Some(Pane::Terminal));

@@ -308,6 +308,10 @@ pub(crate) fn remote_pane_unavailable_notice(tab: Pane, t: crate::ui::Theme) -> 
             "Local artifacts are unavailable in a remote host window.",
             "远端主机窗口暂不支持本机产物。",
         ),
+        Pane::Devices => t.tr(
+            "Mobile devices are unavailable in a remote host window.",
+            "远端主机窗口暂不支持移动设备。",
+        ),
         _ => t.tr(
             "This feature is unavailable in a remote host window.",
             "远端主机窗口暂不支持此功能。",
@@ -317,6 +321,14 @@ pub(crate) fn remote_pane_unavailable_notice(tab: Pane, t: crate::ui::Theme) -> 
 
 fn should_ensure_live_diff_git(live: bool, on_chat: bool, pane: Option<Pane>) -> bool {
     live && on_chat && pane == Some(Pane::Diff)
+}
+
+fn devices_pane_allowed(live: bool, remote: bool, started: bool) -> bool {
+    live && !remote && started
+}
+
+fn should_clear_live_device_view(previous: Option<Pane>, next: Option<Pane>) -> bool {
+    previous == Some(Pane::Devices) && next != Some(Pane::Devices)
 }
 
 fn panel_toggle_target(
@@ -537,7 +549,11 @@ impl Workbench {
     }
 
     fn collapse_side_pane_for_floating_board(&mut self, cx: &mut Context<Self>) {
+        let leaving_devices = should_clear_live_device_view(self.pane, None);
         self.pane = None;
+        if leaving_devices {
+            self.clear_live_device_view();
+        }
         self.tab_strip.dismiss();
         self.tab_strip.used = false;
         self.sessions[self.active].panel.select(None);
@@ -724,12 +740,34 @@ impl Workbench {
             self.notice(remote_pane_unavailable_notice(tab, self.theme), cx);
             return;
         }
+        if pane == Some(Pane::Devices)
+            && !devices_pane_allowed(
+                self.live.is_some(),
+                self.is_remote_workspace(),
+                !self.sessions[self.active].messages.is_empty(),
+            )
+        {
+            self.layout.tabs_menu = false;
+            self.notice(
+                if self.live.is_some() {
+                    self.theme.tr("After the first message", "发出第一条消息后")
+                } else {
+                    self.theme.tr("Currently unavailable", "当前不可用")
+                },
+                cx,
+            );
+            return;
+        }
         if pane == Some(Pane::Terminal) && self.terminal_in_bottom() {
             self.open_bottom_terminal(cx);
             return;
         }
+        let leaving_devices = should_clear_live_device_view(self.pane, pane);
         let was_side_open = self.pane.is_some();
         self.pane = pane;
+        if leaving_devices {
+            self.clear_live_device_view();
+        }
         self.tab_strip.dismiss();
         self.tab_strip.used = pane.is_some();
         if pane.is_some() {
@@ -845,6 +883,7 @@ impl Workbench {
                 }
             }
             Pane::Deck if self.live.is_some() => self.live_artifacts.deck.clear_active(),
+            Pane::Devices => self.clear_live_device_view(),
             Pane::Git => self.close_turn_review(cx),
             _ => {}
         }
@@ -1255,10 +1294,31 @@ mod tests {
         local_only.select(Some(Pane::Board));
         local_only.select(Some(Pane::Swarm));
         local_only.select(Some(Pane::Artifacts));
+        local_only.select(Some(Pane::Devices));
         local_only.select(None);
         assert_eq!(
             panel_toggle_target(&local_only, None, false, true),
             Some(Pane::Surfaces)
         );
+    }
+
+    #[test]
+    fn devices_pane_requires_started_local_live_and_clears_on_leave() {
+        assert!(devices_pane_allowed(true, false, true));
+        assert!(!devices_pane_allowed(true, false, false));
+        assert!(!devices_pane_allowed(true, true, true));
+        assert!(!devices_pane_allowed(false, false, true));
+
+        assert!(should_clear_live_device_view(Some(Pane::Devices), None));
+        assert!(should_clear_live_device_view(
+            Some(Pane::Devices),
+            Some(Pane::Files)
+        ));
+        assert!(!should_clear_live_device_view(
+            Some(Pane::Devices),
+            Some(Pane::Devices)
+        ));
+        assert!(!should_clear_live_device_view(Some(Pane::Files), None));
+        assert!(!should_clear_live_device_view(None, Some(Pane::Devices)));
     }
 }

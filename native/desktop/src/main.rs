@@ -17,6 +17,7 @@ mod channels;
 mod commands_live;
 mod composer;
 mod deck;
+mod devices_live;
 mod drafts_live;
 mod export;
 mod files_live;
@@ -95,6 +96,7 @@ enum Page {
 enum Pane {
     Board,
     Deck,
+    Devices,
     Files,
     Git,
     Diff,
@@ -282,6 +284,7 @@ struct Workbench {
     live_board: board_live::State,
     live_bots: bots_live::State,
     live_commands: commands_live::State,
+    live_devices: devices_live::State,
     live_drafts: drafts_live::State,
     live_files: files_live::State,
     live_git: git_live::State,
@@ -433,6 +436,7 @@ impl Workbench {
             live_board: Default::default(),
             live_bots: Default::default(),
             live_commands: Default::default(),
+            live_devices: Default::default(),
             live_drafts: Default::default(),
             live_files: Default::default(),
             live_git: Default::default(),

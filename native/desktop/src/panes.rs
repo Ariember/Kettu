@@ -172,6 +172,69 @@ impl Workbench {
             .into_any_element()
     }
 
+    fn render_unavailable_devices_pane(
+        &self,
+        after_first_message: bool,
+        width: f32,
+        height: f32,
+    ) -> AnyElement {
+        let t = self.theme;
+        let (title, detail) = if after_first_message {
+            (
+                t.tr("Available after the first message", "发出第一条消息后可用"),
+                t.tr(
+                    "Send a message to start the session and use this pane.",
+                    "发送消息开始会话后，即可使用此面板。",
+                ),
+            )
+        } else {
+            (
+                t.tr("Currently unavailable", "当前不可用"),
+                t.tr(
+                    "Mobile devices are available only in a started local live session.",
+                    "移动设备仅在已开始的本机实时会话中可用。",
+                ),
+            )
+        };
+        crate::ui::col()
+            .w(px(width.max(1.0)))
+            .h(px(height.max(1.0)))
+            .bg(t.c("bg-surface"))
+            .items_center()
+            .justify_center()
+            .text_center()
+            .gap(px(6.0))
+            .p(px(24.0))
+            .child(
+                crate::ui::row()
+                    .h(px(24.0))
+                    .mb(px(6.0))
+                    .child(crate::ui::icon(
+                        Pane::Devices.icon(),
+                        20.0,
+                        t.c("text-disabled"),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(t.ui))
+                    .line_height(px(20.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.c("text-primary"))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .max_w(px(280.0))
+                    .whitespace_normal()
+                    .text_size(px(t.ui - 0.5))
+                    .line_height(px(19.0))
+                    .text_color(t.c("text-tertiary"))
+                    .child(detail),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn render_pane_content(
         &mut self,
         pane: Pane,
@@ -187,11 +250,20 @@ impl Workbench {
                 other if self.is_remote_workspace() && !other.available_in_remote() => {
                     return self.render_remote_unavailable_pane(other, width, height);
                 }
+                Pane::Devices => {
+                    if self.sessions[self.active].messages.is_empty() {
+                        return self.render_unavailable_devices_pane(true, width, height);
+                    }
+                    return self.render_live_devices(width, height, window, cx);
+                }
                 _ => {}
             }
         }
         if pane == Pane::Diff {
             return self.render_working_diff(cx);
+        }
+        if pane == Pane::Devices {
+            return self.render_unavailable_devices_pane(false, width, height);
         }
         // A reply preview has no project binding. Never seed a demo workspace
         // or open a local file to render adapter-provided diffs.
@@ -215,6 +287,7 @@ impl Workbench {
 
         match pane {
             Pane::Diff => unreachable!("working file previews have no demo project"),
+            Pane::Devices => unreachable!("mobile devices require a started local live session"),
             Pane::Surfaces => self.render_surfaces(width, height, window, cx),
             Pane::Artifacts => artifacts::content(self, width, height, window, cx),
             Pane::Requests => self.render_requests(width, height, cx),
@@ -332,7 +405,7 @@ mod tests {
             assert_eq!(pane_project_key(&session, pane, true), "/wt/task/sub");
             assert_eq!(pane_project_key(&session, pane, false), "/repo/main");
         }
-        for pane in [Pane::Board, Pane::Artifacts, Pane::Deck] {
+        for pane in [Pane::Board, Pane::Artifacts, Pane::Deck, Pane::Devices] {
             assert_eq!(pane_project_key(&session, pane, true), "/repo/main");
         }
 
@@ -349,5 +422,9 @@ mod tests {
         }
         assert_eq!(pane_project_key(&session, Pane::Board, true), "/repo/main");
         assert_eq!(pane_project_key(&session, Pane::Deck, true), "/repo/main");
+        assert_eq!(
+            pane_project_key(&session, Pane::Devices, true),
+            "/repo/main"
+        );
     }
 }
