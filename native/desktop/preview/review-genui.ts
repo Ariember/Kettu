@@ -1,6 +1,7 @@
 // Pure internal projection & validation helpers for in-session GenUI (`GenUiEntry`) cards.
 // Tier-1 declarative specs project to structured display rows and safe editable controls.
-// Tier-2 HTML cards NEVER execute or expose raw HTML source: only sanitized fallback text + dismiss.
+// Tier-2 HTML cards NEVER expose raw HTML source in thread projections: only sanitized fallback
+// text + dismiss, while binding an irreversible digest of HTML and state for explicit local open.
 import {
   evalGenUiCondition,
   evalGenUiExpr,
@@ -1115,6 +1116,11 @@ export function projectGenUiEntry(
             ? 'Dismissed'
             : 'Error / expired'
 
+  const htmlDigest =
+    entry.mode === 'html' && typeof entry.html === 'string'
+      ? computeDigest({ kind: 'genui_html_source', html: entry.html })
+      : null
+
   const digest = computeDigest({
     kind: entry.kind,
     id: entry.id,
@@ -1124,8 +1130,10 @@ export function projectGenUiEntry(
     title: entry.title,
     state: stateObj,
     submission: entry.submission ?? null,
-    // Bind spec structure for spec cards; for HTML cards bind only metadata & fallback, never raw html size/script.
+    // Bind spec structure for spec cards; for HTML cards bind an irreversible HTML hash plus
+    // metadata & fallback, never leaking raw HTML source into the projected payload.
     spec: entry.mode === 'spec' ? (entry.spec ?? null) : null,
+    htmlDigest,
     fallbackMarkdown: entry.mode === 'html' ? (entry.fallbackMarkdown ?? null) : null,
   })
 

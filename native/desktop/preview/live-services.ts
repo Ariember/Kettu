@@ -1,5 +1,6 @@
 // Each service translates a small set of validated UI actions. No host method name,
 // session key, filesystem root or account object is accepted directly from the wire.
+import { platform as localPlatform } from 'node:process'
 import type { HostEvent } from '@shared/agent-host'
 import type { Locale } from '@shared/locale'
 import type { SessionView, ThreadEntry } from '@shared/thread'
@@ -314,7 +315,12 @@ export class LiveServices {
       case 'recovery':
         return new RecoveryService(context)
       case 'review':
-        return new ReviewService(context)
+        return new ReviewService(
+          context,
+          !this.remote && runtime && localPlatform === 'win32'
+            ? { allowLocalHtmlWindow: true }
+            : undefined,
+        )
       case 'handoff':
         return new HandoffService(context)
       case 'turnundo':

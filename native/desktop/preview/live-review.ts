@@ -6,6 +6,15 @@ import { GENUI_KEY_PATTERN } from '@shared/genui'
 import { PortRequestError } from '@shared/port-rpc'
 import type { ThreadEntry } from '@shared/thread'
 import type { ServiceContext } from './live-services'
+import {
+  LiveReviewHtmlManager,
+  parseHtmlReviewRequest,
+  type LiveReviewHtmlOptions,
+  type ParsedHtmlReviewRequest,
+  type WireGenUiHtmlAnswerResult,
+  type WireGenUiHtmlCancelResult,
+  type WireGenUiHtmlOpenResult,
+} from './live-review-html'
 import { parseEntryId, PreviewError, toSafeErrorCode } from './protocol'
 import { parseDecisionNote, parseDecisionOptionId } from './review-decisions'
 import {
@@ -63,6 +72,17 @@ export interface WireReviewResult {
   openArtifactId?: string
 }
 
+export interface ReviewServiceOptions {
+  allowLocalHtmlWindow?: boolean
+  htmlWindow?: Omit<LiveReviewHtmlOptions, 'allowLocalHtmlWindow'>
+}
+
+export type {
+  WireGenUiHtmlAnswerResult,
+  WireGenUiHtmlCancelResult,
+  WireGenUiHtmlOpenResult,
+} from './live-review-html'
+
 export interface WireGenUiPreviewResult {
   ok: true
   preview: true
@@ -90,7 +110,7 @@ interface ParsedPreviewRequest {
   state: Record<string, unknown>
 }
 
-type ParsedReviewRequest = ParsedDecideRequest | ParsedPreviewRequest
+type ParsedReviewRequest = ParsedDecideRequest | ParsedPreviewRequest | ParsedHtmlReviewRequest
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -112,6 +132,8 @@ function parseDecision(value: unknown): WireReviewDecision {
 
 function parseRequest(data: unknown): ParsedReviewRequest {
   if (!isRecord(data)) throw new PreviewError('invalid_request')
+  const htmlReq = parseHtmlReviewRequest(data)
+  if (htmlReq) return htmlReq
   if (data.action === 'preview') {
     for (const key of Object.keys(data)) {
       if (!PREVIEW_KEYS.has(key)) throw new PreviewError('unexpected_field')
@@ -228,26 +250,51 @@ function classifyHostError(error: unknown): PreviewError {
 
 export class ReviewService {
   private readonly context: ReviewServiceContext
+  private readonly htmlManager: LiveReviewHtmlManager
   private closed = false
 
-  constructor(context: ServiceContext) {
+  constructor(context: ServiceContext, options?: ReviewServiceOptions) {
     this.context = context as ReviewServiceContext
+    this.htmlManager = new LiveReviewHtmlManager({
+      ...options?.htmlWindow,
+      allowLocalHtmlWindow: options?.allowLocalHtmlWindow === true,
+    })
   }
 
   async close(): Promise<void> {
     this.closed = true
+    this.htmlManager.close()
   }
 
   async handle(
     id: number,
     _token: number,
     data: unknown,
-  ): Promise<WireReviewResult | WireGenUiPreviewResult> {
+  ): Promise<
+    | WireReviewResult
+    | WireGenUiPreviewResult
+    | WireGenUiHtmlOpenResult
+    | WireGenUiHtmlAnswerResult
+    | WireGenUiHtmlCancelResult
+  > {
     if (this.closed) throw new PreviewError('request_failed')
     const req = parseRequest(data)
 
     if (typeof this.context.reviewEntry !== 'function') {
       throw new PreviewError('operation_restricted')
+    }
+
+    if (req.action === 'cancelHtml') {
+      return this.htmlManager.cancel({ rowId: id, req })
+    }
+
+    if (req.action === 'openHtml' || req.action === 'answerHtml') {
+      if (!this.htmlManager.isAllowed()) {
+        throw new PreviewError('operation_restricted')
+      }
+      if (req.action === 'answerHtml' && !req.confirmed) {
+        throw new PreviewError('operation_restricted')
+      }
     }
 
     const sessionId = this.context.session(id)
@@ -262,6 +309,59 @@ export class ReviewService {
 
     if (projected.review.digest !== req.digest) {
       throw new PreviewError('conflict')
+    }
+
+    if (req.action === 'openHtml') {
+      return this.htmlManager.open({
+        rowId: id,
+        sessionId,
+        anchor: req.anchor,
+        entryId,
+        entry,
+        projected: projected.review,
+        req,
+      })
+    }
+
+    if (req.action === 'answerHtml') {
+      const verified = this.htmlManager.consumeForAnswer({
+        rowId: id,
+        sessionId,
+        anchor: req.anchor,
+        entryId,
+        entry,
+        projected: projected.review,
+        req,
+      })
+      try {
+        if (verified.kind === 'save') {
+          await this.context.port.request('genui.saveState', {
+            sessionId,
+            entryId,
+            state: verified.state,
+          })
+        } else if (verified.kind === 'submit') {
+          await this.context.port.request('genui.submit', {
+            sessionId,
+            entryId,
+            action: verified.action,
+            ...(verified.label !== undefined ? { label: verified.label } : {}),
+            ...(verified.summary !== undefined ? { summary: verified.summary } : {}),
+            state: verified.state,
+            ...(verified.payload !== undefined ? { payload: verified.payload } : {}),
+          })
+        } else {
+          await this.context.port.request('genui.dismiss', { sessionId, entryId })
+        }
+        return {
+          ok: true,
+          anchor: req.anchor,
+          digest: req.digest,
+          decision: verified.kind,
+        }
+      } catch (error: unknown) {
+        throw classifyHostError(error)
+      }
     }
 
     if (req.action === 'preview') {

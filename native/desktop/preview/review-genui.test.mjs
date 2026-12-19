@@ -512,6 +512,61 @@ export function verifyReviewGenUi(
     previewGenUiDraft(revealedSecretEntry, revSecProj.review.genui, { unlock: true }, helpers),
     { ok: false, code: 'operation_restricted' },
   )
+
+  // 8. Tier-2 HTML cards keep fallback + dismiss schema, never leak raw HTML,
+  // and bind an irreversible digest over both HTML source and state.
+  const htmlSecretCanary = '<script>window.__canary_html_secret_42=true</script>'
+  const htmlWaiting = {
+    kind: 'genui',
+    id: 'entry-html-digest',
+    format: 1,
+    mode: 'html',
+    title: 'Canvas inspector',
+    interaction: 'blocking',
+    status: 'waiting',
+    html: `<div>v1 ${htmlSecretCanary}</div>`,
+    fallbackMarkdown: 'Fallback text for GPUI.',
+    state: { zoom: 1 },
+    after: null,
+  }
+  const htmlProj1 = projectGenUiEntry(htmlWaiting, helpers)
+  const htmlProj1Json = JSON.stringify(htmlProj1)
+  assert.ok(!htmlProj1Json.includes('__canary_html_secret_42'), 'raw HTML must never leak')
+  assert.ok(!htmlProj1Json.includes('<script>'), 'raw HTML tags must never leak')
+  assert.equal(htmlProj1.review.genui.mode, 'html')
+  assert.equal(htmlProj1.review.status, 'pending')
+  assert.equal(htmlProj1.review.preview, 'Fallback text for GPUI.')
+  assert.equal(htmlProj1.review.unsupported, 'unsupported_kind')
+  assert.deepEqual(
+    htmlProj1.review.actions.map((a) => a.id),
+    ['dismiss'],
+  )
+
+  // Changing only entry.html must change digest without leaking the HTML.
+  const htmlProj2 = projectGenUiEntry(
+    { ...htmlWaiting, html: `<div>v2 ${htmlSecretCanary}</div>` },
+    helpers,
+  )
+  assert.notEqual(htmlProj2.review.digest, htmlProj1.review.digest)
+  assert.ok(!JSON.stringify(htmlProj2).includes('__canary_html_secret_42'))
+
+  // Changing only entry.state must also change digest.
+  const htmlProj3 = projectGenUiEntry({ ...htmlWaiting, state: { zoom: 2 } }, helpers)
+  assert.notEqual(htmlProj3.review.digest, htmlProj1.review.digest)
+
+  // Active passive HTML card also exposes dismiss and html mode; settled card exposes no actions.
+  const htmlActive = projectGenUiEntry(
+    { ...htmlWaiting, interaction: 'passive', status: 'active' },
+    helpers,
+  )
+  assert.equal(htmlActive.review.status, 'info')
+  assert.equal(htmlActive.review.genui.mode, 'html')
+  assert.deepEqual(
+    htmlActive.review.actions.map((a) => a.id),
+    ['dismiss'],
+  )
+  const htmlSubmitted = projectGenUiEntry({ ...htmlWaiting, status: 'submitted' }, helpers)
+  assert.deepEqual(htmlSubmitted.review.actions, [])
 }
 
 if (import.meta.main) {

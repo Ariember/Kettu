@@ -1670,6 +1670,471 @@ export async function verifyLiveReview(ReviewService, projectReviewEntry, PortRe
     { name: 'PreviewError', code: 'operation_restricted' },
   )
 
+  // 9. Tier-2 HTML window actions (openHtml / answerHtml / cancelHtml):
+  // Default ReviewService without explicit local Windows authorization rejects HTML window actions.
+  await assert.rejects(
+    () =>
+      service.handle(0, 61, {
+        action: 'openHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        theme: 'dark',
+        locale: 'zh',
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () =>
+      service.handle(0, 62, {
+        action: 'cancelHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        handle: 'a'.repeat(64),
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  // Generic decide must never accept HTML window fields or execute HTML save/submit.
+  await assert.rejects(
+    () =>
+      service.handle(0, 63, {
+        action: 'decide',
+        anchor: genuiHtml.anchor,
+        decision: 'dismiss',
+        digest: genuiHtml.projected.review.digest,
+        handle: 'a'.repeat(64),
+      }),
+    { name: 'PreviewError', code: 'unexpected_field' },
+  )
+
+  // Authorized local Windows ReviewService supports openHtml -> cancelHtml / save / submit / dismiss.
+  let htmlNow = 2_000_000
+  let htmlCurrentSession = sessionId
+  const htmlCalls = []
+  let htmlFailNext = null
+  const htmlStubCodec = {
+    buildGenUiWindow(input) {
+      return {
+        document: `<!doctype html><html><body>stub:${input.theme}:${input.locale}</body></html>`,
+        bridgeToken: '9'.repeat(64),
+      }
+    },
+    parseGenUiWindowResult(raw) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+      if (raw.kind === 'cancel' || raw.kind === 'dismiss') return { kind: raw.kind }
+      if (raw.kind === 'save' && raw.state && typeof raw.state === 'object') {
+        return { kind: 'save', state: raw.state }
+      }
+      if (
+        raw.kind === 'submit' &&
+        typeof raw.action === 'string' &&
+        raw.state &&
+        typeof raw.state === 'object'
+      ) {
+        return {
+          kind: 'submit',
+          action: raw.action,
+          ...(raw.label !== undefined ? { label: raw.label } : {}),
+          ...(raw.summary !== undefined ? { summary: raw.summary } : {}),
+          state: raw.state,
+          ...(raw.payload !== undefined ? { payload: raw.payload } : {}),
+        }
+      }
+      return null
+    },
+  }
+  const htmlService = new ReviewService(
+    {
+      port: {
+        async request(method, params) {
+          htmlCalls.push([method, params])
+          if (htmlFailNext) {
+            const err = htmlFailNext
+            htmlFailNext = null
+            throw err
+          }
+          return undefined
+        },
+      },
+      session(id) {
+        if (id !== 0) throw new Error('unknown row')
+        return htmlCurrentSession
+      },
+      reviewEntry(id, anchor) {
+        if (id !== 0) return undefined
+        return entries.get(anchor)
+      },
+    },
+    {
+      allowLocalHtmlWindow: true,
+      htmlWindow: {
+        now: () => htmlNow,
+        ttlMs: 30_000,
+        maxHandles: 4,
+        codec: htmlStubCodec,
+      },
+    },
+  )
+
+  const openSave = await htmlService.handle(0, 70, {
+    action: 'openHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    theme: 'dark',
+    locale: 'zh',
+  })
+  assert.equal(openSave.ok, true)
+  assert.equal(openSave.window, true)
+  assert.equal(openSave.anchor, genuiHtml.anchor)
+  assert.equal(openSave.digest, genuiHtml.projected.review.digest)
+  assert.match(openSave.handle, /^[a-f0-9]{64}$/)
+  assert.equal(openSave.bridgeToken, '9'.repeat(64))
+  assert.ok(openSave.document.includes('stub:dark:zh'))
+  assert.equal(htmlCalls.length, 0, 'openHtml must not call host RPC')
+
+  // Unconfirmed answerHtml is rejected without calling host RPC or consuming handle.
+  await assert.rejects(
+    () =>
+      htmlService.handle(0, 71, {
+        action: 'answerHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        handle: openSave.handle,
+        confirmed: false,
+        result: { kind: 'save', state: { draft: 'v1' } },
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  assert.equal(htmlCalls.length, 0)
+
+  // Confirmed save dispatches genui.saveState and consumes handle once.
+  const ansSave = await htmlService.handle(0, 72, {
+    action: 'answerHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    handle: openSave.handle,
+    confirmed: true,
+    result: { kind: 'save', state: { draft: 'v1' } },
+  })
+  assert.deepEqual(ansSave, {
+    ok: true,
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    decision: 'save',
+  })
+  assert.deepEqual(htmlCalls.at(-1), [
+    'genui.saveState',
+    { sessionId, entryId: 'entry-genui-html', state: { draft: 'v1' } },
+  ])
+  await assert.rejects(
+    () =>
+      htmlService.handle(0, 73, {
+        action: 'answerHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        handle: openSave.handle,
+        confirmed: true,
+        result: { kind: 'save', state: { draft: 'v2' } },
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Confirmed submit forwards validated action, label, summary, state, and payload to genui.submit.
+  const openSubmit = await htmlService.handle(0, 74, {
+    action: 'openHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    theme: 'light',
+    locale: 'en',
+  })
+  const ansSubmit = await htmlService.handle(0, 75, {
+    action: 'answerHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    handle: openSubmit.handle,
+    confirmed: true,
+    result: {
+      kind: 'submit',
+      action: 'apply_chart',
+      label: 'Apply chart',
+      summary: 'Applied range 7d',
+      state: { range: '7d' },
+      payload: { confirmedCount: 3 },
+    },
+  })
+  assert.deepEqual(ansSubmit, {
+    ok: true,
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    decision: 'submit',
+  })
+  assert.deepEqual(htmlCalls.at(-1), [
+    'genui.submit',
+    {
+      sessionId,
+      entryId: 'entry-genui-html',
+      action: 'apply_chart',
+      label: 'Apply chart',
+      summary: 'Applied range 7d',
+      state: { range: '7d' },
+      payload: { confirmedCount: 3 },
+    },
+  ])
+
+  // Confirmed dismiss via answerHtml dispatches genui.dismiss.
+  const openDismiss = await htmlService.handle(0, 76, {
+    action: 'openHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    theme: 'dark',
+    locale: 'zh',
+  })
+  const ansDismiss = await htmlService.handle(0, 77, {
+    action: 'answerHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    handle: openDismiss.handle,
+    confirmed: true,
+    result: { kind: 'dismiss' },
+  })
+  assert.deepEqual(ansDismiss, {
+    ok: true,
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    decision: 'dismiss',
+  })
+  assert.deepEqual(htmlCalls.at(-1), ['genui.dismiss', { sessionId, entryId: 'entry-genui-html' }])
+
+  // cancelHtml releases handle with zero host calls and invalidates later answerHtml.
+  const openCancel = await htmlService.handle(0, 78, {
+    action: 'openHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    theme: 'dark',
+    locale: 'zh',
+  })
+  const callsBeforeCancel = htmlCalls.length
+  const cancelRes = await htmlService.handle(0, 79, {
+    action: 'cancelHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    handle: openCancel.handle,
+  })
+  assert.deepEqual(cancelRes, {
+    ok: true,
+    cancelled: true,
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+  })
+  assert.equal(htmlCalls.length, callsBeforeCancel, 'cancelHtml must never call host RPC')
+  await assert.rejects(
+    () =>
+      htmlService.handle(0, 80, {
+        action: 'answerHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        handle: openCancel.handle,
+        confirmed: true,
+        result: { kind: 'dismiss' },
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // Changing entry.html or session invalidates an open handle cleanly; host error maps safely.
+  const openStale = await htmlService.handle(0, 81, {
+    action: 'openHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    theme: 'dark',
+    locale: 'zh',
+  })
+  htmlCurrentSession = 'sess-switched'
+  await assert.rejects(
+    () =>
+      htmlService.handle(0, 82, {
+        action: 'answerHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        handle: openStale.handle,
+        confirmed: true,
+        result: { kind: 'dismiss' },
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  htmlCurrentSession = sessionId
+
+  const origHtmlEntry = entries.get(genuiHtml.anchor)
+  entries.set(genuiHtml.anchor, { ...origHtmlEntry, html: '<div>mutated</div>' })
+  await assert.rejects(
+    () =>
+      htmlService.handle(0, 83, {
+        action: 'answerHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        handle: openStale.handle,
+        confirmed: true,
+        result: { kind: 'dismiss' },
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  entries.set(genuiHtml.anchor, origHtmlEntry)
+
+  // Host RPC failure surfaces safe code without leaking secrets and does not allow handle replay.
+  htmlFailNext = makePortError(PortRequestError, {
+    code: 'not_found',
+    message: `Already answered ${SECRET}`,
+    data: { reason: 'already_answered' },
+  })
+  await assert.rejects(
+    () =>
+      htmlService.handle(0, 84, {
+        action: 'answerHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        handle: openStale.handle,
+        confirmed: true,
+        result: { kind: 'dismiss' },
+      }),
+    (err) => {
+      assert.equal(err.name, 'PreviewError')
+      assert.equal(err.code, 'permission_already_answered')
+      assert.ok(!err.message.includes(SECRET))
+      return true
+    },
+  )
+  await assert.rejects(
+    () =>
+      htmlService.handle(0, 85, {
+        action: 'answerHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        handle: openStale.handle,
+        confirmed: true,
+        result: { kind: 'dismiss' },
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+
+  // TTL expiration invalidates handle; close() clears handles and rejects subsequent calls.
+  const openExpire = await htmlService.handle(0, 86, {
+    action: 'openHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    theme: 'dark',
+    locale: 'zh',
+  })
+  htmlNow += 30_001
+  await assert.rejects(
+    () =>
+      htmlService.handle(0, 87, {
+        action: 'answerHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        handle: openExpire.handle,
+        confirmed: true,
+        result: { kind: 'dismiss' },
+      }),
+    { name: 'PreviewError', code: 'conflict' },
+  )
+  await htmlService.close()
+  await assert.rejects(
+    () =>
+      htmlService.handle(0, 88, {
+        action: 'openHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        theme: 'dark',
+        locale: 'zh',
+      }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+
+  // Real default codec (B's review-genui-window.ts) integrates cleanly with ReviewService:
+  // produces sandboxed parent-shell document + 64-hex bridgeToken, rejects invalid/extra keys,
+  // and dispatches validated submit to genui.submit.
+  const realCodecCalls = []
+  const realHtmlService = new ReviewService(
+    {
+      port: {
+        async request(method, params) {
+          realCodecCalls.push([method, params])
+          return undefined
+        },
+      },
+      session: (id) => {
+        if (id !== 0) throw new Error('unknown row')
+        return sessionId
+      },
+      reviewEntry: (id, anchor) => (id === 0 ? entries.get(anchor) : undefined),
+    },
+    { allowLocalHtmlWindow: true },
+  )
+  const realOpened = await realHtmlService.handle(0, 89, {
+    action: 'openHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    theme: 'dark',
+    locale: 'zh',
+  })
+  assert.equal(realOpened.ok, true)
+  assert.equal(realOpened.window, true)
+  assert.match(realOpened.handle, /^[a-f0-9]{64}$/)
+  assert.match(realOpened.bridgeToken, /^[a-f0-9]{64}$/)
+  assert.notEqual(realOpened.handle, realOpened.bridgeToken)
+  assert.ok(realOpened.document.includes('sandbox="allow-scripts"'))
+  assert.ok(realOpened.document.includes('Content-Security-Policy'))
+  assert.ok(!realOpened.document.includes(realOpened.handle))
+
+  // Extra unexpected field inside result is rejected by B's strict parser before host RPC.
+  await assert.rejects(
+    () =>
+      realHtmlService.handle(0, 90, {
+        action: 'answerHtml',
+        anchor: genuiHtml.anchor,
+        digest: genuiHtml.projected.review.digest,
+        handle: realOpened.handle,
+        confirmed: true,
+        result: { kind: 'submit', action: 'apply', state: { ok: true }, extra: 1 },
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  assert.equal(realCodecCalls.length, 0)
+
+  const realSubmitted = await realHtmlService.handle(0, 91, {
+    action: 'answerHtml',
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    handle: realOpened.handle,
+    confirmed: true,
+    result: {
+      kind: 'submit',
+      action: 'apply_real',
+      label: 'Apply',
+      summary: 'Confirmed via real codec',
+      state: { mode: 'pro', count: 2 },
+      payload: { approved: true },
+    },
+  })
+  assert.deepEqual(realSubmitted, {
+    ok: true,
+    anchor: genuiHtml.anchor,
+    digest: genuiHtml.projected.review.digest,
+    decision: 'submit',
+  })
+  assert.deepEqual(realCodecCalls.at(-1), [
+    'genui.submit',
+    {
+      sessionId,
+      entryId: 'entry-genui-html',
+      action: 'apply_real',
+      label: 'Apply',
+      summary: 'Confirmed via real codec',
+      state: { mode: 'pro', count: 2 },
+      payload: { approved: true },
+    },
+  ])
+  await realHtmlService.close()
+
   // Closed service rejects further actions.
   await service.close()
   await assert.rejects(
