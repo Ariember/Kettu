@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { createHash, randomUUID } from 'node:crypto'
-import { constants as fsConstants } from 'node:fs'
+import { constants as fsConstants, type Stats } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import nodePath from 'node:path'
 import { platform, stderr } from 'node:process'
@@ -460,23 +460,57 @@ export type PreviewBytesReader = (
   grant: Pick<MediaGrant, 'size' | 'mtimeMs' | 'version'>,
 ) => Promise<PreviewBytesResult>
 
-// Strict handle-verified reader inside an already host-authorized project root.
-// Walks every path segment with lstat (no symlinks, no cross-device mounts, no directory swap),
-// uses O_NOFOLLOW on POSIX, and re-verifies handle fstat identity and host grant fingerprint.
-async function readProjectPreviewBytes(
+export type RevealLocalPath = (target: string, isDirectory: boolean) => Promise<boolean>
+
+interface ResolveProjectEntryOptions {
+  allowDirectory: boolean
+  blockSensitive: boolean
+}
+
+interface ResolvedProjectEntry {
+  target: string
+  stat: Stats
+  isDirectory: boolean
+}
+
+function isFsErrorCode(error: unknown, ...codes: string[]): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string' &&
+    codes.includes((error as { code: string }).code)
+  )
+}
+
+// Resolves a relative entry strictly inside an already host-authorized project root.
+// Walks every path segment with lstat (no symlinks, no cross-device mounts, no directory swap)
+// and verifies canonical path containment.
+async function resolveProjectEntry(
   projectPath: string,
   relativePath: string,
-  limit: number,
-  grant: Pick<MediaGrant, 'size' | 'mtimeMs' | 'version'>,
-): Promise<PreviewBytesResult> {
+  options: ResolveProjectEntryOptions,
+): Promise<ResolvedProjectEntry> {
   if (
+    typeof projectPath !== 'string' ||
+    projectPath.length === 0 ||
+    projectPath.includes('\0') ||
     !nodePath.isAbsolute(projectPath) ||
     (platform === 'win32' && !/^[a-z]:[\\/]/i.test(projectPath))
   ) {
     throw new PreviewError('operation_restricted')
   }
-  const canonicalRoot = await realpath(projectPath)
-  const rootStat = await lstat(canonicalRoot)
+  let canonicalRoot: string
+  let rootStat: Stats
+  try {
+    canonicalRoot = await realpath(projectPath)
+    rootStat = await lstat(canonicalRoot)
+  } catch (error) {
+    if (isFsErrorCode(error, 'ENOENT', 'ENOTDIR')) {
+      throw new PreviewError('project_unavailable')
+    }
+    throw error
+  }
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
     throw new PreviewError('operation_restricted')
   }
@@ -492,19 +526,42 @@ async function readProjectPreviewBytes(
       throw new PreviewError('operation_restricted')
     }
     current = nodePath.join(current, segment)
-    currentStat = await lstat(current)
+    try {
+      currentStat = await lstat(current)
+    } catch (error) {
+      if (isFsErrorCode(error, 'ENOENT', 'ENOTDIR')) {
+        throw new PreviewError('not_found')
+      }
+      throw error
+    }
     if (currentStat.isSymbolicLink() || currentStat.dev !== rootStat.dev) {
       throw new PreviewError('operation_restricted')
     }
     const isLast = i === segments.length - 1
-    if (isLast ? !currentStat.isFile() : !currentStat.isDirectory()) {
+    if (isLast) {
+      if (options.allowDirectory) {
+        if (!currentStat.isFile() && !currentStat.isDirectory()) {
+          throw new PreviewError('operation_restricted')
+        }
+      } else if (!currentStat.isFile()) {
+        throw new PreviewError('operation_restricted')
+      }
+    } else if (!currentStat.isDirectory()) {
       throw new PreviewError('operation_restricted')
     }
   }
   if (!isInside(current, canonicalRoot, platform)) {
     throw new PreviewError('operation_restricted')
   }
-  const canonicalTarget = await realpath(current)
+  let canonicalTarget: string
+  try {
+    canonicalTarget = await realpath(current)
+  } catch (error) {
+    if (isFsErrorCode(error, 'ENOENT', 'ENOTDIR')) {
+      throw new PreviewError('not_found')
+    }
+    throw error
+  }
   if (
     !samePath(canonicalTarget, current, platform) ||
     !isInside(canonicalTarget, canonicalRoot, platform)
@@ -512,9 +569,30 @@ async function readProjectPreviewBytes(
     throw new PreviewError('operation_restricted')
   }
   const realRel = nodePath.relative(canonicalRoot, canonicalTarget).replace(/\\/g, '/')
-  if (!safePath(realRel) || sensitiveFile.test(realRel)) {
+  if (!safePath(realRel) || (options.blockSensitive && sensitiveFile.test(realRel))) {
     throw new PreviewError('operation_restricted')
   }
+  return {
+    target: canonicalTarget,
+    stat: currentStat,
+    isDirectory: currentStat.isDirectory(),
+  }
+}
+
+// Strict handle-verified reader inside an already host-authorized project root.
+// Reuses resolveProjectEntry, opens with O_NOFOLLOW on POSIX, and re-verifies
+// handle fstat identity and host grant fingerprint.
+async function readProjectPreviewBytes(
+  projectPath: string,
+  relativePath: string,
+  limit: number,
+  grant: Pick<MediaGrant, 'size' | 'mtimeMs' | 'version'>,
+): Promise<PreviewBytesResult> {
+  const { target: canonicalTarget, stat: currentStat } = await resolveProjectEntry(
+    projectPath,
+    relativePath,
+    { allowDirectory: false, blockSensitive: true },
+  )
   const flags =
     fsConstants.O_RDONLY |
     (platform !== 'win32' && typeof fsConstants.O_NOFOLLOW === 'number'
@@ -557,13 +635,21 @@ async function readProjectPreviewBytes(
 interface Confirmation {
   projectPath: string
   path: string
+  permanently: boolean
   nonce: string
   expires: number
 }
 
 export interface FilesServiceOptions {
   readBytes?: PreviewBytesReader
+  allowLocalFileActions?: boolean
+  revealPath?: RevealLocalPath
   onUnwatchError?: (code: SafeErrorCode) => void
+}
+
+async function defaultRevealLocalPath(target: string, isDirectory: boolean): Promise<boolean> {
+  const { revealLocalPath } = await import('./live-file-actions')
+  return revealLocalPath(target, isDirectory)
 }
 
 function defaultReportUnwatchError(code: SafeErrorCode): void {
@@ -576,6 +662,8 @@ export class FilesService {
   private readonly pendingUnwatch = new Set<string>()
   private readonly unwatching = new Map<string, Promise<void>>()
   private readonly readBytes: PreviewBytesReader
+  private readonly allowLocalFileActions: boolean
+  private readonly revealPath: RevealLocalPath
   private readonly reportUnwatchError: (code: SafeErrorCode) => void
   private closed = false
 
@@ -584,6 +672,8 @@ export class FilesService {
     options: FilesServiceOptions = {},
   ) {
     this.readBytes = options.readBytes ?? readProjectPreviewBytes
+    this.allowLocalFileActions = options.allowLocalFileActions === true
+    this.revealPath = options.revealPath ?? defaultRevealLocalPath
     this.reportUnwatchError = options.onUnwatchError ?? defaultReportUnwatchError
   }
 
@@ -976,29 +1066,79 @@ export class FilesService {
           return { paths: copies }
         }
         case 'prepareDelete': {
-          fields(body, 'path')
+          const hasPermanently = Object.hasOwn(body, 'permanently')
+          if (hasPermanently) {
+            fields(body, 'path', 'permanently')
+          } else {
+            fields(body, 'path')
+          }
           const path = relative(body.path)
+          let permanently = true
+          if (hasPermanently) {
+            if (typeof body.permanently !== 'boolean') {
+              throw new PreviewError('invalid_request')
+            }
+            permanently = body.permanently
+          }
+          if (!permanently && !this.allowLocalFileActions) {
+            throw new PreviewError('operation_restricted')
+          }
           const nonce = randomUUID()
-          this.confirmations.set(id, { projectPath, path, nonce, expires: Date.now() + 60_000 })
+          this.confirmations.set(id, {
+            projectPath,
+            path,
+            permanently,
+            nonce,
+            expires: Date.now() + 60_000,
+          })
           return { nonce }
         }
         case 'delete': {
           fields(body, 'path', 'nonce', 'permanently')
           const path = relative(body.path)
+          const { nonce, permanently } = body
+          if (typeof permanently !== 'boolean') {
+            throw new PreviewError('invalid_request')
+          }
           const prompt = this.confirmations.get(id)
           this.confirmations.delete(id)
           if (
             !prompt ||
+            typeof nonce !== 'string' ||
             prompt.projectPath !== projectPath ||
             prompt.path !== path ||
-            prompt.nonce !== body.nonce ||
+            prompt.permanently !== permanently ||
+            prompt.nonce !== nonce ||
             prompt.expires <= Date.now() ||
-            body.permanently !== true
-          )
+            (!permanently && !this.allowLocalFileActions)
+          ) {
             throw new PreviewError('operation_restricted')
-          // The host does not support moving items to the trash. Only the
-          // explicitly labelled permanent action may reach this operation.
-          await port.request('files.delete', { projectPath, paths: [path], permanently: true })
+          }
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
+          // Trash mode (permanently: false) runs only on local runtimes and delegates
+          // through files.delete -> host:trash-call. Never escalate failures to permanent removal.
+          await port.request('files.delete', { projectPath, paths: [path], permanently })
+          return null
+        }
+        case 'reveal': {
+          fields(body, 'path')
+          const path = relative(body.path)
+          if (!this.allowLocalFileActions) {
+            throw new PreviewError('operation_restricted')
+          }
+          const resolved = await resolveProjectEntry(projectPath, path, {
+            allowDirectory: true,
+            blockSensitive: false,
+          })
+          if (this.closed) throw new PreviewError('session_closed')
+          if (!this.rowMatchesWorkspace(id, projectPath)) {
+            throw new PreviewError('operation_restricted')
+          }
+          const ok = await this.revealPath(resolved.target, resolved.isDirectory)
+          if (ok !== true) throw new PreviewError('request_failed')
           return null
         }
         default:

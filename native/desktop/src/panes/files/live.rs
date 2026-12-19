@@ -43,6 +43,7 @@ impl Workbench {
         let index = self.panes.ensure_project(&root);
         let ws = self.live_files.projects.entry(index).or_default();
         let ui = &mut self.panes.files.per_project[index];
+        ws.cancel_delete();
         ws.confirm = None;
         ui.tree_edit = None;
         if ws.tree.as_ref().and_then(|tree| tree.kind(&path)) == Some(Kind::Folder) {
@@ -143,18 +144,24 @@ impl Workbench {
         }
         data["project"] = json!(project);
         let token = self.send_service("files", id, data, cx);
-        let ws = self.live_files.projects.entry(index).or_default();
-        if let Some(token) = token {
-            ws.pending.insert(
-                token,
-                Pending {
-                    id,
-                    project,
-                    action,
-                },
-            );
-        } else {
-            ws.failed(action, Failure::Disconnected);
+        let notify = {
+            let ws = self.live_files.projects.entry(index).or_default();
+            if let Some(token) = token {
+                ws.pending.insert(
+                    token,
+                    Pending {
+                        id,
+                        project,
+                        action,
+                    },
+                );
+                None
+            } else {
+                ws.failed(action, Failure::Disconnected)
+            }
+        };
+        if let Some(failure) = notify {
+            self.notice(failure.message(self.theme), cx);
         }
         cx.notify();
     }
@@ -167,6 +174,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let allow_local_window = self.live.is_some() && !self.is_remote_workspace();
         let Some(session) = self.sessions.get(id) else {
             return;
         };
@@ -249,7 +257,9 @@ impl Workbench {
                                     ws.folder_errors.remove(&path);
                                 }
                             }
-                            (action, Err(error)) => ws.failed(action, error),
+                            (action, Err(error)) => {
+                                ws.failed(action, error);
+                            }
                             _ => return,
                         }
                     }
@@ -389,13 +399,18 @@ impl Workbench {
             return;
         }
 
+        let allow_local =
+            allow_local_window && !project.is_empty() && !project.starts_with("kettu-host:");
         let Some(action) = ws.claim(id, &project, token) else {
             return;
         };
         let data = match result {
             Ok(data) => data,
             Err(error) => {
-                ws.failed(action, error);
+                let notify = ws.failed(action, error);
+                if let Some(failure) = notify {
+                    self.notice(failure.message(self.theme), cx);
+                }
                 cx.notify();
                 return;
             }
@@ -567,19 +582,34 @@ impl Workbench {
                 }
                 ws.reset_tree();
             }
-            Action::PrepareDelete(path) => {
+            Action::PrepareDelete {
+                path,
+                permanently,
+                generation,
+            } => {
                 if id == self.active
                     && ui.selected_path.as_ref() == Some(&path)
-                    && let Some(nonce) = data["nonce"].as_str()
+                    && !ws.dirty_under(&path)
+                    && (permanently || allow_local)
                 {
-                    ws.confirm = Some(Confirm::Delete {
-                        id,
-                        path,
-                        nonce: nonce.to_owned(),
-                    });
+                    if let Some(nonce) = data["nonce"].as_str().filter(|s| !s.is_empty()) {
+                        ws.accept_delete_prepare(
+                            id,
+                            project,
+                            path,
+                            permanently,
+                            generation,
+                            nonce.to_owned(),
+                        );
+                    } else if generation == ws.delete_generation {
+                        let mapped = map_delete_failure(permanently, Failure::Failed);
+                        ws.cancel_delete();
+                        ws.error = Some(mapped);
+                        feedback = Some(mapped.message(self.theme).to_owned());
+                    }
                 }
             }
-            Action::Delete(path) => {
+            Action::Delete { path, permanently } => {
                 ws.forget(&path);
                 if ws
                     .clipboard
@@ -596,11 +626,15 @@ impl Workbench {
                 ui.expanded_folders.retain(|p| !inside(p, &path));
                 ui.selected_path = ui.active_tab.map(|i| ui.tabs[i].path.clone());
                 ws.reset_tree();
-                feedback = Some(if self.theme.zh {
-                    format!("已删除 {}", file_name(&path))
-                } else {
-                    format!("Deleted {}", file_name(&path))
-                });
+                feedback = Some(delete_done_notice(&path, permanently, self.theme.zh));
+            }
+            Action::Reveal => {
+                if matches!(
+                    ws.error,
+                    Some(Failure::RevealFailed | Failure::RevealUnavailable)
+                ) {
+                    ws.error = None;
+                }
             }
             Action::List | Action::Folder(_) | Action::Search(_) | Action::Preview(_) => {
                 unreachable!()
@@ -726,6 +760,7 @@ pub(super) fn paste_clipboard(
         return;
     };
     ws.error = None;
+    ws.cancel_delete();
     ws.confirm = None;
     if !target_folder.is_empty() && inside(&target_folder, &clip.path) {
         ws.error = Some(Failure::Invalid);
@@ -802,17 +837,280 @@ pub(super) fn set_clipboard(
     cx.notify();
 }
 
+pub(super) fn trash_name(zh: bool) -> &'static str {
+    if cfg!(target_os = "macos") {
+        if zh { "废纸篓" } else { "Trash" }
+    } else if cfg!(target_os = "windows") {
+        if zh { "回收站" } else { "Recycle Bin" }
+    } else if zh {
+        "回收站"
+    } else {
+        "Trash"
+    }
+}
+
+pub(super) fn delete_done_notice(path: &str, permanently: bool, zh: bool) -> String {
+    let name = file_name(path);
+    if permanently {
+        if zh {
+            format!("已永久删除 {name}")
+        } else {
+            format!("Permanently deleted {name}")
+        }
+    } else if zh {
+        format!("已将 {name} 移到{}", trash_name(true))
+    } else {
+        format!("Moved {name} to {}", trash_name(false))
+    }
+}
+
+fn local_file_actions_allowed(
+    live_active: bool,
+    remote_workspace: bool,
+    workspace_key: Option<&str>,
+) -> bool {
+    live_active
+        && !remote_workspace
+        && workspace_key.is_some_and(|key| !key.is_empty() && !key.starts_with("kettu-host:"))
+}
+
+pub(super) fn supports_local_file_actions(this: &Workbench, index: usize) -> bool {
+    local_file_actions_allowed(
+        this.live.is_some(),
+        this.is_remote_workspace(),
+        this.panes.projects.get(index).map(|p| p.key.as_str()),
+    )
+}
+
+pub(super) fn map_delete_failure(permanently: bool, error: Failure) -> Failure {
+    match error {
+        Failure::Missing | Failure::Disconnected | Failure::Changed | Failure::Dirty => error,
+        Failure::Restricted | Failure::Unavailable => {
+            if permanently {
+                Failure::Restricted
+            } else {
+                Failure::TrashUnavailable
+            }
+        }
+        _ => {
+            if permanently {
+                Failure::DeleteFailed
+            } else {
+                Failure::TrashFailed
+            }
+        }
+    }
+}
+
+pub(super) fn map_reveal_failure(error: Failure) -> Failure {
+    match error {
+        Failure::Missing | Failure::Disconnected => error,
+        Failure::Restricted | Failure::Unavailable => Failure::RevealUnavailable,
+        _ => Failure::RevealFailed,
+    }
+}
+
+pub(super) fn request_delete_prepare(
+    this: &mut Workbench,
+    index: usize,
+    path: String,
+    permanently: bool,
+    cx: &mut Context<Workbench>,
+) {
+    if this.file_project_index() != Some(index) {
+        return;
+    }
+    if relative_path("", &path).as_deref() != Some(path.as_str()) {
+        let ws = this.live_files.projects.entry(index).or_default();
+        ws.error = Some(Failure::Invalid);
+        cx.notify();
+        return;
+    }
+    let allow_local = supports_local_file_actions(this, index);
+    if !permanently && !allow_local {
+        let ws = this.live_files.projects.entry(index).or_default();
+        ws.cancel_delete();
+        ws.error = Some(Failure::TrashUnavailable);
+        this.notice(Failure::TrashUnavailable.message(this.theme), cx);
+        cx.notify();
+        return;
+    }
+    let valid_entry = this
+        .live_files
+        .projects
+        .get(&index)
+        .and_then(|ws| ws.tree.as_ref()?.kind(&path))
+        .is_some_and(|kind| kind != Kind::External);
+    if !valid_entry {
+        return;
+    }
+    let generation = {
+        let ui = &mut this.panes.files.per_project[index];
+        let ws = this.live_files.projects.entry(index).or_default();
+        if ws.busy() {
+            return;
+        }
+        if ws.dirty_under(&path) {
+            ws.cancel_delete();
+            ws.error = Some(Failure::Dirty);
+            cx.notify();
+            return;
+        }
+        ws.error = None;
+        ui.tree_edit = None;
+        ui.selected_path = Some(path.clone());
+        ws.begin_delete_prepare()
+    };
+    this.files_request(
+        index,
+        Action::PrepareDelete {
+            path: path.clone(),
+            permanently,
+            generation,
+        },
+        json!({
+            "action": "prepareDelete",
+            "path": path,
+            "permanently": permanently,
+        }),
+        cx,
+    );
+}
+
+pub(super) fn confirm_delete(
+    this: &mut Workbench,
+    index: usize,
+    path: String,
+    permanently: bool,
+    cx: &mut Context<Workbench>,
+) {
+    if this.file_project_index() != Some(index) {
+        return;
+    }
+    let Some(project) = this
+        .sessions
+        .get(this.active)
+        .and_then(|session| session.workspace_folder())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let allow_local = supports_local_file_actions(this, index);
+    if !permanently && !allow_local {
+        let ws = this.live_files.projects.entry(index).or_default();
+        ws.cancel_delete();
+        ws.error = Some(Failure::TrashUnavailable);
+        this.notice(Failure::TrashUnavailable.message(this.theme), cx);
+        cx.notify();
+        return;
+    }
+    let active_id = this.active;
+    let selected_matches =
+        this.panes.files.per_project[index].selected_path.as_ref() == Some(&path);
+    let nonce = {
+        let ws = this.live_files.projects.entry(index).or_default();
+        if ws.busy() || !selected_matches {
+            ws.cancel_delete();
+            cx.notify();
+            return;
+        }
+        if ws.dirty_under(&path) {
+            ws.cancel_delete();
+            ws.error = Some(Failure::Dirty);
+            cx.notify();
+            return;
+        }
+        let Some(nonce) = ws.take_delete_confirm(active_id, &project, &path, permanently) else {
+            cx.notify();
+            return;
+        };
+        ws.error = None;
+        nonce
+    };
+    this.files_request(
+        index,
+        Action::Delete {
+            path: path.clone(),
+            permanently,
+        },
+        json!({
+            "action": "delete",
+            "path": path,
+            "nonce": nonce,
+            "permanently": permanently,
+        }),
+        cx,
+    );
+}
+
+pub(super) fn reveal_in_file_manager(
+    this: &mut Workbench,
+    index: usize,
+    path: String,
+    cx: &mut Context<Workbench>,
+) {
+    if this.file_project_index() != Some(index) {
+        return;
+    }
+    if !supports_local_file_actions(this, index) {
+        let ws = this.live_files.projects.entry(index).or_default();
+        ws.error = Some(Failure::RevealUnavailable);
+        this.notice(Failure::RevealUnavailable.message(this.theme), cx);
+        cx.notify();
+        return;
+    }
+    if relative_path("", &path).as_deref() != Some(path.as_str()) {
+        let ws = this.live_files.projects.entry(index).or_default();
+        ws.error = Some(Failure::Invalid);
+        this.notice(Failure::Invalid.message(this.theme), cx);
+        cx.notify();
+        return;
+    }
+    {
+        let ws = this.live_files.projects.entry(index).or_default();
+        if ws
+            .tree
+            .as_ref()
+            .is_some_and(|tree| tree.kind(&path) == Some(Kind::External))
+        {
+            ws.error = Some(Failure::Restricted);
+            this.notice(Failure::Restricted.message(this.theme), cx);
+            cx.notify();
+            return;
+        }
+        if ws.revealing() {
+            return;
+        }
+        if matches!(
+            ws.error,
+            Some(Failure::RevealFailed | Failure::RevealUnavailable)
+        ) {
+            ws.error = None;
+        }
+    }
+    this.files_request(
+        index,
+        Action::Reveal,
+        json!({ "action": "reveal", "path": path }),
+        cx,
+    );
+}
+
 impl Workspace {
-    fn failed(&mut self, action: Action, error: Failure) {
+    fn failed(&mut self, action: Action, error: Failure) -> Option<Failure> {
         match action {
-            Action::List => self.tree_error = Some(error),
+            Action::List => {
+                self.tree_error = Some(error);
+                None
+            }
             Action::Folder(path) => {
                 self.folder_errors.insert(path, error);
+                None
             }
             Action::Read(path) | Action::Preview(path) => {
                 self.pending_lines.remove(&path);
                 if self.saving(&path) {
-                    return;
+                    return None;
                 }
                 if let Some(Document::Text(doc)) = self.documents.get_mut(&path)
                     && doc.dirty
@@ -828,10 +1126,11 @@ impl Workspace {
                 } else {
                     self.documents.insert(path, Document::Failed(error));
                 }
+                None
             }
             Action::Probe(path) => {
                 if self.saving(&path) {
-                    return;
+                    return None;
                 }
                 if let Some(Document::Text(doc)) = self.documents.get_mut(&path)
                     && doc.dirty
@@ -842,11 +1141,13 @@ impl Workspace {
                         doc.error = Some(Failure::Conflict);
                     }
                 }
+                None
             }
             Action::Search(query) => {
                 if self.search.query == query {
                     self.search.status = SearchStatus::Failed(error);
                 }
+                None
             }
             Action::Write { path, .. } => {
                 if matches!(&self.confirm, Some(Confirm::Overwrite { path: p, .. }) if *p == path) {
@@ -861,11 +1162,36 @@ impl Workspace {
                 if error == Failure::Conflict {
                     self.queue_probe(&path);
                 }
+                None
             }
             Action::Create { .. } | Action::Rename { .. } if error == Failure::Conflict => {
                 self.error = Some(Failure::Taken);
+                None
             }
-            _ => self.error = Some(error),
+            Action::PrepareDelete { permanently, .. } => {
+                let mapped = map_delete_failure(permanently, error);
+                self.cancel_delete();
+                self.error = Some(mapped);
+                Some(mapped)
+            }
+            Action::Delete { permanently, .. } => {
+                let mapped = map_delete_failure(permanently, error);
+                if error == Failure::Missing {
+                    self.refresh = true;
+                }
+                self.cancel_delete();
+                self.error = Some(mapped);
+                Some(mapped)
+            }
+            Action::Reveal => {
+                let mapped = map_reveal_failure(error);
+                self.error = Some(mapped);
+                Some(mapped)
+            }
+            _ => {
+                self.error = Some(error);
+                None
+            }
         }
     }
 }
@@ -1171,16 +1497,43 @@ pub(super) fn prepare(
                 })
         })
     };
+    let allow_local = supports_local_file_actions(this, index);
+    let active_id = this.active;
     let ui = &mut this.panes.files.per_project[index];
     let ws = this.live_files.projects.entry(index).or_default();
     if !wide && ws.wide != Some(false) && !ui.tabs.is_empty() {
         ui.rail_open = false;
     }
     ws.wide = Some(wide);
-    if matches!(&ws.confirm, Some(Confirm::Delete { id, path, .. })
-        if *id != this.active || ui.selected_path.as_ref() != Some(path))
-    {
-        ws.confirm = None;
+    let selected_path = ui.selected_path.as_deref();
+    let stale_confirm = matches!(
+        &ws.confirm,
+        Some(Confirm::Delete {
+            id,
+            project,
+            path,
+            permanently,
+            ..
+        }) if *id != active_id
+            || *project != workspace
+            || selected_path != Some(path.as_str())
+            || (!*permanently && !allow_local)
+    );
+    let stale_prepare = ws.pending.values().any(|p| {
+        matches!(
+            &p.action,
+            Action::PrepareDelete {
+                path,
+                permanently,
+                ..
+            } if p.id != active_id
+                || p.project != workspace
+                || selected_path != Some(path.as_str())
+                || (!*permanently && !allow_local)
+        )
+    });
+    if stale_confirm || stale_prepare {
+        ws.cancel_delete();
     }
     let listing = ws
         .pending
@@ -1739,7 +2092,82 @@ pub(super) fn reference_in_chat(
 
 #[cfg(test)]
 mod reference_tests {
-    use super::{ReferenceTargetCheck, validate_live_reference_target};
+    use super::{
+        Action, Confirm, Failure, ReferenceTargetCheck, Workspace, delete_done_notice,
+        local_file_actions_allowed, map_delete_failure, map_reveal_failure,
+        validate_live_reference_target,
+    };
+
+    #[test]
+    fn local_file_actions_are_disabled_for_remote_workspaces() {
+        assert!(local_file_actions_allowed(true, false, Some("/repo")));
+        assert!(!local_file_actions_allowed(true, true, Some("/repo")));
+        assert!(!local_file_actions_allowed(false, false, Some("/repo")));
+        assert!(!local_file_actions_allowed(
+            true,
+            false,
+            Some("kettu-host:abc:/repo")
+        ));
+        assert!(!local_file_actions_allowed(true, false, Some("")));
+        assert!(!local_file_actions_allowed(true, false, None));
+    }
+
+    #[test]
+    fn trash_and_reveal_failures_report_explicit_errors_without_escalating_delete() {
+        assert_eq!(
+            map_delete_failure(false, Failure::Restricted),
+            Failure::TrashUnavailable
+        );
+        assert_eq!(
+            map_delete_failure(false, Failure::Unavailable),
+            Failure::TrashUnavailable
+        );
+        assert_eq!(
+            map_delete_failure(false, Failure::Failed),
+            Failure::TrashFailed
+        );
+        assert_eq!(
+            map_delete_failure(true, Failure::Restricted),
+            Failure::Restricted
+        );
+        assert_eq!(
+            map_delete_failure(true, Failure::Failed),
+            Failure::DeleteFailed
+        );
+        assert_eq!(
+            map_reveal_failure(Failure::Restricted),
+            Failure::RevealUnavailable
+        );
+        assert_eq!(map_reveal_failure(Failure::Failed), Failure::RevealFailed);
+        assert_eq!(map_reveal_failure(Failure::Missing), Failure::Missing);
+
+        // Failing a trash delete never installs a permanent-delete confirmation.
+        let mut ws = Workspace::default();
+        let delete_gen = ws.begin_delete_prepare();
+        ws.confirm = Some(Confirm::Delete {
+            id: 0,
+            project: "/repo".into(),
+            path: "a.rs".into(),
+            nonce: "n1".into(),
+            permanently: false,
+            generation: delete_gen,
+        });
+        let notified = ws.failed(
+            Action::Delete {
+                path: "a.rs".into(),
+                permanently: false,
+            },
+            Failure::Unavailable,
+        );
+        assert_eq!(notified, Some(Failure::TrashUnavailable));
+        assert_eq!(ws.error, Some(Failure::TrashUnavailable));
+        assert!(ws.confirm.is_none());
+
+        assert!(delete_done_notice("src/a.rs", true, false).contains("Permanently deleted a.rs"));
+        assert!(delete_done_notice("src/a.rs", true, true).contains("已永久删除 a.rs"));
+        assert!(delete_done_notice("src/a.rs", false, false).contains("Moved a.rs to"));
+        assert!(delete_done_notice("src/a.rs", false, true).contains("已将 a.rs 移到"));
+    }
 
     #[test]
     fn reference_target_requires_matching_active_session_and_workspace_folder() {

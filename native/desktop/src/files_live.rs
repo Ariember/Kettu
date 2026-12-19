@@ -34,6 +34,7 @@ impl State {
             workspace.search.clear();
             workspace.pending_lines.clear();
             workspace.clipboard = None;
+            workspace.cancel_delete();
             workspace.confirm = None;
             workspace.stale_docs.clear();
             workspace.stale_probes.clear();
@@ -68,6 +69,7 @@ pub(crate) struct Workspace {
     pub clipboard: Option<FileClipboard>,
     pub error: Option<Failure>,
     pub confirm: Option<Confirm>,
+    pub delete_generation: u64,
     pub scroll: UniformListScrollHandle,
     pub refresh: bool,
     pub wide: Option<bool>,
@@ -87,19 +89,41 @@ pub(crate) enum Action {
     Probe(String),
     Preview(String),
     Search(String),
-    Write { path: String, sent: SharedString },
-    Create { path: String, folder: bool },
-    Rename { from: String, to: String },
-    Copy { folder: String },
-    PrepareDelete(String),
-    Delete(String),
+    Write {
+        path: String,
+        sent: SharedString,
+    },
+    Create {
+        path: String,
+        folder: bool,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Copy {
+        folder: String,
+    },
+    PrepareDelete {
+        path: String,
+        permanently: bool,
+        generation: u64,
+    },
+    Delete {
+        path: String,
+        permanently: bool,
+    },
+    Reveal,
 }
 
 pub(crate) enum Confirm {
     Delete {
         id: usize,
+        project: String,
         path: String,
         nonce: String,
+        permanently: bool,
+        generation: u64,
     },
     Discard {
         path: String,
@@ -117,11 +141,17 @@ pub(crate) enum Failure {
     Taken,
     Invalid,
     Restricted,
+    Unavailable,
     Missing,
     Large,
     Disconnected,
     Changed,
     Dirty,
+    TrashUnavailable,
+    TrashFailed,
+    DeleteFailed,
+    RevealUnavailable,
+    RevealFailed,
     Failed,
 }
 
@@ -131,6 +161,7 @@ impl Failure {
             "conflict" => Self::Conflict,
             "invalid_path" | "invalid_request" => Self::Invalid,
             "operation_restricted" => Self::Restricted,
+            "unavailable" => Self::Unavailable,
             "not_found" => Self::Missing,
             "text_too_long" => Self::Large,
             "session_closed" | "project_unavailable" => Self::Disconnected,
@@ -225,8 +256,100 @@ impl Workspace {
                     | Action::Probe(_)
                     | Action::Preview(_)
                     | Action::Search(_)
+                    | Action::Reveal
             )
         })
+    }
+
+    pub fn revealing(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p.action, Action::Reveal))
+    }
+
+    pub fn preparing_delete(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p.action, Action::PrepareDelete { .. }))
+    }
+
+    pub fn deleting_mode(&self) -> Option<bool> {
+        self.pending.values().find_map(|p| match p.action {
+            Action::Delete { permanently, .. } => Some(permanently),
+            _ => None,
+        })
+    }
+
+    pub fn begin_delete_prepare(&mut self) -> u64 {
+        self.cancel_delete();
+        self.delete_generation
+    }
+
+    pub fn cancel_delete(&mut self) {
+        self.delete_generation = self.delete_generation.wrapping_add(1);
+        self.pending
+            .retain(|_, p| !matches!(p.action, Action::PrepareDelete { .. }));
+        if matches!(self.confirm, Some(Confirm::Delete { .. })) {
+            self.confirm = None;
+        }
+    }
+
+    pub fn accept_delete_prepare(
+        &mut self,
+        id: usize,
+        project: String,
+        path: String,
+        permanently: bool,
+        generation: u64,
+        nonce: String,
+    ) -> bool {
+        if generation != self.delete_generation || nonce.is_empty() {
+            return false;
+        }
+        self.confirm = Some(Confirm::Delete {
+            id,
+            project,
+            path,
+            nonce,
+            permanently,
+            generation,
+        });
+        true
+    }
+
+    pub fn take_delete_confirm(
+        &mut self,
+        id: usize,
+        project: &str,
+        path: &str,
+        permanently: bool,
+    ) -> Option<String> {
+        let matches = matches!(
+            &self.confirm,
+            Some(Confirm::Delete {
+                id: cid,
+                project: cproj,
+                path: cpath,
+                permanently: cperm,
+                generation,
+                ..
+            }) if *cid == id
+                && cproj == project
+                && cpath == path
+                && *cperm == permanently
+                && *generation == self.delete_generation
+        );
+        if !matches {
+            if matches!(self.confirm, Some(Confirm::Delete { .. })) {
+                self.cancel_delete();
+            }
+            return None;
+        }
+        let Some(Confirm::Delete { nonce, .. }) = self.confirm.take() else {
+            return None;
+        };
+        self.delete_generation = self.delete_generation.wrapping_add(1);
+        Some(nonce)
     }
 
     pub fn saving(&self, path: &str) -> bool {
@@ -286,8 +409,8 @@ impl Workspace {
 
     pub fn mark_changed(&mut self, active_path: Option<&str>) {
         self.refresh = true;
-        if matches!(self.confirm, Some(Confirm::Delete { .. })) {
-            self.confirm = None;
+        if matches!(self.confirm, Some(Confirm::Delete { .. })) || self.preparing_delete() {
+            self.cancel_delete();
             self.error = Some(Failure::Changed);
         }
         if matches!(self.confirm, Some(Confirm::Overwrite { .. })) {
@@ -709,8 +832,11 @@ mod tests {
         ws.pending_lines.insert("note.md".into(), 12);
         ws.confirm = Some(Confirm::Delete {
             id: 3,
+            project: "repo".into(),
             path: "old".into(),
             nonce: "once".into(),
+            permanently: true,
+            generation: 0,
         });
         ws.reset_tree();
         assert!(ws.claim(3, "repo", 1).is_none());
@@ -861,8 +987,11 @@ mod tests {
         );
         ws.confirm = Some(Confirm::Delete {
             id: 3,
+            project: "wt".into(),
             path: "old.txt".into(),
             nonce: "n1".into(),
+            permanently: false,
+            generation: 0,
         });
 
         ws.mark_changed(Some("active.bin"));
@@ -934,5 +1063,110 @@ mod tests {
         assert_eq!(fuzzy_total, 1);
         assert_eq!(fuzzy[0].path, "src/panes/files/live.rs");
         assert_eq!(tree.filter_ranked("live", true, 10).1, 3);
+    }
+
+    #[test]
+    fn delete_prepare_and_confirm_bind_path_mode_project_and_reject_stale_callbacks() {
+        let mut ws = Workspace::default();
+        let gen_trash = ws.begin_delete_prepare();
+        ws.pending.insert(
+            1,
+            Pending {
+                id: 2,
+                project: "repo".into(),
+                action: Action::PrepareDelete {
+                    path: "a.rs".into(),
+                    permanently: false,
+                    generation: gen_trash,
+                },
+            },
+        );
+        assert!(ws.preparing_delete());
+        assert!(ws.busy());
+
+        // Switching to permanent mode retires the prior recycle prepare and bumps generation.
+        let gen_perm = ws.begin_delete_prepare();
+        assert_ne!(gen_trash, gen_perm);
+        assert!(ws.claim(2, "repo", 1).is_none());
+        assert!(!ws.accept_delete_prepare(
+            2,
+            "repo".into(),
+            "a.rs".into(),
+            false,
+            gen_trash,
+            "stale-nonce".into(),
+        ));
+        assert!(ws.confirm.is_none());
+
+        // Accepting the current permanent prepare binds exact path, project, and mode.
+        assert!(ws.accept_delete_prepare(
+            2,
+            "repo".into(),
+            "a.rs".into(),
+            true,
+            gen_perm,
+            "perm-nonce".into(),
+        ));
+        // Wrong mode, wrong path, wrong project, or wrong session must fail closed and clear confirm.
+        assert!(ws.take_delete_confirm(2, "repo", "a.rs", false).is_none());
+        assert!(ws.confirm.is_none());
+
+        // Valid one-time consumption succeeds once and rejects replay.
+        let gen_next = ws.begin_delete_prepare();
+        assert!(ws.accept_delete_prepare(
+            2,
+            "repo".into(),
+            "a.rs".into(),
+            false,
+            gen_next,
+            "trash-nonce".into(),
+        ));
+        assert_eq!(
+            ws.take_delete_confirm(2, "repo", "a.rs", false).as_deref(),
+            Some("trash-nonce")
+        );
+        assert!(ws.take_delete_confirm(2, "repo", "a.rs", false).is_none());
+    }
+
+    #[test]
+    fn files_changed_invalidates_inflight_prepare_delete_and_reveal_stays_non_blocking() {
+        let mut ws = Workspace::default();
+        ws.pending.insert(
+            10,
+            Pending {
+                id: 1,
+                project: "repo".into(),
+                action: Action::Reveal,
+            },
+        );
+        assert!(ws.revealing());
+        assert!(!ws.busy());
+
+        let delete_gen = ws.begin_delete_prepare();
+        ws.pending.insert(
+            11,
+            Pending {
+                id: 1,
+                project: "repo".into(),
+                action: Action::PrepareDelete {
+                    path: "src/lib.rs".into(),
+                    permanently: false,
+                    generation: delete_gen,
+                },
+            },
+        );
+        ws.mark_changed(None);
+        assert_eq!(ws.error, Some(Failure::Changed));
+        assert!(!ws.preparing_delete());
+        assert!(ws.claim(1, "repo", 11).is_none());
+        assert!(!ws.accept_delete_prepare(
+            1,
+            "repo".into(),
+            "src/lib.rs".into(),
+            false,
+            delete_gen,
+            "late-nonce".into(),
+        ));
+        assert!(ws.revealing());
     }
 }

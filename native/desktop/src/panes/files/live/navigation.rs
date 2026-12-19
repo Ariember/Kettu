@@ -195,6 +195,7 @@ pub(super) fn reveal_in_tree(
     }
     ui.selected_path = Some(path.to_owned());
     let ws = this.live_files.projects.entry(index).or_default();
+    ws.cancel_delete();
     ws.cancel_searches();
     ws.search.clear();
     ws.visible = None;

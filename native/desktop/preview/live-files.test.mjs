@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import console from 'node:console'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -176,6 +176,7 @@ export async function verifyLiveFiles(FilesService) {
     await assert.rejects(send('rename', { from: filePath, to: bad }), { code: 'invalid_path' })
     await assert.rejects(send('create', { path: bad, kind: 'folder' }), { code: 'invalid_path' })
     await assert.rejects(send('prepareDelete', { path: bad }), { code: 'invalid_path' })
+    await assert.rejects(send('reveal', { path: bad }), { code: 'invalid_path' })
     await assert.rejects(send('copy', { paths: [bad], folder: '' }), { code: 'invalid_path' })
   }
   await assert.rejects(send('read', { path: '.env.local' }), blocked)
@@ -205,6 +206,21 @@ export async function verifyLiveFiles(FilesService) {
   await assert.rejects(send('copy', { paths: ['dir'], folder: 'dir/sub' }), {
     code: 'invalid_path',
   })
+  await assert.rejects(send('prepareDelete', { path: filePath, permanently: false }), blocked)
+  for (const badPerm of [null, undefined, 'false', 0, 1]) {
+    await assert.rejects(send('prepareDelete', { path: filePath, permanently: badPerm }), invalid)
+    await assert.rejects(
+      send('delete', { path: filePath, nonce: 'n', permanently: badPerm }),
+      invalid,
+    )
+  }
+  await assert.rejects(
+    send('prepareDelete', { path: filePath, permanently: true, extra: true }),
+    invalid,
+  )
+  await assert.rejects(send('delete', { path: filePath, nonce: 'n' }), invalid)
+  await assert.rejects(send('reveal', { path: filePath, extra: true }), invalid)
+  await assert.rejects(send('reveal', { path: filePath }), blocked)
   assert.deepEqual(calls, [])
 
   const list = await send('list')
@@ -1178,6 +1194,371 @@ export async function verifyLiveFiles(FilesService) {
   )
 
   await wsService.close()
+
+  // Local file actions: trash-mode delete (permanently: false), explicit permanent delete,
+  // strict confirmation binding (project/path/mode/expiry), no failure escalation, and reveal.
+  const localTempRoot = await mkdtemp(path.join(tmpdir(), 'kettu-live-files-local-'))
+  const localOutsideRoot = await mkdtemp(path.join(tmpdir(), 'kettu-live-files-local-out-'))
+  try {
+    const canonicalLocalRoot = await realpath(localTempRoot)
+    const nestedDir = path.join(localTempRoot, 'src', 'nested')
+    await mkdir(nestedDir, { recursive: true })
+    const sampleFile = path.join(localTempRoot, 'src', 'app.ts')
+    const envFile = path.join(localTempRoot, '.env.local')
+    const outsideFile = path.join(localOutsideRoot, 'secret.txt')
+    await writeFile(sampleFile, 'export const ok = true\n')
+    await writeFile(envFile, 'TOKEN=local-only\n')
+    await writeFile(outsideFile, 'outside-secret\n')
+
+    let fileSymlinkCreated = false
+    let insideSymlinkCreated = false
+    let dirLinkCreated = false
+    try {
+      await symlink(outsideFile, path.join(localTempRoot, 'escape-file.txt'))
+      fileSymlinkCreated = true
+    } catch {
+      // File symlink creation may require elevated privilege on Windows.
+    }
+    try {
+      await symlink(sampleFile, path.join(localTempRoot, 'inside-link.ts'))
+      insideSymlinkCreated = true
+    } catch {
+      // File symlink creation may require elevated privilege on Windows.
+    }
+    try {
+      await symlink(
+        localOutsideRoot,
+        path.join(localTempRoot, 'escape-dir'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      )
+      dirLinkCreated = true
+    } catch {
+      // Directory link creation may be denied in restricted environments.
+    }
+
+    const localCalls = []
+    const revealCalls = []
+    let deleteError = null
+    let revealBehavior = async () => true
+    const localBindings = new Map([
+      [1, localTempRoot],
+      [2, localTempRoot],
+    ])
+    const localService = new FilesService(
+      {
+        workspace(rowId, requestedPath) {
+          const bound = localBindings.get(rowId)
+          if (!bound) {
+            throw Object.assign(new Error('workspace_unavailable'), {
+              code: 'project_unavailable',
+            })
+          }
+          if (requestedPath !== bound) {
+            throw Object.assign(new Error('workspace_mismatch'), { code: 'operation_restricted' })
+          }
+          return bound
+        },
+        project() {
+          throw new Error('must-not-use-ctx-project')
+        },
+        emit() {},
+        port: {
+          async request(method, params) {
+            localCalls.push([method, params])
+            if (method === 'files.delete') {
+              if (deleteError) throw deleteError
+              return
+            }
+            throw new Error(`unexpected call: ${method}`)
+          },
+        },
+      },
+      {
+        allowLocalFileActions: true,
+        readBytes: async () => previewBytes,
+        revealPath: async (target, isDirectory) => {
+          revealCalls.push({ target, isDirectory })
+          return revealBehavior(target, isDirectory)
+        },
+      },
+    )
+    let localToken = 0
+    const localSend = (action, extra = {}, rowId = 1, targetProject = localTempRoot) =>
+      localService.handle(rowId, ++localToken, { project: targetProject, action, ...extra })
+    const localDeletes = () => localCalls.filter(([method]) => method === 'files.delete')
+
+    // 1. Trash mode prepareDelete + delete uses files.delete with permanently: false.
+    const trashPrompt = await localSend('prepareDelete', {
+      path: 'src/app.ts',
+      permanently: false,
+    })
+    assert.equal(typeof trashPrompt.nonce, 'string')
+    assert.equal(
+      await localSend('delete', {
+        path: 'src/app.ts',
+        nonce: trashPrompt.nonce,
+        permanently: false,
+      }),
+      null,
+    )
+    assert.deepEqual(localDeletes(), [
+      ['files.delete', { projectPath: localTempRoot, paths: ['src/app.ts'], permanently: false }],
+    ])
+    // One-time confirmation cannot be replayed.
+    await assert.rejects(
+      localSend('delete', {
+        path: 'src/app.ts',
+        nonce: trashPrompt.nonce,
+        permanently: false,
+      }),
+      blocked,
+    )
+
+    // 2. Strict mode binding: trash nonce cannot escalate to permanent, and legacy/default
+    //    permanent nonce cannot downgrade to trash; both consume the nonce on mismatch.
+    const noEscalate = await localSend('prepareDelete', {
+      path: 'src/app.ts',
+      permanently: false,
+    })
+    await assert.rejects(
+      localSend('delete', {
+        path: 'src/app.ts',
+        nonce: noEscalate.nonce,
+        permanently: true,
+      }),
+      blocked,
+    )
+    await assert.rejects(
+      localSend('delete', {
+        path: 'src/app.ts',
+        nonce: noEscalate.nonce,
+        permanently: false,
+      }),
+      blocked,
+    )
+
+    const legacyPerm = await localSend('prepareDelete', { path: 'src/app.ts' })
+    await assert.rejects(
+      localSend('delete', {
+        path: 'src/app.ts',
+        nonce: legacyPerm.nonce,
+        permanently: false,
+      }),
+      blocked,
+    )
+    await assert.rejects(
+      localSend('delete', {
+        path: 'src/app.ts',
+        nonce: legacyPerm.nonce,
+        permanently: true,
+      }),
+      blocked,
+    )
+
+    // 3. Explicit permanent mode works on local service only when both steps bind true.
+    const explicitPerm = await localSend('prepareDelete', {
+      path: 'src/app.ts',
+      permanently: true,
+    })
+    assert.equal(
+      await localSend('delete', {
+        path: 'src/app.ts',
+        nonce: explicitPerm.nonce,
+        permanently: true,
+      }),
+      null,
+    )
+    assert.deepEqual(localDeletes().at(-1), [
+      'files.delete',
+      { projectPath: localTempRoot, paths: ['src/app.ts'], permanently: true },
+    ])
+
+    // 4. Expiry and files.changed invalidate trash confirmations cleanly.
+    const changedTrash = await localSend('prepareDelete', {
+      path: 'src/app.ts',
+      permanently: false,
+    })
+    localService.receive({ type: 'files.changed', projectPath: localTempRoot })
+    await assert.rejects(
+      localSend('delete', {
+        path: 'src/app.ts',
+        nonce: changedTrash.nonce,
+        permanently: false,
+      }),
+      blocked,
+    )
+
+    const origNow = Date.now
+    try {
+      let fakeNow = 1_700_000_000_000
+      Date.now = () => fakeNow
+      const expiring = await localSend('prepareDelete', {
+        path: 'src/app.ts',
+        permanently: false,
+      })
+      fakeNow += 60_000
+      await assert.rejects(
+        localSend('delete', {
+          path: 'src/app.ts',
+          nonce: expiring.nonce,
+          permanently: false,
+        }),
+        blocked,
+      )
+    } finally {
+      Date.now = origNow
+    }
+
+    // 5. Trash failure (via host:trash-call -> unavailable) surfaces clean error and NEVER
+    //    escalates to permanent delete.
+    const deletesBeforeFail = localDeletes().length
+    const failPrompt = await localSend('prepareDelete', {
+      path: 'src/app.ts',
+      permanently: false,
+    })
+    deleteError = Object.assign(
+      new Error(`trash failed for ${localTempRoot} token=ghp_trash_secret`),
+      { code: 'unavailable' },
+    )
+    await assert.rejects(
+      localSend('delete', {
+        path: 'src/app.ts',
+        nonce: failPrompt.nonce,
+        permanently: false,
+      }),
+      { code: 'request_failed', message: 'request_failed' },
+    )
+    deleteError = null
+    assert.deepEqual(localDeletes().slice(deletesBeforeFail), [
+      ['files.delete', { projectPath: localTempRoot, paths: ['src/app.ts'], permanently: false }],
+    ])
+    // Failed trash attempt already consumed its confirmation nonce.
+    await assert.rejects(
+      localSend('delete', {
+        path: 'src/app.ts',
+        nonce: failPrompt.nonce,
+        permanently: false,
+      }),
+      blocked,
+    )
+
+    // 6. Reveal: verifies existing file/directory inside workspace, passes canonical path + isDirectory.
+    assert.equal(await localSend('reveal', { path: 'src/app.ts' }), null)
+    assert.deepEqual(revealCalls.at(-1), {
+      target: path.join(canonicalLocalRoot, 'src', 'app.ts'),
+      isDirectory: false,
+    })
+    assert.equal(await localSend('reveal', { path: 'src/nested' }), null)
+    assert.deepEqual(revealCalls.at(-1), {
+      target: path.join(canonicalLocalRoot, 'src', 'nested'),
+      isDirectory: true,
+    })
+    assert.equal(await localSend('reveal', { path: '.env.local' }), null)
+    assert.deepEqual(revealCalls.at(-1), {
+      target: path.join(canonicalLocalRoot, '.env.local'),
+      isDirectory: false,
+    })
+
+    // 7. Reveal rejects missing entries, file-as-parent, traversal, symlinks/junctions, and bad roots.
+    const revealCountBeforeErrors = revealCalls.length
+    await assert.rejects(localSend('reveal', { path: 'src/missing.ts' }), { code: 'not_found' })
+    await assert.rejects(localSend('reveal', { path: 'src/app.ts/child' }), blocked)
+    await assert.rejects(localSend('reveal', { path: '../escape.txt' }), { code: 'invalid_path' })
+    await assert.rejects(localSend('reveal', { path: '.git/config' }), { code: 'invalid_path' })
+    await assert.rejects(localSend('reveal', { path: '' }), { code: 'invalid_path' })
+    if (fileSymlinkCreated) {
+      await assert.rejects(localSend('reveal', { path: 'escape-file.txt' }), blocked)
+    }
+    if (insideSymlinkCreated) {
+      await assert.rejects(localSend('reveal', { path: 'inside-link.ts' }), blocked)
+    }
+    if (dirLinkCreated) {
+      await assert.rejects(localSend('reveal', { path: 'escape-dir' }), blocked)
+      await assert.rejects(localSend('reveal', { path: 'escape-dir/secret.txt' }), blocked)
+    }
+    assert.equal(revealCalls.length, revealCountBeforeErrors)
+
+    // 8. Reveal rejects non-absolute, UNC, file, or missing workspace roots without invoking revealPath.
+    for (const [badRoot, expectedCode] of [
+      ['relative/project', 'operation_restricted'],
+      ...(process.platform === 'win32' ? [['\\\\host\\share', 'operation_restricted']] : []),
+      [sampleFile, 'operation_restricted'],
+      [path.join(localTempRoot, 'nonexistent-root'), 'project_unavailable'],
+    ]) {
+      localBindings.set(2, badRoot)
+      await assert.rejects(localSend('reveal', { path: 'src/app.ts' }, 2, badRoot), {
+        code: expectedCode,
+      })
+    }
+    assert.equal(revealCalls.length, revealCountBeforeErrors)
+
+    // 9. Reveal surfaces clean PreviewError when revealPath returns false or throws secrets/paths.
+    revealBehavior = async () => false
+    await assert.rejects(localSend('reveal', { path: 'src/app.ts' }), {
+      code: 'request_failed',
+      message: 'request_failed',
+    })
+    revealBehavior = async () => {
+      throw new Error(`explorer failed on ${localTempRoot} token=ghp_reveal_secret`)
+    }
+    await assert.rejects(localSend('reveal', { path: 'src/app.ts' }), {
+      code: 'request_failed',
+      message: 'request_failed',
+    })
+    revealBehavior = async () => true
+
+    // 10. Remote/default service with allowLocalFileActions: false blocks reveal even when revealPath is passed.
+    let remoteRevealCalled = false
+    const remoteFilesService = new FilesService(
+      {
+        workspace: (_id, candidate) => {
+          if (candidate !== localTempRoot) throw new Error('workspace_mismatch')
+          return localTempRoot
+        },
+        project: () => {
+          throw new Error('must-not-use-ctx-project')
+        },
+        emit() {},
+        port: {
+          async request(method) {
+            throw new Error(`unexpected remote call: ${method}`)
+          },
+        },
+      },
+      {
+        allowLocalFileActions: false,
+        revealPath: async () => {
+          remoteRevealCalled = true
+          return true
+        },
+      },
+    )
+    await assert.rejects(
+      remoteFilesService.handle(1, 1, {
+        project: localTempRoot,
+        action: 'prepareDelete',
+        path: 'src/app.ts',
+        permanently: false,
+      }),
+      blocked,
+    )
+    await assert.rejects(
+      remoteFilesService.handle(1, 2, {
+        project: localTempRoot,
+        action: 'reveal',
+        path: 'src/app.ts',
+      }),
+      blocked,
+    )
+    assert.equal(remoteRevealCalled, false)
+    await remoteFilesService.close()
+
+    await localService.close()
+    await assert.rejects(localSend('reveal', { path: 'src/app.ts' }), { code: 'session_closed' })
+  } finally {
+    await rm(localTempRoot, { recursive: true, force: true })
+    await rm(localOutsideRoot, { recursive: true, force: true })
+  }
 }
 
 if (import.meta.main) {

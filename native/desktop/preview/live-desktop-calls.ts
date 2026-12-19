@@ -16,6 +16,18 @@ import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
 import { BUILTIN_THEME_ID } from '@shared/themes'
 import type { AgentHost } from '../../../src/agent-host/host'
 import { isLoopbackHost, readOsSystemProxy } from '../../../src/agent-host/proxy-resolve'
+import {
+  DEFAULT_REVEAL_TIMEOUT_MS,
+  DEFAULT_TRASH_TIMEOUT_MS,
+  INVALID_TRASH_PATHS,
+  MAX_TRASH_PATHS,
+  TRASH_FAILED,
+  TRASH_TIMED_OUT,
+  TRASH_UNAVAILABLE,
+  revealLocalPath,
+  trashLocalPaths,
+  validateLocalActionPath,
+} from './live-file-actions'
 import { PreviewError } from './protocol'
 
 export type DesktopCallHost = Pick<
@@ -42,16 +54,20 @@ export type DesktopCallHost = Pick<
 
 export interface LiveDesktopCallsOptions {
   resolveSystemProxy?: (url: string) => Promise<string | null>
+  trashPaths?: (paths: readonly string[], signal: AbortSignal) => Promise<string | null>
+  revealPath?: (target: string, isDirectory: boolean, signal: AbortSignal) => Promise<boolean>
+  trashTimeoutMs?: number
+  revealTimeoutMs?: number
 }
 
 const DEVICE_UNAVAILABLE = 'Device tools are unavailable in this desktop build.'
 const TERMINAL_UNAVAILABLE = 'Agent terminal tools are unavailable in this desktop build.'
 const PLUGIN_REMOTE_UNAVAILABLE = 'Plugin remote data calls are unavailable in this desktop build.'
-const TRASH_UNAVAILABLE = 'This computer has no trash that Kettu can use.'
 const FILE_ACCESS_UNAVAILABLE =
   'Protected file access controls are unavailable in this desktop build.'
 const MCP_INSTALL_UNAVAILABLE = 'MCP server import is unavailable in this desktop build.'
 const MAX_PROXY_URL_LENGTH = 2048
+const MAX_TRASH_ERROR_LENGTH = 240
 
 export interface LiveSettingsBridge {
   snapshot(): SettingsFile
@@ -427,6 +443,32 @@ function sanitizeProxyAnswer(raw: unknown): string | null {
   return raw
 }
 
+function normalizeTimeoutMs(value: number | undefined, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.min(Math.floor(value), 120_000)
+  }
+  return fallback
+}
+
+function sanitizeTrashError(raw: unknown): string {
+  if (typeof raw !== 'string') return TRASH_FAILED
+  if (hasControlChar(raw)) return TRASH_FAILED
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.length > MAX_TRASH_ERROR_LENGTH) return TRASH_FAILED
+  return trimmed
+}
+
+function validateTrashPathsInput(raw: unknown): string[] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_TRASH_PATHS) return null
+  const validated: string[] = []
+  for (const item of raw) {
+    const checked = validateLocalActionPath(item)
+    if (!checked) return null
+    validated.push(checked)
+  }
+  return validated
+}
+
 // Synchronous exact-once refusals for capabilities unavailable in GPUI desktop,
 // shared between unbound/standalone and live paths so agents never wait for timeouts.
 function answerUnsupportedDesktopCall(host: DesktopCallHost, message: HostToMain): boolean {
@@ -478,16 +520,6 @@ function answerUnsupportedDesktopCall(host: DesktopCallHost, message: HostToMain
     case 'host:decision-render':
       if (Number.isSafeInteger(message.callId)) {
         callSafely(() => host.decisionRenderResult?.(message.callId, null))
-      }
-      return true
-    case 'host:trash-call':
-      if (Number.isSafeInteger(message.callId)) {
-        callSafely(() => host.trashResult?.(message.callId, TRASH_UNAVAILABLE))
-      }
-      return true
-    case 'host:reveal-path':
-      if (Number.isSafeInteger(message.callId)) {
-        callSafely(() => host.revealPathResult?.(message.callId, false))
       }
       return true
     case 'host:file-access-probe':
@@ -542,6 +574,14 @@ export function answerUnboundDesktopCall(host: DesktopCallHost, message: HostToM
       if (!Number.isSafeInteger(message.callId)) return
       callSafely(() => host.proxyResult?.(message.callId, null))
       break
+    case 'host:trash-call':
+      if (!Number.isSafeInteger(message.callId)) return
+      callSafely(() => host.trashResult?.(message.callId, TRASH_UNAVAILABLE))
+      break
+    case 'host:reveal-path':
+      if (!Number.isSafeInteger(message.callId)) return
+      callSafely(() => host.revealPathResult?.(message.callId, false))
+      break
   }
 }
 
@@ -551,9 +591,21 @@ export function answerUnboundDesktopCall(host: DesktopCallHost, message: HostToM
 export class LiveDesktopCalls {
   private closed = false
   private queue: Promise<void> = Promise.resolve()
+  private readonly shutdown = new AbortController()
   private readonly pending = new Map<string, () => void>()
   private readonly inFlight = new Set<Promise<void>>()
   private readonly resolveSystemProxy: (url: string) => Promise<string | null>
+  private readonly trashPaths: (
+    paths: readonly string[],
+    signal: AbortSignal,
+  ) => Promise<string | null>
+  private readonly revealPath: (
+    target: string,
+    isDirectory: boolean,
+    signal: AbortSignal,
+  ) => Promise<boolean>
+  private readonly trashTimeoutMs: number
+  private readonly revealTimeoutMs: number
   private seq = 0
 
   constructor(
@@ -561,6 +613,15 @@ export class LiveDesktopCalls {
     options: LiveDesktopCallsOptions = {},
   ) {
     this.resolveSystemProxy = options.resolveSystemProxy ?? ((url) => readOsSystemProxy(url))
+    this.trashTimeoutMs = normalizeTimeoutMs(options.trashTimeoutMs, DEFAULT_TRASH_TIMEOUT_MS)
+    this.revealTimeoutMs = normalizeTimeoutMs(options.revealTimeoutMs, DEFAULT_REVEAL_TIMEOUT_MS)
+    this.trashPaths =
+      options.trashPaths ??
+      ((paths, signal) => trashLocalPaths(paths, { signal, timeoutMs: this.trashTimeoutMs }))
+    this.revealPath =
+      options.revealPath ??
+      ((target, isDirectory, signal) =>
+        revealLocalPath(target, isDirectory, { signal, timeoutMs: this.revealTimeoutMs }))
   }
 
   handle(host: DesktopCallHost, message: HostToMain): void {
@@ -577,6 +638,14 @@ export class LiveDesktopCalls {
       case 'host:resolve-proxy':
         if (!Number.isSafeInteger(message.callId)) return
         this.handleResolveProxy(host, message.callId, message.url)
+        break
+      case 'host:trash-call':
+        if (!Number.isSafeInteger(message.callId)) return
+        this.handleTrashCall(host, message.callId, message.paths)
+        break
+      case 'host:reveal-path':
+        if (!Number.isSafeInteger(message.callId)) return
+        this.handleRevealPath(host, message.callId, message.path, message.isDirectory)
         break
     }
   }
@@ -635,6 +704,152 @@ export class LiveDesktopCalls {
     }
     this.pending.set(key, () => settle(null))
     return settle
+  }
+
+  private createTrashSettler(
+    host: DesktopCallHost,
+    callId: number,
+  ): (error: string | null) => void {
+    const key = `trash:${callId}:${++this.seq}`
+    let settled = false
+    const settle = (error: string | null): void => {
+      if (settled) return
+      settled = true
+      this.pending.delete(key)
+      callSafely(() => host.trashResult?.(callId, error))
+    }
+    this.pending.set(key, () => settle(TRASH_UNAVAILABLE))
+    return settle
+  }
+
+  private createRevealPathSettler(host: DesktopCallHost, callId: number): (ok: boolean) => void {
+    const key = `reveal:${callId}:${++this.seq}`
+    let settled = false
+    const settle = (ok: boolean): void => {
+      if (settled) return
+      settled = true
+      this.pending.delete(key)
+      callSafely(() => host.revealPathResult?.(callId, ok))
+    }
+    this.pending.set(key, () => settle(false))
+    return settle
+  }
+
+  private handleTrashCall(host: DesktopCallHost, callId: number, rawPaths: unknown): void {
+    const settle = this.createTrashSettler(host, callId)
+    if (this.closed) {
+      settle(TRASH_UNAVAILABLE)
+      return
+    }
+    const paths = validateTrashPathsInput(rawPaths)
+    if (!paths) {
+      settle(INVALID_TRASH_PATHS)
+      return
+    }
+
+    const controller = new AbortController()
+    const onShutdown = (): void => {
+      controller.abort()
+    }
+    if (this.shutdown.signal.aborted) {
+      settle(TRASH_UNAVAILABLE)
+      return
+    }
+    this.shutdown.signal.addEventListener('abort', onShutdown, { once: true })
+
+    const timer = setTimeout(() => {
+      controller.abort()
+      settle(TRASH_TIMED_OUT)
+    }, this.trashTimeoutMs)
+    timer.unref?.()
+
+    const task = Promise.resolve()
+      .then(() => this.trashPaths(paths, controller.signal))
+      .then(
+        (error) => {
+          if (this.closed) {
+            settle(TRASH_UNAVAILABLE)
+            return
+          }
+          if (error === null) {
+            settle(null)
+            return
+          }
+          settle(sanitizeTrashError(error))
+        },
+        () => {
+          if (this.closed) {
+            settle(TRASH_UNAVAILABLE)
+            return
+          }
+          settle(TRASH_FAILED)
+        },
+      )
+      .finally(() => {
+        clearTimeout(timer)
+        this.shutdown.signal.removeEventListener('abort', onShutdown)
+        this.inFlight.delete(task)
+      })
+    this.inFlight.add(task)
+  }
+
+  private handleRevealPath(
+    host: DesktopCallHost,
+    callId: number,
+    rawPath: unknown,
+    rawIsDirectory: unknown,
+  ): void {
+    const settle = this.createRevealPathSettler(host, callId)
+    if (this.closed) {
+      settle(false)
+      return
+    }
+    if (typeof rawIsDirectory !== 'boolean') {
+      settle(false)
+      return
+    }
+    const target = validateLocalActionPath(rawPath)
+    if (!target) {
+      settle(false)
+      return
+    }
+
+    const controller = new AbortController()
+    const onShutdown = (): void => {
+      controller.abort()
+    }
+    if (this.shutdown.signal.aborted) {
+      settle(false)
+      return
+    }
+    this.shutdown.signal.addEventListener('abort', onShutdown, { once: true })
+
+    const timer = setTimeout(() => {
+      controller.abort()
+      settle(false)
+    }, this.revealTimeoutMs)
+    timer.unref?.()
+
+    const task = Promise.resolve()
+      .then(() => this.revealPath(target, rawIsDirectory, controller.signal))
+      .then(
+        (ok) => {
+          if (this.closed) {
+            settle(false)
+            return
+          }
+          settle(ok === true)
+        },
+        () => {
+          settle(false)
+        },
+      )
+      .finally(() => {
+        clearTimeout(timer)
+        this.shutdown.signal.removeEventListener('abort', onShutdown)
+        this.inFlight.delete(task)
+      })
+    this.inFlight.add(task)
   }
 
   private handleResolveProxy(host: DesktopCallHost, callId: number, url: unknown): void {
@@ -838,6 +1053,7 @@ export class LiveDesktopCalls {
 
   async close(): Promise<void> {
     this.closed = true
+    this.shutdown.abort()
     for (const abort of [...this.pending.values()]) abort()
     this.pending.clear()
     await Promise.allSettled([...this.inFlight])

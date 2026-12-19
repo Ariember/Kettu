@@ -1290,6 +1290,8 @@ export async function verifyLiveDesktopCalls({
         decisionRender: [],
         trash: [],
         revealPath: [],
+        trashById: new Map(),
+        revealPathById: new Map(),
         fileAccessProbe: [],
         fileAccessPickCopy: [],
         fileAccessCopyProtected: [],
@@ -1298,6 +1300,8 @@ export async function verifyLiveDesktopCalls({
         proxy: new Map(),
       }
       const proxyWaiters = new Map()
+      const trashWaiters = new Map()
+      const revealWaiters = new Map()
       const recordProxy = (callId, proxy) => {
         const list = calls.proxy.get(callId) ?? []
         list.push(proxy)
@@ -1308,6 +1312,28 @@ export async function verifyLiveDesktopCalls({
           waiter(proxy)
         }
       }
+      const recordTrash = (callId, error) => {
+        calls.trash.push([callId, error])
+        const list = calls.trashById.get(callId) ?? []
+        list.push(error)
+        calls.trashById.set(callId, list)
+        const waiter = trashWaiters.get(callId)
+        if (waiter) {
+          trashWaiters.delete(callId)
+          waiter(error)
+        }
+      }
+      const recordReveal = (callId, ok) => {
+        calls.revealPath.push([callId, ok])
+        const list = calls.revealPathById.get(callId) ?? []
+        list.push(ok)
+        calls.revealPathById.set(callId, list)
+        const waiter = revealWaiters.get(callId)
+        if (waiter) {
+          revealWaiters.delete(callId)
+          waiter(ok)
+        }
+      }
       return {
         ...base,
         calls,
@@ -1316,6 +1342,34 @@ export async function verifyLiveDesktopCalls({
           if (existing !== undefined) return Promise.resolve(existing)
           return new Promise((resolve) => {
             proxyWaiters.set(callId, resolve)
+          })
+        },
+        waitTrash(callId) {
+          const existing = calls.trashById.get(callId)
+          if (existing && existing.length > 0) return Promise.resolve(existing[0])
+          return new Promise((resolve, reject) => {
+            const guard = setTimeout(
+              () => reject(new Error(`Timed out waiting for trashResult(${callId})`)),
+              5_000,
+            )
+            trashWaiters.set(callId, (error) => {
+              clearTimeout(guard)
+              resolve(error)
+            })
+          })
+        },
+        waitReveal(callId) {
+          const existing = calls.revealPathById.get(callId)
+          if (existing && existing.length > 0) return Promise.resolve(existing[0])
+          return new Promise((resolve, reject) => {
+            const guard = setTimeout(
+              () => reject(new Error(`Timed out waiting for revealPathResult(${callId})`)),
+              5_000,
+            )
+            revealWaiters.set(callId, (ok) => {
+              clearTimeout(guard)
+              resolve(ok)
+            })
           })
         },
         host: {
@@ -1333,10 +1387,15 @@ export async function verifyLiveDesktopCalls({
             calls.decisionRender.push([callId, pngBase64])
           },
           trashResult(callId, error) {
-            calls.trash.push([callId, error])
+            assert.equal(
+              String(error ?? '').includes(CANARY),
+              false,
+              `Canary leaked in trashResult(${callId})`,
+            )
+            recordTrash(callId, error)
           },
           revealPathResult(callId, ok) {
-            calls.revealPath.push([callId, ok])
+            recordReveal(callId, ok)
           },
           fileAccessProbeResult(callId, status) {
             calls.fileAccessProbe.push([callId, status])
@@ -1379,13 +1438,6 @@ export async function verifyLiveDesktopCalls({
         callId: baseId + 4,
         target: { kind: 'html', html: '<p>x</p>', width: 320, height: 200 },
       },
-      { type: 'host:trash-call', callId: baseId + 5, paths: ['/tmp/example.txt'] },
-      {
-        type: 'host:reveal-path',
-        callId: baseId + 6,
-        path: '/tmp/example.txt',
-        isDirectory: false,
-      },
       { type: 'host:file-access-probe', callId: baseId + 7 },
       {
         type: 'host:file-access-pick-copy',
@@ -1427,13 +1479,6 @@ export async function verifyLiveDesktopCalls({
       assert.equal(rec.pluginRemote[0][1].code, 'unavailable')
 
       assert.deepEqual(rec.decisionRender, [[baseId + 4, null]])
-
-      assert.equal(rec.trash.length, 1)
-      assert.equal(rec.trash[0][0], baseId + 5)
-      assert.equal(typeof rec.trash[0][1], 'string')
-      assert(rec.trash[0][1].length > 0)
-
-      assert.deepEqual(rec.revealPath, [[baseId + 6, false]])
       assert.deepEqual(rec.fileAccessProbe, [[baseId + 7, 'unknown']])
 
       assert.equal(rec.fileAccessPickCopy.length, 1)
@@ -1467,6 +1512,17 @@ export async function verifyLiveDesktopCalls({
       callId: 820,
       url: 'https://api.example.com/v1',
     })
+    answerUnboundDesktopCall(minimalMock.host, {
+      type: 'host:trash-call',
+      callId: 821,
+      paths: [path.join(tmpdir(), 'example.txt')],
+    })
+    answerUnboundDesktopCall(minimalMock.host, {
+      type: 'host:reveal-path',
+      callId: 822,
+      path: path.join(tmpdir(), 'example.txt'),
+      isDirectory: false,
+    })
 
     // Unbound path answers every newly covered callId promptly with typed refusals
     // and leaves calls owned by other handlers untouched.
@@ -1474,6 +1530,17 @@ export async function verifyLiveDesktopCalls({
     for (const msg of unsupportedMessages(830)) {
       answerUnboundDesktopCall(unboundMock.host, msg)
     }
+    answerUnboundDesktopCall(unboundMock.host, {
+      type: 'host:trash-call',
+      callId: 835,
+      paths: [path.join(tmpdir(), 'example.txt')],
+    })
+    answerUnboundDesktopCall(unboundMock.host, {
+      type: 'host:reveal-path',
+      callId: 836,
+      path: path.join(tmpdir(), 'example.txt'),
+      isDirectory: false,
+    })
     answerUnboundDesktopCall(unboundMock.host, {
       type: 'host:resolve-proxy',
       callId: 850,
@@ -1496,6 +1563,11 @@ export async function verifyLiveDesktopCalls({
       answerUnboundDesktopCall(unboundMock.host, other)
     }
     assertUnsupportedReplies(unboundMock.calls, 830)
+    assert.equal(unboundMock.calls.trash.length, 1)
+    assert.equal(unboundMock.calls.trash[0][0], 835)
+    assert.equal(typeof unboundMock.calls.trash[0][1], 'string')
+    assert(unboundMock.calls.trash[0][1].length > 0)
+    assert.deepEqual(unboundMock.calls.revealPath, [[836, false]])
     assert.deepEqual(unboundMock.calls.proxy.get(850), [null])
 
     // LiveDesktopCalls: unsupported calls match unbound refusals, and host:resolve-proxy
@@ -1600,6 +1672,270 @@ export async function verifyLiveDesktopCalls({
     // Exact-once settlement across all proxy callIds.
     for (const id of [920, 950, 951, 960, 961]) {
       assert.equal(liveMock.calls.proxy.get(id)?.length, 1, `proxy callId ${id} must settle once`)
+    }
+
+    // 12. Bound LiveDesktopCalls host:trash-call and host:reveal-path:
+    // validation, async settlement, timeout, close cancellation, no silent success or canary leak.
+    const seenTrash = []
+    const seenReveal = []
+    let trashGate = null
+    let revealGate = null
+    let trashMode = 'ok'
+    let revealMode = 'ok'
+    const fileActionCalls = new LiveDesktopCalls(
+      {
+        snapshot: () => structuredClone(DEFAULT_SETTINGS),
+        handle: async () => ({}),
+      },
+      {
+        trashTimeoutMs: 40,
+        revealTimeoutMs: 40,
+        trashPaths: async (paths, signal) => {
+          seenTrash.push({ paths: [...paths], signal })
+          if (trashGate) await trashGate.promise
+          if (trashMode === 'throw') throw new Error(`trash boom ${CANARY}`)
+          if (trashMode === 'bad-string') return `bad\nerror`
+          if (trashMode === 'bad-type') return undefined
+          if (trashMode === 'fail') return 'This computer has no trash that Kettu can use.'
+          return null
+        },
+        revealPath: async (target, isDirectory, signal) => {
+          seenReveal.push({ target, isDirectory, signal })
+          if (revealGate) await revealGate.promise
+          if (revealMode === 'throw') throw new Error(`reveal boom ${CANARY}`)
+          if (revealMode === 'truthy-non-bool') return 'yes'
+          if (revealMode === 'false') return false
+          return true
+        },
+      },
+    )
+    const fileMock = createExtendedMockHost()
+    const validFilePath = path.join(tmpdir(), 'kettu-live-desktop-calls-sample.txt')
+    const validDirPath = path.join(tmpdir(), 'kettu-live-desktop-calls-dir')
+
+    // Valid async trash & reveal succeed and pass canonicalized path + AbortSignal.
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:trash-call',
+      callId: 1001,
+      paths: [validFilePath],
+    })
+    assert.equal(await fileMock.waitTrash(1001), null)
+    assert.equal(seenTrash.length, 1)
+    assert.equal(seenTrash[0].paths.length, 1)
+    assert.equal(seenTrash[0].signal.aborted, false)
+
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:reveal-path',
+      callId: 1002,
+      path: validDirPath,
+      isDirectory: true,
+    })
+    assert.equal(await fileMock.waitReveal(1002), true)
+    assert.equal(seenReveal.length, 1)
+    assert.equal(seenReveal[0].isDirectory, true)
+    assert.equal(seenReveal[0].signal.aborted, false)
+
+    // Invalid inputs settle synchronously without invoking adapters.
+    const invalidTrashInputs = [
+      [],
+      'not-an-array',
+      ['relative/file.txt'],
+      [path.parse(tmpdir()).root],
+      ['\\\\server\\share\\file.txt'],
+      ['C:\\dir\\CON'],
+      [`${validFilePath}\0bad`],
+    ]
+    for (const [idx, badPaths] of invalidTrashInputs.entries()) {
+      const id = 1010 + idx
+      fileActionCalls.handle(fileMock.host, {
+        type: 'host:trash-call',
+        callId: id,
+        paths: badPaths,
+      })
+      const reply = fileMock.calls.trashById.get(id)
+      assert.equal(reply?.length, 1)
+      assert.equal(typeof reply[0], 'string')
+      assert(reply[0].length > 0)
+    }
+    const invalidRevealInputs = [
+      { path: 'relative/file.txt', isDirectory: false },
+      { path: path.parse(tmpdir()).root, isDirectory: true },
+      { path: '\\\\server\\share\\file.txt', isDirectory: false },
+      { path: validFilePath, isDirectory: 'false' },
+      { path: `${validFilePath}\nline`, isDirectory: false },
+    ]
+    for (const [idx, bad] of invalidRevealInputs.entries()) {
+      const id = 1030 + idx
+      fileActionCalls.handle(fileMock.host, {
+        type: 'host:reveal-path',
+        callId: id,
+        path: bad.path,
+        isDirectory: bad.isDirectory,
+      })
+      assert.deepEqual(fileMock.calls.revealPathById.get(id), [false])
+    }
+    // Non-safe callId ignored without invoking adapters.
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:trash-call',
+      callId: Number.NaN,
+      paths: [validFilePath],
+    })
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:reveal-path',
+      callId: Number.POSITIVE_INFINITY,
+      path: validFilePath,
+      isDirectory: false,
+    })
+    assert.equal(seenTrash.length, 1)
+    assert.equal(seenReveal.length, 1)
+
+    // Adapter failures, thrown errors with CANARY, and non-boolean/non-string returns never silently succeed.
+    trashMode = 'throw'
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:trash-call',
+      callId: 1050,
+      paths: [validFilePath],
+    })
+    assert.equal(typeof (await fileMock.waitTrash(1050)), 'string')
+
+    trashMode = 'bad-string'
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:trash-call',
+      callId: 1051,
+      paths: [validFilePath],
+    })
+    const badStringReply = await fileMock.waitTrash(1051)
+    assert.equal(typeof badStringReply, 'string')
+    assert.equal(badStringReply.includes('\n'), false)
+
+    trashMode = 'bad-type'
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:trash-call',
+      callId: 1052,
+      paths: [validFilePath],
+    })
+    assert.equal(typeof (await fileMock.waitTrash(1052)), 'string')
+
+    trashMode = 'fail'
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:trash-call',
+      callId: 1053,
+      paths: [validFilePath],
+    })
+    assert.equal(await fileMock.waitTrash(1053), 'This computer has no trash that Kettu can use.')
+
+    revealMode = 'throw'
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:reveal-path',
+      callId: 1054,
+      path: validFilePath,
+      isDirectory: false,
+    })
+    assert.equal(await fileMock.waitReveal(1054), false)
+
+    revealMode = 'truthy-non-bool'
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:reveal-path',
+      callId: 1055,
+      path: validFilePath,
+      isDirectory: false,
+    })
+    assert.equal(await fileMock.waitReveal(1055), false)
+
+    revealMode = 'false'
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:reveal-path',
+      callId: 1056,
+      path: validFilePath,
+      isDirectory: false,
+    })
+    assert.equal(await fileMock.waitReveal(1056), false)
+
+    // Timeout aborts signal and settles exact-once even when adapter ignores signal and resolves late.
+    trashMode = 'ok'
+    trashGate = Promise.withResolvers()
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:trash-call',
+      callId: 1060,
+      paths: [validFilePath],
+    })
+    const trashTimeoutReply = await fileMock.waitTrash(1060)
+    assert.equal(typeof trashTimeoutReply, 'string')
+    assert(trashTimeoutReply.toLowerCase().includes('timed out'))
+    assert.equal(seenTrash.at(-1).signal.aborted, true)
+    trashGate.resolve()
+    trashGate = null
+
+    revealMode = 'ok'
+    revealGate = Promise.withResolvers()
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:reveal-path',
+      callId: 1061,
+      path: validFilePath,
+      isDirectory: false,
+    })
+    assert.equal(await fileMock.waitReveal(1061), false)
+    assert.equal(seenReveal.at(-1).signal.aborted, true)
+    revealGate.resolve()
+    revealGate = null
+
+    // In-flight trash & reveal abort signal and settle synchronously exact-once on close().
+    trashGate = Promise.withResolvers()
+    revealGate = Promise.withResolvers()
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:trash-call',
+      callId: 1070,
+      paths: [validFilePath],
+    })
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:reveal-path',
+      callId: 1071,
+      path: validFilePath,
+      isDirectory: false,
+    })
+    const closingFileActions = fileActionCalls.close()
+    assert.equal(fileMock.calls.trashById.get(1070)?.length, 1)
+    assert.equal(typeof fileMock.calls.trashById.get(1070)[0], 'string')
+    assert.deepEqual(fileMock.calls.revealPathById.get(1071), [false])
+    assert.equal(seenTrash.at(-1).signal.aborted, true)
+    assert.equal(seenReveal.at(-1).signal.aborted, true)
+    trashGate.resolve()
+    revealGate.resolve()
+    await closingFileActions
+
+    // Post-close calls settle synchronously without invoking adapters.
+    const trashCountClosed = seenTrash.length
+    const revealCountClosed = seenReveal.length
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:trash-call',
+      callId: 1072,
+      paths: [validFilePath],
+    })
+    fileActionCalls.handle(fileMock.host, {
+      type: 'host:reveal-path',
+      callId: 1073,
+      path: validFilePath,
+      isDirectory: false,
+    })
+    assert.equal(fileMock.calls.trashById.get(1072)?.length, 1)
+    assert.equal(typeof fileMock.calls.trashById.get(1072)[0], 'string')
+    assert.deepEqual(fileMock.calls.revealPathById.get(1073), [false])
+    assert.equal(seenTrash.length, trashCountClosed)
+    assert.equal(seenReveal.length, revealCountClosed)
+
+    for (const id of [1001, 1050, 1051, 1052, 1053, 1060, 1070, 1072]) {
+      assert.equal(
+        fileMock.calls.trashById.get(id)?.length,
+        1,
+        `trash callId ${id} must settle once`,
+      )
+    }
+    for (const id of [1002, 1054, 1055, 1056, 1061, 1071, 1073]) {
+      assert.equal(
+        fileMock.calls.revealPathById.get(id)?.length,
+        1,
+        `reveal callId ${id} must settle once`,
+      )
     }
   }
 }

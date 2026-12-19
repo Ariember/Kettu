@@ -21,6 +21,7 @@ impl Failure {
                 "请使用项目内的有效路径。",
             ),
             Self::Restricted => t.tr("This operation is restricted.", "此操作受限。"),
+            Self::Unavailable => t.tr("This action is unavailable here.", "当前环境不支持此操作。"),
             Self::Missing => t.tr("This item no longer exists.", "此项目已不存在。"),
             Self::Large => t.tr(
                 "Input or file exceeds the size limit.",
@@ -32,12 +33,197 @@ impl Failure {
                 "Files changed. Check the selection and try again.",
                 "文件已发生变化，请核对后重试。",
             ),
+            Self::TrashUnavailable => {
+                if cfg!(target_os = "macos") {
+                    t.tr(
+                        "Moving to Trash is unavailable here. Nothing was deleted.",
+                        "当前无法移到废纸篓，文件未被删除。",
+                    )
+                } else if cfg!(target_os = "windows") {
+                    t.tr(
+                        "Moving to the Recycle Bin is unavailable here. Nothing was deleted.",
+                        "当前无法移到回收站，文件未被删除。",
+                    )
+                } else {
+                    t.tr(
+                        "Moving to Trash is unavailable here. Nothing was deleted.",
+                        "当前无法移到回收站，文件未被删除。",
+                    )
+                }
+            }
+            Self::TrashFailed => {
+                if cfg!(target_os = "macos") {
+                    t.tr(
+                        "Couldn't move this item to Trash. Nothing was deleted.",
+                        "无法将此项移到废纸篓，文件未被删除。",
+                    )
+                } else if cfg!(target_os = "windows") {
+                    t.tr(
+                        "Couldn't move this item to the Recycle Bin. Nothing was deleted.",
+                        "无法将此项移到回收站，文件未被删除。",
+                    )
+                } else {
+                    t.tr(
+                        "Couldn't move this item to Trash. Nothing was deleted.",
+                        "无法将此项移到回收站，文件未被删除。",
+                    )
+                }
+            }
+            Self::DeleteFailed => t.tr(
+                "Couldn't permanently delete this item. Try again.",
+                "无法永久删除此项，请重试。",
+            ),
+            Self::RevealUnavailable => {
+                if cfg!(target_os = "macos") {
+                    t.tr(
+                        "Showing items in Finder is unavailable here.",
+                        "当前无法在访达中定位此项。",
+                    )
+                } else if cfg!(target_os = "windows") {
+                    t.tr(
+                        "Showing items in Explorer is unavailable here.",
+                        "当前无法在资源管理器中定位此项。",
+                    )
+                } else {
+                    t.tr(
+                        "Showing items in the file manager is unavailable here.",
+                        "当前无法在文件管理器中定位此项。",
+                    )
+                }
+            }
+            Self::RevealFailed => {
+                if cfg!(target_os = "macos") {
+                    t.tr(
+                        "Couldn't show this item in Finder.",
+                        "无法在访达中显示此项。",
+                    )
+                } else if cfg!(target_os = "windows") {
+                    t.tr(
+                        "Couldn't show this item in Explorer.",
+                        "无法在资源管理器中显示此项。",
+                    )
+                } else {
+                    t.tr(
+                        "Couldn't show this item in the file manager.",
+                        "无法在文件管理器中显示此项。",
+                    )
+                }
+            }
             Self::Failed => t.tr(
                 "The file operation failed. Try again.",
                 "文件操作失败，请重试。",
             ),
         }
     }
+}
+
+fn show_in_file_manager_label(t: Theme) -> &'static str {
+    if cfg!(target_os = "macos") {
+        t.tr("Show in Finder", "在访达中显示")
+    } else if cfg!(target_os = "windows") {
+        t.tr("Show in Explorer", "在资源管理器中显示")
+    } else {
+        t.tr("Show in the file manager", "在文件管理器中显示")
+    }
+}
+
+fn move_to_trash_label(t: Theme) -> &'static str {
+    if cfg!(target_os = "macos") {
+        t.tr("Move to Trash", "移到废纸篓")
+    } else if cfg!(target_os = "windows") {
+        t.tr("Move to Recycle Bin", "移到回收站")
+    } else {
+        t.tr("Move to Trash", "移到回收站")
+    }
+}
+
+fn move_to_trash_action_label(t: Theme) -> &'static str {
+    if cfg!(target_os = "macos") {
+        t.tr("Move to Trash…", "移到废纸篓…")
+    } else if cfg!(target_os = "windows") {
+        t.tr("Move to Recycle Bin…", "移到回收站…")
+    } else {
+        t.tr("Move to Trash…", "移到回收站…")
+    }
+}
+
+fn to_trash_description(t: Theme) -> &'static str {
+    if cfg!(target_os = "macos") {
+        t.tr(
+            "You can put it back from the Trash.",
+            "之后可以从废纸篓里找回。",
+        )
+    } else if cfg!(target_os = "windows") {
+        t.tr(
+            "You can put it back from the Recycle Bin.",
+            "之后可以从回收站里找回。",
+        )
+    } else {
+        t.tr(
+            "You can put it back from the Trash.",
+            "之后可以从回收站里找回。",
+        )
+    }
+}
+
+fn working_status_label(ws: &Workspace, busy: bool, t: Theme) -> Option<&'static str> {
+    if let Some(permanently) = ws.deleting_mode() {
+        return Some(if permanently {
+            t.tr("Deleting permanently…", "正在永久删除…")
+        } else if cfg!(target_os = "macos") {
+            t.tr("Moving to Trash…", "正在移到废纸篓…")
+        } else if cfg!(target_os = "windows") {
+            t.tr("Moving to Recycle Bin…", "正在移到回收站…")
+        } else {
+            t.tr("Moving to Trash…", "正在移到回收站…")
+        });
+    }
+    if ws.preparing_delete() {
+        return Some(t.tr("Preparing delete…", "正在准备删除…"));
+    }
+    if ws.revealing() {
+        return Some(if cfg!(target_os = "macos") {
+            t.tr("Opening in Finder…", "正在访达中显示…")
+        } else if cfg!(target_os = "windows") {
+            t.tr("Opening in Explorer…", "正在资源管理器中显示…")
+        } else {
+            t.tr("Opening in file manager…", "正在文件管理器中显示…")
+        });
+    }
+    if busy
+        && !ws
+            .pending
+            .values()
+            .any(|p| matches!(p.action, Action::Write { .. }))
+    {
+        return Some(t.tr("Working…", "正在处理…"));
+    }
+    None
+}
+
+fn reveal_doc_button(
+    index: usize,
+    path: String,
+    revealing: bool,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> Stateful<Div> {
+    let label = show_in_file_manager_label(t);
+    pane_btn(
+        "live-doc-reveal-manager",
+        Some("FolderOpenIcon"),
+        label,
+        false,
+        revealing,
+        t,
+    )
+    .role(Role::Button)
+    .aria_label(label)
+    .when(!revealing, |d| {
+        d.on_click(cx.listener(move |this, _, _, cx| {
+            reveal_in_file_manager(this, index, path.clone(), cx);
+        }))
+    })
 }
 
 fn tool(
@@ -62,6 +248,7 @@ fn tool(
 fn hint(label: impl Into<SharedString>, t: Theme, error: bool) -> Div {
     div()
         .w_full()
+        .min_w_0()
         .px(px(10.))
         .py(px(6.))
         .text_size(px(12.))
@@ -165,6 +352,7 @@ fn media_summary(media: &MediaDoc, t: Theme) -> (&'static str, String) {
 }
 
 pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<Workbench>) -> Div {
+    let local_actions = supports_local_file_actions(this, index);
     let ui = &this.panes.files.per_project[index];
     let ws = &this.live_files.projects[&index];
     let Some(active) = ui.active_tab.and_then(|i| ui.tabs.get(i)) else {
@@ -212,8 +400,10 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
         || text
             .is_some_and(|doc| doc.error == Some(Failure::Conflict) || doc.disk_status.is_some());
     let copied = ui.copied_path.as_ref() == Some(path);
+    let revealing = ws.revealing();
     let copy = path.clone();
     let reveal_path = path.clone();
+    let reveal_mgr_path = path.clone();
     let mention_path = path.clone();
     let can_ref = can_reference_in_chat(this, index);
     let valid_ref_path = relative_path("", path).as_deref() == Some(path.as_str())
@@ -303,6 +493,23 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 reveal_in_tree(this, index, &reveal_path, window, cx);
             })),
         )
+        .when(local_actions && valid_ref_path, |d| {
+            d.child(
+                tool(
+                    "live-stage-reveal-manager",
+                    "FolderOpenIcon",
+                    show_in_file_manager_label(t),
+                    false,
+                    revealing,
+                    t,
+                )
+                .when(!revealing, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        reveal_in_file_manager(this, index, reveal_mgr_path.clone(), cx);
+                    }))
+                }),
+            )
+        })
         .child(
             tool(
                 "live-mention-file",
@@ -684,12 +891,16 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 MediaKind::Audio | MediaKind::Video | MediaKind::Document => "File01Icon",
             };
             stage.child(
-                empty_with_icon(glyph, t.c("text-disabled"), title, t).child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(t.c("text-tertiary"))
-                        .child(meta),
-                ),
+                empty_with_icon(glyph, t.c("text-disabled"), title, t)
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-tertiary"))
+                            .child(meta),
+                    )
+                    .when(local_actions && valid_ref_path, |d| {
+                        d.child(reveal_doc_button(index, path.clone(), revealing, t, cx))
+                    }),
             )
         }
         Some(Document::Binary(size)) => stage.child(
@@ -702,7 +913,10 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 ),
                 t,
             )
-            .child(format_bytes(*size)),
+            .child(format_bytes(*size))
+            .when(local_actions && valid_ref_path, |d| {
+                d.child(reveal_doc_button(index, path.clone(), revealing, t, cx))
+            }),
         ),
         Some(Document::TooLarge { size, limit }) => {
             let detail = match limit {
@@ -719,7 +933,10 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                     t.tr("This file is too large to preview.", "文件过大，无法预览。"),
                     t,
                 )
-                .child(detail),
+                .child(detail)
+                .when(local_actions && valid_ref_path, |d| {
+                    d.child(reveal_doc_button(index, path.clone(), revealing, t, cx))
+                }),
             )
         }
         Some(Document::Text(text)) => {
@@ -1089,79 +1306,150 @@ fn overwrite_prompt(
 fn cancel(index: usize, t: Theme, cx: &mut Context<Workbench>) -> Stateful<Div> {
     pane_btn("live-cancel", None, t.tr("Cancel", "取消"), false, false, t).on_click(cx.listener(
         move |this, _, _, cx| {
-            this.live_files.projects.entry(index).or_default().confirm = None;
+            let ws = this.live_files.projects.entry(index).or_default();
+            ws.cancel_delete();
+            ws.confirm = None;
             cx.notify();
         },
     ))
 }
 
-fn delete_prompt(index: usize, path: String, t: Theme, cx: &mut Context<Workbench>) -> Div {
+struct DeletePrompt {
+    path: String,
+    permanently: bool,
+    allow_local: bool,
+    busy: bool,
+}
+
+fn delete_prompt(index: usize, prompt: DeletePrompt, t: Theme, cx: &mut Context<Workbench>) -> Div {
+    let DeletePrompt {
+        path,
+        permanently,
+        allow_local,
+        busy,
+    } = prompt;
+    let name = file_name(&path);
+    let title: SharedString = if permanently {
+        if t.zh {
+            format!("永久删除“{name}”？").into()
+        } else {
+            format!("Permanently delete “{name}”?").into()
+        }
+    } else if t.zh {
+        format!("删除“{name}”？").into()
+    } else {
+        format!("Delete “{name}”?").into()
+    };
+    let description = if permanently {
+        t.tr(
+            "This item and its contents will be deleted permanently. This cannot be undone.",
+            "将永久删除此项及其全部内容，此操作无法撤销。",
+        )
+    } else {
+        to_trash_description(t)
+    };
+    let confirm_label = if permanently {
+        t.tr("Delete permanently", "永久删除")
+    } else {
+        move_to_trash_label(t)
+    };
+    let confirm_path = path.clone();
+    let switch_path = path.clone();
+    let tip_path = path.clone();
     col()
         .w_full()
+        .min_w_0()
         .flex_none()
         .gap(px(6.))
         .p(px(9.))
         .bg(t.c("bg-subtle"))
+        .border_b_1()
+        .border_color(t.c(if permanently {
+            "danger"
+        } else {
+            "border-subtle"
+        }))
         .text_size(px(12.))
         .text_color(t.c("text-primary"))
-        .child(t.tr(
-            "Permanently delete this item and its contents? This cannot be undone.",
-            "永久删除此项及其全部内容？此操作无法撤销。",
-        ))
+        .child(
+            row()
+                .w_full()
+                .min_w_0()
+                .gap(px(5.))
+                .when(permanently, |d| {
+                    d.child(icon("Alert02Icon", 13., t.c("danger")))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                ),
+        )
         .child(
             div()
                 .w_full()
-                .font_family(MONO_FONT)
-                .text_color(t.c("danger"))
-                .child(path.clone()),
+                .min_w_0()
+                .text_size(px(11.5))
+                .text_color(t.c("text-secondary"))
+                .child(description),
         )
         .child(
-            row().gap(px(4.)).child(cancel(index, t, cx)).child(
-                pane_btn(
-                    "live-delete-confirm",
-                    None,
-                    t.tr("Delete permanently", "永久删除"),
-                    false,
-                    false,
-                    t,
+            div()
+                .id("live-delete-path")
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .text_color(t.c(if permanently {
+                    "danger"
+                } else {
+                    "text-secondary"
+                }))
+                .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
+                .child(path),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(px(5.))
+                .child(cancel(index, t, cx))
+                .child(
+                    pane_btn("live-delete-confirm", None, confirm_label, false, busy, t)
+                        .role(Role::Button)
+                        .aria_label(confirm_label)
+                        .text_color(t.c("danger"))
+                        .when(permanently, |d| d.border_color(t.c("danger")))
+                        .when(!busy, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                confirm_delete(this, index, confirm_path.clone(), permanently, cx);
+                            }))
+                        }),
                 )
-                .role(Role::Button)
-                .aria_label(t.tr("Delete permanently", "永久删除"))
-                .text_color(t.c("danger"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.file_project_index() != Some(index) {
-                        return;
-                    }
-                    let ws = this.live_files.projects.entry(index).or_default();
-                    let Some(Confirm::Delete {
-                        id,
-                        path: target,
-                        nonce,
-                    }) = ws.confirm.take()
-                    else {
-                        return;
-                    };
-                    if id != this.active
-                        || target != path
-                        || ws.busy()
-                        || this.panes.files.per_project[index].selected_path.as_ref() != Some(&path)
-                    {
-                        cx.notify();
-                        return;
-                    }
-                    if ws.dirty_under(&path) {
-                        ws.error = Some(Failure::Dirty);
-                        cx.notify();
-                        return;
-                    }
-                    this.files_request(
-                        index,
-                        Action::Delete(path.clone()),
-                        json!({"action":"delete","path":path,"nonce":nonce,"permanently":true}),
-                        cx,
-                    );
-                })),
-            ),
+                .when(!permanently && allow_local, |d| {
+                    let switch_label = t.tr("Delete permanently…", "改为永久删除…");
+                    d.child(
+                        pane_btn(
+                            "live-delete-permanent-switch",
+                            None,
+                            switch_label,
+                            false,
+                            busy,
+                            t,
+                        )
+                        .role(Role::Button)
+                        .aria_label(switch_label)
+                        .text_color(t.c("text-secondary"))
+                        .when(!busy, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                request_delete_prepare(this, index, switch_path.clone(), true, cx);
+                            }))
+                        }),
+                    )
+                }),
         )
 }
 
@@ -1191,12 +1479,14 @@ fn activate(
     if this.file_project_index() != Some(index) {
         return;
     }
+    let local_actions = supports_local_file_actions(this, index);
     let ui = &mut this.panes.files.per_project[index];
     let ws = this.live_files.projects.entry(index).or_default();
     if ws.busy() {
         return;
     }
     ws.error = None;
+    ws.cancel_delete();
     ws.confirm = None;
     ui.tree_edit = None;
     let selected = ui.selected_path.clone().unwrap_or_default();
@@ -1250,16 +1540,8 @@ fn activate(
             return;
         }
         Tool::Delete if valid_entry => {
-            if ws.dirty_under(&selected) {
-                ws.error = Some(Failure::Dirty);
-            } else {
-                this.files_request(
-                    index,
-                    Action::PrepareDelete(selected.clone()),
-                    json!({"action":"prepareDelete","path":selected}),
-                    cx,
-                );
-            }
+            request_delete_prepare(this, index, selected, !local_actions, cx);
+            return;
         }
         Tool::File | Tool::Folder | Tool::Rename => {
             let name = if matches!(tool, Tool::Rename) {
@@ -1506,6 +1788,7 @@ pub(crate) fn rail(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let can_ref = can_reference_in_chat(this, index);
+    let local_actions = supports_local_file_actions(this, index);
     let ui = &this.panes.files.per_project[index];
     let ws = this.live_files.projects.entry(index).or_default();
     let selected_path = ui.selected_path.clone();
@@ -1516,6 +1799,7 @@ pub(crate) fn rail(
     let clipboard = ws.clipboard.clone();
     let search_mode = ui.search_mode;
     let busy = ws.busy();
+    let revealing = ws.revealing();
 
     let mut header = row()
         .flex_none()
@@ -1801,151 +2085,204 @@ pub(crate) fn rail(
     }
 
     // Contextual selection and file-clipboard bar keeps narrow drawers clean while
-    // exposing duplicate, copy/cut/paste, relative path copy, rename and delete.
+    // exposing local reveal, duplicate, copy/cut/paste, relative path copy, rename and delete.
     if search_mode == SearchMode::File && (valid_selection || clipboard.is_some()) {
-        let mut bar = col().flex_none().w_full().px(px(6.)).pb(px(4.)).gap(px(3.));
+        let mut bar = col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .px(px(6.))
+            .pb(px(4.))
+            .gap(px(3.));
         if valid_selection && let Some(sel) = selected_path.as_deref() {
+            let is_folder = selected == Some(Kind::Folder);
+            let sel_tip = sel.to_owned();
+            let sel_reveal = sel.to_owned();
+            let delete_label = if local_actions {
+                move_to_trash_action_label(t)
+            } else {
+                t.tr("Delete permanently…", "永久删除…")
+            };
             bar = bar.child(
-                row()
+                col()
                     .w_full()
+                    .min_w_0()
                     .px(px(6.))
-                    .py(px(3.))
-                    .gap(px(2.))
+                    .py(px(4.))
+                    .gap(px(4.))
                     .rounded(px(6.))
                     .bg(t.c("bg-subtle"))
                     .child(
-                        div()
-                            .flex_1()
+                        row()
+                            .w_full()
                             .min_w_0()
-                            .truncate()
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.))
-                            .text_color(t.c("text-secondary"))
-                            .child(file_name(sel).to_owned()),
+                            .gap(px(5.))
+                            .child(if is_folder {
+                                icon("Folder01Icon", 13., t.c("text-secondary"))
+                            } else {
+                                file_kind_icon(sel, t)
+                            })
+                            .child(
+                                div()
+                                    .id("live-selection-name")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.))
+                                    .text_color(t.c("text-secondary"))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(sel_tip.clone()).build(window, cx)
+                                    })
+                                    .child(file_name(sel).to_owned()),
+                            ),
                     )
                     .child(
-                        tool(
-                            "live-duplicate",
-                            "Copy01Icon",
-                            t.tr("Duplicate", "创建副本"),
-                            false,
-                            busy,
-                            t,
-                        )
-                        .when(!busy, |d| {
-                            d.on_click(cx.listener(move |this, _, window, cx| {
-                                activate(this, index, Tool::Duplicate, window, cx);
-                            }))
-                        }),
-                    )
-                    .child(
-                        tool(
-                            "live-cut",
-                            "Scissor01Icon",
-                            t.tr("Cut", "剪切"),
-                            clipboard.as_ref().is_some_and(|c| c.cut && c.path == sel),
-                            busy,
-                            t,
-                        )
-                        .when(!busy, |d| {
-                            d.on_click(cx.listener(move |this, _, window, cx| {
-                                activate(this, index, Tool::Cut, window, cx);
-                            }))
-                        }),
-                    )
-                    .child(
-                        tool(
-                            "live-copy-item",
-                            "FilePasteIcon",
-                            t.tr("Copy for paste", "复制待粘贴"),
-                            clipboard.as_ref().is_some_and(|c| !c.cut && c.path == sel),
-                            busy,
-                            t,
-                        )
-                        .when(!busy, |d| {
-                            d.on_click(cx.listener(move |this, _, window, cx| {
-                                activate(this, index, Tool::Copy, window, cx);
-                            }))
-                        }),
-                    )
-                    .child({
-                        let is_folder = selected == Some(Kind::Folder);
-                        let sel_path = sel.to_owned();
-                        let label = if is_folder {
-                            t.tr("Reference folder in chat", "引用文件夹到聊天")
-                        } else {
-                            t.tr("Reference file in chat", "引用文件到聊天")
-                        };
-                        tool(
-                            "live-mention-item",
-                            "AtIcon",
-                            label,
-                            false,
-                            can_ref.is_none(),
-                            t,
-                        )
-                        .when_some(can_ref, |d, (owner, ws_root)| {
-                            d.on_click(cx.listener(move |this, _, window, cx| {
-                                reference_in_chat(
-                                    this,
-                                    index,
-                                    crate::composer::mentions::FileMentionRequest {
-                                        session: owner,
-                                        workspace: &ws_root,
-                                        path: &sel_path,
-                                        folder: is_folder,
-                                        lines: None,
+                        row()
+                            .w_full()
+                            .flex_wrap()
+                            .gap(px(2.))
+                            .when(local_actions, |d| {
+                                d.child(
+                                    tool(
+                                        "live-reveal-manager",
+                                        "FolderOpenIcon",
+                                        show_in_file_manager_label(t),
+                                        false,
+                                        revealing,
+                                        t,
+                                    )
+                                    .when(!revealing, |d| {
+                                        d.on_click(cx.listener(move |this, _, _, cx| {
+                                            reveal_in_file_manager(
+                                                this,
+                                                index,
+                                                sel_reveal.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                    }),
+                                )
+                            })
+                            .child(
+                                tool(
+                                    "live-duplicate",
+                                    "Copy01Icon",
+                                    t.tr("Duplicate", "创建副本"),
+                                    false,
+                                    busy,
+                                    t,
+                                )
+                                .when(!busy, |d| {
+                                    d.on_click(cx.listener(move |this, _, window, cx| {
+                                        activate(this, index, Tool::Duplicate, window, cx);
+                                    }))
+                                }),
+                            )
+                            .child(
+                                tool(
+                                    "live-cut",
+                                    "Scissor01Icon",
+                                    t.tr("Cut", "剪切"),
+                                    clipboard.as_ref().is_some_and(|c| c.cut && c.path == sel),
+                                    busy,
+                                    t,
+                                )
+                                .when(!busy, |d| {
+                                    d.on_click(cx.listener(move |this, _, window, cx| {
+                                        activate(this, index, Tool::Cut, window, cx);
+                                    }))
+                                }),
+                            )
+                            .child(
+                                tool(
+                                    "live-copy-item",
+                                    "FilePasteIcon",
+                                    t.tr("Copy for paste", "复制待粘贴"),
+                                    clipboard.as_ref().is_some_and(|c| !c.cut && c.path == sel),
+                                    busy,
+                                    t,
+                                )
+                                .when(!busy, |d| {
+                                    d.on_click(cx.listener(move |this, _, window, cx| {
+                                        activate(this, index, Tool::Copy, window, cx);
+                                    }))
+                                }),
+                            )
+                            .child({
+                                let sel_path = sel.to_owned();
+                                let label = if is_folder {
+                                    t.tr("Reference folder in chat", "引用文件夹到聊天")
+                                } else {
+                                    t.tr("Reference file in chat", "引用文件到聊天")
+                                };
+                                tool(
+                                    "live-mention-item",
+                                    "AtIcon",
+                                    label,
+                                    false,
+                                    can_ref.is_none(),
+                                    t,
+                                )
+                                .when_some(
+                                    can_ref,
+                                    |d, (owner, ws_root)| {
+                                        d.on_click(cx.listener(move |this, _, window, cx| {
+                                            reference_in_chat(
+                                                this,
+                                                index,
+                                                crate::composer::mentions::FileMentionRequest {
+                                                    session: owner,
+                                                    workspace: &ws_root,
+                                                    path: &sel_path,
+                                                    folder: is_folder,
+                                                    lines: None,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }))
                                     },
-                                    window,
-                                    cx,
-                                );
-                            }))
-                        })
-                    })
-                    .child(
-                        tool(
-                            "live-copy-rel",
-                            "Link01Icon",
-                            t.tr("Copy relative path", "复制相对路径"),
-                            false,
-                            false,
-                            t,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                activate(this, index, Tool::CopyPath, window, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        tool(
-                            "live-rename",
-                            "PencilEdit02Icon",
-                            t.tr("Rename", "重命名"),
-                            false,
-                            busy,
-                            t,
-                        )
-                        .when(!busy, |d| {
-                            d.on_click(cx.listener(move |this, _, window, cx| {
-                                activate(this, index, Tool::Rename, window, cx);
-                            }))
-                        }),
-                    )
-                    .child(
-                        tool(
-                            "live-delete",
-                            "Delete02Icon",
-                            t.tr("Delete…", "删除…"),
-                            false,
-                            busy,
-                            t,
-                        )
-                        .when(!busy, |d| {
-                            d.on_click(cx.listener(move |this, _, window, cx| {
-                                activate(this, index, Tool::Delete, window, cx);
-                            }))
-                        }),
+                                )
+                            })
+                            .child(
+                                tool(
+                                    "live-copy-rel",
+                                    "Link01Icon",
+                                    t.tr("Copy relative path", "复制相对路径"),
+                                    false,
+                                    false,
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        activate(this, index, Tool::CopyPath, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                tool(
+                                    "live-rename",
+                                    "PencilEdit02Icon",
+                                    t.tr("Rename", "重命名"),
+                                    false,
+                                    busy,
+                                    t,
+                                )
+                                .when(!busy, |d| {
+                                    d.on_click(cx.listener(move |this, _, window, cx| {
+                                        activate(this, index, Tool::Rename, window, cx);
+                                    }))
+                                }),
+                            )
+                            .child(
+                                tool("live-delete", "Delete02Icon", delete_label, false, busy, t)
+                                    .when(!busy, |d| {
+                                        d.on_click(cx.listener(move |this, _, window, cx| {
+                                            activate(this, index, Tool::Delete, window, cx);
+                                        }))
+                                    }),
+                            ),
                     ),
             );
         }
@@ -1959,6 +2296,7 @@ pub(crate) fn rail(
             bar = bar.child(
                 row()
                     .w_full()
+                    .min_w_0()
                     .px(px(6.))
                     .py(px(3.))
                     .gap(px(4.))
@@ -2040,19 +2378,27 @@ pub(crate) fn rail(
                 )),
         );
     }
-    if let Some(Confirm::Delete { path, .. }) = &ws.confirm {
-        rail = rail.child(delete_prompt(index, path.clone(), t, cx));
+    if let Some(Confirm::Delete {
+        path, permanently, ..
+    }) = &ws.confirm
+    {
+        rail = rail.child(delete_prompt(
+            index,
+            DeletePrompt {
+                path: path.clone(),
+                permanently: *permanently,
+                allow_local: local_actions,
+                busy,
+            },
+            t,
+            cx,
+        ));
     }
     if let Some(error) = ws.error {
         rail = rail.child(hint(error.message(t), t, true));
     }
-    if busy
-        && !ws
-            .pending
-            .values()
-            .any(|p| matches!(p.action, Action::Write { .. }))
-    {
-        rail = rail.child(hint(t.tr("Working…", "正在处理…"), t, false));
+    if let Some(status) = working_status_label(ws, busy, t) {
+        rail = rail.child(hint(status, t, false));
     }
     if search_mode == SearchMode::Content {
         return rail.child(render_search_results(ws, index, &raw_query, t, cx));
@@ -2213,6 +2559,7 @@ pub(crate) fn rail(
                                 Kind::Folder => {
                                     let ui = &mut this.panes.files.per_project[index];
                                     let ws = this.live_files.projects.entry(index).or_default();
+                                    ws.cancel_delete();
                                     ws.confirm = None;
                                     ws.error = None;
                                     ui.tree_edit = None;
