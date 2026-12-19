@@ -1203,7 +1203,11 @@ impl Workbench {
         if !self.live_settings.loaded() || !self.services_ready() {
             return;
         }
+        let prev_cloud = self.settings.use_kettu_cloud;
         self.settings.use_kettu_cloud = enabled;
+        if !enabled || prev_cloud != enabled {
+            self.invalidate_live_sync(None, cx);
+        }
         self.sync_live_settings(cx);
         cx.notify();
     }
@@ -1293,9 +1297,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prev_cloud = self.settings.use_kettu_cloud;
         let s = &mut self.settings;
         saved.install(s);
         self.live_settings.apply_startup(s);
+        if prev_cloud != self.settings.use_kettu_cloud {
+            self.invalidate_live_sync(Some(window), cx);
+        }
         self.sync_ui_from_settings(window, cx);
     }
 
@@ -1328,11 +1336,15 @@ impl Workbench {
                         self.live_settings.confirmed_revision,
                         &data,
                     );
+                    let prev_cloud = self.settings.use_kettu_cloud;
                     if updates::apply_external_update(
                         &mut self.live_settings,
                         &mut self.settings,
                         &data,
                     ) {
+                        if prev_cloud != self.settings.use_kettu_cloud {
+                            self.invalidate_live_sync(Some(window), cx);
+                        }
                         self.sync_ui_from_settings(window, cx);
                         if self.page == Page::Usage && self.live_usage.dirty {
                             self.ensure_live_usage_loaded(cx);
@@ -1586,6 +1598,7 @@ impl Workbench {
             }
             (Some(sent), Some(saved)) => {
                 self.live_settings.failed = false;
+                let prev_cloud = self.settings.use_kettu_cloud;
                 if updates::apply_patch_ack(
                     &mut self.live_settings,
                     &mut self.settings,
@@ -1593,6 +1606,9 @@ impl Workbench {
                     pending.patch.as_ref(),
                     &saved,
                 ) {
+                    if prev_cloud != self.settings.use_kettu_cloud {
+                        self.invalidate_live_sync(Some(window), cx);
+                    }
                     self.sync_ui_from_settings(window, cx);
                 }
                 // Edits made during the write form the next patch.

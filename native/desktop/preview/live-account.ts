@@ -23,9 +23,19 @@ import {
 } from '../../../src/host-services/account/store'
 import { nodeSystemReleaseForRun } from '../../../src/host-services/system-name'
 import { LiveAgents, type LiveAgent } from './live-agents'
+import {
+  copyRecoveryCodeToClipboard,
+  createOfficialSyncBackend,
+  projectWireSyncSnapshot,
+  validateSyncWireRequest,
+  type LiveConfigSyncDeps,
+  type LiveConfigSyncHandle,
+} from './live-account-sync'
 import { liveIdentityCipher } from './live-identity-cipher'
-import type { ServiceContext } from './live-services'
+import type { DesktopRuntime, ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
+
+export type AccountRuntime = Pick<DesktopRuntime, 'settings' | 'agentsReady'>
 
 type Action = 'status' | 'refresh' | 'sign-in' | 'cancel' | 'sign-out' | 'manage'
 type Problem = 'refresh' | 'storage' | 'revoke'
@@ -111,11 +121,81 @@ export class AccountService {
   private revision = 0
   private readonly relayListeners = new Set<() => void>()
   private lastRelayAccountId: string | null | undefined = undefined
+  private sync?: LiveConfigSyncHandle
+  private syncLoading?: Promise<LiveConfigSyncHandle>
+  private syncEpoch = 0
+  private syncAbort = new AbortController()
+  private lastSyncAccountId: string | null | undefined = undefined
+  private lastSyncCloud: boolean | undefined = undefined
+  private readonly unsubCloudDisable?: () => void
 
-  constructor(private readonly ctx: ServiceContext) {}
+  constructor(
+    private readonly ctx: ServiceContext,
+    private readonly runtime?: AccountRuntime,
+  ) {
+    this.unsubCloudDisable = this.runtime?.settings.onCloudDisable?.(() => {
+      this.reconcileSyncLifecycle(true)
+    })
+  }
 
   private enabled(): boolean {
     return !this.shutdown.signal.aborted && this.ctx.cloud()
+  }
+
+  private syncAccountId(): string | null {
+    if (this.shutdown.signal.aborted || this.saving || this.busy === 'sign-out' || !this.account) {
+      return null
+    }
+    if (this.account.status().state !== 'signed-in') return null
+    const id = this.account.signedIn()?.id.trim()
+    return id ? id : null
+  }
+
+  private abortSyncOperations(): void {
+    this.syncEpoch += 1
+    const current = this.syncAbort
+    if (!this.shutdown.signal.aborted) {
+      this.syncAbort = new AbortController()
+    }
+    if (!current.signal.aborted) {
+      current.abort()
+    }
+  }
+
+  private invalidateSync(): void {
+    this.abortSyncOperations()
+    try {
+      this.sync?.invalidate()
+    } catch {
+      // Isolate sync invalidation errors from account lifecycle.
+    }
+  }
+
+  private reconcileSyncLifecycle(force = false): void {
+    const currentAccountId = this.syncAccountId()
+    const currentCloud = this.enabled()
+    if (this.lastSyncAccountId === undefined && this.lastSyncCloud === undefined) {
+      this.lastSyncAccountId = currentAccountId
+      this.lastSyncCloud = currentCloud
+      if (force) this.invalidateSync()
+      return
+    }
+    const accountChanged = currentAccountId !== this.lastSyncAccountId
+    const cloudDisabled = this.lastSyncCloud === true && !currentCloud
+    this.lastSyncAccountId = currentAccountId
+    this.lastSyncCloud = currentCloud
+    if (force || accountChanged || cloudDisabled) {
+      this.invalidateSync()
+    }
+  }
+
+  protected copyRecoveryCode(code: string, signal: AbortSignal): Promise<void> {
+    return copyRecoveryCodeToClipboard(code, signal)
+  }
+
+  protected async createSync(deps: LiveConfigSyncDeps): Promise<LiveConfigSyncHandle> {
+    const { LiveConfigSync } = await import('./live-config-sync')
+    return new LiveConfigSync(deps)
   }
 
   private emitRelayAccountChange(): void {
@@ -218,6 +298,7 @@ export class AccountService {
         }
         this.push(status)
         this.syncRelayAccountChange()
+        this.reconcileSyncLifecycle()
       },
       // Account reports recoverable failures via its logger, sometimes with a
       // service response or a local path. Only forward the operation category.
@@ -245,6 +326,7 @@ export class AccountService {
     }
     this.account = account
     this.syncRelayAccountChange()
+    this.reconcileSyncLifecycle()
     return account
   }
 
@@ -283,17 +365,165 @@ export class AccountService {
     this.account = undefined
     this.loading = undefined
     this.syncRelayAccountChange()
+    this.reconcileSyncLifecycle(true)
     return this.status()
   }
 
   private async signOut(account: Account) {
     if (!this.ctx.cloud()) this.problem = 'revoke'
     this.syncRelayAccountChange()
+    this.reconcileSyncLifecycle(true)
     await account.signOut()
     this.syncRelayAccountChange()
+    this.reconcileSyncLifecycle()
     // A failed removal must not leave the UI claiming a durable sign-out.
     if (this.problem === 'storage') return this.reload(account)
     return this.snapshot(account.status())
+  }
+
+  private async ensureLoadedAccount(): Promise<Account | undefined> {
+    if (this.shutdown.signal.aborted) return undefined
+    if (this.account) return this.account
+    return (this.loading ??= this.load().catch(() => {
+      this.loading = undefined
+      return undefined
+    }))
+  }
+
+  private async loadSyncDeviceId(): Promise<string> {
+    if (this.shutdown.signal.aborted) throw new PreviewError('operation_restricted')
+    const profile = this.ctx.profile
+    if (!isAbsolute(profile)) throw new PreviewError('operation_restricted')
+    const device = accountDeviceIdFile(profile)
+    await checkStore(device)
+    if (process.platform !== 'win32') await privateFolder(dirname(device))
+    if (this.shutdown.signal.aborted) throw new PreviewError('operation_restricted')
+    return loadAccountDeviceId(profile)
+  }
+
+  private async withSyncAccessToken<T>(
+    accountId: string,
+    expectedEpoch: number,
+    signal: AbortSignal,
+    call: (token: string) => Promise<T>,
+    refused: (error: unknown) => boolean,
+  ): Promise<T> {
+    const isStillValid = (): boolean =>
+      !signal.aborted &&
+      this.enabled() &&
+      this.syncEpoch === expectedEpoch &&
+      this.syncAccountId() === accountId
+    if (!isStillValid()) throw new NotSignedIn()
+    const account = this.account ?? (await this.ensureLoadedAccount())
+    if (!isStillValid() || !account || account.status().state !== 'signed-in') {
+      throw new NotSignedIn()
+    }
+    const file = accountFile(this.ctx.profile)
+    await checkStore(file)
+    if (!isStillValid() || this.account !== account) {
+      throw new NotSignedIn()
+    }
+    return account.withAccessToken(call, refused)
+  }
+
+  private createSyncDeps(): LiveConfigSyncDeps {
+    const runtime = this.runtime
+    if (!runtime || !isAbsolute(this.ctx.profile)) {
+      throw new PreviewError('operation_restricted')
+    }
+    return {
+      profile: this.ctx.profile,
+      cloud: () => this.enabled(),
+      accountId: () => this.syncAccountId(),
+      deviceId: () => this.loadSyncDeviceId(),
+      settings: {
+        snapshot: () => runtime.settings.snapshot(),
+        applyExternalPatch: async (rawPatch: unknown) => {
+          if (this.shutdown.signal.aborted) throw new PreviewError('operation_restricted')
+          return runtime.settings.applyExternalPatch(rawPatch)
+        },
+      },
+      ready: () => runtime.agentsReady(),
+      backend: (deviceId: string, accountId: string, signal: AbortSignal) => {
+        const expectedEpoch = this.syncEpoch
+        const combinedSignal = AbortSignal.any([
+          this.shutdown.signal,
+          this.syncAbort.signal,
+          signal,
+        ])
+        return createOfficialSyncBackend({
+          deviceId,
+          accountId,
+          signal: combinedSignal,
+          isActive: () =>
+            !combinedSignal.aborted &&
+            this.enabled() &&
+            this.syncEpoch === expectedEpoch &&
+            this.syncAccountId() === accountId,
+          withAccessToken: (call, refused) =>
+            this.withSyncAccessToken(accountId, expectedEpoch, combinedSignal, call, refused),
+          request: (url, init) => this.request(url, init),
+        })
+      },
+      copyRecoveryCode: (code: string, signal: AbortSignal) => {
+        const combinedSignal = AbortSignal.any([
+          this.shutdown.signal,
+          this.syncAbort.signal,
+          signal,
+        ])
+        return this.copyRecoveryCode(code, combinedSignal)
+      },
+    }
+  }
+
+  private ensureSync(): Promise<LiveConfigSyncHandle> {
+    if (this.shutdown.signal.aborted || !this.runtime) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (this.sync) return Promise.resolve(this.sync)
+    if (this.syncLoading) return this.syncLoading
+    const epochAtStart = this.syncEpoch
+    const deps = this.createSyncDeps()
+    const loading = this.createSync(deps)
+      .then(async (instance) => {
+        if (this.shutdown.signal.aborted) {
+          await instance.close().catch(() => undefined)
+          throw new PreviewError('operation_restricted')
+        }
+        this.sync = instance
+        if (this.syncEpoch !== epochAtStart) {
+          try {
+            instance.invalidate()
+          } catch {
+            // Isolate sync invalidation errors from initialization.
+          }
+        }
+        return instance
+      })
+      .finally(() => {
+        if (this.syncLoading === loading) this.syncLoading = undefined
+      })
+    this.syncLoading = loading
+    return loading
+  }
+
+  private async handleSync(data: unknown): Promise<unknown> {
+    if (this.shutdown.signal.aborted || !this.runtime) {
+      throw new PreviewError('operation_restricted')
+    }
+    await this.ensureLoadedAccount()
+    this.reconcileSyncLifecycle()
+    const sync = await this.ensureSync()
+    if (this.shutdown.signal.aborted) {
+      throw new PreviewError('operation_restricted')
+    }
+    try {
+      const result = await sync.handle(data)
+      return projectWireSyncSnapshot(result)
+    } catch (error) {
+      if (error instanceof PreviewError) throw error
+      throw new PreviewError('request_failed')
+    }
   }
 
   private list(): Promise<void> {
@@ -328,6 +558,10 @@ export class AccountService {
   }
 
   async handle(_id: number, _token: number, data: unknown): Promise<unknown> {
+    const syncAction = validateSyncWireRequest(data)
+    if (syncAction !== null) {
+      return this.handleSync(data)
+    }
     const action = actionOf(data)
     if (this.shutdown.signal.aborted) throw new PreviewError('operation_restricted')
     if (action === 'status') return this.status()
@@ -514,11 +748,24 @@ export class AccountService {
 
   async close(): Promise<void> {
     this.shutdown.abort()
+    this.unsubCloudDisable?.()
+    this.abortSyncOperations()
     this.lastRelayAccountId = null
     this.emitRelayAccountChange()
     this.relayListeners.clear()
-    if (this.saving) await this.saving.promise
-    this.account?.stop()
-    await this.listing
+    const pendingSync = this.syncLoading
+    const activeSync = this.sync
+    this.sync = undefined
+    this.syncLoading = undefined
+    try {
+      const syncInstance = activeSync ?? (await pendingSync?.catch(() => undefined))
+      if (syncInstance) {
+        await syncInstance.close().catch(() => undefined)
+      }
+    } finally {
+      if (this.saving) await this.saving.promise
+      this.account?.stop()
+      await this.listing
+    }
   }
 }

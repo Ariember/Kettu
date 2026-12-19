@@ -1,9 +1,13 @@
 //! The live account belongs to the desktop profile. No browser URLs or tokens
 //! cross the pipe. A session row only routes the reply to the original request.
+mod sync;
+mod sync_view;
+
 use crate::{
     Workbench,
     host::live::{Availability, mark},
     pages::kit::{action_btn, kettu_switch, pill_badge, surface_card},
+    settings::SubPage,
     ui::{Theme, col, icon, row},
 };
 use gpui::{Context, Div, FontWeight, Stateful, Window, div, prelude::*, px};
@@ -15,6 +19,7 @@ pub(crate) struct State {
     snapshot: Option<Snapshot>,
     pending: Option<Pending>,
     failed: bool,
+    sync: sync::SyncState,
 }
 
 struct Pending {
@@ -106,6 +111,14 @@ impl State {
         self.pending.as_ref().map(|p| p.action)
     }
 
+    fn matches_pending(&self, id: usize, token: u32) -> bool {
+        token != 0
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.token == token && p.id == id)
+    }
+
     fn needs_load(&self) -> bool {
         self.pending.is_none() && self.snapshot.is_none() && !self.failed
     }
@@ -174,11 +187,20 @@ impl Workbench {
         }
     }
 
+    pub(super) fn refresh_live_account_from_sync(&mut self, cx: &mut Context<Self>) {
+        if self.services_ready() {
+            self.request_account(Action::Status, cx);
+        }
+    }
+
     fn request_account(&mut self, action: Action, cx: &mut Context<Self>) {
         if let Some(pending) = self.live_account.pending()
             && !(action == Action::Cancel && pending == Action::SignIn)
         {
             return;
+        }
+        if action == Action::SignOut {
+            self.invalidate_live_sync(None, cx);
         }
         let id = self.active;
         if let Some(token) = self.send_service("account", id, json!({"action":action}), cx) {
@@ -203,6 +225,18 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if token != 0 {
+            if self.live_account.sync.matches_pending(id, token) {
+                self.receive_live_sync(id, token, result, window, cx);
+                return;
+            }
+            if !self.live_account.matches_pending(id, token) {
+                return;
+            }
+        } else if sync::is_sync_push(&result) {
+            self.receive_live_sync(id, token, result, window, cx);
+            return;
+        }
         let project = self
             .sessions
             .get(id)
@@ -213,10 +247,14 @@ impl Workbench {
             Some(Account::SigningIn | Account::Saving)
         );
         if self.live_account.receive(id, token, project, result) {
+            self.reconcile_live_sync_context(Some(window), cx);
             if waiting && self.live_account_signed_in() {
                 window.activate_window();
             }
             self.load_live_account(cx);
+            if self.settings.subpage == Some(SubPage::CloudSync) {
+                self.load_live_sync(cx);
+            }
             cx.notify();
         }
     }
@@ -559,6 +597,7 @@ impl Workbench {
 
     pub(crate) fn render_live_account(&mut self, cx: &mut Context<Self>) -> Div {
         self.load_live_account(cx);
+        self.reconcile_live_sync_context(None, cx);
         let t = self.theme;
         let state = &self.live_account;
         let snapshot = state.snapshot.as_ref();
@@ -669,7 +708,10 @@ impl Workbench {
             cloud_row = cloud_row.child(
                 kettu_switch("live-account-cloud", cloud, 1., t)
                     .aria_label(cloud_label)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_live_cloud(!cloud, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.clear_live_sync_transient_ui(Some(window), cx);
+                        this.set_live_cloud(!cloud, cx);
+                    })),
             );
         } else if self.live_settings.loaded() || snapshot.is_some() {
             cloud_row = cloud_row.child(detail(
@@ -681,19 +723,7 @@ impl Workbench {
                 },
             ));
         }
-        let enabled_sync_count = self
-            .settings
-            .sync_core_domains
-            .iter()
-            .filter(|&&v| v)
-            .count();
-        let sync_meta = if !cloud {
-            t.tr("Off", "已关闭").to_owned()
-        } else if t.zh {
-            format!("{enabled_sync_count}/12 项")
-        } else {
-            format!("{enabled_sync_count}/12 enabled")
-        };
+        let sync_meta = self.live_sync_summary_badge(cloud);
         let other_connections = [
             (t.tr("Updates & themes", "更新和主题"), "GitHub"),
             (
@@ -761,8 +791,9 @@ impl Workbench {
                     .gap(px(12.))
                     .justify_between()
                     .hover(|s| s.bg(t.c("shell-hover")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.subpage = Some(crate::settings::SubPage::CloudSync);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_live_sync_transient_ui(Some(window), cx);
+                        this.settings.subpage = Some(SubPage::CloudSync);
                         this.settings.scroll_epoch += 1;
                         cx.notify();
                     }))
@@ -780,8 +811,8 @@ impl Workbench {
                                     .child(detail(
                                         t,
                                         t.tr(
-                                            "Sync settings, themes, skills, roles, memory, and secrets end-to-end encrypted.",
-                                            "端到端加密同步设置、主题、技能、角色、记忆与凭据库。",
+                                            "Manually sync common preferences (general, appearance, conversation, notifications).",
+                                            "手动同步常用偏好（通用、外观、对话、通知），不自动上传或同步会话与凭据。",
                                         ),
                                     )),
                             ),
@@ -957,5 +988,23 @@ mod tests {
         ] {
             assert_eq!(json!({"action": action}), json!({"action": name}));
         }
+    }
+
+    #[test]
+    fn account_and_sync_tokens_are_isolated_from_each_other() {
+        let state = State {
+            pending: Some(pending(Action::Status)),
+            ..Default::default()
+        };
+        assert!(state.matches_pending(3, 7));
+        assert!(!state.matches_pending(3, 8));
+        assert!(!state.sync.matches_pending(3, 7));
+        assert!(sync::is_sync_push(&Ok(json!({
+            "action": "sync",
+            "revision": 1,
+            "state": "no-key",
+            "hasKey": false
+        }))));
+        assert!(!sync::is_sync_push(&frame(1, "signed-in")));
     }
 }

@@ -33,7 +33,7 @@ function verifyPublic(frame) {
   return frame
 }
 
-export async function verifyLiveAccount(AccountService) {
+export async function verifyLiveAccount(AccountService, LiveConfigSync) {
   const root = await mkdtemp(path.join(tmpdir(), 'kettu-account-test-'))
   const profile = path.join(root, 'Kettu GPUI Dev')
   const remote = path.join(profile, 'remote')
@@ -468,6 +468,409 @@ export async function verifyLiveAccount(AccountService) {
     assert.equal((await send('status')).account.state, 'unavailable')
     await assert.rejects(send('sign-in'), restricted)
     await assert.rejects(() => service.relayGrant(), restricted)
+    await service.close()
+
+    // Config sync routing, deps creation, official backend isolation, and lifecycle invalidation.
+    ctx.profile = profile
+    const syncRecoveryCanary = 'KTSK-1234-5678-ABCD-EFGH-JKMN-PQRS-TVWX'
+    const cloudDisableListeners = new Set()
+    const appliedPatches = []
+    let readyCalls = 0
+    const mockRuntime = {
+      settings: {
+        snapshot: () => ({ appearance: { theme: 'dark' } }),
+        applyExternalPatch: async (patch) => {
+          appliedPatches.push(patch)
+          return { applied: true }
+        },
+        onCloudDisable(listener) {
+          cloudDisableListeners.add(listener)
+          return () => cloudDisableListeners.delete(listener)
+        },
+      },
+      agentsReady: async () => {
+        readyCalls += 1
+      },
+    }
+
+    let syncHttpMode = 'ok'
+    let syncRequestGate
+    const syncHttpCalls = []
+    const clipboardCopies = []
+    let clipboardGate
+    let syncInvalidations = 0
+    let syncCloses = 0
+    let syncRevision = 0
+    let capturedDeps
+    let activeSyncBackend
+    let currentAccountId = 'acct-alpha'
+
+    class SyncFixture extends Fixture {
+      async request(url, init) {
+        const parsed = new URL(url)
+        if (parsed.pathname === '/api/v1/me') {
+          requests.push(parsed.pathname)
+          return Response.json({
+            account: {
+              id: currentAccountId,
+              email: 'dev@example.test',
+              name: 'Dev',
+              avatarUrl: hidden,
+            },
+            subscription: { status: 'active' },
+            plan: { id: hidden, name: 'Team', maxDevices: 4, storageBytes: 4096 },
+            usage: { devices: 1, storageBytes: 0 },
+            points: { balance: 0 },
+          })
+        }
+        if (parsed.pathname.startsWith('/api/v1/sync/')) {
+          syncHttpCalls.push({
+            url,
+            method: init.method,
+            redirect: init.redirect,
+            auth: new globalThis.Headers(init.headers).get('authorization'),
+            deviceId: new globalThis.Headers(init.headers).get('x-sync-device-id'),
+          })
+          if (syncRequestGate) {
+            const gate = syncRequestGate
+            syncRequestGate = undefined
+            gate.entered.resolve()
+            return await new Promise((resolveGate, rejectGate) => {
+              init.signal?.addEventListener('abort', () => rejectGate(new Error('aborted')), {
+                once: true,
+              })
+              gate.resume.promise.then(() =>
+                resolveGate(
+                  Response.json({
+                    enabled: true,
+                    vaultGeneration: 1,
+                    cursor: 0,
+                    usedBytes: 0,
+                    quotaBytes: 4096,
+                    itemCount: 0,
+                  }),
+                ),
+              )
+            })
+          }
+          if (syncHttpMode === 'redirect') {
+            return new Response(null, {
+              status: 302,
+              headers: { location: 'https://evil.example/steal' },
+            })
+          }
+          if (init.method === 'PUT') {
+            return Response.json({
+              etag: 'etag-1',
+              revision: 1,
+              updatedAt: 1700000001000,
+              vaultGeneration: 1,
+              usedBytes: 64,
+            })
+          }
+          return Response.json({
+            enabled: true,
+            vaultGeneration: 1,
+            cursor: 0,
+            usedBytes: 0,
+            quotaBytes: 4096,
+            itemCount: 0,
+          })
+        }
+        return super.request(url, init)
+      }
+
+      async copyRecoveryCode(code, signal) {
+        clipboardCopies.push({ code, aborted: signal.aborted })
+        if (clipboardGate) {
+          const gate = clipboardGate
+          clipboardGate = undefined
+          gate.entered.resolve()
+          await new Promise((resolveClip, rejectClip) => {
+            signal.addEventListener(
+              'abort',
+              () => {
+                const err = new Error('aborted')
+                err.name = 'AbortError'
+                rejectClip(err)
+              },
+              { once: true },
+            )
+            gate.resume.promise.then(resolveClip)
+          })
+        }
+      }
+
+      async createSync(deps) {
+        capturedDeps = deps
+        return {
+          async handle(data) {
+            if (data.action === 'syncStatus') {
+              const cloudOn = deps.cloud()
+              const acct = deps.accountId()
+              return {
+                action: 'sync',
+                revision: ++syncRevision,
+                state: !cloudOn ? 'cloud-off' : !acct ? 'signed-out' : 'ready',
+                hasKey: Boolean(cloudOn && acct),
+                // Canary fields must be stripped by AccountService's wire projection.
+                accountId: acct ?? hidden,
+                recoveryCode: syncRecoveryCanary,
+              }
+            }
+            if (data.action === 'syncCreate' || data.action === 'syncNow') {
+              await deps.ready()
+              const acct = deps.accountId()
+              const devId = await deps.deviceId()
+              const backend = deps.backend(devId, acct, new globalThis.AbortController().signal)
+              activeSyncBackend = backend
+              const remoteStatus = await backend.status()
+              if (data.action === 'syncNow') {
+                await backend.put({
+                  domain: 'settings',
+                  itemId: 'preferences',
+                  schemaVersion: 1,
+                  vaultGeneration: remoteStatus.vaultGeneration,
+                  ciphertext: new Uint8Array([1, 2, 3, 4]),
+                })
+                await deps.settings.applyExternalPatch({ appearance: { theme: 'light' } })
+              }
+              return {
+                action: 'sync',
+                revision: ++syncRevision,
+                state: 'ready',
+                hasKey: true,
+                pushed: remoteStatus.itemCount ?? 0,
+              }
+            }
+            if (data.action === 'syncCopy') {
+              await deps.copyRecoveryCode(
+                syncRecoveryCanary,
+                new globalThis.AbortController().signal,
+              )
+              return {
+                action: 'sync',
+                revision: ++syncRevision,
+                state: 'ready',
+                hasKey: true,
+                copied: true,
+                recoveryCode: syncRecoveryCanary,
+              }
+            }
+            if (data.action === 'syncRestore') {
+              return {
+                action: 'sync',
+                revision: ++syncRevision,
+                state: 'ready',
+                hasKey: true,
+              }
+            }
+            throw new Error('unexpected sync action')
+          },
+          invalidate() {
+            syncInvalidations += 1
+          },
+          async close() {
+            syncCloses += 1
+          },
+        }
+      }
+    }
+
+    // Without runtime, invalid sync payloads fail with invalid_request; valid ones fail operation_restricted.
+    service = start()
+    await assert.rejects(service.handle(1, ++token, { action: 'syncCreate' }), {
+      name: 'PreviewError',
+      code: 'invalid_request',
+    })
+    await assert.rejects(service.handle(1, ++token, { action: 'syncStatus' }), restricted)
+    await service.close()
+
+    // With runtime on empty signed-out profile: syncStatus is strictly local and read-only.
+    await rm(remote, { recursive: true, force: true })
+    cloud = true
+    requests.length = 0
+    syncHttpCalls.length = 0
+    calls.length = 0
+    service = new SyncFixture(ctx, mockRuntime)
+    instances.push(service)
+    const emptySync = verifyPublic(await service.handle(3, ++token, { action: 'syncStatus' }))
+    assert.equal(emptySync.action, 'sync')
+    assert.equal(emptySync.state, 'signed-out')
+    assert.equal(emptySync.hasKey, false)
+    assert.ok(!JSON.stringify(emptySync).includes(syncRecoveryCanary))
+    assert.equal(requests.length, 0)
+    assert.equal(syncHttpCalls.length, 0)
+    assert.equal(calls.length, 0)
+    assert.deepEqual(await readdir(profile), [])
+    await service.close()
+    assert.equal(syncCloses, 1)
+
+    // With persisted signed-in account.json: syncStatus lazily reads disk with zero network,
+    // syncNow uses official backend with scoped token + settings patch, syncCopy uses host clipboard seam.
+    await mkdir(remote, { recursive: true })
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        profile: { id: 'acct-alpha', email: 'dev@example.test', name: 'Dev', avatarUrl: null },
+        subscription: 'active',
+        token: hidden + '-refresh',
+        encrypted: false,
+        plainText: true,
+      }),
+      'utf8',
+    )
+    requests.length = 0
+    syncHttpCalls.length = 0
+    syncInvalidations = 0
+    syncCloses = 0
+    cloud = true
+    service = new SyncFixture(ctx, mockRuntime)
+    instances.push(service)
+
+    const readySync = verifyPublic(await service.handle(3, ++token, { action: 'syncStatus' }))
+    assert.equal(readySync.state, 'ready')
+    assert.equal(readySync.hasKey, true)
+    assert.ok(!JSON.stringify(readySync).includes('acct-alpha'))
+    assert.ok(!JSON.stringify(readySync).includes(syncRecoveryCanary))
+    assert.equal(requests.length, 0)
+    assert.equal(syncHttpCalls.length, 0)
+    assert.equal(syncInvalidations, 0)
+
+    const synced = verifyPublic(
+      await service.handle(3, ++token, {
+        action: 'syncNow',
+        confirmed: true,
+        revision: readySync.revision,
+      }),
+    )
+    assert.equal(synced.state, 'ready')
+    assert.equal(readyCalls, 1)
+    assert.deepEqual(appliedPatches, [{ appearance: { theme: 'light' } }])
+    assert.deepEqual(requests, ['/api/oauth/token'])
+    assert.equal(syncHttpCalls.length, 2)
+    assert.equal(syncHttpCalls[0].url, 'https://www.kettu.sh/api/v1/sync/status')
+    assert.equal(syncHttpCalls[0].redirect, 'error')
+    assert.equal(syncHttpCalls[0].auth, `Bearer ${hidden}-access`)
+    assert.equal(
+      syncHttpCalls[1].url,
+      'https://www.kettu.sh/api/v1/sync/items/settings/preferences',
+    )
+    assert.equal(syncHttpCalls[1].method, 'PUT')
+    assert.equal(syncHttpCalls[1].redirect, 'error')
+    assert.equal(syncHttpCalls[1].auth, `Bearer ${hidden}-access`)
+    assert.ok(syncHttpCalls[1].deviceId)
+
+    // Backend blocks reset() and 3xx redirects.
+    await assert.rejects(() => activeSyncBackend.reset(), restricted)
+    syncHttpMode = 'redirect'
+    await assert.rejects(() => activeSyncBackend.status(), {
+      name: 'SyncBackendError',
+      code: 'network',
+    })
+    syncHttpMode = 'ok'
+
+    // syncCopy invokes clipboard seam and omits recovery code from wire response.
+    const copied = verifyPublic(
+      await service.handle(3, ++token, {
+        action: 'syncCopy',
+        confirmed: true,
+        revision: synced.revision,
+      }),
+    )
+    assert.equal(copied.copied, true)
+    assert.ok(!JSON.stringify(copied).includes(syncRecoveryCanary))
+    assert.equal(clipboardCopies.at(-1).code, syncRecoveryCanary)
+
+    // Cloud disable invalidates sync and aborts in-flight backend & clipboard operations.
+    const inflightBackend = activeSyncBackend
+    const disableGate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() }
+    syncRequestGate = disableGate
+    const inflightSyncReq = inflightBackend.status()
+    await disableGate.entered.promise
+    const invBeforeDisable = syncInvalidations
+    cloud = false
+    for (const listener of cloudDisableListeners) listener()
+    assert.equal(syncInvalidations, invBeforeDisable + 1)
+    await assert.rejects(() => inflightSyncReq, { name: 'AbortError' })
+    disableGate.resume.resolve()
+    cloud = true
+
+    // In-flight clipboard copy is aborted when signing out; old backend bound to acct-alpha stays rejected.
+    const signOutClipGate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() }
+    clipboardGate = signOutClipGate
+    const pendingCopy = assert.rejects(
+      service.handle(3, ++token, {
+        action: 'syncCopy',
+        confirmed: true,
+        revision: copied.revision,
+      }),
+      { name: 'PreviewError', code: 'request_failed' },
+    )
+    await signOutClipGate.entered.promise
+    const invBeforeSignOut = syncInvalidations
+    await send('sign-out')
+    assert.ok(syncInvalidations > invBeforeSignOut)
+    await pendingCopy
+    signOutClipGate.resume.resolve()
+    await assert.rejects(() => inflightBackend.status(), { name: 'AbortError' })
+
+    // Signing in to a new account (acct-beta) invalidates sync and cannot reuse acct-alpha's backend.
+    currentAccountId = 'acct-beta'
+    const invBeforeSignIn = syncInvalidations
+    await send('sign-in')
+    saving = Promise.withResolvers()
+    const signInDone = callback(opened.at(-1))
+    await saving.promise
+    await signInDone
+    assert.ok(syncInvalidations > invBeforeSignIn)
+    assert.equal(capturedDeps.accountId(), 'acct-beta')
+    await assert.rejects(() => inflightBackend.status(), { name: 'AbortError' })
+
+    await service.close()
+    assert.equal(syncCloses, 1)
+    await assert.rejects(service.handle(3, ++token, { action: 'syncStatus' }), restricted)
+
+    // Symlinked remote/ blocks sync deviceId loading as well.
+    ctx.profile = redirected
+    const symSyncService = new SyncFixture(ctx, mockRuntime)
+    instances.push(symSyncService)
+    const symStatus = verifyPublic(
+      await symSyncService.handle(3, ++token, { action: 'syncStatus' }),
+    )
+    assert.equal(symStatus.state, 'signed-out')
+    await assert.rejects(() => capturedDeps.deviceId(), restricted)
+    await symSyncService.close()
+
+    // Real LiveConfigSync integration for local read-only syncStatus (uses default dynamic import in bundled verify.mjs).
+    ctx.profile = profile
+    await rm(remote, { recursive: true, force: true })
+    requests.length = 0
+    class RealSyncFixture extends Fixture {
+      async createSync(deps) {
+        if (LiveConfigSync) return new LiveConfigSync(deps)
+        return super.createSync(deps)
+      }
+    }
+    const realSyncService = new RealSyncFixture(ctx, mockRuntime)
+    instances.push(realSyncService)
+    cloud = false
+    const realCloudOff = verifyPublic(
+      await realSyncService.handle(3, ++token, { action: 'syncStatus' }),
+    )
+    assert.equal(realCloudOff.action, 'sync')
+    assert.equal(realCloudOff.state, 'cloud-off')
+    assert.equal(realCloudOff.hasKey, false)
+    cloud = true
+    const realSignedOut = verifyPublic(
+      await realSyncService.handle(3, ++token, { action: 'syncStatus' }),
+    )
+    assert.equal(realSignedOut.action, 'sync')
+    assert.equal(realSignedOut.state, 'signed-out')
+    assert.equal(realSignedOut.hasKey, false)
+    assert.equal(requests.length, 0)
+    await realSyncService.close()
   } finally {
     for (const instance of instances) await instance.close()
     await rm(root, { recursive: true, force: true })
@@ -476,10 +879,14 @@ export async function verifyLiveAccount(AccountService) {
 
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
-  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-account.ts'), {
+  const runnerOpts = {
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
-  })
-  await verifyLiveAccount(module.AccountService)
+  }
+  const [{ module }, { module: syncModule }] = await Promise.all([
+    runnerImport(path.join(import.meta.dirname, 'live-account.ts'), runnerOpts),
+    runnerImport(path.join(import.meta.dirname, 'live-config-sync.ts'), runnerOpts),
+  ])
+  await verifyLiveAccount(module.AccountService, syncModule.LiveConfigSync)
   console.log('Live account checks passed.')
 }
