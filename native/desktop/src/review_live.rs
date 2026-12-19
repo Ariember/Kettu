@@ -12,6 +12,8 @@ use crate::Workbench;
 mod genui;
 mod genui_chart;
 mod genui_table;
+mod html;
+mod html_window;
 mod view;
 pub(crate) use genui::GenUiCard;
 use genui::{
@@ -325,6 +327,7 @@ pub(super) struct GenUiTableUiState {
 
 #[derive(Default)]
 pub(crate) struct State {
+    remote_workspace: bool,
     in_flight: HashMap<u32, InFlight>,
     preview_in_flight: HashMap<u32, PreviewInFlight>,
     latest_preview_token: HashMap<(usize, String), u32>,
@@ -340,6 +343,7 @@ pub(crate) struct State {
     chart_local_selected: HashMap<(usize, String, String), String>,
     expanded_previews: HashSet<(usize, String)>,
     collapsed_options: HashSet<(usize, String)>,
+    html: html::HtmlState,
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,6 +376,97 @@ fn is_valid_hex64(value: &str) -> bool {
 }
 
 impl State {
+    pub(crate) fn set_remote_workspace(&mut self, remote: bool) {
+        self.remote_workspace = remote;
+        if remote {
+            self.html.clear_all();
+        }
+    }
+
+    fn is_remote_workspace(&self) -> bool {
+        self.remote_workspace
+    }
+
+    fn html_view_for(
+        &self,
+        row_id: usize,
+        anchor: &str,
+        digest: &str,
+    ) -> Option<html::HtmlCardView<'_>> {
+        self.html.view_for(row_id, anchor, digest)
+    }
+
+    fn has_other_active_html_op(&self, row_id: usize, anchor: Option<&str>, digest: &str) -> bool {
+        self.html
+            .has_other_active_blocking_op(row_id, anchor, digest)
+    }
+
+    fn apply_answer_html_response(
+        &mut self,
+        id: usize,
+        token: u32,
+        result: Result<Value, String>,
+    ) -> Option<ReviewDecision> {
+        let (target, decision) = self.html.take_answering(token)?;
+        if target.row_id != id {
+            return None;
+        }
+        let key = (id, target.anchor.clone());
+        match result {
+            Ok(value) => {
+                let Ok(resp) = serde_json::from_value::<html::AnswerHtmlResponse>(value) else {
+                    self.errors.insert(
+                        key,
+                        CardError {
+                            digest: target.digest,
+                            code: "request_failed".into(),
+                            decision,
+                        },
+                    );
+                    return None;
+                };
+                if !resp.ok
+                    || resp.anchor != target.anchor
+                    || resp.digest != target.digest
+                    || resp.decision != decision
+                {
+                    self.errors.insert(
+                        key,
+                        CardError {
+                            digest: target.digest,
+                            code: "conflict".into(),
+                            decision,
+                        },
+                    );
+                    return None;
+                }
+                self.errors.remove(&key);
+                if decision != ReviewDecision::Save {
+                    self.awaiting_sync.insert(
+                        key,
+                        AwaitingSync {
+                            digest: target.digest,
+                            decision,
+                        },
+                    );
+                }
+                Some(decision)
+            }
+            Err(code) => {
+                self.awaiting_sync.remove(&key);
+                self.errors.insert(
+                    key,
+                    CardError {
+                        digest: target.digest,
+                        code,
+                        decision,
+                    },
+                );
+                None
+            }
+        }
+    }
+
     pub(super) fn is_in_flight(&self, row_id: usize, anchor: &str, digest: &str) -> bool {
         self.in_flight
             .values()
@@ -1673,6 +1768,14 @@ impl Workbench {
             payload.insert("state".into(), Value::Object(map));
         }
 
+        if let Some(cancel) = self
+            .live_review
+            .html
+            .cancel_active_for_card(session_ix, &anchor)
+        {
+            self.send_cancel_html(cancel, cx);
+        }
+
         if let Some(token) = self.send_service("review", session_ix, Value::Object(payload), cx) {
             let key = (session_ix, anchor.clone());
             self.live_review.armed.remove(&key);
@@ -1690,6 +1793,478 @@ impl Workbench {
         }
     }
 
+    fn find_openable_html_review(&self, session_ix: usize, anchor: &str, digest: &str) -> bool {
+        if !html::supports_html_window_platform()
+            || self.live.is_none()
+            || !self.services_ready()
+            || self.is_remote_workspace()
+            || self.page != crate::Page::Chat
+            || self.overlay == Some(crate::actions::Overlay::Settings)
+            || session_ix != self.active
+            || !is_valid_hex64(anchor)
+            || !is_valid_hex64(digest)
+        {
+            return false;
+        }
+        self.sessions.get(session_ix).is_some_and(|session| {
+            session.messages.iter().enumerate().any(|(msg_ix, msg)| {
+                if self
+                    .host
+                    .as_ref()
+                    .and_then(|host| host.message_anchor(session_ix, msg_ix))
+                    != Some(anchor)
+                {
+                    return false;
+                }
+                match msg {
+                    crate::Message::Tool {
+                        info: Some(info), ..
+                    } => info.review.as_ref().is_some_and(|review| {
+                        review.digest == digest
+                            && review.genui.as_ref().is_some_and(|genui| {
+                                html::is_html_card_openable_for(
+                                    review, genui, true, true, false, true,
+                                )
+                            })
+                    }),
+                    _ => false,
+                }
+            })
+        })
+    }
+
+    fn send_cancel_html(&mut self, target: html::HtmlCancelTarget, cx: &mut Context<Self>) {
+        if self.live.is_none()
+            || !self.services_ready()
+            || self.is_remote_workspace()
+            || !is_valid_hex64(&target.anchor)
+            || !is_valid_hex64(&target.digest)
+            || !is_valid_hex64(&target.handle)
+        {
+            return;
+        }
+        let payload = json!({
+            "action": "cancelHtml",
+            "anchor": target.anchor,
+            "digest": target.digest,
+            "handle": target.handle,
+        });
+        if let Some(token) = self.send_service("review", target.row_id, payload, cx) {
+            self.live_review.html.record_cancel_token(token);
+        }
+    }
+
+    pub(crate) fn cancel_live_review_html(&mut self, cx: &mut Context<Self>) {
+        let had_active = self.live_review.html.active_cancellable_target().is_some();
+        if let Some(target) = self.live_review.html.cancel_active() {
+            self.send_cancel_html(target, cx);
+        }
+        if had_active {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_live_review_html_for_row(
+        &mut self,
+        row_id: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let had_active = self
+            .live_review
+            .html
+            .active_cancellable_target()
+            .is_some_and(|t| t.row_id == row_id);
+        if let Some(target) = self.live_review.html.cancel_active_for_row(row_id) {
+            self.send_cancel_html(target, cx);
+        }
+        if had_active {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reconcile_live_review_html(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.live_review.html.active_cancellable_target().cloned() else {
+            return;
+        };
+        if !self.find_openable_html_review(target.row_id, &target.anchor, &target.digest) {
+            self.cancel_live_review_html(cx);
+        }
+    }
+
+    pub(crate) fn open_html_genui(
+        &mut self,
+        session_ix: usize,
+        msg_ix: usize,
+        anchor: String,
+        digest: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_remote_workspace() {
+            self.live_review.set_remote_workspace(true);
+            cx.notify();
+            return;
+        }
+        if !html::supports_html_window_platform()
+            || self.live.is_none()
+            || !self.services_ready()
+            || self.page != crate::Page::Chat
+            || self.overlay == Some(crate::actions::Overlay::Settings)
+            || session_ix != self.active
+            || !is_valid_hex64(&anchor)
+            || !is_valid_hex64(&digest)
+        {
+            return;
+        }
+        if self.live_review.is_in_flight(session_ix, &anchor, &digest)
+            || self.live_review.html.has_active_blocking_op()
+        {
+            return;
+        }
+        let current_anchor = self
+            .host
+            .as_ref()
+            .and_then(|host| host.message_anchor(session_ix, msg_ix));
+        if current_anchor != Some(anchor.as_str()) {
+            return;
+        }
+        let card_openable = self
+            .sessions
+            .get(session_ix)
+            .and_then(|s| s.messages.get(msg_ix))
+            .is_some_and(|msg| match msg {
+                crate::Message::Tool {
+                    info: Some(info), ..
+                } => info.review.as_ref().is_some_and(|review| {
+                    review.digest == digest
+                        && review.genui.as_ref().is_some_and(|genui| {
+                            html::is_html_card_openable_for(review, genui, true, true, false, true)
+                        })
+                }),
+                _ => false,
+            });
+        if !card_openable {
+            return;
+        }
+
+        if let Some(cancel) = self.live_review.html.cancel_active() {
+            self.send_cancel_html(cancel, cx);
+        }
+
+        let key = (session_ix, anchor.clone());
+        self.live_review.armed.remove(&key);
+        self.live_review.errors.remove(&key);
+
+        let payload = json!({
+            "action": "openHtml",
+            "anchor": anchor,
+            "digest": digest,
+            "theme": if self.theme.dark { "dark" } else { "light" },
+            "locale": if self.theme.zh { "zh" } else { "en" },
+        });
+        if let Some(token) = self.send_service("review", session_ix, payload, cx) {
+            self.live_review.html.begin_open(
+                token,
+                html::HtmlTarget {
+                    row_id: session_ix,
+                    anchor,
+                    digest,
+                },
+            );
+            cx.notify();
+        }
+    }
+
+    fn handle_open_html_response(
+        &mut self,
+        id: usize,
+        token: u32,
+        result: Result<Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(matched) = self.live_review.html.take_open_token(token) else {
+            return;
+        };
+        match matched {
+            html::HtmlOpenTokenMatch::Cancelled => {
+                if let Ok(value) = result
+                    && let Some(cancel) = html::extract_cancel_target(id, &value)
+                {
+                    self.send_cancel_html(cancel, cx);
+                }
+            }
+            html::HtmlOpenTokenMatch::Active(target) => {
+                if target.row_id != id {
+                    if let Ok(value) = result
+                        && let Some(cancel) = html::extract_cancel_target(id, &value)
+                    {
+                        self.send_cancel_html(cancel, cx);
+                    }
+                    return;
+                }
+                match result {
+                    Err(code) => {
+                        self.live_review.errors.insert(
+                            (id, target.anchor),
+                            CardError {
+                                digest: target.digest,
+                                code,
+                                decision: ReviewDecision::Open,
+                            },
+                        );
+                    }
+                    Ok(value) => {
+                        let cancel_hint = html::extract_cancel_target(id, &value);
+                        let resp = match serde_json::from_value::<html::OpenHtmlResponse>(value) {
+                            Ok(resp) => resp,
+                            Err(_) => {
+                                if let Some(cancel) = cancel_hint {
+                                    self.send_cancel_html(cancel, cx);
+                                }
+                                self.live_review.errors.insert(
+                                    (id, target.anchor),
+                                    CardError {
+                                        digest: target.digest,
+                                        code: "request_failed".into(),
+                                        decision: ReviewDecision::Open,
+                                    },
+                                );
+                                return;
+                            }
+                        };
+                        if let Err(code) = html::validate_open_html_response(&resp, &target) {
+                            if is_valid_hex64(&resp.handle)
+                                && is_valid_hex64(&resp.anchor)
+                                && is_valid_hex64(&resp.digest)
+                            {
+                                self.send_cancel_html(
+                                    html::HtmlCancelTarget {
+                                        row_id: id,
+                                        anchor: resp.anchor,
+                                        digest: resp.digest,
+                                        handle: resp.handle,
+                                    },
+                                    cx,
+                                );
+                            }
+                            self.live_review.errors.insert(
+                                (id, target.anchor),
+                                CardError {
+                                    digest: target.digest,
+                                    code: code.into(),
+                                    decision: ReviewDecision::Open,
+                                },
+                            );
+                            return;
+                        }
+                        if !self.find_openable_html_review(
+                            target.row_id,
+                            &target.anchor,
+                            &target.digest,
+                        ) {
+                            self.send_cancel_html(
+                                html::HtmlCancelTarget {
+                                    row_id: id,
+                                    anchor: target.anchor,
+                                    digest: target.digest,
+                                    handle: resp.handle,
+                                },
+                                cx,
+                            );
+                            return;
+                        }
+
+                        let html::OpenHtmlResponse {
+                            handle,
+                            document,
+                            bridge_token,
+                            ..
+                        } = resp;
+                        match html_window::open(document, bridge_token, self.theme.zh) {
+                            Ok((guard, rx)) => {
+                                let generation = self
+                                    .live_review
+                                    .html
+                                    .enter_window_open(target, handle, guard, None);
+                                let task = cx.spawn(async move |this, cx| {
+                                    let outcome = rx.recv().await;
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.finish_html_window(generation, outcome, cx);
+                                    });
+                                });
+                                self.live_review.html.attach_window_task(generation, task);
+                            }
+                            Err(code) => {
+                                self.send_cancel_html(
+                                    html::HtmlCancelTarget {
+                                        row_id: id,
+                                        anchor: target.anchor.clone(),
+                                        digest: target.digest.clone(),
+                                        handle,
+                                    },
+                                    cx,
+                                );
+                                self.live_review.errors.insert(
+                                    (id, target.anchor),
+                                    CardError {
+                                        digest: target.digest,
+                                        code: code.into(),
+                                        decision: ReviewDecision::Open,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_html_window(
+        &mut self,
+        generation: u64,
+        outcome: Result<Result<String, &'static str>, async_channel::RecvError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((target, handle)) = self.live_review.html.take_window_open(generation) else {
+            return;
+        };
+        let cancel = html::HtmlCancelTarget {
+            row_id: target.row_id,
+            anchor: target.anchor.clone(),
+            digest: target.digest.clone(),
+            handle: handle.clone(),
+        };
+        match outcome {
+            Err(_) => {
+                self.send_cancel_html(cancel, cx);
+                if self.find_openable_html_review(target.row_id, &target.anchor, &target.digest) {
+                    self.live_review.errors.insert(
+                        (target.row_id, target.anchor),
+                        CardError {
+                            digest: target.digest,
+                            code: "request_failed".into(),
+                            decision: ReviewDecision::Open,
+                        },
+                    );
+                }
+            }
+            Ok(Err(code)) => {
+                self.send_cancel_html(cancel, cx);
+                if self.find_openable_html_review(target.row_id, &target.anchor, &target.digest) {
+                    self.live_review.errors.insert(
+                        (target.row_id, target.anchor),
+                        CardError {
+                            digest: target.digest,
+                            code: code.into(),
+                            decision: ReviewDecision::Open,
+                        },
+                    );
+                }
+            }
+            Ok(Ok(raw_json)) => match html::parse_window_result(&raw_json) {
+                Ok(html::ParsedWindowResult::Cancel) => {
+                    self.send_cancel_html(cancel, cx);
+                }
+                Err(parse_err) => {
+                    self.send_cancel_html(cancel, cx);
+                    if self.find_openable_html_review(target.row_id, &target.anchor, &target.digest)
+                    {
+                        self.live_review.errors.insert(
+                            (target.row_id, target.anchor),
+                            CardError {
+                                digest: target.digest,
+                                code: parse_err.error_code().into(),
+                                decision: ReviewDecision::Open,
+                            },
+                        );
+                    }
+                }
+                Ok(html::ParsedWindowResult::Action(action)) => {
+                    if !self.find_openable_html_review(
+                        target.row_id,
+                        &target.anchor,
+                        &target.digest,
+                    ) {
+                        self.send_cancel_html(cancel, cx);
+                    } else {
+                        self.live_review
+                            .errors
+                            .remove(&(target.row_id, target.anchor.clone()));
+                        self.live_review
+                            .html
+                            .enter_confirming(target, handle, action);
+                    }
+                }
+            },
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_html_genui(
+        &mut self,
+        session_ix: usize,
+        anchor: String,
+        digest: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((target, handle, action)) = self
+            .live_review
+            .html
+            .take_confirming_matching(session_ix, &anchor, &digest)
+        else {
+            return;
+        };
+        let decision = action.decision();
+        if !self.find_openable_html_review(target.row_id, &target.anchor, &target.digest) {
+            self.send_cancel_html(
+                html::HtmlCancelTarget {
+                    row_id: target.row_id,
+                    anchor: target.anchor.clone(),
+                    digest: target.digest.clone(),
+                    handle,
+                },
+                cx,
+            );
+            self.live_review.errors.insert(
+                (target.row_id, target.anchor),
+                CardError {
+                    digest: target.digest,
+                    code: "conflict".into(),
+                    decision,
+                },
+            );
+            cx.notify();
+            return;
+        }
+
+        let payload = json!({
+            "action": "answerHtml",
+            "anchor": target.anchor,
+            "digest": target.digest,
+            "handle": handle,
+            "confirmed": true,
+            "result": action.to_result_json(),
+        });
+        if let Some(token) = self.send_service("review", target.row_id, payload, cx) {
+            self.live_review
+                .errors
+                .remove(&(target.row_id, target.anchor.clone()));
+            self.live_review
+                .html
+                .begin_answering(token, target, decision);
+        } else {
+            self.live_review.errors.insert(
+                (target.row_id, target.anchor),
+                CardError {
+                    digest: target.digest,
+                    code: "request_failed".into(),
+                    decision,
+                },
+            );
+        }
+        cx.notify();
+    }
+
     pub(crate) fn receive_review(
         &mut self,
         id: usize,
@@ -1699,6 +2274,28 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if id >= self.sessions.len() {
+            return;
+        }
+        if self.live_review.html.take_cancel_token(token) {
+            return;
+        }
+        if self.live_review.html.is_open_or_cancelled_token(token) {
+            self.handle_open_html_response(id, token, result, cx);
+            cx.notify();
+            return;
+        }
+        if self.live_review.html.is_answer_token(token) {
+            if let Some(ReviewDecision::Save) = self
+                .live_review
+                .apply_answer_html_response(id, token, result)
+            {
+                self.notice(
+                    self.theme
+                        .tr("Interactive card draft saved.", "交互卡片草稿已保存。"),
+                    cx,
+                );
+            }
+            cx.notify();
             return;
         }
         if self.live_review.is_preview_token(token) {
@@ -1714,6 +2311,7 @@ impl Workbench {
         if let Some(artifact_id) = open_artifact_id
             && self.active == id
         {
+            self.cancel_live_review_html(cx);
             self.page = crate::Page::Artifacts;
             self.open_live_artifact(artifact_id, cx);
         }
@@ -2435,5 +3033,93 @@ mod tests {
                 .map(|e| e.code.as_str()),
             Some("conflict")
         );
+    }
+
+    #[test]
+    fn html_answer_state_enforces_token_digest_and_remote_workspace_reset() {
+        let anchor = hex('4');
+        let digest = hex('5');
+        let target = html::HtmlTarget {
+            row_id: 0,
+            anchor: anchor.clone(),
+            digest: digest.clone(),
+        };
+        let mut state = State::default();
+
+        // Save response succeeds without permanently locking card into awaiting_sync.
+        state
+            .html
+            .begin_answering(30, target.clone(), ReviewDecision::Save);
+        assert_eq!(
+            state.apply_answer_html_response(
+                0,
+                30,
+                Ok(json!({
+                    "ok": true,
+                    "anchor": anchor,
+                    "digest": digest,
+                    "decision": "save",
+                }))
+            ),
+            Some(ReviewDecision::Save)
+        );
+        assert!(state.awaiting_for(0, &anchor, &digest).is_none());
+        assert!(state.error_for(0, &anchor, &digest).is_none());
+
+        // Submit response with mismatched decision records visible conflict error.
+        state
+            .html
+            .begin_answering(31, target.clone(), ReviewDecision::Submit);
+        assert_eq!(
+            state.apply_answer_html_response(
+                0,
+                31,
+                Ok(json!({
+                    "ok": true,
+                    "anchor": anchor,
+                    "digest": digest,
+                    "decision": "dismiss",
+                }))
+            ),
+            None
+        );
+        assert_eq!(
+            state
+                .error_for(0, &anchor, &digest)
+                .map(|e| e.code.as_str()),
+            Some("conflict")
+        );
+
+        // Valid submit response clears prior error and marks awaiting_sync.
+        state
+            .html
+            .begin_answering(32, target.clone(), ReviewDecision::Submit);
+        assert_eq!(
+            state.apply_answer_html_response(
+                0,
+                32,
+                Ok(json!({
+                    "ok": true,
+                    "anchor": anchor,
+                    "digest": digest,
+                    "decision": "submit",
+                }))
+            ),
+            Some(ReviewDecision::Submit)
+        );
+        assert!(state.error_for(0, &anchor, &digest).is_none());
+        assert_eq!(
+            state.awaiting_for(0, &anchor, &digest),
+            Some(ReviewDecision::Submit)
+        );
+
+        // Switching to remote workspace clears any active HTML state immediately.
+        state
+            .html
+            .enter_confirming(target, hex('6'), html::HtmlPendingAction::Dismiss);
+        assert!(state.html_view_for(0, &anchor, &digest).is_some());
+        state.set_remote_workspace(true);
+        assert!(state.is_remote_workspace());
+        assert!(state.html_view_for(0, &anchor, &digest).is_none());
     }
 }

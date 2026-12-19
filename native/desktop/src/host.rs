@@ -894,6 +894,9 @@ impl Workbench {
                                 this.working_diff_disconnected();
                                 if this.live.is_some() {
                                     this.disconnect_services();
+                                    if this.is_remote_workspace() {
+                                        this.live_review.set_remote_workspace(true);
+                                    }
                                 }
                                 if let Some(live) = &mut this.live {
                                     live.error.get_or_insert_with(|| reason.to_owned());
@@ -1155,6 +1158,7 @@ impl Workbench {
                 }
                 if self.live.is_some() {
                     self.search_thread_loaded(id, from, cx);
+                    self.reconcile_live_review_html(cx);
                 }
                 if self.live.is_some() && self.page == Page::Overview && !self.sessions[id].waiting
                 {

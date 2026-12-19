@@ -15,10 +15,11 @@ use super::{
     NoteMode, Review, ReviewAction, ReviewActionStyle, ReviewDecision, ReviewDecisionRequest,
     ReviewKind, ReviewOption, ReviewRisk, ReviewStatus, ReviewUnsupported, State,
     genui::{
-        self, GenUiButtonVariant, GenUiCard, GenUiDraft, GenUiSubmitAction, GenUiTabScope,
-        active_tab_for, is_submit_action_disabled,
+        self, GenUiButtonVariant, GenUiCard, GenUiDraft, GenUiMode, GenUiSubmitAction,
+        GenUiTabScope, active_tab_for, is_submit_action_disabled,
     },
     genui_chart, genui_table,
+    html::{self, HtmlCardView, HtmlPendingAction},
 };
 
 pub(crate) struct RenderOpts<'a> {
@@ -340,6 +341,22 @@ fn error_text(code: &str, t: Theme) -> &'static str {
         "auth_required" => t.tr(
             "Sign-in is required before continuing.",
             "请先完成登录后再试。",
+        ),
+        "unsupported_op" => t.tr(
+            "Interactive HTML window is unavailable on this platform or mode.",
+            "当前平台或模式不支持独立 HTML 交互窗口。",
+        ),
+        "agent_unavailable" => t.tr(
+            "Interactive card runtime is currently unavailable.",
+            "交互卡片运行环境当前不可用。",
+        ),
+        "html_result_too_large" => t.tr(
+            "Returned card data is too large to review completely here and was rejected without sending.",
+            "卡片返回的数据过长，无法在此完整展示供核对，已拒绝且未发送。",
+        ),
+        "html_result_invalid" => t.tr(
+            "Returned card data was invalid and was rejected without sending.",
+            "卡片返回的数据格式无效，已拒绝且未发送。",
         ),
         _ => t.tr(
             "Request failed. Check connection and retry.",
@@ -970,6 +987,335 @@ fn render_genui_scope(
     has_any.then_some(section)
 }
 
+fn render_html_kv_field(
+    label: String,
+    value: String,
+    mono_label: bool,
+    mono_value: bool,
+    narrow: bool,
+    opts: &RenderOpts<'_>,
+) -> Div {
+    let t = opts.t;
+    let is_empty = value.is_empty();
+    let shown_value = if is_empty {
+        t.tr("(empty)", "（空）").to_owned()
+    } else {
+        value
+    };
+    let label_el = div()
+        .min_w_0()
+        .text_size(px(t.ui - 1.0))
+        .text_color(t.c("thread-muted"))
+        .when(mono_label, |d| d.font_family(opts.code_family))
+        .child(label);
+    let value_el = div()
+        .min_w_0()
+        .text_size(px(t.ui - 1.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if is_empty {
+            t.c("thread-muted")
+        } else {
+            t.c("text-primary")
+        })
+        .when(mono_value && !is_empty, |d| d.font_family(opts.code_family))
+        .child(shown_value);
+    if narrow {
+        col()
+            .w_full()
+            .min_w_0()
+            .gap(px(2.0))
+            .child(label_el)
+            .child(value_el)
+    } else {
+        row()
+            .w_full()
+            .min_w_0()
+            .gap(px(8.0))
+            .items_start()
+            .child(label_el.w(px(128.0)).flex_none())
+            .child(value_el.flex_1())
+    }
+}
+
+fn render_html_kv_section(
+    heading: &'static str,
+    rows: &[(String, String)],
+    empty_text: &'static str,
+    narrow: bool,
+    opts: &RenderOpts<'_>,
+) -> Div {
+    let t = opts.t;
+    let mut section = col().w_full().min_w_0().gap(px(4.0)).child(
+        div()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.c("thread-muted"))
+            .child(heading),
+    );
+    if rows.is_empty() {
+        section = section.child(
+            div()
+                .min_w_0()
+                .text_size(px(t.ui - 1.0))
+                .text_color(t.c("thread-muted"))
+                .child(empty_text),
+        );
+    } else {
+        for (k, v) in rows {
+            section = section.child(render_html_kv_field(
+                k.clone(),
+                v.clone(),
+                true,
+                true,
+                narrow,
+                opts,
+            ));
+        }
+    }
+    section
+}
+
+fn render_html_confirm_box(
+    action: &HtmlPendingAction,
+    anchor: String,
+    digest: String,
+    narrow: bool,
+    opts: &RenderOpts<'_>,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let t = opts.t;
+    let key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
+    let session_ix = opts.session_ix;
+    let (headline, subtitle, confirm_label) = match action {
+        HtmlPendingAction::Save { .. } => (
+            t.tr(
+                "Confirm saving interactive card draft?",
+                "确认保存交互卡片草稿？",
+            ),
+            t.tr(
+                "Returned by the isolated card window — nothing is saved until you confirm below.",
+                "来自独立隔离卡片窗口 — 在你点击下方确认前不会保存任何内容。",
+            ),
+            t.tr("Confirm save", "确认保存"),
+        ),
+        HtmlPendingAction::Submit(_) => (
+            t.tr(
+                "Confirm submitting interactive card result to the agent?",
+                "确认将交互卡片结果提交给智能体？",
+            ),
+            t.tr(
+                "Untrusted card output — review every action, state, and payload field below before sending.",
+                "不可信卡片输出 — 发送给智能体前请完整核对下方动作、状态与载荷数据。",
+            ),
+            t.tr("Confirm submit", "确认提交"),
+        ),
+        HtmlPendingAction::Dismiss => (
+            t.tr(
+                "Confirm dismissing this interactive card?",
+                "确认关闭并结束此交互卡片？",
+            ),
+            t.tr(
+                "Returned by the isolated card window — confirming will end this card without submitting data.",
+                "来自独立隔离卡片窗口 — 确认后将结束此卡片且不提交数据。",
+            ),
+            t.tr("Confirm dismiss", "确认关闭"),
+        ),
+    };
+    let cancel_label = t.tr("Cancel", "取消");
+
+    let mut details = col()
+        .w_full()
+        .min_w_0()
+        .rounded(px(6.0))
+        .bg(t.c("bg-surface"))
+        .border_1()
+        .border_color(t.c("border-subtle"))
+        .px(px(9.0))
+        .py(px(8.0))
+        .gap(px(6.0));
+
+    match action {
+        HtmlPendingAction::Dismiss => {
+            details = details.child(
+                div()
+                    .min_w_0()
+                    .text_size(px(t.ui - 1.0))
+                    .text_color(t.c("text-secondary"))
+                    .child(t.tr(
+                        "No state or payload will be submitted. The card will be marked dismissed.",
+                        "不会提交任何状态或载荷数据，卡片将标记为已关闭。",
+                    )),
+            );
+        }
+        HtmlPendingAction::Save { state_rows, .. } => {
+            details = details.child(render_html_kv_section(
+                t.tr("State to save", "待保存状态 (state)"),
+                state_rows,
+                t.tr("Empty state object ({})", "空状态对象 ({})"),
+                narrow,
+                opts,
+            ));
+        }
+        HtmlPendingAction::Submit(submit) => {
+            details = details.child(render_html_kv_field(
+                t.tr("Action", "动作 ID").to_owned(),
+                submit.action.clone(),
+                false,
+                true,
+                narrow,
+                opts,
+            ));
+            if let Some(lbl) = &submit.label {
+                details = details.child(render_html_kv_field(
+                    t.tr("Label", "动作名称").to_owned(),
+                    lbl.clone(),
+                    false,
+                    false,
+                    narrow,
+                    opts,
+                ));
+            }
+            if let Some(sum) = &submit.summary {
+                details = details.child(render_html_kv_field(
+                    t.tr("Summary", "摘要").to_owned(),
+                    sum.clone(),
+                    false,
+                    false,
+                    narrow,
+                    opts,
+                ));
+            }
+            details = details.child(render_html_kv_section(
+                t.tr("State", "状态数据 (state)"),
+                &submit.state_rows,
+                t.tr("Empty state object ({})", "空状态对象 ({})"),
+                narrow,
+                opts,
+            ));
+            if submit.payload.is_some() {
+                details = details.child(render_html_kv_section(
+                    t.tr("Payload", "附加载荷 (payload)"),
+                    &submit.payload_rows,
+                    t.tr("Empty payload object ({})", "空载荷对象 ({})"),
+                    narrow,
+                    opts,
+                ));
+            }
+        }
+    }
+
+    col()
+        .w_full()
+        .min_w_0()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(9.0))
+        .rounded(px(7.0))
+        .bg(t.c("bg-subtle"))
+        .border_1()
+        .border_color(t.c("attention").opacity(0.55))
+        .child(
+            row()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.0))
+                .items_start()
+                .child(
+                    div()
+                        .pt(px(2.0))
+                        .child(icon("Shield01Icon", 14.0, t.c("attention"))),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(t.ui - 0.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.c("text-primary"))
+                                .child(headline),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(t.ui - 1.5))
+                                .text_color(t.c("thread-muted"))
+                                .child(subtitle),
+                        ),
+                ),
+        )
+        .child(details)
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    row()
+                        .id(("rv-g-html-cancel", key))
+                        .role(Role::Button)
+                        .aria_label(cancel_label)
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .cursor_pointer()
+                        .text_size(px(t.ui - 0.5))
+                        .text_color(t.c("text-primary"))
+                        .when(opts.focused, |b| {
+                            b.focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.cancel_live_review_html(cx);
+                        }))
+                        .child(cancel_label),
+                )
+                .child(
+                    row()
+                        .id(("rv-g-html-confirm", key))
+                        .role(Role::Button)
+                        .aria_label(confirm_label)
+                        .gap(px(5.0))
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .rounded(px(6.0))
+                        .bg(t.c("control-on"))
+                        .cursor_pointer()
+                        .text_size(px(t.ui - 0.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.c("primary-foreground"))
+                        .when(opts.focused, |b| {
+                            b.focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.confirm_html_genui(session_ix, anchor.clone(), digest.clone(), cx);
+                        }))
+                        .child(icon("Tick02Icon", 13.0, t.c("primary-foreground")))
+                        .child(confirm_label),
+                ),
+        )
+}
+
 pub(crate) fn render_card(
     title: &str,
     review: &Review,
@@ -997,6 +1343,20 @@ pub(crate) fn render_card(
     let active_genui = anchor_str
         .and_then(|a| state.genui_preview_for(opts.session_ix, a, &review.digest))
         .or(review.genui.as_ref());
+    let html_openable = active_genui.is_some_and(|g| {
+        html::is_html_card_openable_for(
+            review,
+            g,
+            html::supports_html_window_platform(),
+            opts.live_ready,
+            state.is_remote_workspace(),
+            anchor_str.is_some(),
+        )
+    });
+    let html_view =
+        anchor_str.and_then(|a| state.html_view_for(opts.session_ix, a, &review.digest));
+    let other_html_busy =
+        state.has_other_active_html_op(opts.session_ix, anchor_str, &review.digest);
     let preview_expanded = anchor_str.is_some_and(|a| state.preview_expanded(opts.session_ix, a));
     let options_expanded = anchor_str.map_or(pending, |a| {
         state.options_expanded(opts.session_ix, a, pending)
@@ -1107,12 +1467,21 @@ pub(crate) fn render_card(
                         ),
                 )
                 .when_some(review.summary.as_ref().filter(|s| !s.is_empty()), |d, s| {
+                    let display_summary = if html_openable && s.contains("(dismiss only)") {
+                        t.tr(
+                            "Waiting · HTML interactive card",
+                            "等待应答 · HTML 交互卡片",
+                        )
+                        .to_owned()
+                    } else {
+                        s.clone()
+                    };
                     d.child(
                         div()
                             .min_w_0()
                             .text_size(px(t.ui - 1.0))
                             .text_color(t.c("thread-muted"))
-                            .child(s.clone()),
+                            .child(display_summary),
                     )
                 }),
         )
@@ -1136,8 +1505,12 @@ pub(crate) fn render_card(
         );
     card = card.child(header);
 
-    // Warning banner
-    if let Some(warning) = review.warning.as_ref().filter(|w| !w.is_empty()) {
+    // Warning banner (suppress contradictory legacy HTML-disabled copy when native window is available)
+    if let Some(warning) = review
+        .warning
+        .as_ref()
+        .filter(|w| !w.is_empty() && !(html_openable && w.contains("not executed in GPUI")))
+    {
         let warn_color = if review.risk == ReviewRisk::High {
             t.c("danger")
         } else {
@@ -1210,12 +1583,24 @@ pub(crate) fn render_card(
                             .child(r.value.clone()),
                     )
             } else {
+                let row_val = if html_openable
+                    && r.label == "Mode"
+                    && r.value.contains("not executed in GPUI")
+                {
+                    t.tr(
+                        "HTML micro-app (isolated offline window)",
+                        "HTML 微应用（独立离线隔离窗口）",
+                    )
+                    .to_owned()
+                } else {
+                    r.value.clone()
+                };
                 row().min_w_0().child(
                     div()
                         .min_w_0()
                         .text_color(t.c("text-primary"))
                         .when(r.mono, |d| d.font_family(opts.code_family))
-                        .child(r.value.clone()),
+                        .child(row_val),
                 )
             };
 
@@ -1302,7 +1687,7 @@ pub(crate) fn render_card(
                 && awaiting.is_none();
         let dirty_badge = controls_interactive && genui_draft.is_some_and(|d| d.dirty);
         let hint_text = matches!(review.status, ReviewStatus::Pending | ReviewStatus::Info)
-            .then(|| genui::interaction_hint(genui, t))
+            .then(|| genui::interaction_hint(genui, html_openable, t))
             .flatten();
         if hint_text.is_some() || dirty_badge {
             card = card.child(
@@ -1650,8 +2035,10 @@ pub(crate) fn render_card(
         );
     }
 
-    // Unsupported / incomplete scope notice
-    if let Some(reason) = review.unsupported {
+    // Unsupported / incomplete scope notice (omit legacy UnsupportedKind when HTML window entry is active)
+    if let Some(reason) = review.unsupported
+        && !(html_openable && reason == ReviewUnsupported::UnsupportedKind)
+    {
         card = card.child(
             row()
                 .w_full()
@@ -1679,10 +2066,14 @@ pub(crate) fn render_card(
             .iter()
             .find(|a| a.id == retry_decision)
             .is_some_and(|a| a.confirm);
+        let is_html_card = review.kind == ReviewKind::Genui
+            && active_genui.is_some_and(|g| g.mode == GenUiMode::Html);
         let can_retry = opts.live_ready
             && retry_anchor.is_some()
             && !in_flight
+            && html_view.is_none()
             && retry_decision != ReviewDecision::Submit
+            && (!is_html_card || retry_decision == ReviewDecision::Dismiss)
             && review.actions.iter().any(|a| a.id == retry_decision)
             && (retry_decision != ReviewDecision::Pick || retry_option.is_some());
 
@@ -1788,8 +2179,13 @@ pub(crate) fn render_card(
         );
     }
 
-    // Footer: loading, awaiting host sync, 2-step confirmation bar, or action buttons
-    if in_flight {
+    // Footer: loading, awaiting host sync, HTML window lifecycle / confirmation, 2-step confirmation bar, or action buttons
+    if in_flight || matches!(html_view, Some(HtmlCardView::Answering(_))) {
+        let busy_text = if matches!(html_view, Some(HtmlCardView::Answering(_))) {
+            t.tr("Submitting confirmed result…", "正在提交已确认结果…")
+        } else {
+            t.tr("Submitting decision…", "正在提交到主机…")
+        };
         card = card.child(
             row()
                 .w_full()
@@ -1798,7 +2194,7 @@ pub(crate) fn render_card(
                 .text_size(px(t.ui - 1.0))
                 .text_color(t.c("thread-muted"))
                 .child(icon("Clock01Icon", 13.0, t.c("thread-muted")))
-                .child(t.tr("Submitting decision…", "正在提交到主机…")),
+                .child(busy_text),
         );
     } else if awaiting.is_some() {
         card = card.child(
@@ -1814,6 +2210,90 @@ pub(crate) fn render_card(
                     "主机已应答，等待会话状态同步…",
                 )),
         );
+    } else if matches!(
+        html_view,
+        Some(HtmlCardView::Opening | HtmlCardView::WindowOpen)
+    ) {
+        let key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
+        let is_open = matches!(html_view, Some(HtmlCardView::WindowOpen));
+        let status_label = if is_open {
+            t.tr(
+                "Isolated interactive window is open — complete or cancel there, then confirm here.",
+                "独立交互窗口已打开 — 请在窗口中操作后回到此处确认或取消。",
+            )
+        } else {
+            t.tr(
+                "Opening isolated interactive window…",
+                "正在打开独立交互窗口…",
+            )
+        };
+        let abort_label = if is_open {
+            t.tr("Close window", "关闭窗口")
+        } else {
+            t.tr("Cancel", "取消")
+        };
+        card = card.child(
+            row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(8.0))
+                .items_center()
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(6.0))
+                        .items_center()
+                        .text_size(px(t.ui - 1.0))
+                        .text_color(t.c("thread-muted"))
+                        .child(icon("Clock01Icon", 13.0, t.c("control-on")))
+                        .child(div().flex_1().min_w_0().child(status_label)),
+                )
+                .child(
+                    row()
+                        .id(("rv-g-html-abort", key))
+                        .role(Role::Button)
+                        .aria_label(abort_label)
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(t.c("bg-surface"))
+                        .border_1()
+                        .border_color(t.c("border-default"))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(t.c("text-primary"))
+                        .when(opts.focused, |b| {
+                            b.focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.cancel_live_review_html(cx);
+                        }))
+                        .child(abort_label),
+                ),
+        );
+    } else if let Some(HtmlCardView::Confirming(action)) = html_view
+        && let Some(anchor) = anchor_str.map(str::to_owned)
+        && opts.live_ready
+        && html_openable
+    {
+        card = card.child(render_html_confirm_box(
+            action,
+            anchor,
+            review.digest.clone(),
+            narrow,
+            &opts,
+            cx,
+        ));
     } else if let Some(armed_confirm) = armed
         && let Some(anchor) = anchor_str.map(str::to_owned)
         && opts.live_ready
@@ -2049,7 +2529,7 @@ pub(crate) fn render_card(
                     ),
             ),
         );
-    } else if !review.actions.is_empty() {
+    } else if !review.actions.is_empty() || html_openable {
         let disabled = !opts.live_ready || anchor_str.is_none() || !opts.focused;
         let selected_owned = selected_option.map(str::to_owned);
         let mut bar = row().w_full().flex_wrap().justify_end().gap(px(8.0));
@@ -2057,6 +2537,60 @@ pub(crate) fn render_card(
         if review.kind == ReviewKind::Genui
             && let Some(genui) = active_genui
         {
+            if html_openable {
+                let key = ((opts.session_ix as u64) << 32) | (opts.msg_ix as u64);
+                let session_ix = opts.session_ix;
+                let msg_ix = opts.msg_ix;
+                let open_anchor = anchor_str.map(str::to_owned);
+                let open_digest = review.digest.clone();
+                let open_label = t.tr("Open interactive card", "打开交互卡片");
+                let open_disabled = disabled || other_html_busy;
+                bar = bar.child(
+                    row()
+                        .id(("rv-g-html-open", key))
+                        .role(Role::Button)
+                        .aria_label(open_label)
+                        .gap(px(5.0))
+                        .h(px(28.0))
+                        .px(px(11.0))
+                        .rounded(px(6.0))
+                        .bg(t.c("control-on"))
+                        .border_1()
+                        .border_color(t.c("control-on"))
+                        .text_size(px(t.ui - 0.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.c("primary-foreground"))
+                        .when(open_disabled, |d| d.opacity(0.45))
+                        .when(!open_disabled, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .when(opts.focused, |b| {
+                                    b.focusable()
+                                        .tab_stop(true)
+                                        .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(a) = open_anchor.clone() {
+                                        this.open_html_genui(
+                                            session_ix,
+                                            msg_ix,
+                                            a,
+                                            open_digest.clone(),
+                                            cx,
+                                        );
+                                    }
+                                }))
+                        })
+                        .child(icon("ArrowUpRight01Icon", 13.0, t.c("primary-foreground")))
+                        .child(open_label),
+                );
+            }
+
             if genui.can_save
                 && genui.blocked_reasons.is_empty()
                 && review.actions.iter().any(|a| a.id == ReviewDecision::Save)
@@ -2213,4 +2747,62 @@ pub(crate) fn render_card(
     }
 
     card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review_live::genui::GenUiInteraction;
+
+    fn test_theme(zh: bool) -> Theme {
+        Theme {
+            dark: false,
+            zh,
+            ui: 13.0,
+            prose: 14.0,
+            reduce_motion: false,
+            reduce_transparency: false,
+        }
+    }
+
+    #[test]
+    fn html_hint_and_error_copy_reflect_isolated_window_vs_fallback_in_en_and_zh() {
+        let html_card = GenUiCard {
+            mode: GenUiMode::Html,
+            interaction: GenUiInteraction::Blocking,
+            subtitle: None,
+            tab_groups: Vec::new(),
+            info_rows: Vec::new(),
+            fields: Vec::new(),
+            tables: Vec::new(),
+            charts: Vec::new(),
+            submit_actions: Vec::new(),
+            can_save: false,
+            blocked_reasons: vec!["html_mode_not_executed".into()],
+        };
+
+        let en = test_theme(false);
+        let zh = test_theme(true);
+
+        let en_open = genui::interaction_hint(&html_card, true, en).expect("en open hint");
+        assert!(en_open.contains("isolated offline window"));
+        assert!(!en_open.contains("disabled"));
+
+        let zh_open = genui::interaction_hint(&html_card, true, zh).expect("zh open hint");
+        assert!(zh_open.contains("独立离线隔离窗口"));
+        assert!(!zh_open.contains("已禁用"));
+
+        let en_fallback = genui::interaction_hint(&html_card, false, en).expect("en fallback hint");
+        assert!(en_fallback.contains("disabled"));
+
+        let zh_fallback = genui::interaction_hint(&html_card, false, zh).expect("zh fallback hint");
+        assert!(zh_fallback.contains("已禁用"));
+
+        assert!(error_text("html_result_too_large", en).contains("too large"));
+        assert!(error_text("html_result_too_large", zh).contains("过长"));
+        assert!(error_text("html_result_invalid", en).contains("invalid"));
+        assert!(error_text("html_result_invalid", zh).contains("无效"));
+        assert!(error_text("unsupported_op", zh).contains("不支持"));
+        assert!(error_text("agent_unavailable", en).contains("unavailable"));
+    }
 }

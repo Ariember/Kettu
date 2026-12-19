@@ -463,8 +463,24 @@ pub(crate) fn format_field_answer(field: &GenUiField, value: &GenUiValue, zh: bo
     }
 }
 
-pub(super) fn interaction_hint(card: &GenUiCard, t: Theme) -> Option<&'static str> {
+pub(super) fn interaction_hint(
+    card: &GenUiCard,
+    html_window_supported: bool,
+    t: Theme,
+) -> Option<&'static str> {
     match (card.mode, card.interaction) {
+        (GenUiMode::Html, GenUiInteraction::Blocking) if html_window_supported => Some(t.tr(
+            "Opens in an isolated offline window — review and confirm here before anything is sent to the agent.",
+            "将在独立离线隔离窗口中打开 — 任何内容发送给智能体前都会在此完整展示并由你确认。",
+        )),
+        (GenUiMode::Html, GenUiInteraction::Passive | GenUiInteraction::Unknown)
+            if html_window_supported =>
+        {
+            Some(t.tr(
+                "Opens in an isolated offline window — review and confirm here before saving or submitting.",
+                "将在独立离线隔离窗口中打开 — 保存或提交前都会在此完整展示并由你确认。",
+            ))
+        }
         (GenUiMode::Html, GenUiInteraction::Blocking) => Some(t.tr(
             "HTML preview is disabled here — review the plain fallback above or dismiss to continue.",
             "当前视图已禁用 HTML 执行 — 请阅读上方纯文本回退内容或关闭以继续。",

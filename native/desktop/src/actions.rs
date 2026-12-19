@@ -217,6 +217,7 @@ impl Workbench {
         ) {
             self.clear_live_device_view();
             self.on_active_session_changed();
+            self.cancel_live_review_html(cx);
         }
         if should_leave_market(
             self.page,
@@ -319,6 +320,7 @@ impl Workbench {
             ) {
                 self.clear_live_device_view();
                 self.on_active_session_changed();
+                self.cancel_live_review_html(cx);
             }
             if should_leave_market(
                 self.page,
@@ -696,6 +698,7 @@ impl Workbench {
         let fallback_project = self.leave_project_for(index);
         let was_active = self.active == index;
         self.dismiss_unapplied_turn_undo_for(index, cx);
+        self.cancel_live_review_html_for_row(index, cx);
         if self.split.contains(index) {
             // Removing a pane is not a new visit. Keep the forward stack and
             // the page the user navigated to while the host was working.

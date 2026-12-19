@@ -420,6 +420,7 @@ impl Workbench {
                 folder_picker: Default::default(),
             }),
         };
+        self.live_review.set_remote_workspace(true);
 
         let remote_weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
