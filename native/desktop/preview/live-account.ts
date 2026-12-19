@@ -7,18 +7,23 @@ import { isDeepStrictEqual, promisify } from 'node:util'
 import type { AccountStatus } from '@shared/account'
 import type { HostEvent } from '@shared/agent-host'
 import { version } from '../../../package.json'
-import { NO_SYSTEM_ENCRYPTION, privateFolder } from '../../../src/daemon/key'
-import { Account } from '../../../src/host-services/account'
-import { ACCOUNT_URL, AccountApi, clientInfo } from '../../../src/host-services/account/service'
+import { privateFolder } from '../../../src/daemon/key'
+import { Account, NotSignedIn } from '../../../src/host-services/account'
+import {
+  ACCOUNT_URL,
+  AccountApi,
+  AccountServiceError,
+  clientInfo,
+} from '../../../src/host-services/account/service'
 import {
   accountDeviceIdFile,
   accountFile,
   loadAccountDeviceId,
   peekAccount,
 } from '../../../src/host-services/account/store'
-import type { IdentityCipher } from '../../../src/host-services/remote-identity'
 import { nodeSystemReleaseForRun } from '../../../src/host-services/system-name'
 import { LiveAgents, type LiveAgent } from './live-agents'
+import { liveIdentityCipher } from './live-identity-cipher'
 import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
 
@@ -74,44 +79,6 @@ function display(status: AccountStatus) {
 const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
 const run = promisify(execFile)
 
-// Windows has no POSIX 0600. Use current-user DPAPI, with the input on a private
-// pipe, never in the command line or environment. Never fall back to clear text.
-function dpapi(method: 'Protect' | 'Unprotect', input: Buffer): Promise<Buffer> {
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    'Add-Type -AssemblyName System.Security',
-    '$bytes = [Convert]::FromBase64String([Console]::In.ReadToEnd())',
-    `$result = [System.Security.Cryptography.ProtectedData]::${method}($bytes, $null, 'CurrentUser')`,
-    '[Console]::Out.Write([Convert]::ToBase64String($result))',
-  ].join('; ')
-  return new Promise((resolve, reject) => {
-    const failed = () => reject(new PreviewError('request_failed'))
-    const child = execFile(
-      join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      { windowsHide: true, timeout: 15_000, maxBuffer: 32_768 },
-      (error, output) => {
-        if (error || !output) return failed()
-        resolve(Buffer.from(output, 'base64'))
-      },
-    )
-    child.stdin!.on('error', failed).end(input.toString('base64'))
-  })
-}
-
-const cipher: IdentityCipher =
-  process.platform === 'win32'
-    ? {
-        available: async () => true,
-        plainText: () => false,
-        encrypt: (value) => dpapi('Protect', Buffer.from(value)),
-        decrypt: async (value) => ({
-          result: (await dpapi('Unprotect', value)).toString(),
-          shouldReEncrypt: false,
-        }),
-      }
-    : NO_SYSTEM_ENCRYPTION
-
 // The live host has already canonicalized and locked the profile. Do not follow
 // links inside it into a different installation's account or device identity.
 async function checkPath(path: string, folder = false): Promise<void> {
@@ -142,11 +109,36 @@ export class AccountService {
   private listing?: Promise<void>
   private dirty = false
   private revision = 0
+  private readonly relayListeners = new Set<() => void>()
+  private lastRelayAccountId: string | null | undefined = undefined
 
   constructor(private readonly ctx: ServiceContext) {}
 
   private enabled(): boolean {
     return !this.shutdown.signal.aborted && this.ctx.cloud()
+  }
+
+  private emitRelayAccountChange(): void {
+    for (const listener of [...this.relayListeners]) {
+      try {
+        listener()
+      } catch {
+        // Isolate subscriber errors from account lifecycle.
+      }
+    }
+  }
+
+  private syncRelayAccountChange(force = false): void {
+    const current = this.relayAccountId()
+    if (this.lastRelayAccountId === undefined) {
+      this.lastRelayAccountId = current
+      if (force) this.emitRelayAccountChange()
+      return
+    }
+    if (force || current !== this.lastRelayAccountId) {
+      this.lastRelayAccountId = current
+      this.emitRelayAccountChange()
+    }
   }
 
   protected async openBrowser(url: string): Promise<void> {
@@ -185,7 +177,7 @@ export class AccountService {
         return this.request(url, init)
       }),
       cipher: {
-        ...cipher,
+        ...liveIdentityCipher,
         // Once Account.keep begins sealing the token the browser callback has
         // succeeded. Let its atomic write settle before closing the profile.
         available: async () => {
@@ -197,7 +189,7 @@ export class AccountService {
             this.push(account.status())
             await checkStore(file)
           }
-          return cipher.available()
+          return liveIdentityCipher.available()
         },
       },
       clientInfo: async () =>
@@ -225,6 +217,7 @@ export class AccountService {
           this.saving = undefined
         }
         this.push(status)
+        this.syncRelayAccountChange()
       },
       // Account reports recoverable failures via its logger, sometimes with a
       // service response or a local path. Only forward the operation category.
@@ -251,6 +244,7 @@ export class AccountService {
       throw new PreviewError('operation_restricted')
     }
     this.account = account
+    this.syncRelayAccountChange()
     return account
   }
 
@@ -288,12 +282,15 @@ export class AccountService {
     account.stop()
     this.account = undefined
     this.loading = undefined
+    this.syncRelayAccountChange()
     return this.status()
   }
 
   private async signOut(account: Account) {
     if (!this.ctx.cloud()) this.problem = 'revoke'
+    this.syncRelayAccountChange()
     await account.signOut()
+    this.syncRelayAccountChange()
     // A failed removal must not leave the UI claiming a durable sign-out.
     if (this.problem === 'storage') return this.reload(account)
     return this.snapshot(account.status())
@@ -379,8 +376,147 @@ export class AccountService {
     }
   }
 
+  cloudEnabled(): boolean {
+    return this.enabled()
+  }
+
+  isClosed(): boolean {
+    return this.shutdown.signal.aborted
+  }
+
+  marketFetch(url: string, init: RequestInit): Promise<Response> {
+    if (!this.enabled()) throw new PreviewError('operation_restricted')
+    return this.request(url, init)
+  }
+
+  async withAccessToken<T>(
+    call: (token: string) => Promise<T>,
+    refused: (error: unknown) => boolean,
+  ): Promise<T> {
+    if (!this.enabled()) throw new NotSignedIn()
+    const account =
+      this.account ??
+      (await (this.loading ??= this.load().catch(() => {
+        this.loading = undefined
+        return undefined
+      })))
+    if (!this.enabled() || !account || account.status().state !== 'signed-in') {
+      throw new NotSignedIn()
+    }
+    const file = accountFile(this.ctx.profile)
+    await checkStore(file)
+    if (!this.enabled() || this.account !== account) {
+      throw new NotSignedIn()
+    }
+    return account.withAccessToken(call, refused)
+  }
+
+  private relayAvailable(): boolean {
+    return this.enabled() && !this.saving && this.busy !== 'sign-out'
+  }
+
+  relayAccountId(): string | null {
+    if (!this.relayAvailable() || !this.account) return null
+    if (this.account.status().state !== 'signed-in') return null
+    const id = this.account.signedIn()?.id.trim()
+    return id ? id : null
+  }
+
+  onRelayAccountChange(listener: () => void): () => void {
+    if (this.shutdown.signal.aborted) return () => {}
+    this.relayListeners.add(listener)
+    return () => {
+      this.relayListeners.delete(listener)
+    }
+  }
+
+  async relayGrant(): Promise<{ account: string; token: string; expiresAt: number }> {
+    if (!this.relayAvailable()) {
+      throw new PreviewError('operation_restricted')
+    }
+    const account =
+      this.account ??
+      (await (this.loading ??= this.load().catch(() => {
+        this.loading = undefined
+        return undefined
+      })))
+    if (!this.relayAvailable()) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (!account) {
+      throw new PreviewError('operation_restricted')
+    }
+    const accountId = this.relayAccountId()
+    if (!accountId || this.account !== account) {
+      throw new PreviewError('auth_required')
+    }
+    const file = accountFile(this.ctx.profile)
+    await checkStore(file)
+    if (!this.relayAvailable()) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (this.account !== account || this.relayAccountId() !== accountId) {
+      throw new PreviewError('auth_required')
+    }
+    try {
+      const result = await account.relayToken()
+      if (!this.relayAvailable()) {
+        throw new PreviewError('operation_restricted')
+      }
+      if (this.account !== account || this.relayAccountId() !== accountId) {
+        throw new PreviewError('auth_required')
+      }
+      const groups = result.relayGroups ?? account.knownRelayGroups()
+      if (groups && !groups.includes('official')) {
+        throw new PreviewError('operation_restricted')
+      }
+      if (
+        typeof result.token !== 'string' ||
+        result.token.length === 0 ||
+        !Number.isSafeInteger(result.expiresAt) ||
+        result.expiresAt <= Date.now()
+      ) {
+        throw new PreviewError('request_failed')
+      }
+      return {
+        account: accountId,
+        token: result.token,
+        expiresAt: result.expiresAt,
+      }
+    } catch (error) {
+      if (error instanceof PreviewError) throw error
+      if (!this.relayAvailable()) {
+        throw new PreviewError('operation_restricted')
+      }
+      if (error instanceof NotSignedIn || account.status().state !== 'signed-in') {
+        throw new PreviewError('auth_required')
+      }
+      if (error instanceof AccountServiceError) {
+        if (
+          error.status === 401 ||
+          error.code === 'unauthorized' ||
+          error.code === 'invalid_token' ||
+          error.code === 'invalid_grant' ||
+          error.code === 'account_disabled'
+        ) {
+          throw new PreviewError('auth_required')
+        }
+        if (error.status === 404 || error.status === 501) {
+          throw new PreviewError('unsupported_op')
+        }
+        if (error.status === 403) {
+          throw new PreviewError('operation_restricted')
+        }
+      }
+      throw new PreviewError('request_failed')
+    }
+  }
+
   async close(): Promise<void> {
     this.shutdown.abort()
+    this.lastRelayAccountId = null
+    this.emitRelayAccountChange()
+    this.relayListeners.clear()
     if (this.saving) await this.saving.promise
     this.account?.stop()
     await this.listing

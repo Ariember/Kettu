@@ -54,13 +54,19 @@ export async function verifyLiveAccount(AccountService) {
   let saving
   let token = 0
   let challenge
+  let relayMode = 'ok'
+  let relayGate
+  let relayTokenSeq = 0
+  const relayTokenCanary = 'relay-short-token-canary-'
   const ctx = {
     profile,
     locale: () => locale,
     cloud: () => cloud,
     emit(id, data) {
       assert.equal(id, 0)
-      frames.push(verifyPublic(data))
+      const verified = verifyPublic(data)
+      assert.ok(!JSON.stringify(verified).includes(relayTokenCanary))
+      frames.push(verified)
       if (data.account.state === 'saving') saving?.resolve()
     },
     port: {
@@ -110,6 +116,39 @@ export async function verifyLiveAccount(AccountService) {
           plan: { id: hidden, name: 'Team', maxDevices: 4, storageBytes: 4096 },
           usage: { devices: 1, storageBytes: 0 },
           points: { balance: 0 },
+        })
+      }
+      if (pathname === '/api/v1/relay/token') {
+        if (relayGate) {
+          const gate = relayGate
+          relayGate = undefined
+          gate.entered.resolve()
+          await gate.resume.promise
+        }
+        if (relayMode === 'community-only') {
+          return Response.json({
+            token: `${relayTokenCanary}${++relayTokenSeq}`,
+            expiresAt: Date.now() + 3600_000,
+            relayGroups: ['community'],
+          })
+        }
+        if (relayMode === 'expired') {
+          return Response.json({
+            token: `${relayTokenCanary}${++relayTokenSeq}`,
+            expiresAt: Date.now() - 1000,
+            relayGroups: ['official'],
+          })
+        }
+        if (relayMode === 'unsupported') {
+          return Response.json({ error: 'not_found', message: hidden }, { status: 404 })
+        }
+        if (relayMode === 'unauthorized') {
+          return Response.json({ error: 'unauthorized', message: hidden }, { status: 401 })
+        }
+        return Response.json({
+          token: `${relayTokenCanary}${++relayTokenSeq}`,
+          expiresAt: Date.now() + 3600_000,
+          relayGroups: ['official'],
         })
       }
       if (pathname === '/api/oauth/revoke') return new Response(null)
@@ -301,6 +340,122 @@ export async function verifyLiveAccount(AccountService) {
     assert.equal((await send('status')).account.state, 'signed-out')
     await service.close()
 
+    // RelayAccount contract: lazy on-demand relayGrant(), no login/fallback, strict invalidation.
+    service = start()
+    cloud = false
+    requests.length = 0
+    opened.length = 0
+    assert.equal(service.relayAccountId(), null)
+    await assert.rejects(() => service.relayGrant(), restricted)
+    assert.equal(requests.length, 0)
+    assert.equal(opened.length, 0)
+
+    // Signed out with cloud enabled: rejects auth_required without opening login or hitting network.
+    cloud = true
+    await assert.rejects(() => service.relayGrant(), {
+      name: 'PreviewError',
+      code: 'auth_required',
+    })
+    assert.equal(service.relayAccountId(), null)
+    assert.equal(requests.length, 0)
+    assert.equal(opened.length, 0)
+    await service.close()
+
+    // Persisted signed-in account: lazy hydration on first relayGrant() without spurious change event.
+    await mkdir(remote, { recursive: true })
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        profile: { id: hidden, email: 'dev@example.test', name: 'Dev', avatarUrl: null },
+        subscription: 'active',
+        token: hidden + '-refresh',
+        encrypted: false,
+        plainText: true,
+      }),
+      'utf8',
+    )
+    service = start()
+    cloud = true
+    requests.length = 0
+    let relayChanges = 0
+    const unsubRelay = service.onRelayAccountChange(() => {
+      relayChanges++
+    })
+    // Before explicit relayGrant(), no disk or network I/O occurred.
+    assert.equal(service.relayAccountId(), null)
+    assert.equal(requests.length, 0)
+
+    const grant = await service.relayGrant()
+    assert.equal(grant.account, hidden)
+    assert.ok(grant.token.startsWith(relayTokenCanary))
+    assert.notEqual(grant.token, hidden + '-access')
+    assert.notEqual(grant.token, hidden + '-refresh')
+    assert.ok(grant.expiresAt > Date.now())
+    assert.equal(service.relayAccountId(), hidden)
+    assert.equal(relayChanges, 0, 'lazy initial hydration must not fire spurious change event')
+    assert.deepEqual(requests, ['/api/oauth/token', '/api/v1/relay/token'])
+
+    // Cloud off hides relayAccountId immediately and rejects relayGrant without network.
+    cloud = false
+    requests.length = 0
+    assert.equal(service.relayAccountId(), null)
+    await assert.rejects(() => service.relayGrant(), restricted)
+    assert.equal(requests.length, 0)
+    cloud = true
+
+    // Community-only, expired, unsupported, and unauthorized responses map to safe PreviewError codes.
+    relayMode = 'community-only'
+    await assert.rejects(() => service.relayGrant(), restricted)
+    relayMode = 'expired'
+    await assert.rejects(() => service.relayGrant(), {
+      name: 'PreviewError',
+      code: 'request_failed',
+    })
+    relayMode = 'unsupported'
+    await assert.rejects(() => service.relayGrant(), {
+      name: 'PreviewError',
+      code: 'unsupported_op',
+    })
+    relayMode = 'unauthorized'
+    await assert.rejects(() => service.relayGrant(), {
+      name: 'PreviewError',
+      code: 'auth_required',
+    })
+    relayMode = 'ok'
+
+    // Cloud disabled while relayGrant() is in flight rejects instead of returning a late token.
+    const inflightGate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() }
+    relayGate = inflightGate
+    const inflightGrant = service.relayGrant()
+    await inflightGate.entered.promise
+    cloud = false
+    inflightGate.resume.resolve()
+    await assert.rejects(() => inflightGrant, restricted)
+    cloud = true
+
+    // Sign-out notifies onRelayAccountChange and clears relayAccountId.
+    await send('sign-out')
+    assert.ok(relayChanges >= 1)
+    assert.equal(service.relayAccountId(), null)
+    await assert.rejects(() => service.relayGrant(), {
+      name: 'PreviewError',
+      code: 'auth_required',
+    })
+
+    // Unsubscribe stops notifications; close() notifies active listeners and blocks further grants.
+    const beforeUnsub = relayChanges
+    unsubRelay()
+    let closeChanges = 0
+    service.onRelayAccountChange(() => {
+      closeChanges++
+    })
+    await service.close()
+    assert.equal(relayChanges, beforeUnsub)
+    assert.equal(closeChanges, 1)
+    assert.equal(service.relayAccountId(), null)
+    await assert.rejects(() => service.relayGrant(), restricted)
+
     const redirected = path.join(root, 'redirected')
     await mkdir(redirected)
     await symlink(
@@ -312,6 +467,7 @@ export async function verifyLiveAccount(AccountService) {
     service = start()
     assert.equal((await send('status')).account.state, 'unavailable')
     await assert.rejects(send('sign-in'), restricted)
+    await assert.rejects(() => service.relayGrant(), restricted)
   } finally {
     for (const instance of instances) await instance.close()
     await rm(root, { recursive: true, force: true })

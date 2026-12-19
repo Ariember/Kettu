@@ -5,7 +5,9 @@ import path from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 
 const SECRET_KEY = 'sk-live-secret-canary-9876543210'
+const SECRET_NEW_KEY = 'sk-live-rotated-secret-55667788'
 const SECRET_LAST4 = '3210'
+const SECRET_NEW_LAST4 = '7788'
 const SECRET_HEADER_NAME = 'X-Internal-Tenant-Secret'
 const SECRET_HEADER_VALUE = 'tenant-token-canary-4412'
 const SECRET_BALANCE_URL = 'https://billing.internal.example/v1/secret-balance?token=leak99'
@@ -21,7 +23,9 @@ function assertNoSecrets(value) {
   const serialized = JSON.stringify(value)
   for (const forbidden of [
     SECRET_KEY,
+    SECRET_NEW_KEY,
     SECRET_LAST4,
+    SECRET_NEW_LAST4,
     SECRET_HEADER_NAME,
     SECRET_HEADER_VALUE,
     SECRET_BALANCE_URL,
@@ -60,6 +64,11 @@ export async function verifyLiveProviders(ProvidersService) {
   let failDiscover = false
   let failImport = false
   let failProbe = false
+  let failClearKey = false
+  let failSetKey = false
+  let failCreate = false
+  let failUpdate = false
+  let failRemove = false
   let probeTestOverride = null
   let probeRefreshOverride = null
   let syncModelsOverride = null
@@ -505,6 +514,121 @@ export async function verifyLiveProviders(ProvidersService) {
           target.updatedAt += 1
           return structuredClone(target)
         }
+        if (method === 'providers.create') {
+          if (failCreate) throw new Error(SECRET_ERROR_TEXT)
+          const id = `manual-${providersStore.length + 1}`
+          const endpoints = structuredClone(params.endpoints)
+          const urls = Object.values(endpoints).filter((v) => typeof v === 'string' && v.trim())
+          const isLocal =
+            urls.length > 0 &&
+            urls.every((u) => {
+              try {
+                const parsed = new URL(u)
+                return (
+                  parsed.hostname === '127.0.0.1' ||
+                  parsed.hostname === 'localhost' ||
+                  parsed.hostname === '[::1]'
+                )
+              } catch {
+                return false
+              }
+            })
+          const keySet = typeof params.apiKey === 'string' && params.apiKey.trim().length > 0
+          const created = {
+            id,
+            name: params.name,
+            icon: isLocal ? 'local' : 'custom',
+            kind: isLocal ? 'local' : 'custom',
+            presetId: null,
+            followPresetUpdates: false,
+            isLocal,
+            endpoints,
+            authKind: params.authKind ?? (isLocal && !keySet ? 'none' : 'bearer'),
+            headers: {},
+            key: {
+              set: keySet,
+              last4: keySet ? params.apiKey.trim().slice(-4) : null,
+            },
+            currency: null,
+            balanceSpec: null,
+            balance: null,
+            budget: null,
+            status: { state: 'unknown', checkedAt: null, latencyMs: null, error: null },
+            models: structuredClone(params.models ?? []),
+            createdAt: 200,
+            updatedAt: 200,
+          }
+          providersStore.push(created)
+          return structuredClone(created)
+        }
+        if (method === 'providers.update') {
+          if (failUpdate) throw new Error(SECRET_ERROR_TEXT)
+          const target = providersStore.find((p) => p.id === params.providerId)
+          if (!target) throw new Error('Not found')
+          const patch = params.patch ?? {}
+          if (patch.name !== undefined) target.name = patch.name
+          if (patch.authKind !== undefined) target.authKind = patch.authKind
+          if (patch.headers !== undefined) target.headers = structuredClone(patch.headers)
+          if (patch.balanceSpec !== undefined) {
+            target.balanceSpec = patch.balanceSpec ? structuredClone(patch.balanceSpec) : null
+            if (!target.balanceSpec) target.balance = null
+          }
+          if (patch.endpoints !== undefined) {
+            target.endpoints = structuredClone(patch.endpoints)
+            const urls = Object.values(target.endpoints).filter(
+              (v) => typeof v === 'string' && v.trim(),
+            )
+            target.isLocal =
+              urls.length > 0 &&
+              urls.every((u) => {
+                try {
+                  const parsed = new URL(u)
+                  return (
+                    parsed.hostname === '127.0.0.1' ||
+                    parsed.hostname === 'localhost' ||
+                    parsed.hostname === '[::1]'
+                  )
+                } catch {
+                  return false
+                }
+              })
+          }
+          if (patch.models !== undefined) target.models = structuredClone(patch.models)
+          target.updatedAt += 1
+          return structuredClone(target)
+        }
+        if (method === 'providers.setKey') {
+          if (failSetKey) throw new Error(SECRET_ERROR_TEXT)
+          const target = providersStore.find((p) => p.id === params.providerId)
+          if (!target) throw new Error('Not found')
+          target.key = { set: true, last4: params.apiKey.trim().slice(-4) }
+          if (target.authKind === 'none') target.authKind = 'bearer'
+          target.updatedAt += 1
+          return structuredClone(target)
+        }
+        if (method === 'providers.clearKey') {
+          if (failClearKey) throw new Error(SECRET_ERROR_TEXT)
+          const target = providersStore.find((p) => p.id === params.providerId)
+          if (!target) throw new Error('Not found')
+          target.key = { set: false, last4: null }
+          target.updatedAt += 1
+          return structuredClone(target)
+        }
+        if (method === 'providers.remove') {
+          if (failRemove) throw new Error(SECRET_ERROR_TEXT)
+          const idx = providersStore.findIndex((p) => p.id === params.providerId)
+          if (idx >= 0) providersStore.splice(idx, 1)
+          for (const cfg of Object.values(agentConfigs)) {
+            cfg.bindings = cfg.bindings.filter((b) => b.providerId !== params.providerId)
+            if (
+              cfg.defaultSelection?.kind === 'provider' &&
+              cfg.defaultSelection.providerId === params.providerId
+            ) {
+              cfg.defaultSelection = undefined
+            }
+          }
+          return undefined
+        }
         throw new Error(`Unexpected host method: ${method}`)
       },
     },
@@ -585,6 +709,111 @@ export async function verifyLiveProviders(ProvidersService) {
       removeIds: [],
       confirmed: true,
     },
+    {
+      action: 'createProvider',
+      name: 'No Confirm',
+      endpoints: { chat: 'https://api.example.test/v1' },
+    },
+    {
+      action: 'createProvider',
+      name: 'Cred URL',
+      endpoints: { chat: 'https://user:pass@api.example.test/v1' },
+      confirmed: true,
+    },
+    {
+      action: 'createProvider',
+      name: 'Query Cred URL',
+      endpoints: { chat: 'https://api.example.test/v1?api_key=leak' },
+      confirmed: true,
+    },
+    {
+      action: 'createProvider',
+      name: 'Hash Cred URL',
+      endpoints: { chat: 'https://api.example.test/v1#token=leak' },
+      confirmed: true,
+    },
+    {
+      action: 'updateProvider',
+      providerId: 'anthropic-relay',
+      endpoints: { anthropic: 'https://api.example.test/v1?token=leak' },
+      endpointKeyPolicy: 'clear',
+      confirmed: true,
+    },
+    {
+      action: 'updateProvider',
+      providerId: 'anthropic-relay',
+      name: 'Bad Clear Flag Without Endpoints',
+      clearAddressBoundConfig: true,
+      confirmed: true,
+    },
+    {
+      action: 'createProvider',
+      name: 'Bad Scheme',
+      endpoints: { chat: 'ftp://api.example.test/v1' },
+      confirmed: true,
+    },
+    {
+      action: 'createProvider',
+      name: 'Empty Endpoints',
+      endpoints: {},
+      confirmed: true,
+    },
+    {
+      action: 'createProvider',
+      name: 'Bad Key Control',
+      endpoints: { chat: 'https://api.example.test/v1' },
+      apiKey: 'bad\nkey',
+      confirmed: true,
+    },
+    {
+      action: 'updateProvider',
+      providerId: 'anthropic-relay',
+      name: 'No Confirm',
+    },
+    {
+      action: 'updateProvider',
+      providerId: 'anthropic-relay',
+      confirmed: true,
+    },
+    {
+      action: 'updateProvider',
+      providerId: 'anthropic-relay',
+      name: 'Policy Without Endpoints',
+      endpointKeyPolicy: 'clear',
+      confirmed: true,
+    },
+    {
+      action: 'updateProvider',
+      providerId: 'anthropic-relay',
+      endpoints: { anthropic: 'https://new.example.test/anthropic' },
+      endpointKeyPolicy: 'replace',
+      confirmed: true,
+    },
+    {
+      action: 'updateProvider',
+      providerId: 'anthropic-relay',
+      endpoints: { anthropic: 'https://new.example.test/anthropic' },
+      endpointKeyPolicy: 'clear',
+      apiKey: SECRET_NEW_KEY,
+      confirmed: true,
+    },
+    { action: 'setKey', providerId: 'anthropic-relay', apiKey: SECRET_NEW_KEY },
+    { action: 'setKey', providerId: 'anthropic-relay', apiKey: '   ', confirmed: true },
+    { action: 'clearKey', providerId: 'anthropic-relay' },
+    {
+      action: 'toggleModel',
+      providerId: 'anthropic-relay',
+      modelId: 'claude-sonnet-4-5',
+      enabled: false,
+    },
+    {
+      action: 'upsertModel',
+      providerId: 'anthropic-relay',
+      model: { id: 'bad model id', enabled: true },
+      confirmed: true,
+    },
+    { action: 'removeModel', providerId: 'anthropic-relay', modelId: 'claude-legacy' },
+    { action: 'removeProvider', providerId: 'anthropic-relay' },
   ]) {
     await assert.rejects(() => service.handle(0, ++token, invalid), {
       name: 'PreviewError',
@@ -613,6 +842,7 @@ export async function verifyLiveProviders(ProvidersService) {
   const relay = initial.providers.find((p) => p.id === 'anthropic-relay')
   assert.ok(relay)
   assert.equal(relay.hostLabel, 'api.relay.example:8443')
+  assert.deepEqual(relay.protocolHosts, { anthropic: 'api.relay.example:8443' })
   assert.equal(relay.keyConfigured, true)
   assert.equal(relay.status, 'connected')
   assert.equal(relay.enabledModelCount, 1)
@@ -1210,6 +1440,535 @@ export async function verifyLiveProviders(ProvidersService) {
     afterEmptyImport.agents.find((a) => a.agentId === 'claude-code').defaultSelection,
     null,
   )
+
+  // 7e. Manual create from empty library -> models -> key update -> endpoint address-change guard -> remove.
+  providersStore.length = 0
+  agentConfigs['claude-code'] = { bindings: [], officialDisabled: false }
+  const zeroSnap = await send({ action: 'refresh' })
+  assert.equal(zeroSnap.providers.length, 0)
+
+  // Create provider failure must surface safe error and never pretend success.
+  failCreate = true
+  await assert.rejects(
+    () =>
+      send({
+        action: 'createProvider',
+        name: 'Manual Gateway',
+        endpoints: { anthropic: 'https://manual-a.example.test/anthropic' },
+        authKind: 'x-api-key',
+        apiKey: SECRET_KEY,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  failCreate = false
+
+  // Valid manual create with one-way API key and initial model; never auto-probes or leaks secret/URL.
+  const callsBeforeCreate = calls.length
+  const afterCreate = await send({
+    action: 'createProvider',
+    name: 'Manual Gateway',
+    endpoints: {
+      anthropic: 'https://manual-a.example.test/anthropic',
+      chat: 'https://manual-a.example.test/v1',
+    },
+    authKind: 'x-api-key',
+    apiKey: SECRET_KEY,
+    models: [
+      {
+        id: 'claude-sonnet-4-5',
+        name: 'Sonnet 4.5',
+        contextWindow: 200_000,
+        reasoning: true,
+        enabled: true,
+        protocols: ['anthropic'],
+      },
+    ],
+    confirmed: true,
+  })
+  const createSlice = calls.slice(callsBeforeCreate)
+  assert.ok(!createSlice.some(([m]) => m === 'providers.test'))
+  assert.ok(!createSlice.some(([m]) => m === 'providers.refreshModels'))
+  const createCall = createSlice.find(([m]) => m === 'providers.create')
+  assert.ok(createCall)
+  assert.equal(createCall[1].apiKey, SECRET_KEY)
+  assert.equal(afterCreate.providers.length, 1)
+  const created = afterCreate.providers[0]
+  assert.equal(created.name, 'Manual Gateway')
+  assert.equal(created.hostLabel, 'manual-a.example.test')
+  assert.deepEqual(created.protocolHosts, {
+    anthropic: 'manual-a.example.test',
+    chat: 'manual-a.example.test',
+  })
+  assert.equal(created.keyConfigured, true)
+  assert.equal(created.models.length, 1)
+  assert.equal(created.models[0].id, 'claude-sonnet-4-5')
+
+  // Create local provider without API key.
+  const afterLocalCreate = await send({
+    action: 'createProvider',
+    name: 'Local LM',
+    endpoints: { chat: 'http://127.0.0.1:1234/v1' },
+    authKind: 'none',
+    confirmed: true,
+  })
+  const createdLocal = afterLocalCreate.providers.find((p) => p.name === 'Local LM')
+  assert.ok(createdLocal)
+  assert.equal(createdLocal.isLocal, true)
+  assert.equal(createdLocal.keyConfigured, false)
+
+  // Metadata-only update (name/authKind) keeps stored key without calling clearKey.
+  const callsBeforeRename = calls.length
+  const afterRename = await send({
+    action: 'updateProvider',
+    providerId: created.id,
+    name: 'Manual Gateway Renamed',
+    authKind: 'bearer',
+    confirmed: true,
+  })
+  assert.ok(!calls.slice(callsBeforeRename).some(([m]) => m === 'providers.clearKey'))
+  const renamed = afterRename.providers.find((p) => p.id === created.id)
+  assert.equal(renamed.name, 'Manual Gateway Renamed')
+  assert.equal(renamed.authKind, 'bearer')
+  assert.equal(renamed.keyConfigured, true)
+
+  // CRITICAL: Changing endpoint address on a keyed provider WITHOUT endpointKeyPolicy MUST be rejected
+  // with ZERO host write calls so old credentials are never silently sent to the new address.
+  const callsBeforeSilentDrift = calls.length
+  await assert.rejects(
+    () =>
+      send({
+        action: 'updateProvider',
+        providerId: created.id,
+        endpoints: { anthropic: 'https://manual-b.example.test/anthropic' },
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  assert.ok(!calls.slice(callsBeforeSilentDrift).some(([m]) => m === 'providers.update'))
+  assert.ok(!calls.slice(callsBeforeSilentDrift).some(([m]) => m === 'providers.clearKey'))
+
+  // CRITICAL: If clearKey fails during endpoint change, providers.update MUST NOT run.
+  failClearKey = true
+  const callsBeforeFailClear = calls.length
+  await assert.rejects(
+    () =>
+      send({
+        action: 'updateProvider',
+        providerId: created.id,
+        endpoints: { anthropic: 'https://manual-b.example.test/anthropic' },
+        endpointKeyPolicy: 'clear',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  assert.ok(!calls.slice(callsBeforeFailClear).some(([m]) => m === 'providers.update'))
+  failClearKey = false
+
+  // Valid endpoint change with endpointKeyPolicy='clear' clears key FIRST, then updates endpoints.
+  const callsBeforeClearUpdate = calls.length
+  const afterClearUpdate = await send({
+    action: 'updateProvider',
+    providerId: created.id,
+    endpoints: { anthropic: 'https://manual-b.example.test/anthropic' },
+    endpointKeyPolicy: 'clear',
+    confirmed: true,
+  })
+  const clearUpdateMethods = calls
+    .slice(callsBeforeClearUpdate)
+    .map(([m]) => m)
+    .filter((m) => m === 'providers.clearKey' || m === 'providers.update')
+  assert.deepEqual(clearUpdateMethods, ['providers.clearKey', 'providers.update'])
+  const afterClearProv = afterClearUpdate.providers.find((p) => p.id === created.id)
+  assert.equal(afterClearProv.hostLabel, 'manual-b.example.test')
+  assert.deepEqual(afterClearProv.protocols, ['anthropic'])
+  assert.equal(afterClearProv.keyConfigured, false)
+
+  // Explicit setKey stores new key and verifies read-back without leaking secret.
+  failSetKey = true
+  await assert.rejects(
+    () =>
+      send({
+        action: 'setKey',
+        providerId: created.id,
+        apiKey: SECRET_NEW_KEY,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  failSetKey = false
+
+  const afterSetKey = await send({
+    action: 'setKey',
+    providerId: created.id,
+    apiKey: SECRET_NEW_KEY,
+    confirmed: true,
+  })
+  assert.equal(afterSetKey.providers.find((p) => p.id === created.id).keyConfigured, true)
+
+  // In-place key replacement without changing address must NOT clear old key beforehand.
+  failSetKey = true
+  const callsBeforeInPlaceFail = calls.length
+  await assert.rejects(
+    () =>
+      send({
+        action: 'updateProvider',
+        providerId: created.id,
+        endpoints: { anthropic: 'https://manual-b.example.test/anthropic/' },
+        endpointKeyPolicy: 'replace',
+        apiKey: SECRET_KEY,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  assert.ok(!calls.slice(callsBeforeInPlaceFail).some(([m]) => m === 'providers.clearKey'))
+  assert.equal(providersStore.find((p) => p.id === created.id).key.set, true)
+  failSetKey = false
+
+  // Partial write 1: clearKey succeeds on address change, but providers.update fails -> refreshes & reports partialWrite.
+  emitted.length = 0
+  failUpdate = true
+  await assert.rejects(
+    () =>
+      send({
+        action: 'updateProvider',
+        providerId: created.id,
+        endpoints: { anthropic: 'https://manual-fail-update.example.test/anthropic' },
+        endpointKeyPolicy: 'clear',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  failUpdate = false
+  assert.equal(emitted.length, 1)
+  assert.deepEqual(emitted[0].partialWrite, {
+    providerId: created.id,
+    stage: 'endpoints_failed',
+  })
+  assert.equal(emitted[0].providers.find((p) => p.id === created.id).keyConfigured, false)
+  assert.equal(
+    emitted[0].providers.find((p) => p.id === created.id).hostLabel,
+    'manual-b.example.test',
+  )
+
+  // Restore key, then verify partial write 2: clearKey + update succeed, but setKey fails -> refreshes & reports new_key_failed.
+  await send({
+    action: 'setKey',
+    providerId: created.id,
+    apiKey: SECRET_NEW_KEY,
+    confirmed: true,
+  })
+  emitted.length = 0
+  failSetKey = true
+  await assert.rejects(
+    () =>
+      send({
+        action: 'updateProvider',
+        providerId: created.id,
+        endpoints: { anthropic: 'https://manual-partial-key.example.test/anthropic' },
+        endpointKeyPolicy: 'replace',
+        apiKey: SECRET_KEY,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  failSetKey = false
+  assert.equal(emitted.length, 1)
+  assert.deepEqual(emitted[0].partialWrite, {
+    providerId: created.id,
+    stage: 'new_key_failed',
+  })
+  assert.equal(emitted[0].providers.find((p) => p.id === created.id).keyConfigured, false)
+  assert.equal(
+    emitted[0].providers.find((p) => p.id === created.id).hostLabel,
+    'manual-partial-key.example.test',
+  )
+
+  // Cross-address reuse of custom headers & balanceSpec MUST be blocked unless explicitly cleared.
+  await send({
+    action: 'setKey',
+    providerId: created.id,
+    apiKey: SECRET_NEW_KEY,
+    confirmed: true,
+  })
+  const rawCreatedRec = providersStore.find((p) => p.id === created.id)
+  rawCreatedRec.headers = { [SECRET_HEADER_NAME]: SECRET_HEADER_VALUE }
+  rawCreatedRec.balanceSpec = {
+    reader: 'custom',
+    url: SECRET_BALANCE_URL,
+    jsonPath: 'data.balance',
+  }
+  const snapWithExtras = await send({ action: 'refresh' })
+  const wireWithExtras = snapWithExtras.providers.find((p) => p.id === created.id)
+  assert.equal(wireWithExtras.hasCustomHeaders, true)
+  assert.equal(wireWithExtras.hasBalanceSpec, true)
+
+  const callsBeforeHeaderBlock = calls.length
+  await assert.rejects(
+    () =>
+      send({
+        action: 'updateProvider',
+        providerId: created.id,
+        endpoints: {
+          anthropic: 'https://manual-c.example.test/anthropic',
+          responses: 'https://manual-c.example.test/v1',
+        },
+        endpointKeyPolicy: 'replace',
+        apiKey: SECRET_KEY,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  assert.ok(!calls.slice(callsBeforeHeaderBlock).some(([m]) => m === 'providers.clearKey'))
+  assert.ok(!calls.slice(callsBeforeHeaderBlock).some(([m]) => m === 'providers.update'))
+
+  // Endpoint change with endpointKeyPolicy='replace' + clearAddressBoundConfig=true clears headers & balanceSpec and runs clearKey -> update -> setKey.
+  const callsBeforeReplace = calls.length
+  const afterReplaceUpdate = await send({
+    action: 'updateProvider',
+    providerId: created.id,
+    endpoints: {
+      anthropic: 'https://manual-c.example.test/anthropic',
+      responses: 'https://manual-c.example.test/v1',
+    },
+    endpointKeyPolicy: 'replace',
+    clearAddressBoundConfig: true,
+    apiKey: SECRET_KEY,
+    confirmed: true,
+  })
+  const replaceMethods = calls
+    .slice(callsBeforeReplace)
+    .map(([m]) => m)
+    .filter(
+      (m) => m === 'providers.clearKey' || m === 'providers.update' || m === 'providers.setKey',
+    )
+  assert.deepEqual(replaceMethods, ['providers.clearKey', 'providers.update', 'providers.setKey'])
+  const updatePatchCall = calls.slice(callsBeforeReplace).find(([m]) => m === 'providers.update')
+  assert.deepEqual(updatePatchCall[1].patch.headers, {})
+  assert.equal(updatePatchCall[1].patch.balanceSpec, null)
+  const replacedProv = afterReplaceUpdate.providers.find((p) => p.id === created.id)
+  assert.equal(replacedProv.hostLabel, 'manual-c.example.test')
+  assert.equal(replacedProv.keyConfigured, true)
+  assert.equal(replacedProv.hasCustomHeaders, false)
+  assert.equal(replacedProv.hasBalanceSpec, false)
+
+  // Explicit clearKey clears key cleanly.
+  const afterClearKeyOnly = await send({
+    action: 'clearKey',
+    providerId: created.id,
+    confirmed: true,
+  })
+  assert.equal(afterClearKeyOnly.providers.find((p) => p.id === created.id).keyConfigured, false)
+
+  // Model CRUD: upsert new model, edit existing model (preserving price), toggle enabled, protect bound model on remove.
+  providersStore.find((p) => p.id === created.id).models[0].price = {
+    currency: 'USD',
+    input: 3,
+    output: 15,
+  }
+  const afterAddModel = await send({
+    action: 'upsertModel',
+    providerId: created.id,
+    model: {
+      id: 'gpt-5-custom',
+      name: 'GPT-5 Custom',
+      contextWindow: 128_000,
+      reasoning: true,
+      enabled: true,
+      protocols: ['responses'],
+    },
+    confirmed: true,
+  })
+  assert.equal(afterAddModel.providers.find((p) => p.id === created.id).models.length, 2)
+
+  // Incompatible model protocol blocked.
+  await assert.rejects(
+    () =>
+      send({
+        action: 'upsertModel',
+        providerId: created.id,
+        model: { id: 'bad-proto-model', enabled: true, protocols: ['gemini'] },
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  // Edit existing model preserves host-only price metadata.
+  const afterEditModel = await send({
+    action: 'upsertModel',
+    providerId: created.id,
+    model: {
+      id: 'claude-sonnet-4-5',
+      name: 'Sonnet 4.5 Edited',
+      contextWindow: 256_000,
+      reasoning: true,
+      enabled: true,
+    },
+    confirmed: true,
+  })
+  const editedWireModel = afterEditModel.providers
+    .find((p) => p.id === created.id)
+    .models.find((m) => m.id === 'claude-sonnet-4-5')
+  assert.equal(editedWireModel.name, 'Sonnet 4.5 Edited')
+  assert.equal(editedWireModel.contextWindow, 256_000)
+  assert.deepEqual(providersStore.find((p) => p.id === created.id).models[0].price, {
+    currency: 'USD',
+    input: 3,
+    output: 15,
+  })
+
+  // Toggle model enabled/disabled.
+  const afterToggleOff = await send({
+    action: 'toggleModel',
+    providerId: created.id,
+    modelId: 'gpt-5-custom',
+    enabled: false,
+    confirmed: true,
+  })
+  assert.equal(
+    afterToggleOff.providers
+      .find((p) => p.id === created.id)
+      .models.find((m) => m.id === 'gpt-5-custom').enabled,
+    false,
+  )
+
+  // Bind provider & set default model on claude-code -> protected model cannot be removed or disabled,
+  // and bound provider cannot be removed until unbound.
+  await send({ action: 'bind', agentId: 'claude-code', providerId: created.id, confirmed: true })
+  await send({
+    action: 'setDefault',
+    agentId: 'claude-code',
+    target: { kind: 'provider', providerId: created.id, model: 'claude-sonnet-4-5' },
+    confirmed: true,
+  })
+  await assert.rejects(
+    () =>
+      send({
+        action: 'toggleModel',
+        providerId: created.id,
+        modelId: 'claude-sonnet-4-5',
+        enabled: false,
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () =>
+      send({
+        action: 'removeModel',
+        providerId: created.id,
+        modelId: 'claude-sonnet-4-5',
+        confirmed: true,
+      }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+  await assert.rejects(
+    () => send({ action: 'removeProvider', providerId: created.id, confirmed: true }),
+    { name: 'PreviewError', code: 'operation_restricted' },
+  )
+
+  // Plugin-managed providers remain strictly read-only.
+  providersStore.push({
+    id: 'plugin-managed',
+    name: 'Plugin Provider',
+    icon: 'plugin',
+    kind: 'plugin',
+    presetId: null,
+    followPresetUpdates: false,
+    isLocal: false,
+    endpoints: { chat: 'https://plugin.example.test/v1' },
+    authKind: 'bearer',
+    headers: {},
+    key: { set: true, last4: SECRET_LAST4 },
+    currency: null,
+    balanceSpec: null,
+    balance: null,
+    budget: null,
+    status: { state: 'connected', checkedAt: 1, latencyMs: 20, error: null },
+    models: [
+      {
+        id: 'plugin-model-1',
+        contextWindow: 64_000,
+        price: null,
+        enabled: true,
+        source: 'preset',
+      },
+    ],
+    createdAt: 1,
+    updatedAt: 1,
+  })
+  const snapWithPlugin = await send({ action: 'refresh' })
+  assert.equal(snapWithPlugin.providers.find((p) => p.id === 'plugin-managed').readOnly, true)
+  for (const pluginBlocked of [
+    { action: 'updateProvider', providerId: 'plugin-managed', name: 'Hacked', confirmed: true },
+    { action: 'setKey', providerId: 'plugin-managed', apiKey: SECRET_NEW_KEY, confirmed: true },
+    { action: 'clearKey', providerId: 'plugin-managed', confirmed: true },
+    {
+      action: 'toggleModel',
+      providerId: 'plugin-managed',
+      modelId: 'plugin-model-1',
+      enabled: false,
+      confirmed: true,
+    },
+    {
+      action: 'upsertModel',
+      providerId: 'plugin-managed',
+      model: { id: 'injected', enabled: true },
+      confirmed: true,
+    },
+    {
+      action: 'removeModel',
+      providerId: 'plugin-managed',
+      modelId: 'plugin-model-1',
+      confirmed: true,
+    },
+    { action: 'removeProvider', providerId: 'plugin-managed', confirmed: true },
+  ]) {
+    await assert.rejects(() => send(pluginBlocked), {
+      name: 'PreviewError',
+      code: 'operation_restricted',
+    })
+  }
+  providersStore.splice(
+    providersStore.findIndex((p) => p.id === 'plugin-managed'),
+    1,
+  )
+
+  // Unprotected model can be removed.
+  const afterRemoveModel = await send({
+    action: 'removeModel',
+    providerId: created.id,
+    modelId: 'gpt-5-custom',
+    confirmed: true,
+  })
+  assert.equal(afterRemoveModel.providers.find((p) => p.id === created.id).models.length, 1)
+
+  // Unbind first, then removeProvider removes it cleanly from library.
+  await send({ action: 'unbind', agentId: 'claude-code', providerId: created.id, confirmed: true })
+  failRemove = true
+  await assert.rejects(
+    () => send({ action: 'removeProvider', providerId: created.id, confirmed: true }),
+    { name: 'PreviewError', code: 'request_failed' },
+  )
+  failRemove = false
+
+  const afterRemoveProvider = await send({
+    action: 'removeProvider',
+    providerId: created.id,
+    confirmed: true,
+  })
+  assert.ok(!afterRemoveProvider.providers.some((p) => p.id === created.id))
+  assert.equal(
+    afterRemoveProvider.agents.find((a) => a.agentId === 'claude-code').bindings.length,
+    0,
+  )
+  assert.equal(
+    afterRemoveProvider.agents.find((a) => a.agentId === 'claude-code').defaultSelection,
+    null,
+  )
+
+  // Ensure at least one provider remains for sections 8–10 below.
+  assert.equal(afterRemoveProvider.providers.length, 1)
 
   // 8. Errors surface as safe error codes and never pretend empty success.
   failList = true

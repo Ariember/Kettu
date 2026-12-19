@@ -33,6 +33,7 @@ import {
   type ModelReasoningLevel,
   type ProviderAuthKind,
   type ProviderConnectionState,
+  type ProviderCreateInput,
   type ProviderEndpoints,
   type ProviderErrorKind,
   type ProviderKind,
@@ -41,7 +42,25 @@ import {
   type ProviderProtocol,
   type ProviderProtocolProbeStatus,
   type ProviderTestOutcome,
+  type ProviderUpdatePatch,
 } from '@shared/providers'
+import {
+  checkAllowedKeys,
+  hasControlOrSurrogate,
+  hasEndpointAddressChange,
+  isRecord,
+  isValidProviderId,
+  parseApiKeyParam,
+  parseAuthKindParam,
+  parseEndpointKeyPolicyParam,
+  parseEndpointsParam,
+  parseInitialModelsParam,
+  parseModelIdParam,
+  parseModelInputParam,
+  parseProviderNameParam,
+  type EndpointKeyPolicy,
+  type ParsedModelInput,
+} from './live-providers-validate'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 
@@ -61,6 +80,32 @@ const APPLY_MODEL_SYNC_KEYS = new Set([
   'removeIds',
   'confirmed',
 ])
+const CREATE_PROVIDER_KEYS = new Set([
+  'action',
+  'name',
+  'endpoints',
+  'authKind',
+  'models',
+  'apiKey',
+  'confirmed',
+])
+const UPDATE_PROVIDER_KEYS = new Set([
+  'action',
+  'providerId',
+  'name',
+  'endpoints',
+  'authKind',
+  'endpointKeyPolicy',
+  'clearAddressBoundConfig',
+  'apiKey',
+  'confirmed',
+])
+const SET_KEY_KEYS = new Set(['action', 'providerId', 'apiKey', 'confirmed'])
+const CLEAR_KEY_KEYS = new Set(['action', 'providerId', 'confirmed'])
+const TOGGLE_MODEL_KEYS = new Set(['action', 'providerId', 'modelId', 'enabled', 'confirmed'])
+const UPSERT_MODEL_KEYS = new Set(['action', 'providerId', 'model', 'confirmed'])
+const REMOVE_MODEL_KEYS = new Set(['action', 'providerId', 'modelId', 'confirmed'])
+const REMOVE_PROVIDER_KEYS = new Set(['action', 'providerId', 'confirmed'])
 const DEFAULT_OFFICIAL_KEYS = new Set(['kind'])
 const DEFAULT_PROVIDER_KEYS = new Set(['kind', 'providerId', 'model'])
 
@@ -134,6 +179,30 @@ type ParsedRequest =
       addIds: string[]
       removeIds: string[]
     }
+  | {
+      action: 'createProvider'
+      name: string
+      endpoints: ProviderEndpoints
+      authKind?: ProviderAuthKind
+      models?: ParsedModelInput[]
+      apiKey?: string
+    }
+  | {
+      action: 'updateProvider'
+      providerId: string
+      name?: string
+      endpoints?: ProviderEndpoints
+      authKind?: ProviderAuthKind
+      endpointKeyPolicy?: EndpointKeyPolicy
+      clearAddressBoundConfig?: boolean
+      apiKey?: string
+    }
+  | { action: 'setKey'; providerId: string; apiKey: string }
+  | { action: 'clearKey'; providerId: string }
+  | { action: 'toggleModel'; providerId: string; modelId: string; enabled: boolean }
+  | { action: 'upsertModel'; providerId: string; model: ParsedModelInput }
+  | { action: 'removeModel'; providerId: string; modelId: string }
+  | { action: 'removeProvider'; providerId: string }
 
 export interface WireProviderModel {
   id: string
@@ -164,11 +233,15 @@ export interface WireProvider {
   id: string
   name: string
   kind: ProviderKind
+  readOnly: boolean
   isLocal: boolean
   hostLabel: string | null
+  protocolHosts: Partial<Record<ProviderProtocol, string>>
   protocols: ProviderProtocol[]
   authKind: ProviderAuthKind
   keyConfigured: boolean
+  hasCustomHeaders: boolean
+  hasBalanceSpec: boolean
   status: ProviderConnectionState
   errorKind: ProviderErrorKind | null
   checkedAt: number | null
@@ -260,6 +333,11 @@ export interface WireModelSyncPreview {
   unchangedSample: string[]
 }
 
+export interface WirePartialWriteNotice {
+  providerId: string
+  stage: 'endpoints_failed' | 'new_key_failed'
+}
+
 export interface WireProvidersSnapshot {
   revision: number
   providers: WireProvider[]
@@ -267,6 +345,7 @@ export interface WireProvidersSnapshot {
   discoveredChecked: boolean
   discovered: WireDiscoveredProvider[]
   syncPreview: WireModelSyncPreview | null
+  partialWrite: WirePartialWriteNotice | null
 }
 
 interface StoredSyncPreview {
@@ -292,20 +371,6 @@ interface StoredDiscoveredEntry {
 }
 
 type SnapshotBody = Omit<WireProvidersSnapshot, 'revision'>
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function hasControlOrSurrogate(value: string): boolean {
-  return /[\p{Cc}\ud800-\udfff]/u.test(value)
-}
-
-function checkAllowedKeys(data: Record<string, unknown>, allowed: ReadonlySet<string>): void {
-  for (const key of Object.keys(data)) {
-    if (!allowed.has(key)) throw new PreviewError('unexpected_field')
-  }
-}
 
 function requireConfirmed(data: Record<string, unknown>): void {
   if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
@@ -500,6 +565,144 @@ function parseRequest(data: unknown): ParsedRequest {
         removeIds,
       }
     }
+    case 'createProvider': {
+      checkAllowedKeys(data, CREATE_PROVIDER_KEYS)
+      requireConfirmed(data)
+      const name = parseProviderNameParam(data.name)
+      const endpoints = parseEndpointsParam(data.endpoints)
+      const authKind =
+        Object.hasOwn(data, 'authKind') && data.authKind !== undefined
+          ? parseAuthKindParam(data.authKind)
+          : undefined
+      const models =
+        Object.hasOwn(data, 'models') && data.models !== undefined
+          ? parseInitialModelsParam(data.models, endpoints)
+          : undefined
+      const apiKey =
+        Object.hasOwn(data, 'apiKey') && data.apiKey !== undefined && data.apiKey !== null
+          ? parseApiKeyParam(data.apiKey)
+          : undefined
+      return {
+        action: 'createProvider',
+        name,
+        endpoints,
+        ...(authKind !== undefined ? { authKind } : {}),
+        ...(models !== undefined ? { models } : {}),
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      }
+    }
+    case 'updateProvider': {
+      checkAllowedKeys(data, UPDATE_PROVIDER_KEYS)
+      requireConfirmed(data)
+      const providerId = parseProviderIdParam(data.providerId)
+      const name =
+        Object.hasOwn(data, 'name') && data.name !== undefined
+          ? parseProviderNameParam(data.name)
+          : undefined
+      const endpoints =
+        Object.hasOwn(data, 'endpoints') && data.endpoints !== undefined
+          ? parseEndpointsParam(data.endpoints)
+          : undefined
+      const authKind =
+        Object.hasOwn(data, 'authKind') && data.authKind !== undefined
+          ? parseAuthKindParam(data.authKind)
+          : undefined
+      if (name === undefined && endpoints === undefined && authKind === undefined) {
+        throw new PreviewError('invalid_request')
+      }
+      const endpointKeyPolicy =
+        Object.hasOwn(data, 'endpointKeyPolicy') && data.endpointKeyPolicy !== undefined
+          ? parseEndpointKeyPolicyParam(data.endpointKeyPolicy)
+          : undefined
+      if (endpointKeyPolicy !== undefined && endpoints === undefined) {
+        throw new PreviewError('invalid_request')
+      }
+      let clearAddressBoundConfig: boolean | undefined
+      if (
+        Object.hasOwn(data, 'clearAddressBoundConfig') &&
+        data.clearAddressBoundConfig !== undefined
+      ) {
+        if (typeof data.clearAddressBoundConfig !== 'boolean' || endpoints === undefined) {
+          throw new PreviewError('invalid_request')
+        }
+        clearAddressBoundConfig = data.clearAddressBoundConfig
+      }
+      const hasApiKeyField =
+        Object.hasOwn(data, 'apiKey') && data.apiKey !== undefined && data.apiKey !== null
+      if (hasApiKeyField && endpointKeyPolicy !== 'replace') {
+        throw new PreviewError('invalid_request')
+      }
+      if (endpointKeyPolicy === 'replace' && !hasApiKeyField) {
+        throw new PreviewError('invalid_request')
+      }
+      const apiKey = hasApiKeyField ? parseApiKeyParam(data.apiKey) : undefined
+      return {
+        action: 'updateProvider',
+        providerId,
+        ...(name !== undefined ? { name } : {}),
+        ...(endpoints !== undefined ? { endpoints } : {}),
+        ...(authKind !== undefined ? { authKind } : {}),
+        ...(endpointKeyPolicy !== undefined ? { endpointKeyPolicy } : {}),
+        ...(clearAddressBoundConfig !== undefined ? { clearAddressBoundConfig } : {}),
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      }
+    }
+    case 'setKey': {
+      checkAllowedKeys(data, SET_KEY_KEYS)
+      requireConfirmed(data)
+      return {
+        action: 'setKey',
+        providerId: parseProviderIdParam(data.providerId),
+        apiKey: parseApiKeyParam(data.apiKey),
+      }
+    }
+    case 'clearKey': {
+      checkAllowedKeys(data, CLEAR_KEY_KEYS)
+      requireConfirmed(data)
+      return {
+        action: 'clearKey',
+        providerId: parseProviderIdParam(data.providerId),
+      }
+    }
+    case 'toggleModel': {
+      checkAllowedKeys(data, TOGGLE_MODEL_KEYS)
+      requireConfirmed(data)
+      if (!Object.hasOwn(data, 'enabled') || typeof data.enabled !== 'boolean') {
+        throw new PreviewError('invalid_request')
+      }
+      return {
+        action: 'toggleModel',
+        providerId: parseProviderIdParam(data.providerId),
+        modelId: parseModelIdParam(data.modelId),
+        enabled: data.enabled,
+      }
+    }
+    case 'upsertModel': {
+      checkAllowedKeys(data, UPSERT_MODEL_KEYS)
+      requireConfirmed(data)
+      return {
+        action: 'upsertModel',
+        providerId: parseProviderIdParam(data.providerId),
+        model: parseModelInputParam(data.model),
+      }
+    }
+    case 'removeModel': {
+      checkAllowedKeys(data, REMOVE_MODEL_KEYS)
+      requireConfirmed(data)
+      return {
+        action: 'removeModel',
+        providerId: parseProviderIdParam(data.providerId),
+        modelId: parseModelIdParam(data.modelId),
+      }
+    }
+    case 'removeProvider': {
+      checkAllowedKeys(data, REMOVE_PROVIDER_KEYS)
+      requireConfirmed(data)
+      return {
+        action: 'removeProvider',
+        providerId: parseProviderIdParam(data.providerId),
+      }
+    }
     default:
       throw new PreviewError('invalid_request')
   }
@@ -564,6 +767,17 @@ function safeHostLabel(endpoints: ProviderEndpoints): string | null {
     if (label) return label
   }
   return null
+}
+
+function safeProtocolHosts(
+  endpoints: ProviderEndpoints,
+): Partial<Record<ProviderProtocol, string>> {
+  const out: Partial<Record<ProviderProtocol, string>> = {}
+  for (const proto of PROVIDER_PROTOCOLS) {
+    const label = safeHostLabelFromUrl(endpoints[proto])
+    if (label) out[proto] = label
+  }
+  return out
 }
 
 function projectDiscoveredEntry(
@@ -709,6 +923,9 @@ function projectProvider(raw: ModelProvider): WireProvider | null {
   const isLocal = raw.isLocal === true || isLocalEndpoints(endpoints)
   const authKind: ProviderAuthKind = isProviderAuthKind(raw.authKind) ? raw.authKind : 'bearer'
   const keyConfigured = isRecord(raw.key) && raw.key.set === true
+  const hasCustomHeaders = isRecord(raw.headers) && Object.keys(raw.headers).length > 0
+  const hasBalanceSpec = isRecord(raw.balanceSpec)
+  const readOnly = kind === 'plugin'
 
   const rawStatus = isRecord(raw.status) ? raw.status : undefined
   const status: ProviderConnectionState =
@@ -758,11 +975,15 @@ function projectProvider(raw: ModelProvider): WireProvider | null {
     id: raw.id,
     name,
     kind,
+    readOnly,
     isLocal,
     hostLabel: safeHostLabel(endpoints),
+    protocolHosts: safeProtocolHosts(endpoints),
     protocols,
     authKind,
     keyConfigured,
+    hasCustomHeaders,
+    hasBalanceSpec,
     status,
     errorKind,
     checkedAt,
@@ -1136,6 +1357,7 @@ export class ProvidersService {
         discoveredChecked: this.discoveredChecked,
         discovered: this.currentDiscoveredWire(rawProviders),
         syncPreview: this.currentSyncPreviewWire(rawProviders, rawConfigs, visibleAgents),
+        partialWrite: null,
       },
       rawProviders,
       rawConfigs,
@@ -1655,6 +1877,499 @@ export class ProvidersService {
     return this.commitSnapshot(updated.body)
   }
 
+  private async handleCreateProvider(req: {
+    name: string
+    endpoints: ProviderEndpoints
+    authKind?: ProviderAuthKind
+    models?: ParsedModelInput[]
+    apiKey?: string
+  }): Promise<WireProvidersSnapshot> {
+    const current = await this.readSnapshotBody()
+    if (current.rawProviders.size >= MAX_PROVIDERS) {
+      throw new PreviewError('operation_restricted')
+    }
+
+    const models: ProviderModel[] | undefined = req.models?.map((m) => ({
+      id: m.id,
+      ...(m.name ? { name: m.name } : {}),
+      contextWindow: m.contextWindow,
+      ...(m.reasoning !== undefined ? { reasoning: m.reasoning } : {}),
+      ...(m.protocols ? { protocols: m.protocols } : {}),
+      price: null,
+      enabled: m.enabled,
+      source: 'custom',
+      userModified: true,
+    }))
+
+    const createInput: ProviderCreateInput = {
+      name: req.name,
+      endpoints: req.endpoints,
+      ...(req.authKind !== undefined ? { authKind: req.authKind } : {}),
+      ...(req.apiKey !== undefined ? { apiKey: req.apiKey } : {}),
+      ...(models && models.length > 0 ? { models } : {}),
+    }
+
+    let rawCreated: unknown
+    try {
+      rawCreated = await this.ctx.port.request('providers.create', createInput)
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+
+    if (!isRecord(rawCreated) || !isValidProviderId(rawCreated.id)) {
+      throw new PreviewError('request_failed')
+    }
+    if (req.apiKey !== undefined && (!isRecord(rawCreated.key) || rawCreated.key.set !== true)) {
+      throw new PreviewError('request_failed')
+    }
+    const createdId = rawCreated.id
+
+    const updated = await this.readSnapshotBody()
+    const createdWire = updated.body.providers.find((item) => item.id === createdId)
+    if (!createdWire) {
+      throw new PreviewError('request_failed')
+    }
+    if (req.apiKey !== undefined && !createdWire.keyConfigured) {
+      throw new PreviewError('request_failed')
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async emitPartialWriteSnapshot(
+    providerId: string,
+    stage: 'endpoints_failed' | 'new_key_failed',
+  ): Promise<void> {
+    if (this.closed) return
+    try {
+      const refreshed = await this.readSnapshotBody()
+      if (this.closed) return
+      this.ctx.emit(
+        0,
+        this.commitSnapshot({
+          ...refreshed.body,
+          partialWrite: { providerId, stage },
+        }),
+      )
+    } catch {
+      // Do not hide the original failure if refresh also fails.
+    }
+  }
+
+  private async handleUpdateProvider(req: {
+    providerId: string
+    name?: string
+    endpoints?: ProviderEndpoints
+    authKind?: ProviderAuthKind
+    endpointKeyPolicy?: EndpointKeyPolicy
+    clearAddressBoundConfig?: boolean
+    apiKey?: string
+  }): Promise<WireProvidersSnapshot> {
+    const current = await this.readSnapshotBody()
+    const existing = current.rawProviders.get(req.providerId)
+    if (!existing) throw new PreviewError('not_found')
+    if (existing.kind === 'plugin') throw new PreviewError('operation_restricted')
+
+    const existingEndpoints: ProviderEndpoints = isRecord(existing.endpoints)
+      ? (existing.endpoints as ProviderEndpoints)
+      : {}
+    const hasStoredKey = isRecord(existing.key) && existing.key.set === true
+    const hasCustomHeaders = isRecord(existing.headers) && Object.keys(existing.headers).length > 0
+    const hasBalanceSpec = isRecord(existing.balanceSpec)
+    const addressChanged =
+      req.endpoints !== undefined && hasEndpointAddressChange(existingEndpoints, req.endpoints)
+
+    // Never silently keep an old stored API key, custom headers, or balanceSpec across an address change.
+    if (addressChanged && hasStoredKey) {
+      if (req.endpointKeyPolicy !== 'clear' && req.endpointKeyPolicy !== 'replace') {
+        throw new PreviewError('operation_restricted')
+      }
+    }
+    if (addressChanged && (hasCustomHeaders || hasBalanceSpec)) {
+      if (req.clearAddressBoundConfig !== true) {
+        throw new PreviewError('operation_restricted')
+      }
+    }
+
+    // Only clear the stored key before update when explicitly clearing OR when changing
+    // endpoint addresses (so an old key can never reach a new address). Pure in-place key
+    // replacement without an address change must NOT wipe the working key beforehand.
+    const shouldClearKeyBeforeUpdate =
+      hasStoredKey &&
+      (req.endpointKeyPolicy === 'clear' || (addressChanged && req.endpointKeyPolicy === 'replace'))
+
+    let keyClearedBeforeUpdate = false
+    if (shouldClearKeyBeforeUpdate) {
+      let cleared: unknown
+      try {
+        cleared = await this.ctx.port.request('providers.clearKey', { providerId: req.providerId })
+      } catch (error: unknown) {
+        throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+      }
+      if (
+        !isRecord(cleared) ||
+        cleared.id !== req.providerId ||
+        !isRecord(cleared.key) ||
+        cleared.key.set !== false
+      ) {
+        throw new PreviewError('request_failed')
+      }
+      keyClearedBeforeUpdate = true
+    }
+
+    const patch: ProviderUpdatePatch = {
+      ...(req.name !== undefined ? { name: req.name } : {}),
+      ...(req.endpoints !== undefined ? { endpoints: req.endpoints } : {}),
+      ...(req.authKind !== undefined ? { authKind: req.authKind } : {}),
+      ...(addressChanged && hasCustomHeaders ? { headers: {} } : {}),
+      ...(addressChanged && hasBalanceSpec ? { balanceSpec: null } : {}),
+    }
+
+    let rawUpdated: unknown
+    try {
+      rawUpdated = await this.ctx.port.request('providers.update', {
+        providerId: req.providerId,
+        patch,
+      })
+    } catch (error: unknown) {
+      if (keyClearedBeforeUpdate) {
+        await this.emitPartialWriteSnapshot(req.providerId, 'endpoints_failed')
+      }
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (!isRecord(rawUpdated) || rawUpdated.id !== req.providerId) {
+      if (keyClearedBeforeUpdate) {
+        await this.emitPartialWriteSnapshot(req.providerId, 'endpoints_failed')
+      }
+      throw new PreviewError('request_failed')
+    }
+
+    if (req.endpointKeyPolicy === 'replace' && req.apiKey !== undefined) {
+      let keyed: unknown
+      try {
+        keyed = await this.ctx.port.request('providers.setKey', {
+          providerId: req.providerId,
+          apiKey: req.apiKey,
+        })
+      } catch (error: unknown) {
+        await this.emitPartialWriteSnapshot(req.providerId, 'new_key_failed')
+        throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+      }
+      if (
+        !isRecord(keyed) ||
+        keyed.id !== req.providerId ||
+        !isRecord(keyed.key) ||
+        keyed.key.set !== true
+      ) {
+        await this.emitPartialWriteSnapshot(req.providerId, 'new_key_failed')
+        throw new PreviewError('request_failed')
+      }
+    }
+
+    if (this.activeSyncPreview?.providerId === req.providerId) {
+      this.activeSyncPreview = null
+    }
+
+    const updated = await this.readSnapshotBody()
+    const updatedWire = updated.body.providers.find((item) => item.id === req.providerId)
+    if (!updatedWire) throw new PreviewError('not_found')
+    if (req.name !== undefined && updatedWire.name !== req.name) {
+      throw new PreviewError('request_failed')
+    }
+    if (req.endpointKeyPolicy === 'clear' && updatedWire.keyConfigured) {
+      throw new PreviewError('request_failed')
+    }
+    if (req.endpointKeyPolicy === 'replace' && !updatedWire.keyConfigured) {
+      throw new PreviewError('request_failed')
+    }
+    if (addressChanged && (updatedWire.hasCustomHeaders || updatedWire.hasBalanceSpec)) {
+      throw new PreviewError('request_failed')
+    }
+    if (req.endpoints !== undefined) {
+      const expectedProtocols = providerProtocols({ endpoints: req.endpoints })
+      if (!isDeepStrictEqual(updatedWire.protocols, expectedProtocols)) {
+        throw new PreviewError('request_failed')
+      }
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async handleSetKey(providerId: string, apiKey: string): Promise<WireProvidersSnapshot> {
+    const current = await this.readSnapshotBody()
+    const existing = current.rawProviders.get(providerId)
+    if (!existing) throw new PreviewError('not_found')
+    if (existing.kind === 'plugin') throw new PreviewError('operation_restricted')
+
+    let rawResult: unknown
+    try {
+      rawResult = await this.ctx.port.request('providers.setKey', { providerId, apiKey })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (
+      !isRecord(rawResult) ||
+      rawResult.id !== providerId ||
+      !isRecord(rawResult.key) ||
+      rawResult.key.set !== true
+    ) {
+      throw new PreviewError('request_failed')
+    }
+
+    const updated = await this.readSnapshotBody()
+    const wire = updated.body.providers.find((item) => item.id === providerId)
+    if (!wire || !wire.keyConfigured) {
+      throw new PreviewError('request_failed')
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async handleClearKey(providerId: string): Promise<WireProvidersSnapshot> {
+    const current = await this.readSnapshotBody()
+    const existing = current.rawProviders.get(providerId)
+    if (!existing) throw new PreviewError('not_found')
+    if (existing.kind === 'plugin') throw new PreviewError('operation_restricted')
+
+    let rawResult: unknown
+    try {
+      rawResult = await this.ctx.port.request('providers.clearKey', { providerId })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (
+      !isRecord(rawResult) ||
+      rawResult.id !== providerId ||
+      !isRecord(rawResult.key) ||
+      rawResult.key.set !== false
+    ) {
+      throw new PreviewError('request_failed')
+    }
+
+    const updated = await this.readSnapshotBody()
+    const wire = updated.body.providers.find((item) => item.id === providerId)
+    if (!wire || wire.keyConfigured) {
+      throw new PreviewError('request_failed')
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async handleToggleModel(
+    providerId: string,
+    modelId: string,
+    enabled: boolean,
+  ): Promise<WireProvidersSnapshot> {
+    const current = await this.readSnapshotBody()
+    const provider = current.rawProviders.get(providerId)
+    if (!provider) throw new PreviewError('not_found')
+    if (provider.kind === 'plugin') throw new PreviewError('operation_restricted')
+    const models = Array.isArray(provider.models) ? provider.models : []
+    if (!models.some((m) => isRecord(m) && m.id === modelId)) {
+      throw new PreviewError('not_found')
+    }
+    if (!enabled) {
+      const { protectedByModel } = protectedModelsForProvider(
+        providerId,
+        current.rawConfigs,
+        current.visibleAgents,
+      )
+      if (protectedByModel.has(modelId)) {
+        throw new PreviewError('operation_restricted')
+      }
+    }
+
+    const nextModels: ProviderModel[] = models.map((m) => {
+      if (m.id !== modelId) return m
+      const next: ProviderModel = { ...m, enabled, userModified: true }
+      delete next.isNew
+      return next
+    })
+
+    let rawUpdated: unknown
+    try {
+      rawUpdated = await this.ctx.port.request('providers.update', {
+        providerId,
+        patch: { models: nextModels },
+      })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (!isRecord(rawUpdated) || rawUpdated.id !== providerId) {
+      throw new PreviewError('request_failed')
+    }
+
+    const updated = await this.readSnapshotBody()
+    const wire = updated.body.providers.find((item) => item.id === providerId)
+    const updatedModel = wire?.models.find((m) => m.id === modelId)
+    if (!updatedModel || updatedModel.enabled !== enabled) {
+      throw new PreviewError('request_failed')
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async handleUpsertModel(
+    providerId: string,
+    input: ParsedModelInput,
+  ): Promise<WireProvidersSnapshot> {
+    const current = await this.readSnapshotBody()
+    const provider = current.rawProviders.get(providerId)
+    if (!provider) throw new PreviewError('not_found')
+    if (provider.kind === 'plugin') throw new PreviewError('operation_restricted')
+
+    const configured = new Set(providerProtocols(provider))
+    if (input.protocols && input.protocols.some((proto) => !configured.has(proto))) {
+      throw new PreviewError('operation_restricted')
+    }
+
+    const models = Array.isArray(provider.models) ? [...provider.models] : []
+    const existingIdx = models.findIndex((m) => isRecord(m) && m.id === input.id)
+    if (existingIdx >= 0) {
+      if (!input.enabled) {
+        const { protectedByModel } = protectedModelsForProvider(
+          providerId,
+          current.rawConfigs,
+          current.visibleAgents,
+        )
+        if (protectedByModel.has(input.id)) {
+          throw new PreviewError('operation_restricted')
+        }
+      }
+      const prev = models[existingIdx]!
+      const next: ProviderModel = {
+        ...prev,
+        id: input.id,
+        contextWindow: input.contextWindow,
+        enabled: input.enabled,
+        userModified: true,
+      }
+      if (input.name) next.name = input.name
+      else delete next.name
+      if (input.reasoning !== undefined) next.reasoning = input.reasoning
+      else delete next.reasoning
+      if (input.protocols) next.protocols = input.protocols
+      else delete next.protocols
+      delete next.isNew
+      models[existingIdx] = next
+    } else {
+      if (models.length >= PROVIDER_MAX_MODELS) {
+        throw new PreviewError('operation_restricted')
+      }
+      models.push({
+        id: input.id,
+        ...(input.name ? { name: input.name } : {}),
+        contextWindow: input.contextWindow,
+        ...(input.reasoning !== undefined ? { reasoning: input.reasoning } : {}),
+        ...(input.protocols ? { protocols: input.protocols } : {}),
+        price: null,
+        enabled: input.enabled,
+        source: 'custom',
+        userModified: true,
+      })
+    }
+
+    let rawUpdated: unknown
+    try {
+      rawUpdated = await this.ctx.port.request('providers.update', {
+        providerId,
+        patch: { models },
+      })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (!isRecord(rawUpdated) || rawUpdated.id !== providerId) {
+      throw new PreviewError('request_failed')
+    }
+
+    if (this.activeSyncPreview?.providerId === providerId) {
+      this.activeSyncPreview = null
+    }
+
+    const updated = await this.readSnapshotBody()
+    const wire = updated.body.providers.find((item) => item.id === providerId)
+    const saved = wire?.models.find((m) => m.id === input.id)
+    if (!saved || saved.enabled !== input.enabled || saved.contextWindow !== input.contextWindow) {
+      throw new PreviewError('request_failed')
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async handleRemoveModel(
+    providerId: string,
+    modelId: string,
+  ): Promise<WireProvidersSnapshot> {
+    const current = await this.readSnapshotBody()
+    const provider = current.rawProviders.get(providerId)
+    if (!provider) throw new PreviewError('not_found')
+    if (provider.kind === 'plugin') throw new PreviewError('operation_restricted')
+    const models = Array.isArray(provider.models) ? provider.models : []
+    if (!models.some((m) => isRecord(m) && m.id === modelId)) {
+      throw new PreviewError('not_found')
+    }
+
+    const { protectedByModel, providerReferenced } = protectedModelsForProvider(
+      providerId,
+      current.rawConfigs,
+      current.visibleAgents,
+    )
+    if (protectedByModel.has(modelId)) {
+      throw new PreviewError('operation_restricted')
+    }
+    if (providerReferenced && models.length <= 1) {
+      throw new PreviewError('operation_restricted')
+    }
+
+    const nextModels = models.filter((m) => m.id !== modelId)
+    let rawUpdated: unknown
+    try {
+      rawUpdated = await this.ctx.port.request('providers.update', {
+        providerId,
+        patch: { models: nextModels },
+      })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+    if (!isRecord(rawUpdated) || rawUpdated.id !== providerId) {
+      throw new PreviewError('request_failed')
+    }
+
+    if (this.activeSyncPreview?.providerId === providerId) {
+      this.activeSyncPreview = null
+    }
+
+    const updated = await this.readSnapshotBody()
+    const wire = updated.body.providers.find((item) => item.id === providerId)
+    if (!wire || wire.models.some((m) => m.id === modelId)) {
+      throw new PreviewError('request_failed')
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
+  private async handleRemoveProvider(providerId: string): Promise<WireProvidersSnapshot> {
+    const current = await this.readSnapshotBody()
+    const existing = current.rawProviders.get(providerId)
+    if (!existing) throw new PreviewError('not_found')
+    if (existing.kind === 'plugin') throw new PreviewError('operation_restricted')
+    const { providerReferenced } = protectedModelsForProvider(
+      providerId,
+      current.rawConfigs,
+      current.visibleAgents,
+    )
+    if (providerReferenced) throw new PreviewError('operation_restricted')
+
+    try {
+      await this.ctx.port.request('providers.remove', { providerId })
+    } catch (error: unknown) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    }
+
+    if (this.activeSyncPreview?.providerId === providerId) {
+      this.activeSyncPreview = null
+    }
+
+    const updated = await this.readSnapshotBody()
+    if (updated.rawProviders.has(providerId)) {
+      throw new PreviewError('request_failed')
+    }
+    return this.commitSnapshot(updated.body)
+  }
+
   receive(event: HostEvent): void {
     if (this.closed || !this.loaded) return
     if (
@@ -1712,6 +2427,22 @@ export class ProvidersService {
         return this.handleSyncModels(req.providerId)
       case 'applyModelSync':
         return this.handleApplyModelSync(req.providerId, req.syncToken, req.addIds, req.removeIds)
+      case 'createProvider':
+        return this.handleCreateProvider(req)
+      case 'updateProvider':
+        return this.handleUpdateProvider(req)
+      case 'setKey':
+        return this.handleSetKey(req.providerId, req.apiKey)
+      case 'clearKey':
+        return this.handleClearKey(req.providerId)
+      case 'toggleModel':
+        return this.handleToggleModel(req.providerId, req.modelId, req.enabled)
+      case 'upsertModel':
+        return this.handleUpsertModel(req.providerId, req.model)
+      case 'removeModel':
+        return this.handleRemoveModel(req.providerId, req.modelId)
+      case 'removeProvider':
+        return this.handleRemoveProvider(req.providerId)
     }
   }
 
