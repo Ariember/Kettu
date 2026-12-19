@@ -198,11 +198,12 @@ impl Options {
                 }
                 #[cfg(feature = "visual-tests")]
                 "--capture" | "--capture-suite" | "--capture-uia" | "--capture-services"
-                | "--check-services" => {
+                | "--capture-remote" | "--check-services" => {
                     result.capture = Some(args.next().ok_or("Missing capture directory")?.into());
                     result.suite = match arg.as_str() {
                         "--capture-uia" => visual_tests::Suite::Accessibility,
                         "--capture-services" => visual_tests::Suite::Services,
+                        "--capture-remote" => visual_tests::Suite::Remote,
                         "--check-services" => visual_tests::Suite::CheckServices,
                         "--capture-suite" => visual_tests::Suite::Full,
                         _ => visual_tests::Suite::Initial,
@@ -222,10 +223,16 @@ impl Options {
         #[cfg(feature = "visual-tests")]
         if matches!(
             result.suite,
-            visual_tests::Suite::Services | visual_tests::Suite::CheckServices
+            visual_tests::Suite::Services
+                | visual_tests::Suite::CheckServices
+                | visual_tests::Suite::Remote
         ) && result.scene != Scene::Empty
         {
-            return Err("Service checks need --empty".into());
+            return Err(if result.suite == visual_tests::Suite::Remote {
+                "--capture-remote needs --empty".into()
+            } else {
+                "Service checks need --empty".into()
+            });
         }
         Ok(result)
     }
@@ -530,7 +537,7 @@ fn main() -> ExitCode {
         }
         #[cfg(feature = "visual-tests")]
         println!(
-            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-services DIR Capture service controls with --empty and isolated data.\n  --check-services DIR Test the real local host in a temporary profile with --empty."
+            "  --capture DIR       Capture the initial GPUI frame and exit.\n  --capture-suite DIR Capture the current scenario and test interactions.\n  --capture-uia DIR   Test accessible tool search with --test-host.\n  --capture-services DIR Capture service controls with --empty and isolated data.\n  --capture-remote DIR Capture remote host, remote desktop and provider views with --empty.\n  --check-services DIR Test the real local host in a temporary profile with --empty."
         );
         return ExitCode::SUCCESS;
     }
@@ -654,16 +661,30 @@ mod tests {
         assert!(parse("--live --empty").is_err());
         assert!(parse("--live --capture-suite frames").is_err());
         assert!(parse("--live --capture-services frames").is_err());
+        assert!(parse("--live --capture-remote frames").is_err());
+        assert!(parse("--local --capture-remote frames").is_err());
         assert!(parse("--live --check-services frames").is_err());
         assert!(parse("--test-host --check-services frames").is_err());
         assert!(parse("--demo --capture-services frames").is_err());
+        assert!(parse("--demo --capture-remote frames").is_err());
+        assert!(parse("--capture-remote frames").is_err());
         #[cfg(feature = "visual-tests")]
-        assert_eq!(
-            parse("--empty --capture-services frames").unwrap().suite,
-            visual_tests::Suite::Services
-        );
+        {
+            assert_eq!(
+                parse("--empty --capture-services frames").unwrap().suite,
+                visual_tests::Suite::Services
+            );
+            assert_eq!(
+                parse("--empty --capture-remote frames").unwrap().suite,
+                visual_tests::Suite::Remote
+            );
+            assert!(parse("--empty --capture-remote").is_err());
+        }
         #[cfg(not(feature = "visual-tests"))]
-        assert!(parse("--empty --capture-services frames").is_err());
+        {
+            assert!(parse("--empty --capture-services frames").is_err());
+            assert!(parse("--empty --capture-remote frames").is_err());
+        }
         assert!(parse("--capture-uia frames").is_err());
         #[cfg(all(feature = "visual-tests", not(feature = "bundled-host")))]
         assert_eq!(

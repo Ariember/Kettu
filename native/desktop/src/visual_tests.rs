@@ -14,6 +14,7 @@ mod files;
 mod host;
 mod input;
 mod panel;
+mod remote;
 mod services;
 mod sidechat;
 mod timing;
@@ -56,6 +57,7 @@ pub(crate) enum Suite {
     Full,
     Accessibility,
     Services,
+    Remote,
     CheckServices,
 }
 
@@ -164,6 +166,7 @@ async fn run(
         Suite::Initial => return Ok(()),
         Suite::Accessibility => return host::accessible_search(path, &view, cx).await,
         Suite::Services => return services::exercise(path, &view, cx).await,
+        Suite::Remote => return remote::exercise(path, &view, cx).await,
         Suite::CheckServices => return workspace::exercise(&view, cx).await,
         Suite::Full => {}
     }
