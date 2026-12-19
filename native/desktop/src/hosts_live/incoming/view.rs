@@ -1,76 +1,59 @@
-//! Compact GPUI view for opt-in local direct hosting & inbound invitations
-//! embedded in Settings › Remote. Reuses shared controls from `hosts_live::view`.
-use gpui::{Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
+//! Remote access for this computer. Account discovery, direct access and
+//! desktop sharing are independent controls.
+use gpui::{
+    ClipboardItem, Context, Div, FontWeight, Role, SharedString, Window, div, prelude::*, px,
+};
+use serde_json::json;
 
-use super::super::{
-    format_confirm_code,
-    view::{
-        BannerTone, PillTone, card, danger_btn, empty_card, field_block, ghost_btn, primary_btn,
-        render_banner, secondary_btn, section_head, status_pill, styled_input,
-    },
+use super::super::view::{
+    BannerTone, PillTone, danger_btn, empty_card, ghost_btn, render_banner, status_pill,
+    styled_input,
 };
 use super::{
-    ActionNotice, FailReason, HostState, IncomingPairing, InviteState, PairedDevice, PendingRevoke,
-    Snapshot, device_platform_icon, device_platform_label, fail_reason_message,
-    format_invite_expiry, now_unix_ms, safe_error_message, void_reason_message,
+    ActionNotice, FailReason, HostState, PairedDevice, PendingRevoke, Snapshot,
+    device_platform_icon, device_platform_label, fail_reason_message, now_unix_ms, power,
+    safe_error_message,
 };
 use crate::{
     Workbench,
+    routines_live::{format_timestamp_short, local_datetime},
+    settings::controls::{
+        card, group_head, nav_row, primary_btn, row_label, secondary_btn, segmented, setting_row,
+        switch_btn,
+    },
+    sharing_live::SharingPhase,
     ui::{Theme, col, icon, row},
+    usage_live::format_relative_ago,
 };
 
-fn render_notice_banner(
-    t: Theme,
-    narrow: bool,
-    notice: &ActionNotice,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let (title, detail) = match notice {
-        ActionNotice::ListeningStarted => (
-            t.tr("Local direct hosting enabled", "已开启本机直连监听")
-                .to_owned(),
-            Some(t.tr(
-                "Create an invite to pair another device. Listening stops automatically when Kettu closes.",
-                "现在可生成邀请配对其他设备；关闭 Kettu 后会自动停止监听。",
-            )),
-        ),
-        ActionNotice::ListeningStopped => (
-            t.tr("Local direct hosting stopped", "已停止本机直连监听")
-                .to_owned(),
-            None,
-        ),
-        ActionNotice::InviteCopied => (
-            t.tr("Invite link copied to clipboard", "邀请链接已复制到剪贴板")
-                .to_owned(),
-            Some(t.tr(
-                "Paste it on the other computer, then verify the 6-digit code here before approving.",
-                "请粘贴到另一台电脑上，待对方连入后在此核对 6 位验证码并确认允许。",
-            )),
-        ),
-        ActionNotice::DeviceApproved(name) => (
-            if t.zh {
-                format!("已允许设备接入：{name}")
-            } else {
-                format!("Approved device: {name}")
-            },
-            None,
-        ),
-        ActionNotice::DeviceRejected(name) => (
-            if t.zh {
-                format!("已拒绝配对请求：{name}")
-            } else {
-                format!("Rejected pairing request: {name}")
-            },
-            None,
-        ),
-        ActionNotice::DeviceRevoked(name) => (
-            if t.zh {
-                format!("已撤销设备访问权限：{name}")
-            } else {
-                format!("Revoked device access: {name}")
-            },
-            None,
-        ),
+const DEVICES_PER_PAGE: usize = 12;
+
+pub(super) fn description(t: Theme, text: impl Into<SharedString>) -> Div {
+    div()
+        .min_w_0()
+        .text_color(t.c("shell-muted"))
+        .text_size(px(t.ui - 0.5))
+        .line_height(px(18.))
+        .child(text.into())
+}
+
+pub(super) fn item(t: Theme, first: bool) -> Div {
+    col()
+        .w_full()
+        .min_w_0()
+        .py(px(12.))
+        .px(px(16.))
+        .gap(px(8.))
+        .when(!first, |el| {
+            el.border_t(px(0.5)).border_color(t.c("border-subtle"))
+        })
+}
+
+fn render_notice_banner(t: Theme, narrow: bool, name: &str, cx: &mut Context<Workbench>) -> Div {
+    let title = if t.zh {
+        format!("已撤销设备“{name}”的访问权限")
+    } else {
+        format!("Removed access for {name}")
     };
     let actions = row().child(ghost_btn(
         t,
@@ -89,7 +72,7 @@ fn render_notice_banner(
             glyph: "CheckmarkCircle02Icon",
         },
         &title,
-        detail,
+        None,
         None,
         actions,
     )
@@ -137,438 +120,282 @@ fn render_error_banner(
     )
 }
 
-fn render_start_confirm(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
-    let t = this.theme;
-    let narrow = this.settings.narrow_page;
-    let busy = this.live_hosts.incoming.is_busy();
-    let port_error = this.live_hosts.incoming.port_error;
-
-    let port_control = this.live_hosts.incoming.port_input.as_ref().map(|input| {
-        let mut block = field_block(
-            t,
-            t.tr(
-                "TCP port (optional, default if empty)",
-                "监听端口（留空使用默认端口）",
-            ),
-            styled_input(t, input, true, port_error).max_w(px(220.)),
-        );
-        if port_error {
-            block = block.child(
-                div()
-                    .text_size(px(t.ui - 1.))
-                    .text_color(t.c("danger"))
-                    .child(SharedString::from(
-                        t.tr(
-                            "Port must be a whole number from 1 to 65535.",
-                            "端口必须是 1 到 65535 之间的整数。",
-                        )
-                        .to_owned(),
-                    )),
-            );
-        }
-        block.mt(px(6.)).into_any_element()
-    });
-
-    let actions = if busy {
-        row().child(status_pill(
+fn render_start_confirm(app: &Workbench, cx: &mut Context<Workbench>) -> Div {
+    let t = app.theme;
+    let state = &app.live_hosts.incoming;
+    let mut actions = row().gap(px(6.)).flex_wrap();
+    if state.is_busy() {
+        actions = actions.child(status_pill(
             t,
             PillTone::Neutral,
-            t.tr("Starting…", "开启中…"),
-        ))
+            t.tr("Starting…", "正在开启…"),
+        ));
     } else {
-        row()
-            .gap(px(6.))
+        actions = actions
             .child(ghost_btn(
                 t,
                 "live-hosting-cancel-start",
                 t.tr("Cancel", "取消"),
                 cx,
-                |this, _, cx| this.cancel_start_live_hosting(cx),
+                |app, _, cx| app.cancel_start_live_hosting(cx),
             ))
             .child(primary_btn(
                 t,
                 "live-hosting-confirm-start",
-                t.tr("Confirm & listen", "确认并开启监听"),
-                Some("Shield01Icon"),
+                if state.invite_after_start {
+                    t.tr("Enable and pair", "开启并配对")
+                } else {
+                    t.tr("Enable", "确认开启")
+                },
+                None,
                 cx,
-                |this, _, cx| this.confirm_start_live_hosting(cx),
-            ))
-    };
-
+                |app, _, cx| app.confirm_start_live_hosting(cx),
+            ));
+    }
+    let detail = t.tr(
+        "Paired devices can use sessions on this computer through the connections enabled below. New devices need your approval. Desktop sharing is separate.",
+        "已配对设备可以通过下方启用的直连或中继访问本机会话。新设备需要你确认，远程桌面需另行授权。",
+    );
     render_banner(
         t,
-        narrow,
+        app.settings.narrow_page,
         BannerTone {
             bg: t.c("settings-warn-bg"),
             border: t.c("border-subtle"),
-            fg: t.c("settings-warn-ink"),
-            glyph: "Alert02Icon",
+            fg: t.c("shell-ink"),
+            glyph: "Shield01Icon",
         },
         t.tr(
-            "Confirm opening a direct local listener",
-            "确认开启本机直连监听",
+            "Enable remote access until you quit Kettu?",
+            "开启远程访问，直到退出 Kettu？",
         ),
-        Some(t.tr(
-            "This opens a local TCP port on your LAN/VPN so approved devices can connect to sessions on this computer. No relay, auto-approval, terminal, or host-admin RPC is enabled; desktop sharing remains off unless explicitly authorized separately below, and listening stops when Kettu exits.",
-            "将在局域网/VPN 打开本机 TCP 监听端口，供你手动批准的设备直连访问会话。不会开启中继、自动放行、终端或本机管理接口；本机桌面共享默认关闭，需在下方单独确认开启，且退出 Kettu 后自动关闭。",
-        )),
-        port_control,
+        Some(detail),
+        None,
         actions,
     )
 }
 
-fn render_listener_card(
-    t: Theme,
-    narrow: bool,
-    busy: bool,
-    snapshot: &Snapshot,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let (pill_label, pill_tone) = match snapshot.state {
-        HostState::Off => (t.tr("Off", "已关闭"), PillTone::Neutral),
-        HostState::Listening => (t.tr("Listening", "监听中"), PillTone::Success),
-        HostState::Failed => (t.tr("Unavailable", "不可用"), PillTone::Warning),
-    };
-
-    let detail = match snapshot.state {
-        HostState::Off => t
+fn hosting_status(t: Theme, s: &Snapshot) -> String {
+    if !s.enabled {
+        return t
             .tr(
-                "Not listening. Enable when inviting another device.",
-                "未开启监听，邀请其他设备时再手动开启。",
+                "Off · Enable to connect a phone or another computer.",
+                "已关闭 · 开启后可用手机或其他电脑连接。",
             )
-            .to_owned(),
-        HostState::Listening => {
-            if snapshot.addresses.is_empty() {
-                t.tr(
-                    "Listening, but no direct LAN or VPN address is available yet; other devices cannot connect until a network interface is up.",
-                    "正在监听，但暂未检测到可用局域网或 VPN 直连地址；网络就绪前其他设备无法连接。",
-                )
-                .to_owned()
-            } else {
-                let list = snapshot.addresses.join(", ");
-                if t.zh {
-                    format!("直连地址：{list}（退出 Kettu 后自动停止）")
-                } else {
-                    format!("Direct addresses: {list} (stops when Kettu exits)")
-                }
-            }
-        }
-        HostState::Failed => fail_reason_message(
-            t,
-            snapshot.reason.unwrap_or(FailReason::Other),
-            snapshot.port,
-        ),
-    };
-
-    let mut title_row = row()
-        .flex_wrap()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(px(t.ui))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.c("shell-strong"))
-                .child(SharedString::from(
-                    t.tr("Direct session hosting", "本机直连会话托管")
-                        .to_owned(),
-                )),
-        )
-        .child(status_pill(t, pill_tone, pill_label));
-    if let Some(port) = snapshot.port
-        && snapshot.state == HostState::Listening
-    {
-        let label = if t.zh {
-            format!("端口 {port}")
-        } else {
-            format!("Port {port}")
-        };
-        title_row = title_row.child(status_pill(t, PillTone::Neutral, &label));
+            .into();
     }
-
-    let info = col().flex_1().min_w_0().gap(px(4.)).child(title_row).child(
-        div()
-            .text_size(px(t.ui - 1.))
-            .line_height(px(17.))
-            .text_color(t.c("shell-muted"))
-            .child(SharedString::from(detail)),
-    );
-
-    let active_invite = snapshot
-        .pairing
-        .as_ref()
-        .is_some_and(|p| matches!(p.state, InviteState::Waiting | InviteState::Confirm));
-
-    let action = if busy {
-        status_pill(t, PillTone::Neutral, t.tr("Working…", "处理中…")).into_any_element()
+    let mut labels = vec![t.tr("On", "已打开").to_owned()];
+    if s.relayed() {
+        labels.push(t.tr("Reachable remotely", "在哪都连得上").to_owned());
+    } else if s.relay.pools.iter().any(|p| p.state == "connecting") {
+        labels.push(t.tr("Connecting to relay…", "正在连接中继…").to_owned());
+    } else if s.state == HostState::Listening {
+        labels.push(t.tr("Direct only", "仅限直连").to_owned());
     } else {
-        match snapshot.state {
-            HostState::Off => primary_btn(
-                t,
-                "live-hosting-open-start",
-                t.tr("Enable…", "开启监听…"),
-                Some("Shield01Icon"),
-                cx,
-                |this, _, cx| this.open_start_live_hosting_confirm(cx),
-            )
-            .into_any_element(),
-            HostState::Failed => secondary_btn(
-                t,
-                "live-hosting-retry-start",
-                t.tr("Retry…", "重试…"),
-                Some("RefreshIcon"),
-                cx,
-                |this, _, cx| this.open_start_live_hosting_confirm(cx),
-            )
-            .into_any_element(),
-            HostState::Listening => {
-                let mut btns = row().flex_wrap().gap(px(6.));
-                if !active_invite {
-                    btns = btns.child(primary_btn(
-                        t,
-                        "live-hosting-invite",
-                        t.tr("Create invite", "生成邀请"),
-                        Some("Link01Icon"),
-                        cx,
-                        |this, _, cx| this.create_live_hosting_invite(cx),
-                    ));
-                }
-                btns.child(secondary_btn(
-                    t,
-                    "live-hosting-stop",
-                    t.tr("Stop", "停止监听"),
-                    None,
-                    cx,
-                    |this, _, cx| this.stop_live_hosting(cx),
-                ))
-                .into_any_element()
-            }
-        }
-    };
-
-    let row_el = if narrow {
-        col()
-            .px(px(14.))
-            .py(px(12.))
-            .gap(px(10.))
-            .child(info.w_full())
-            .child(row().flex_wrap().gap(px(6.)).child(action))
-    } else {
-        row()
-            .px(px(16.))
-            .py(px(12.))
-            .gap(px(16.))
-            .justify_between()
-            .child(info)
-            .child(div().flex_shrink_0().child(action))
-    };
-
-    card(t).child(row_el)
+        labels.push(t.tr("No connection available", "暂无可用连接").to_owned());
+    }
+    if s.state == HostState::Listening
+        && let Some(port) = s.port
+    {
+        labels.push(if t.zh {
+            format!("在端口 {port} 监听")
+        } else {
+            format!("Listening on port {port}")
+        });
+    }
+    if s.state == HostState::Failed {
+        labels.push(t.tr("Direct connection failed", "直连监听失败").to_owned())
+    }
+    let count = s.devices.iter().filter(|d| d.online).count();
+    labels.push(match (count, t.zh) {
+        (0, _) => t.tr("No devices online", "没有设备在线").to_owned(),
+        (_, true) => format!("{count} 台设备在线"),
+        (1, false) => "1 device online".to_owned(),
+        _ => format!("{count} devices online"),
+    });
+    labels.join(" · ")
 }
 
-fn render_pairing_card(
-    t: Theme,
-    narrow: bool,
-    busy: bool,
-    listening: bool,
-    pairing: &IncomingPairing,
-    now_ms: i64,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let code_id = pairing.code_id;
-    match pairing.state {
-        InviteState::Waiting => {
-            let expiry = format_invite_expiry(t, pairing.expires_at, now_ms);
-            let title = if t.zh {
-                format!("直连邀请等待接入 · {expiry}")
-            } else {
-                format!("Direct invite waiting · {expiry}")
-            };
-            let actions = if busy {
-                row().child(status_pill(
-                    t,
-                    PillTone::Neutral,
-                    t.tr("Working…", "处理中…"),
-                ))
-            } else {
-                row()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .child(primary_btn(
-                        t,
-                        "live-hosting-copy-invite",
-                        t.tr("Copy invite link", "复制邀请链接"),
-                        Some("Copy01Icon"),
-                        cx,
-                        move |this, _, cx| this.copy_live_hosting_invite(code_id, cx),
-                    ))
-                    .child(ghost_btn(
-                        t,
-                        "live-hosting-cancel-invite",
-                        t.tr("Cancel", "取消"),
-                        cx,
-                        move |this, _, cx| this.cancel_live_hosting_invite(code_id, cx),
-                    ))
-            };
-            render_banner(
-                t,
-                narrow,
-                BannerTone {
-                    bg: t.c("info-tint"),
-                    border: t.c("border-subtle"),
-                    fg: t.c("shell-strong"),
-                    glyph: "Link01Icon",
-                },
-                &title,
-                Some(t.tr(
-                    "For privacy, the invite link is never shown on screen. Click Copy invite link to place it in your clipboard once, then approve the device here after checking the 6-digit code.",
-                    "为保护隐私，邀请链接不会在界面明文展示。请点击「复制邀请链接」单次写入剪贴板，对方连入后在此核对 6 位验证码再批准。",
-                )),
-                None,
-                actions,
-            )
+fn render_identity(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) -> Div {
+    let t = app.theme;
+    let state = &app.live_hosts.incoming;
+    let rows = app.settings.row_state();
+    let busy = state.is_busy();
+    let toggle = switch_btn(t, "hosting-toggle", s.enabled, busy, cx, |app, _, cx| {
+        let state = &app.live_hosts.incoming;
+        if state.snapshot.as_ref().is_some_and(|s| s.enabled) {
+            app.stop_live_hosting(cx)
+        } else if state.confirm_start {
+            app.cancel_start_live_hosting(cx)
+        } else {
+            app.open_start_live_hosting_confirm(cx)
         }
-        InviteState::Confirm => {
-            let name = pairing
-                .name
-                .as_deref()
-                .unwrap_or_else(|| t.tr("Unknown device", "未知设备"));
-            let platform = pairing
-                .platform
-                .as_deref()
-                .map(device_platform_label)
-                .unwrap_or("Unknown");
-            let title = if t.zh {
-                format!("确认配对设备：{name}（{platform}）")
-            } else {
-                format!("Approve pairing for {name} ({platform})?")
-            };
-            let code_badge = pairing.code.as_deref().map(|code| {
-                row()
-                    .mt(px(4.))
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded(px(7.))
-                    .bg(t.c("bg-app"))
-                    .border_1()
-                    .border_color(t.c("border-default"))
-                    .font_family("JetBrains Mono")
-                    .text_size(px(t.ui + 3.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.c("shell-strong"))
-                    .child(SharedString::from(format_confirm_code(code)))
-                    .into_any_element()
-            });
-            let actions = if busy {
-                row().child(status_pill(
-                    t,
-                    PillTone::Neutral,
-                    t.tr("Working…", "处理中…"),
-                ))
-            } else {
-                row()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .child(danger_btn(
-                        t,
-                        "live-hosting-reject",
-                        t.tr("Reject", "拒绝"),
-                        false,
-                        cx,
-                        move |this, _, cx| this.answer_live_hosting_invite(code_id, false, cx),
-                    ))
-                    .child(primary_btn(
-                        t,
-                        "live-hosting-approve",
-                        t.tr("Approve", "确认允许"),
-                        Some("Shield01Icon"),
-                        cx,
-                        move |this, _, cx| this.answer_live_hosting_invite(code_id, true, cx),
-                    ))
-            };
-            render_banner(
-                t,
-                narrow,
-                BannerTone {
-                    bg: t.c("shell-accent-soft"),
-                    border: t.c("border-subtle"),
-                    fg: t.c("control-on"),
-                    glyph: "Shield01Icon",
-                },
-                &title,
-                Some(t.tr(
-                    "Check that the device name and 6-digit verification code match on the other device before approving. Nothing is granted until you click Approve.",
-                    "请核对对方设备名称与 6 位验证码完全一致后再允许接入；点击「确认允许」前不会授予任何权限。",
-                )),
-                code_badge,
-                actions,
+    })
+    .aria_label(t.tr("Remote access", "远程访问"));
+    let title = t.tr("Remote access", "远程访问");
+    let status = row()
+        .gap(px(7.))
+        .when(s.enabled, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(if s.can_invite() {
+                        t.c("success")
+                    } else {
+                        t.c("settings-warn-ink")
+                    }),
             )
-        }
-        InviteState::Added => {
-            let name = pairing
-                .name
-                .as_deref()
-                .unwrap_or_else(|| t.tr("device", "新设备"));
-            let title = if t.zh {
-                format!("已添加直连设备：{name}")
-            } else {
-                format!("Paired device added: {name}")
-            };
-            let actions = if !busy && listening {
-                row().child(secondary_btn(
-                    t,
-                    "live-hosting-invite-again",
-                    t.tr("New invite", "生成新邀请"),
-                    Some("Link01Icon"),
-                    cx,
-                    |this, _, cx| this.create_live_hosting_invite(cx),
-                ))
-            } else {
-                row()
-            };
-            render_banner(
-                t,
-                narrow,
-                BannerTone {
-                    bg: t.c("success-tint"),
-                    border: t.c("border-subtle"),
-                    fg: t.c("success"),
-                    glyph: "CheckmarkCircle02Icon",
-                },
-                &title,
-                None,
-                None,
-                actions,
-            )
-        }
-        InviteState::Void => {
-            let actions = if !busy && listening {
-                row().child(secondary_btn(
-                    t,
-                    "live-hosting-invite-retry",
-                    t.tr("New invite", "重新生成邀请"),
-                    Some("Link01Icon"),
-                    cx,
-                    |this, _, cx| this.create_live_hosting_invite(cx),
-                ))
-            } else {
-                row()
-            };
-            render_banner(
-                t,
-                narrow,
-                BannerTone {
-                    bg: t.c("info-tint"),
-                    border: t.c("border-subtle"),
-                    fg: t.c("shell-muted"),
-                    glyph: "InformationCircleIcon",
-                },
-                t.tr("Invite ended", "邀请已失效"),
-                Some(void_reason_message(t, pairing.reason.as_deref())),
-                None,
-                actions,
-            )
-        }
+        })
+        .child(description(t, hosting_status(t, s)).text_size(px(t.ui - 1.)));
+    let access = row()
+        .id("remote-access")
+        .min_h(px(60.))
+        .py(px(10.))
+        .pl(px(16.))
+        .pr(px(12.))
+        .gap(px(16.))
+        .child(row_label(t, title, None).child(status))
+        .child(div().flex_shrink_0().child(toggle));
+    let mut fields = card(t, true).child(rows.apply(access, "remote-access", t, true, title));
+    if state.confirm_start && !state.invite_after_start {
+        fields = fields.child(render_start_confirm(app, cx));
     }
+    if let Some(input) = &state.name_input {
+        let unsaved = input.read(cx).value().as_str() != s.name;
+        let name_field = row()
+            .gap(px(6.))
+            .child(
+                styled_input(t, input, false, state.name_error).w(px(if rows.narrow {
+                    175.
+                } else if unsaved {
+                    185.
+                } else {
+                    245.
+                })),
+            )
+            .when(unsaved && !busy, |el| {
+                el.child(secondary_btn(
+                    t,
+                    "hosting-save-name",
+                    if input.read(cx).value().trim().is_empty() {
+                        t.tr("Reset", "重置")
+                    } else {
+                        t.tr("Save", "保存")
+                    },
+                    None,
+                    cx,
+                    |app, _, cx| app.save_hosting_name(cx),
+                ))
+            });
+        let text = if state.name_error {
+            t.tr(
+                "Use up to 64 characters without line breaks.",
+                "请输入不超过 64 个字符的单行名称。",
+            )
+        } else {
+            t.tr(
+                "The name shown on your devices.",
+                "你的设备上显示的这台电脑的名字。",
+            )
+        };
+        fields = fields.child(setting_row(
+            t,
+            "remote-this-computer",
+            rows,
+            false,
+            t.tr("Computer name", "这台电脑的名字"),
+            Some(text),
+            name_field,
+        ));
+    }
+    let sleep = match state.power.state {
+        power::State::Failed => t.tr(
+            "The system could not prevent idle sleep. Check your power settings.",
+            "系统未能阻止空闲休眠，请检查电源设置。",
+        ),
+        power::State::WaitingForAc => t.tr(
+            "On battery. Idle sleep will be prevented when plugged in.",
+            "当前使用电池，接通电源后将阻止空闲休眠。",
+        ),
+        _ => t.tr(
+            "Keep this computer reachable while locked or idle. Normal sleep resumes when you turn off remote access or quit Kettu.",
+            "开启远程访问时防止这台电脑在锁屏或空闲后休眠断网。关闭远程访问或退出应用后自动恢复。",
+        ),
+    };
+    let current = match s.prevent_sleep.as_str() {
+        "ac" => "ac",
+        "always" => "always",
+        _ => "off",
+    };
+    let options = segmented(
+        t,
+        "hosting-sleep",
+        current,
+        &[
+            ("off", t.tr("Off", "关闭")),
+            ("ac", t.tr("Plugged in", "仅接通电源时")),
+            ("always", t.tr("Always", "始终")),
+        ],
+        cx,
+        |app, value, _, cx| app.configure_hosting("preventSleep", json!(value), None, cx),
+    );
+    fields = fields.child(setting_row(
+        t,
+        "remote-prevent-sleep",
+        rows,
+        false,
+        t.tr("Prevent idle sleep", "防止系统空闲休眠"),
+        Some(sleep),
+        options,
+    ));
+    let summary = match app.live_sharing.snapshot.as_ref() {
+        None if app.live_sharing.failed => t.tr(
+            "Could not read desktop sharing status",
+            "无法读取远程桌面状态",
+        ),
+        None => t.tr("Checking status…", "正在读取状态…"),
+        Some(s) if !s.supported => t.tr("Unavailable on this system", "当前系统不可用"),
+        Some(s) => match s.state {
+            SharingPhase::Ready => t.tr(
+                "Ready for paired devices",
+                "已就绪 · 已配对设备可连接此桌面",
+            ),
+            SharingPhase::Sharing => t.tr("Desktop sharing is active", "正在共享此桌面"),
+            SharingPhase::Installing | SharingPhase::Starting => t.tr("Preparing…", "正在准备…"),
+            SharingPhase::Failed => t.tr("Action required", "需要检查远程桌面设置"),
+            SharingPhase::Off => t.tr(
+                "Off · Manage viewing and control permissions",
+                "已关闭 · 管理查看和控制权限",
+            ),
+        },
+    };
+    fields.child(nav_row(
+        t,
+        ("hosting-sharing", false),
+        Some(
+            row()
+                .size(px(24.))
+                .rounded(px(7.))
+                .justify_center()
+                .bg(t.c("shell-ink"))
+                .child(icon("ComputerIcon", 15., t.c("shell-card")))
+                .into_any_element(),
+        ),
+        (t.tr("Remote desktop", "远程桌面"), Some(summary)),
+        Some(if state.show_sharing {
+            t.tr("Hide", "收起")
+        } else {
+            t.tr("Manage", "管理")
+        }),
+        cx,
+        |app, _, cx| {
+            let state = &mut app.live_hosts.incoming;
+            state.show_sharing = !state.show_sharing;
+            cx.notify();
+        },
+    ))
 }
 
 fn render_revoke_confirm(
@@ -635,103 +462,474 @@ fn render_revoke_confirm(
     )
 }
 
+fn device_type(t: Theme, d: &PairedDevice) -> (&'static str, String) {
+    let kind = if d.kind.is_empty() {
+        &d.platform
+    } else {
+        &d.kind
+    };
+    match kind.to_ascii_lowercase().as_str() {
+        "ios" => ("AppleMark", t.tr("iOS app", "iOS 应用").into()),
+        "android" => ("AndroidIcon", t.tr("Android app", "Android 应用").into()),
+        "harmonyos" => ("SmartPhone01Icon", "HarmonyOS".to_owned()),
+        "web" => ("Globe02Icon", t.tr("Web client", "网页端").into()),
+        _ => (
+            device_platform_icon(&d.platform),
+            device_platform_label(&d.platform).to_owned(),
+        ),
+    }
+}
+
+fn last_connection(t: Theme, d: &PairedDevice, now: i64) -> String {
+    if d.online {
+        return t.tr("Online", "在线").into();
+    }
+    let Some(at) = d.last_connected_at else {
+        return t.tr("Paired", "已配对").into();
+    };
+    let day = local_datetime(at).date();
+    let today = local_datetime(now).date();
+    let time = if day == today || Some(day) == today.previous_day() {
+        let date = local_datetime(at);
+        let label = if day == today {
+            t.tr("Today", "今天")
+        } else {
+            t.tr("Yesterday", "昨天")
+        };
+        format!("{label} {:02}:{:02}", date.hour(), date.minute())
+    } else {
+        format_relative_ago(at, now, t)
+    };
+    if t.zh {
+        format!("{time} 连接过")
+    } else {
+        format!("Last seen {time}")
+    }
+}
+
 fn render_device_row(
-    t: Theme,
-    narrow: bool,
-    busy: bool,
-    idx: usize,
-    device: &PairedDevice,
-    confirm_revoke: Option<&PendingRevoke>,
+    app: &Workbench,
+    d: &PairedDevice,
+    i: usize,
+    now: i64,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let staged = confirm_revoke.is_some_and(|c| c.device_id == device.id);
-    let (status_label, status_tone) = if device.online {
-        (t.tr("Connected", "在线"), PillTone::Success)
+    let t = app.theme;
+    let state = &app.live_hosts.incoming;
+    let narrow = app.settings.narrow_page;
+    let expanded = state.expanded_device.as_ref() == Some(&d.id);
+    let id = d.id.clone();
+    let (glyph, kind) = device_type(t, d);
+    let chip = status_pill(
+        t,
+        if d.online {
+            PillTone::Success
+        } else {
+            PillTone::Neutral
+        },
+        &last_connection(t, d, now),
+    );
+    let title = col()
+        .min_w_0()
+        .flex_1()
+        .gap(px(3.))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(t.ui))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.c("shell-strong"))
+                .child(SharedString::new(&d.name)),
+        )
+        .child(description(t, kind).truncate());
+    let content = if narrow {
+        title.child(row().child(chip))
     } else {
-        (t.tr("Offline", "离线"), PillTone::Neutral)
+        row()
+            .flex_1()
+            .min_w_0()
+            .gap(px(8.))
+            .child(title)
+            .child(chip)
     };
-
-    let info = row()
-        .items_center()
-        .gap(px(10.))
+    let header = row()
+        .id(("hosting-device", i))
+        .role(Role::Button)
+        .aria_label(SharedString::new(&d.name))
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .px(px(16.))
+        .min_h(px(60.))
+        .py(px(11.))
+        .gap(px(12.))
+        .hover(|el| el.bg(t.c("shell-hover")))
+        .focus_visible(|el| el.bg(t.c("shell-hover")))
         .child(
             row()
-                .w(px(30.))
-                .h(px(30.))
+                .w(px(24.))
                 .flex_shrink_0()
                 .justify_center()
-                .rounded(px(8.))
-                .bg(t.c("bg-subtle"))
-                .child(icon(
-                    device_platform_icon(&device.platform),
-                    15.,
-                    t.c("shell-muted"),
-                )),
+                .child(icon(glyph, 18., t.c("shell-muted"))),
         )
-        .child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(
-                    row()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(t.ui))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("shell-strong"))
-                                .child(SharedString::from(device.name.clone())),
-                        )
-                        .child(status_pill(t, status_tone, status_label)),
-                )
-                .child(
-                    div()
-                        .text_size(px(t.ui - 1.))
-                        .text_color(t.c("shell-muted"))
-                        .child(SharedString::from(
-                            device_platform_label(&device.platform).to_owned(),
-                        )),
-                ),
-        );
+        .child(content)
+        .child(icon(
+            if expanded {
+                "ArrowDown01Icon"
+            } else {
+                "ArrowRight01Icon"
+            },
+            14.,
+            t.c("shell-faint"),
+        ))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            let state = &mut app.live_hosts.incoming;
+            state.confirm_revoke = None;
+            state.expanded_device = (!expanded).then(|| id.clone());
+            cx.notify();
+        }));
+    let mut block = col()
+        .w_full()
+        .min_w_0()
+        .when(i > 0, |el| {
+            el.border_t(px(0.5)).border_color(t.c("border-subtle"))
+        })
+        .child(header);
+    if expanded {
+        let id = d.id.clone();
+        let mut info = vec![device_platform_label(&d.platform).to_owned()];
+        if let Some(model) = &d.model
+            && !model.is_empty()
+        {
+            info.push(model.clone());
+        }
+        if let Some(since) = d.added_at {
+            let date = format_timestamp_short(since, t);
+            info.push(if t.zh {
+                format!("{date} 添加")
+            } else {
+                format!("Added {date}")
+            });
+        }
+        let mut detail = row()
+            .px(px(16.))
+            .pb(px(12.))
+            .justify_between()
+            .gap(px(10.))
+            .flex_wrap()
+            .child(description(t, info.join(" · ")));
+        if let Some(confirm) = state.confirm_revoke.as_ref().filter(|c| c.device_id == id) {
+            block = block.child(render_revoke_confirm(
+                t,
+                narrow,
+                state.is_busy(),
+                confirm,
+                cx,
+            ));
+        } else {
+            detail = detail.child(danger_btn(
+                t,
+                ("hosting-revoke", i),
+                t.tr("Remove device", "移除设备"),
+                false,
+                cx,
+                move |app, _, cx| app.stage_revoke_hosting_device(id.clone(), cx),
+            ));
+        }
+        block = block.child(detail);
+    }
+    block
+}
 
-    let action = if staged {
-        status_pill(t, PillTone::Warning, t.tr("Pending confirm", "待确认")).into_any_element()
-    } else if busy {
-        status_pill(t, PillTone::Neutral, t.tr("Working…", "处理中…")).into_any_element()
-    } else {
-        let device_id = device.id.clone();
-        danger_btn(
+fn render_devices(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) -> Div {
+    let t = app.theme;
+    let state = &app.live_hosts.incoming;
+    let count = s.devices.len();
+    let add = if state.is_busy() {
+        status_pill(
             t,
-            ("live-hosting-revoke-device", idx),
-            t.tr("Revoke", "撤销"),
-            false,
+            PillTone::Neutral,
+            if state.is_mutating() {
+                t.tr("Updating…", "更新中…")
+            } else {
+                t.tr("Connecting…", "正在连接…")
+            },
+        )
+        .into_any_element()
+    } else {
+        primary_btn(
+            t,
+            "live-hosting-create-invite",
+            t.tr("Add device…", "添加设备…"),
+            Some("Add01Icon"),
             cx,
-            move |this, _, cx| this.stage_revoke_hosting_device(device_id.clone(), cx),
+            |app, _, cx| {
+                if app
+                    .live_hosts
+                    .incoming
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.enabled)
+                {
+                    app.create_live_hosting_invite(cx);
+                } else {
+                    app.open_start_live_hosting_confirm(cx);
+                    app.live_hosts.incoming.invite_after_start = true;
+                }
+            },
         )
         .into_any_element()
     };
+    let mut block = col().child(group_head(
+        t,
+        t.tr("Devices", "设备"),
+        Some(count),
+        Some(add),
+        None,
+    ));
+    if state.invite_after_start && state.confirm_start {
+        block = block.child(render_start_confirm(app, cx));
+    }
+    if s.enabled && !s.can_invite() {
+        let hint = t.tr(
+            "Connect a relay or enable direct access with a working LAN or VPN address to add a device.",
+            "配对需要可用的连接。请连接中继，或开启直连并检查局域网或 VPN 地址。",
+        );
+        block = block.child(description(t, hint).mt(px(8.)));
+    }
+    if count == 0 {
+        let empty = t.tr(
+            "No devices paired yet. Add a phone or computer with a QR code or an invitation link.",
+            "还没有配对设备。点击「添加设备」，用手机扫码或在其他电脑上打开邀请链接。",
+        );
+        return block.child(
+            card(t, false).child(
+                row()
+                    .gap(px(12.))
+                    .p(px(16.))
+                    .child(icon("SmartPhone01Icon", 22., t.c("shell-muted")))
+                    .child(description(t, empty)),
+            ),
+        );
+    }
+    let pages = count.div_ceil(DEVICES_PER_PAGE);
+    let page = state.device_page.min(pages - 1);
+    let now = now_unix_ms();
+    let mut list = card(t, false);
+    for (i, d) in s
+        .devices
+        .iter()
+        .skip(page * DEVICES_PER_PAGE)
+        .take(DEVICES_PER_PAGE)
+        .enumerate()
+    {
+        list = list.child(render_device_row(app, d, i, now, cx));
+    }
+    block = block.child(list);
+    if pages > 1 {
+        let mut buttons = row().justify_end().mt(px(6.)).gap(px(10.));
+        if page > 0 {
+            buttons = buttons.child(ghost_btn(
+                t,
+                "devices-previous",
+                t.tr("Previous", "上一页"),
+                cx,
+                move |app, _, cx| {
+                    app.live_hosts.incoming.device_page = page - 1;
+                    cx.notify()
+                },
+            ))
+        }
+        buttons = buttons.child(description(t, format!("{} / {pages}", page + 1)));
+        if page + 1 < pages {
+            buttons = buttons.child(ghost_btn(
+                t,
+                "devices-next",
+                t.tr("Next", "下一页"),
+                cx,
+                move |app, _, cx| {
+                    app.live_hosts.incoming.device_page = page + 1;
+                    cx.notify()
+                },
+            ))
+        }
+        block = block.child(buttons);
+    }
+    block.child(
+        description(
+            t,
+            t.tr(
+                "Devices are removed after 90 days without a connection.",
+                "90 天没有连接的设备会被移除。",
+            ),
+        )
+        .mt(px(10.)),
+    )
+}
 
-    let base = if narrow {
-        col()
-            .px(px(14.))
-            .py(px(10.))
+fn render_direct(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) -> Div {
+    let t = app.theme;
+    let state = &app.live_hosts.incoming;
+    let rows = app.settings.row_state();
+    let on = s.direct_enabled;
+    let toggle = switch_btn(
+        t,
+        "hosting-direct",
+        on,
+        state.is_busy(),
+        cx,
+        move |app, _, cx| app.configure_hosting("direct", json!(!on), None, cx),
+    )
+    .aria_label(t.tr("Direct connection", "直连"));
+    let head = group_head(t, t.tr("Direct connection", "直连"), None, None, None);
+    let mut list = card(t, false).child(setting_row(
+        t,
+        "remote-direct",
+        crate::settings::controls::RowState { narrow: false, ..rows },
+        true,
+        t.tr("Direct connection", "直连"),
+        Some(t.tr(
+            "Connect over TCP on the same network, a VPN, or a forwarded port. HTTPS-only tunnels cannot carry this connection.",
+            "在同一网络、VPN 或你转发的端口上连接。使用 TCP，只转发 HTTPS 的隧道无法连接。",
+        )),
+        toggle,
+    ));
+    if on && let Some(input) = &state.port_input {
+        let changed = input.read(cx).value().as_str()
+            != s.configured_port.map(|n| n.to_string()).unwrap_or_default();
+        let mut controls = row()
             .gap(px(8.))
-            .child(info.w_full())
-            .child(row().child(action))
-    } else {
-        row()
-            .px(px(16.))
-            .py(px(10.))
-            .gap(px(12.))
-            .justify_between()
-            .child(info.flex_1().min_w_0())
-            .child(div().flex_shrink_0().child(action))
-    };
-    base.when(idx > 0, |el| {
-        el.border_t_1().border_color(t.c("border-subtle"))
-    })
+            .child(styled_input(t, input, true, state.port_error).w(px(95.)));
+        if !state.is_busy() {
+            if changed {
+                controls = controls.child(secondary_btn(
+                    t,
+                    "hosting-port-save",
+                    t.tr("Apply", "应用"),
+                    None,
+                    cx,
+                    |app, _, cx| app.save_hosting_port(cx),
+                ));
+            } else if s.state == HostState::Failed {
+                controls = controls.child(secondary_btn(
+                    t,
+                    "hosting-port-retry",
+                    t.tr("Retry", "重试"),
+                    None,
+                    cx,
+                    |app, _, cx| app.configure_hosting("direct", json!(true), None, cx),
+                ));
+            }
+        }
+        let error = if state.port_error {
+            Some(
+                t.tr(
+                    "Enter a port from 1024 to 65535.",
+                    "请输入 1024 至 65535 之间的端口。",
+                )
+                .to_owned(),
+            )
+        } else if s.state == HostState::Failed {
+            Some(fail_reason_message(
+                t,
+                s.reason.unwrap_or(FailReason::Other),
+                s.port,
+            ))
+        } else {
+            None
+        };
+        let note = if changed && s.enabled {
+            t.tr(
+                "Changing the port disconnects devices and stops sharing.",
+                "更换端口会断开已连接的设备并停止共享。",
+            )
+        } else {
+            t.tr(
+                "Chosen automatically the first time and kept for later connections.",
+                "第一次随机选定，之后保持不变。",
+            )
+        };
+        list = list.child(setting_row(
+            t,
+            "remote-port",
+            rows,
+            false,
+            t.tr("Port", "端口"),
+            Some(note),
+            controls,
+        ));
+        if let Some(error) = error {
+            list = list.child(
+                description(t, error)
+                    .px(px(16.))
+                    .pb(px(10.))
+                    .text_color(t.c("danger")),
+            );
+        }
+    }
+    if s.state == HostState::Listening {
+        let mut urls = col()
+            .w_full()
+            .gap(px(6.))
+            .mt(px(2.))
+            .rounded(px(9.))
+            .p(px(10.))
+            .bg(t.c("bg-subtle"));
+        if s.addresses.is_empty() {
+            urls = urls.child(description(
+                t,
+                t.tr(
+                    "No LAN or VPN address found.",
+                    "未找到可用的局域网或 VPN 地址。",
+                ),
+            ));
+        }
+        for (i, address) in s.addresses.iter().enumerate() {
+            let value = address.clone();
+            urls = urls.child(
+                row()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(t.ui))
+                            .child(SharedString::new(address)),
+                    )
+                    .child(ghost_btn(
+                        t,
+                        ("hosting-copy-address", i),
+                        if state.copied_address.as_ref() == Some(address) {
+                            t.tr("Copied", "已复制")
+                        } else {
+                            t.tr("Copy", "复制")
+                        },
+                        cx,
+                        move |app, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                            app.live_hosts.incoming.copied_address = Some(value.clone());
+                            cx.notify();
+                        },
+                    )),
+            );
+        }
+        list = list.child(
+            item(t, false)
+                .child(t.tr("Addresses devices will try", "设备会尝试的地址"))
+                .child(description(
+                    t,
+                    t.tr(
+                        "LAN and VPN addresses found on this computer.",
+                        "在这台电脑上找到的内网和 VPN 地址。",
+                    ),
+                ))
+                .child(urls),
+        );
+    }
+    col().child(head).child(list)
 }
 
 impl Workbench {
@@ -740,73 +938,18 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        if self.services_ready() {
-            self.load_live_hosting(cx);
-            self.ensure_live_hosting_inputs(window, cx);
-        }
-
+        self.load_live_hosting(cx);
+        self.load_live_sharing(cx);
+        self.sync_hosting_inputs(window, cx, None, None);
         let t = self.theme;
-        let narrow = self.settings.narrow_page;
-        let busy = self.live_hosts.incoming.is_busy();
-        let mutating = self.live_hosts.incoming.is_mutating();
-        let snapshot = self.live_hosts.incoming.snapshot.clone();
-        let failed = self.live_hosts.incoming.failed;
-        let last_error = self.live_hosts.incoming.last_error.clone();
-        let last_notice = self.live_hosts.incoming.last_notice.clone();
-        let confirm_start = self.live_hosts.incoming.confirm_start;
-        let confirm_revoke = self.live_hosts.incoming.confirm_revoke.clone();
-
-        let count = snapshot.as_ref().map(|s| s.devices.len());
-        let right = if busy {
-            status_pill(
-                t,
-                PillTone::Neutral,
-                if mutating {
-                    t.tr("Updating…", "更新中…")
-                } else {
-                    t.tr("Refreshing…", "刷新中…")
-                },
-            )
-            .into_any_element()
-        } else {
-            secondary_btn(
-                t,
-                "live-hosting-refresh",
-                t.tr("Refresh", "刷新"),
-                Some("RefreshIcon"),
-                cx,
-                |this, _, cx| this.refresh_live_hosting(cx),
-            )
-            .into_any_element()
-        };
-
-        let mut section = col().child(section_head(
-            t,
-            t.tr("Direct connections", "本机直连"),
-            count,
-            Some(right),
-            Some(t.tr(
-                "LAN or VPN only. Off on every launch.",
-                "仅限局域网或 VPN，每次启动默认关闭。",
-            )),
-        ));
-
-        let Some(snapshot) = snapshot else {
-            if failed {
-                let reason = last_error.as_deref().map_or_else(
-                    || {
-                        t.tr(
-                            "Could not load local direct hosting status.",
-                            "无法读取本机直连托管状态。",
-                        )
-                    },
-                    |code| safe_error_message(t, code),
-                );
-                return section.child(empty_card(
+        let state = &self.live_hosts.incoming;
+        let Some(s) = state.snapshot.as_ref() else {
+            return if state.failed {
+                empty_card(
                     t,
                     "AlertCircleIcon",
-                    t.tr("Local direct hosting unavailable", "本机直连托管不可用"),
-                    reason,
+                    t.tr("Remote access unavailable", "无法读取远程访问状态"),
+                    safe_error_message(t, state.last_error.as_deref().unwrap_or_default()),
                     Some(
                         secondary_btn(
                             t,
@@ -814,109 +957,49 @@ impl Workbench {
                             t.tr("Retry", "重试"),
                             Some("RefreshIcon"),
                             cx,
-                            |this, _, cx| this.refresh_live_hosting(cx),
+                            |app, _, cx| app.refresh_live_hosting(cx),
                         )
                         .into_any_element(),
                     ),
-                ));
-            }
-            return section.child(empty_card(
-                t,
-                "ComputerPhoneSyncIcon",
-                t.tr("Checking local hosting status…", "正在读取本机直连状态…"),
-                t.tr(
-                    "Reading paired devices without opening any network port.",
-                    "仅读取已配对设备，不会自动打开网络端口。",
-                ),
-                None,
-            ));
+                )
+            } else {
+                card(t, true).child(item(t, true).child(description(
+                    t,
+                    t.tr("Loading remote access…", "正在读取远程访问设置…"),
+                )))
+            };
         };
-
-        if snapshot.plain_text_key {
-            section = section.child(render_banner(
+        let mut section = col().w_full().min_w_0().child(render_identity(self, s, cx));
+        if let Some(code) = &state.last_error {
+            section = section.child(render_error_banner(
                 t,
-                narrow,
-                BannerTone {
-                    bg: t.c("settings-warn-bg"),
-                    border: t.c("border-subtle"),
-                    fg: t.c("settings-warn-ink"),
-                    glyph: "Shield01Icon",
-                },
-                t.tr(
-                    "Local host identity key stored without system encryption",
-                    "本机托管身份密钥未启用系统加密",
-                ),
-                Some(t.tr(
-                    "No system keyring is available here; the local host identity key is stored in a plaintext file readable only by your user account.",
-                    "当前系统不可用钥匙串，本机托管所用的身份密钥已降级保存在仅当前用户可读的明文文件中。",
-                )),
-                None,
-                row(),
-            ));
-        }
-
-        if let Some(code) = last_error.as_deref() {
-            section = section.child(render_error_banner(t, narrow, code, busy, cx));
-        } else if let Some(notice) = last_notice.as_ref() {
-            section = section.child(render_notice_banner(t, narrow, notice, cx));
-        }
-
-        section = section.child(render_listener_card(t, narrow, busy, &snapshot, cx));
-
-        if confirm_start && snapshot.state != HostState::Listening {
-            section = section.child(render_start_confirm(self, cx));
-        }
-
-        if let Some(pairing) = snapshot.pairing.as_ref() {
-            let now_ms = now_unix_ms();
-            section = section.child(render_pairing_card(
-                t,
-                narrow,
-                busy,
-                snapshot.state == HostState::Listening,
-                pairing,
-                now_ms,
+                self.settings.narrow_page,
+                code,
+                state.is_busy(),
                 cx,
             ));
-        }
-
-        if let Some(confirm) = confirm_revoke.as_ref()
-            && confirm.still_valid_for(&snapshot)
+        } else if let Some(ActionNotice::DeviceRevoked(name)) = &state.last_notice
+            && !state.pair.open
         {
-            section = section.child(render_revoke_confirm(t, narrow, busy, confirm, cx));
+            section = section.child(render_notice_banner(t, self.settings.narrow_page, name, cx));
         }
-
-        if !snapshot.devices.is_empty() {
-            let mut list = card(t);
-            for (idx, device) in snapshot.devices.iter().enumerate() {
-                list = list.child(render_device_row(
-                    t,
-                    narrow,
-                    busy,
-                    idx,
-                    device,
-                    confirm_revoke.as_ref(),
-                    cx,
-                ));
-            }
-            section = section.child(list);
-        } else if snapshot.state == HostState::Listening {
+        if s.plain_text_key {
+            let warning = t.tr(
+                "Secure storage is unavailable. The host identity is stored unencrypted on this computer.",
+                "系统安全存储不可用，本机身份密钥以明文存储在这台电脑上。",
+            );
             section = section.child(
-                div()
-                    .mt(px(8.))
-                    .px(px(4.))
-                    .text_size(px(t.ui - 1.))
-                    .text_color(t.c("shell-muted"))
-                    .child(SharedString::from(
-                        t.tr(
-                            "No devices are paired with this computer yet.",
-                            "暂无与本机配对的设备。",
-                        )
-                        .to_owned(),
-                    )),
+                description(t, warning)
+                    .mt(px(10.))
+                    .text_color(t.c("settings-warn-ink")),
             );
         }
-
-        section
+        let devices = render_devices(self, s, cx);
+        let pools = self.render_hosting_pools(s, cx);
+        let direct = render_direct(self, s, cx);
+        if state.show_sharing {
+            section = section.child(self.render_live_sharing_section(cx));
+        }
+        section.child(devices).child(pools).child(direct)
     }
 }

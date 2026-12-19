@@ -27,7 +27,7 @@ pub(crate) struct RowState<'a> {
 }
 
 impl RowState<'_> {
-    fn apply(
+    pub(crate) fn apply(
         self,
         row: Stateful<Div>,
         id: &'static str,

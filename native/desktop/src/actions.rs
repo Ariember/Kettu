@@ -235,6 +235,7 @@ impl Workbench {
             self.flush_live_tasks_for_history(cx);
         }
         if self.overlay == Some(Overlay::Settings) {
+            self.dismiss_hosting_pair(cx);
             self.cancel_live_sync(Some(window), cx);
         }
         self.sidebar.close_popups();
@@ -425,6 +426,7 @@ impl Workbench {
     pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let closing_settings = self.overlay == Some(Overlay::Settings);
         if closing_settings {
+            self.dismiss_hosting_pair(cx);
             self.commit_live_settings_inputs(window, cx);
             self.cancel_live_sync(Some(window), cx);
             let current = self.place();

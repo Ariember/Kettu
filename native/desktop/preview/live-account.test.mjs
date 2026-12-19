@@ -335,6 +335,7 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     service = start()
     await writeFile(file, '{')
     assert.equal((await send('status')).account.state, 'unavailable')
+    await assert.rejects(() => service.relayGrant(), { code: 'request_failed' })
     assert.equal(await readFile(file, 'utf8'), '{')
     await rm(file)
     assert.equal((await send('status')).account.state, 'signed-out')
@@ -404,9 +405,12 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     assert.equal(requests.length, 0)
     cloud = true
 
-    // Community-only, expired, unsupported, and unauthorized responses map to safe PreviewError codes.
+    // Free accounts can use the sponsored pool without being granted premium access.
     relayMode = 'community-only'
-    await assert.rejects(() => service.relayGrant(), restricted)
+    const community = await service.relayGrant()
+    assert.deepEqual(community.groups, ['community'])
+    assert.ok(community.token.startsWith(relayTokenCanary))
+    assert.equal(community.account, hidden)
     relayMode = 'expired'
     await assert.rejects(() => service.relayGrant(), {
       name: 'PreviewError',

@@ -308,6 +308,9 @@ impl Render for Workbench {
             if let Some(picker) = self.render_remote_folder_picker(w, h, cx) {
                 root = root.child(picker);
             }
+            if let Some(prompt) = self.render_hosting_prompt(w, h, window, cx) {
+                root = root.child(prompt);
+            }
         }
         if let Some(indicator) = self.render_live_sharing_indicator(w, cx) {
             root = root.child(indicator);

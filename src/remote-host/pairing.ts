@@ -81,6 +81,11 @@ export class PairingCodes {
     if (this.code?.codeId === codeId) this.end(this.code, 'closed')
   }
 
+  /** A relay became available after displaying the LAN invite. Keep its secret, attempts and deadline. */
+  refreshLink(): void {
+    if (this.code && this.current() === this.code) this.wait(this.code)
+  }
+
   /** The code a first message that is not a known device's may be pairing with. */
   current(): PairingCode | null {
     const code = this.code
@@ -125,8 +130,8 @@ export class PairingCodes {
   /** The asker's answer; a rejection voids the code. */
   answer(codeId: number, answer: PairingAnswer): void {
     const code = this.code
-    if (code?.codeId !== codeId || code.state !== 'asking') return
-    const resolve = code.answer!
+    if (code?.codeId !== codeId || code.state !== 'asking' || !code.answer) return
+    const resolve = code.answer
     code.answer = null
     resolve(answer)
     if (!answer.add) this.end(code, 'rejected')

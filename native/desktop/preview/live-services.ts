@@ -355,6 +355,10 @@ export class LiveServices {
       case 'hosting':
         if (!runtime?.hostingHost) throw new PreviewError('operation_restricted')
         return new HostingService(context, runtime.hostingHost, {
+          settings: runtime.settings,
+          prepareSettings: runtime.agentsReady,
+          account: () => this.ensureAccount(),
+          shortCodes: () => this.ensureAccount(),
           ...(runtime.native ? { native: runtime.native } : {}),
         })
       case 'remote':
@@ -401,7 +405,9 @@ export class LiveServices {
     const sharingInstall = service === 'sharing' && ownAction === 'install'
     const providerBridgeInstall = service === 'providerBridge' && ownAction === 'install'
     const key =
-      service === 'account' || service === 'remote'
+      service === 'account' ||
+      service === 'remote' ||
+      (service === 'hosting' && ownAction === 'shortCode')
         ? `${service}:${token}`
         : service === 'terminal'
           ? `${service}:${id}`

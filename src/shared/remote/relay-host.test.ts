@@ -13,6 +13,33 @@ afterEach(() => {
 })
 
 describe('RelayHost auth refusal and resume recovery', () => {
+  it('leaves no retry timer when the owner retires a refused grant during the 4401 callback', async () => {
+    const relays = new FakeRelays()
+    const key = await importRelayKey(await newRelaySeed())
+    const id = await relayHostId(key.publicKey)
+    const refused = Promise.withResolvers<void>()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const host = new RelayHost({
+      main: MAIN,
+      id,
+      key,
+      openSocket: relays.openSocket,
+      fetchInfo: relays.fetchInfo,
+      accepted: () => {},
+      changed: () => {},
+      unauthorized: () => {
+        host.stop()
+        refused.resolve()
+      },
+      log,
+    })
+    cleanups.push(() => host.stop())
+    host.start()
+    host.setToken('retired-token')
+    await refused.promise
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('reports unauthorized (4401) and reconnects immediately when a fresh token is supplied', async () => {
     const relays = new FakeRelays()
     const key = await importRelayKey(await newRelaySeed())

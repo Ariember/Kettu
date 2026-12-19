@@ -2119,7 +2119,7 @@ export class LiveNative {
   }
 
   /**
-   * Starts local desktop sharing only when supported, direct hosting is actively listening,
+   * Starts local desktop sharing only with a direct, premium or private hosting route,
    * the official signed component is cryptographically verified on disk against its cached
    * signed manifest, and the user explicitly confirmed this session against the current revision.
    */

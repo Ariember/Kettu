@@ -23,6 +23,7 @@ import { pluginItem } from '@shared/plugins'
 import {
   DEFAULT_SETTINGS,
   isAgentColor,
+  syncLegacyRelayFields,
   type AddedAgent,
   type SettingsFile,
   type HostSettings,
@@ -34,6 +35,7 @@ import {
   hostSettings,
   MAX_MARKET_SERVERS,
   mergeSettings,
+  parseSettingsFile,
   validateSettingsPatch,
   withAddedAgent,
   withAgentColor,
@@ -354,6 +356,33 @@ function checked(patch: unknown) {
   }
 }
 
+// Local hosting has a separate, confirmation-gated service. Never accept these fields
+// from a general settings patch or persist the running listener or discovery requests.
+function hostingPreferences({ remote }: SettingsFile) {
+  const {
+    name,
+    direct,
+    communityRelay,
+    officialRelay,
+    relayOrder,
+    relayMode,
+    ownRelays,
+    discoverable,
+    preventSleep,
+  } = remote
+  return {
+    name,
+    direct,
+    communityRelay,
+    officialRelay,
+    relayOrder,
+    relayMode,
+    ownRelays,
+    discoverable,
+    preventSleep,
+  }
+}
+
 function project(settings: SettingsFile) {
   return Object.fromEntries(
     Object.entries(fields).map(([section, keys]) => {
@@ -602,7 +631,7 @@ export class LiveSettings {
   private revision = 0
   private readonly externalListeners = new Set<(update: ExternalSettingsUpdate) => void>()
   private readonly restoreDisableHandlers = new Set<() => Promise<void>>()
-  private readonly cloudDisableListeners = new Set<() => void>()
+  private readonly cloudListeners = new Set<(enabled: boolean) => void>()
 
   constructor(
     profile: string,
@@ -636,6 +665,19 @@ export class LiveSettings {
     const patch = { ...saved.value }
     delete patch.version
     let next = structuredClone(this.current)
+    const hosting = patch.hosting
+    delete patch.hosting
+    if (hosting !== undefined) {
+      if (!object(hosting)) throw new PreviewError('host_start_failed')
+      const parsed = parseSettingsFile({
+        version: DEFAULT_SETTINGS.version,
+        remoteDirectVersion: 1,
+        remote: hosting,
+      })
+      if (parsed.problems.length) throw new PreviewError('host_start_failed')
+      Object.assign(next.remote, hostingPreferences(parsed.settings))
+      syncLegacyRelayFields(next.remote)
+    }
     let nextDetected = this.detected
     let nextDefaultAgentCustomized = this.defaultAgentCustomized
     let nextHasAgentEdits = this.hasAgentEdits
@@ -802,8 +844,8 @@ export class LiveSettings {
     this.boardView = parsedBoardView
     this.terminalDock = parsedTerminalDock
     this.loaded = true
-    if (prevCloud && !next.cloud.enabled) {
-      this.emitCloudDisable()
+    if (prevCloud !== next.cloud.enabled) {
+      this.emitCloudChange()
     }
   }
 
@@ -847,16 +889,22 @@ export class LiveSettings {
   }
 
   onCloudDisable(listener: () => void): () => void {
-    this.cloudDisableListeners.add(listener)
+    return this.onCloudChange((enabled) => {
+      if (!enabled) listener()
+    })
+  }
+
+  onCloudChange(listener: (enabled: boolean) => void): () => void {
+    this.cloudListeners.add(listener)
     return () => {
-      this.cloudDisableListeners.delete(listener)
+      this.cloudListeners.delete(listener)
     }
   }
 
-  private emitCloudDisable(): void {
-    for (const listener of [...this.cloudDisableListeners]) {
+  private emitCloudChange(): void {
+    for (const listener of [...this.cloudListeners]) {
       try {
-        listener()
+        listener(this.current.cloud.enabled)
       } catch {
         // Never let a listener failure affect a committed settings write.
       }
@@ -1006,6 +1054,10 @@ export class LiveSettings {
     await checkFile(this.file)
     await checkFile(`${this.file}.tmp`)
     const extra: Record<string, unknown> = {}
+    const hosting = hostingPreferences(settings)
+    if (JSON.stringify(hosting) !== JSON.stringify(hostingPreferences(DEFAULT_SETTINGS))) {
+      extra.hosting = hosting
+    }
     if (this.defaultAgentCustomized) extra.defaultAgentCustomized = true
     if (settings.disabledAgents.length > 0) extra.disabledAgents = settings.disabledAgents
     if (Object.keys(settings.startModes).length > 0) extra.startModes = settings.startModes
@@ -1090,8 +1142,8 @@ export class LiveSettings {
     }
     this.current = next
     this.revision += 1
-    if (prevCloud && !next.cloud.enabled) {
-      this.emitCloudDisable()
+    if (prevCloud !== next.cloud.enabled) {
+      this.emitCloudChange()
     }
     if (prevRestore && !next.general.restoreLastSession) {
       await this.runRestoreLastSessionDisableHandlers()
@@ -1246,8 +1298,8 @@ export class LiveSettings {
     }
     this.current = next
     this.revision += 1
-    if (prevCloud && !next.cloud.enabled) {
-      this.emitCloudDisable()
+    if (prevCloud !== next.cloud.enabled) {
+      this.emitCloudChange()
     }
     if (notifyExternal) this.emitExternalChange(next)
     if (prevRestore && !next.general.restoreLastSession) {

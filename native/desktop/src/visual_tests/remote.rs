@@ -221,6 +221,46 @@ pub(super) async fn exercise(
                             ("hosting", "status") => {
                                 app.receive_hosting(id, token, Ok(hosting_snapshot()), window, cx);
                             }
+                            ("hosting", "invite") => {
+                                let mut data = active_hosting(5);
+                                data["pairing"] = json!({
+                                    "codeId": 8, "state": "waiting",
+                                    "expiresAt": crate::hosts_live::incoming::now_unix_ms() + 300_000
+                                });
+                                app.receive_hosting(id, token, Ok(data), window, cx);
+                            }
+                            ("hosting", "display") => {
+                                assert_eq!(data["codeId"], 8);
+                                let expires = app.live_hosts.incoming.snapshot.as_ref().unwrap()
+                                    .pairing.as_ref().unwrap().expires_at;
+                                let link = format!("https://kettu.sh/pair#{}", "testFixture1234_".repeat(44));
+                                app.receive_hosting(id, token, Ok(json!({
+                                    "codeId": 8, "expiresAt": expires, "link": link
+                                })), window, cx);
+                            }
+                            ("hosting", "cancel") => {
+                                assert_eq!(data["codeId"], 8);
+                                app.receive_hosting(id, token, Ok(active_hosting(7)), window, cx);
+                            }
+                            ("hosting", "configure") => {
+                                assert_eq!(data["field"], "move");
+                                assert_eq!(data["slot"], "community");
+                                assert_eq!(data["value"], "official");
+                                assert_eq!(data["confirmed"], true);
+                                let mut next = active_hosting(8);
+                                next["relay"]["pools"].as_array_mut().unwrap().swap(0, 1);
+                                next["relay"]["listed"] = json!(false);
+                                next["relay"]["pools"][1] = json!({
+                                    "slot":"community","enabled":true,"state":"conflict","connected":0,
+                                    "nodes":[{"name":"Singapore","state":"conflict"}]
+                                });
+                                app.receive_hosting(id, token, Ok(next), window, cx);
+                            }
+                            ("hosting", "retryRelay") => {
+                                let mut next = active_hosting(9);
+                                next["relay"]["pools"].as_array_mut().unwrap().swap(0, 1);
+                                app.receive_hosting(id, token, Ok(next), window, cx);
+                            }
                             ("sharing", "status") => {
                                 app.receive_sharing(id, token, Ok(sharing_snapshot()), window, cx);
                             }
@@ -271,7 +311,7 @@ pub(super) async fn exercise(
     })
     .await?;
 
-    // Frame 1: Settings > Remote & access with synthetic online + offline hosts.
+    // Frame 1: Remote control with synthetic online and offline hosts.
     cx.update(|window, cx| {
         view.update(cx, |app, cx| app.open_host_settings(window, cx));
     })?;
@@ -311,6 +351,105 @@ pub(super) async fn exercise(
         assert!(!sharing.show_global_indicator());
     })?;
     frame(path, "remote-settings", cx).await?;
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.receive_hosting(0, 0, Ok(active_hosting(2)), window, cx);
+        })
+    })?;
+    frame(path, "remote-devices", cx).await?;
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            let mut offline = hosting_snapshot();
+            offline["revision"] = json!(3);
+            offline["enabled"] = json!(true);
+            offline["directEnabled"] = json!(false);
+            offline["relay"]["issue"] = json!("signed_out");
+            offline["relay"]["pools"][0]["state"] = json!("unavailable");
+            app.receive_hosting(0, 0, Ok(offline), window, cx);
+            app.create_live_hosting_invite(cx);
+            assert!(app.hosting_dialog_open());
+            assert!(!app.hosting_qr_ready());
+            assert!(!app.live_hosts.incoming.is_busy());
+        })
+    })?;
+    frame(path, "remote-awaiting-connection", cx).await?;
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.receive_hosting(0, 0, Ok(active_hosting(4)), window, cx);
+        })
+    })?;
+    wait_for("render pairing QR", view, cx, Workbench::hosting_qr_ready).await?;
+    frame(path, "remote-pair", cx).await?;
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            let mut snap = active_hosting(6);
+            snap["pairing"] = json!({
+                "state": "confirm", "codeId": 8, "requestId": 1, "name": "Orbit Phone",
+                "kind": "ios", "platform": "iOS 18", "model": "iPhone", "code": "123456"
+            });
+            app.receive_hosting(0, 0, Ok(snap), window, cx);
+            assert!(!app.hosting_qr_ready());
+        })
+    })?;
+    frame(path, "remote-verify", cx).await?;
+    super::input::key("escape", cx).await?;
+    wait_for("cancel phone request", view, cx, |app| {
+        app.live_hosts
+            .incoming
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.revision == 7 && !app.hosting_dialog_open())
+    })
+    .await?;
+    cx.update(|window, cx| {
+        let narrow = view.read(cx).settings.narrow_page;
+        let size = window.viewport_size();
+        window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: gpui::point(size.width * 0.68, size.height * 0.65),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(
+                    gpui::px(0.),
+                    gpui::px(if narrow { -880. } else { -680. }),
+                )),
+                ..Default::default()
+            }),
+            cx,
+        );
+    })?;
+    frame(path, "remote-relays", cx).await?;
+    super::split::drag(
+        super::controls::bounds("hosting-grip-community")?.center(),
+        super::controls::bounds("hosting-grip-official")?.center(),
+        cx,
+    )
+    .await?;
+    wait_for("drag relay to a new position", view, cx, |app| {
+        app.live_hosts.incoming.snapshot.as_ref().is_some_and(|s| {
+            s.revision == 8 && s.relay.pools[0].slot == "official" && !s.relay.listed
+        })
+    })
+    .await?;
+    cx.update(|window, cx| {
+        let size = window.viewport_size();
+        window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: gpui::point(size.width * 0.68, size.height * 0.65),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-200.))),
+                ..Default::default()
+            }),
+            cx,
+        );
+    })?;
+    frame(path, "remote-reconnect", cx).await?;
+    super::controls::hit("hosting-relay-actions", cx).await?;
+    wait_for("reconnect from a relay conflict", view, cx, |app| {
+        app.live_hosts
+            .incoming
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.revision == 9 && s.relay.pools[1].connected > 0 && s.relay.listed)
+    })
+    .await?;
 
     // Frame 2: Remote Desktop hub host picker with online, P2P-only and offline hosts.
     cx.update(|window, cx| {
@@ -434,11 +573,49 @@ fn hosting_snapshot() -> Value {
     json!({
         "revision": 1,
         "state": "off",
+        "name":"Orbit Desktop",
+        "cloud":true,
+        "directEnabled":true,
+        "preventSleep":"off",
+        "relay": {
+            "discoverable":true,"listed":false,"measuring":false,
+            "pools":[
+                {"slot":"community","enabled":true,"state":"off","connected":0,"nodes":[]},
+                {"slot":"official","enabled":false,"state":"off","connected":0,"nodes":[]}
+            ]
+        },
         "plainTextKey": false,
         "addresses": [],
         "devices": [],
         "pairing": null
     })
+}
+
+fn active_hosting(revision: u64) -> Value {
+    let now = crate::hosts_live::incoming::now_unix_ms();
+    let mut data = hosting_snapshot();
+    data["revision"] = json!(revision);
+    data["enabled"] = json!(true);
+    data["state"] = json!("listening");
+    data["configuredPort"] = json!(10086);
+    data["port"] = json!(10086);
+    data["addresses"] = json!(["192.0.2.10:10086", "198.51.100.12:10086"]);
+    data["relay"]["listed"] = json!(true);
+    data["relay"]["pools"][0] = json!({
+        "slot":"community","enabled":true,"state":"connected","connected":2,"rtt":27,
+        "nodes":[
+            {"name":"Singapore","state":"connected","rtt":27},
+            {"name":"Tokyo","state":"connected","rtt":45},
+            {"name":"Frankfurt","state":"standby","rtt":123}
+        ]
+    });
+    data["devices"] = json!([
+        {"id":"phone","name":"Orbit Phone","kind":"ios","platform":"iOS 18","online":true},
+        {"id":"android","name":"Pixel","kind":"android","platform":"Android 15","lastConnectedAt":now-5400000},
+        {"id":"tablet","name":"HUAWEI MatePad 11.5","kind":"harmonyos","platform":"HarmonyOS","lastConnectedAt":now-95000000},
+        {"id":"notebook","name":"Studio","kind":"desktop","platform":"darwin","lastConnectedAt":now-380000000}
+    ]);
+    data
 }
 
 fn access_snapshot() -> Value {

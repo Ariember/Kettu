@@ -95,6 +95,18 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.hosting_dialog_open() {
+            if matches_binding(&event.keystroke, "Esc")
+                || matches_binding(&event.keystroke, "Mod+W")
+            {
+                if !event.is_held {
+                    self.dismiss_hosting_pair(cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.link_key(event, window, cx)
             || self.lightbox_key(event, window, cx)
             || self.onboarding.is_some()

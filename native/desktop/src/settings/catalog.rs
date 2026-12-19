@@ -728,7 +728,7 @@ pub(crate) const CATALOG: &[SearchEntry] = &[
             "Expose encrypted agent host access over LAN, Tailscale, or Kettu relay.",
             "通过局域网、Tailscale 或中继接受已配对手机与电脑的加密连接。",
         ),
-        "qr pairing phone ios android tailscale relay 配对 手机 局域网 远程控制",
+        "qr pairing short code phone ios android tailscale relay 配对 手机 添加设备 局域网 远程控制 远程访问 短码 二维码 扫码",
     ),
     SearchEntry::new(
         "remote-this-computer",
@@ -740,6 +740,39 @@ pub(crate) const CATALOG: &[SearchEntry] = &[
             "查看本机标识并管理已授权的远程客户端设备。",
         ),
         "hostname device revoke 本机 设备名称",
+    ),
+    SearchEntry::new(
+        "remote-prevent-sleep",
+        SectionId::Remote,
+        ("Remote control", "远程控制"),
+        ("Prevent idle sleep", "防止系统空闲休眠"),
+        (
+            "Keep this computer reachable while idle.",
+            "远程访问开启时保持唤醒。",
+        ),
+        "ac power 电源 睡眠 锁屏",
+    ),
+    SearchEntry::new(
+        "remote-discoverable",
+        SectionId::Remote,
+        ("Relay failover", "中继组合与故障切换"),
+        ("Account discovery", "同账号设备发现"),
+        (
+            "Connect via Kettu relay pools or a private relay.",
+            "通过官方或自建中继连接设备。",
+        ),
+        "sponsored premium latency 赞助中继 优质中继 自建中继 中继测速 节点",
+    ),
+    SearchEntry::new(
+        "remote-direct",
+        SectionId::Remote,
+        ("Remote control", "远程控制"),
+        ("Direct connection", "直连"),
+        (
+            "Set the TCP port and check LAN or VPN addresses.",
+            "设置直连端口，查看局域网和 VPN 地址。",
+        ),
+        "tailscale lan 局域网 内网",
     ),
     // Agents
     SearchEntry::new(
@@ -1197,6 +1230,14 @@ pub(crate) fn search_catalog(raw_query: &str, live: bool) -> SearchResults {
 
     let mut hits = Vec::new();
     for entry in CATALOG {
+        if !live
+            && matches!(
+                entry.row_id,
+                "remote-prevent-sleep" | "remote-discoverable" | "remote-direct"
+            )
+        {
+            continue;
+        }
         if live && matches!(entry.row_id, "shortcut-global-toggle") {
             continue;
         }
@@ -1285,5 +1326,37 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
             .any(|win| win.eq_ignore_ascii_case(target))
     } else {
         haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SectionId, search_catalog};
+
+    #[test]
+    fn mobile_pairing_and_relay_searches_point_to_live_controls() {
+        for (query, row) in [
+            ("扫码", "remote-access"),
+            ("short code", "remote-access"),
+            ("中继测速", "remote-discoverable"),
+            ("Prevent idle sleep", "remote-prevent-sleep"),
+            ("直连端口", "remote-direct"),
+        ] {
+            assert!(
+                search_catalog(query, true)
+                    .hits
+                    .iter()
+                    .any(|hit| hit.section == SectionId::Remote && hit.row_id == row),
+                "missing {query}"
+            );
+        }
+        for query in ["中继测速", "Prevent idle sleep", "直连端口"] {
+            assert!(
+                !search_catalog(query, false)
+                    .hits
+                    .iter()
+                    .any(|hit| hit.section == SectionId::Remote)
+            );
+        }
     }
 }

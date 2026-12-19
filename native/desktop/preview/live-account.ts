@@ -6,6 +6,12 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual, promisify } from 'node:util'
 import type { AccountStatus } from '@shared/account'
 import type { HostEvent } from '@shared/agent-host'
+import { parseAccountRelayGroups, relayTokenGroups, type RelayGroup } from '@shared/remote/relay'
+import {
+  createShortPairingCode,
+  revokeShortPairingCode,
+  type ShortPairingCode,
+} from '@shared/remote/short-pairing'
 import { version } from '../../../package.json'
 import { privateFolder } from '../../../src/daemon/key'
 import { Account, NotSignedIn } from '../../../src/host-services/account'
@@ -649,6 +655,41 @@ export class AccountService {
     return this.enabled() && !this.saving && this.busy !== 'sign-out'
   }
 
+  async issuePairingCode(
+    link: string,
+    expiresAt: number,
+    signal: AbortSignal,
+  ): Promise<ShortPairingCode | null> {
+    if (!this.enabled()) throw new PreviewError('operation_restricted')
+    // A direct-only host may not have opened the account page or requested
+    // a relay grant yet. Load the local account before choosing the request.
+    const account = await this.ensureLoadedAccount()
+    if (signal.aborted || !this.enabled()) throw new PreviewError('operation_restricted')
+    if (!account) throw new PreviewError('request_failed')
+    const issue = (token?: string) =>
+      createShortPairingCode({
+        link,
+        expiresAt,
+        signal,
+        base: ACCOUNT_URL,
+        token,
+        fetch: (url, init) => {
+          if (signal.aborted || !this.enabled()) throw new PreviewError('operation_restricted')
+          return this.request(url, { ...init, redirect: 'error' })
+        },
+      })
+    return this.relayAccountId() ? this.withAccessToken(issue, () => false) : issue()
+  }
+
+  revokePairingCode(code: string): Promise<void> {
+    if (!this.enabled()) return Promise.resolve()
+    return revokeShortPairingCode({
+      code,
+      base: ACCOUNT_URL,
+      fetch: (url, init) => this.request(url, { ...init, redirect: 'error' }),
+    })
+  }
+
   relayAccountId(): string | null {
     if (!this.relayAvailable() || !this.account) return null
     if (this.account.status().state !== 'signed-in') return null
@@ -664,21 +705,23 @@ export class AccountService {
     }
   }
 
-  async relayGrant(): Promise<{ account: string; token: string; expiresAt: number }> {
+  async relayGrant(): Promise<{
+    account: string
+    token: string
+    expiresAt: number
+    groups: RelayGroup[]
+  }> {
     if (!this.relayAvailable()) {
       throw new PreviewError('operation_restricted')
     }
-    const account =
-      this.account ??
-      (await (this.loading ??= this.load().catch(() => {
-        this.loading = undefined
-        return undefined
-      })))
+    const account = await this.ensureLoadedAccount()
     if (!this.relayAvailable()) {
       throw new PreviewError('operation_restricted')
     }
     if (!account) {
-      throw new PreviewError('operation_restricted')
+      if (!isAbsolute(this.ctx.profile)) throw new PreviewError('operation_restricted')
+      await checkStore(accountFile(this.ctx.profile))
+      throw new PreviewError('request_failed')
     }
     const accountId = this.relayAccountId()
     if (!accountId || this.account !== account) {
@@ -700,10 +743,6 @@ export class AccountService {
       if (this.account !== account || this.relayAccountId() !== accountId) {
         throw new PreviewError('auth_required')
       }
-      const groups = result.relayGroups ?? account.knownRelayGroups()
-      if (groups && !groups.includes('official')) {
-        throw new PreviewError('operation_restricted')
-      }
       if (
         typeof result.token !== 'string' ||
         result.token.length === 0 ||
@@ -716,6 +755,10 @@ export class AccountService {
         account: accountId,
         token: result.token,
         expiresAt: result.expiresAt,
+        // Free accounts use the community pool. Only an explicit entitlement enables premium.
+        groups: parseAccountRelayGroups(result.relayGroups) ??
+          relayTokenGroups(result.token) ??
+          account.knownRelayGroups() ?? ['community'],
       }
     } catch (error) {
       if (error instanceof PreviewError) throw error

@@ -1,6 +1,6 @@
 //! Compact GPUI views for local desktop sharing:
 //! 1. Settings › Remote section (`render_live_sharing_section`) with explicit install/start risk
-//!    confirmations, separated from direct hosting listening and session invitations.
+//!    confirmations, separate from remote access and session invitations.
 //! 2. Root-level global active sharing indicator + immediate Stop button (`render_live_sharing_indicator`).
 use gpui::{
     AnyElement, BoxShadow, Context, Div, ElementId, FontWeight, Hsla, MouseButton, Role,
@@ -189,8 +189,8 @@ fn status_detail(t: Theme, snapshot: &Snapshot) -> String {
             .to_owned(),
         SharingPhase::Ready => t
             .tr(
-                "Paired devices connected over direct hosting can now view and control this desktop. No viewers connected yet.",
-                "当前直连会话中的已配对设备现在可以查看和控制本机桌面，暂未有查看者连入。",
+                "Paired devices can view and control this desktop. No viewers connected yet.",
+                "已配对设备可以查看和控制本机桌面，暂时没有设备在查看。",
             )
             .to_owned(),
         SharingPhase::Sharing => {
@@ -241,20 +241,20 @@ fn status_detail(t: Theme, snapshot: &Snapshot) -> String {
                 .to_owned()
             } else if !snapshot.listening {
                 t.tr(
-                    "Local direct hosting is off. Enable direct hosting above before starting desktop sharing.",
-                    "本机直连监听未开启，请先在上方开启直连监听，再单独开启桌面共享。",
+                    "Enable direct access or connect a premium or private relay before starting desktop sharing.",
+                    "请先开启直连，或连接优质中继或自建中继，再单独开启桌面共享。",
                 )
                 .to_owned()
             } else if !snapshot.permissions_ready {
                 t.tr(
-                    "Installed and direct hosting is listening, but system screen recording or accessibility permissions still need approval.",
-                    "组件已安装且直连监听已开启，但仍需授予系统录屏或辅助功能权限。",
+                    "The component is installed. Grant screen recording and accessibility permissions in system settings.",
+                    "组件已安装，还需授予系统录屏或辅助功能权限。",
                 )
                 .to_owned()
             } else {
                 t.tr(
-                    "Off by default. Enabling allows paired direct-host devices to view and control this desktop for this session only.",
-                    "默认关闭。开启后本次允许已配对的直连设备查看和控制本机桌面，重启不保留。",
+                    "Allow paired devices to view and control this desktop for the current session only.",
+                    "默认关闭。开启后仅在本次会话中允许已配对设备查看和控制本机桌面。",
                 )
                 .to_owned()
             }
@@ -288,8 +288,8 @@ fn render_confirm_card(
                 "本次允许已配对的设备查看和控制本机桌面？",
             ),
             t.tr(
-                "This session only: paired devices connected over direct hosting can view your screen and control mouse/keyboard input. No background recording, not persisted across restarts, and you can stop immediately at any time.",
-                "仅限本次会话：当前直连中的已配对设备将可以查看屏幕并控制键鼠输入。不进行后台录制、重启自动关闭，且可随时在全局指示条一键立即停止。",
+                "Paired devices can view your screen and control your mouse and keyboard over direct connections, premium relays and private relays. Sharing stops on exit. You can stop it at any time.",
+                "已配对设备可通过直连、优质中继或自建中继查看屏幕并控制键鼠。退出应用会自动关闭共享，也可随时在全局指示条停止。",
             ),
             t.tr("Allow & share", "本次允许并共享"),
             Tone::Danger,
@@ -399,8 +399,8 @@ impl Workbench {
                         .text_color(t.c("shell-muted"))
                         .child(SharedString::from(
                             t.tr(
-                                "Separate from session invitations: explicitly allow paired direct-host devices to view and control this desktop for the current session only.",
-                                "独立于会话邀请：在直连监听开启后，按次显式允许已配对设备查看和控制本机桌面，重启自动关闭。",
+                                "Desktop sharing requires separate approval for each session. The sponsored relay pool cannot carry desktop video.",
+                                "桌面共享需在每次会话中单独授权。赞助中继池不承载桌面视频。",
                             )
                             .to_owned(),
                         )),
@@ -561,12 +561,7 @@ impl Workbench {
             )
             .into_any_element()
         } else if !snapshot.listening {
-            pill(
-                t,
-                Tone::Neutral,
-                t.tr("Requires direct hosting", "需先开启直连监听"),
-            )
-            .into_any_element()
+            pill(t, Tone::Neutral, t.tr("No video route", "暂无可用视频线路")).into_any_element()
         } else {
             action_btn(
                 t,

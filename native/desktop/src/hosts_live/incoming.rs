@@ -1,8 +1,8 @@
-//! Opt-in local direct hosting & inbound invitation state (`service = "hosting"`).
-//! Off by default on every launch; starts only after explicit user confirmation (`confirmed: true`).
-//! Direct-only (no relay, no auto-approval, no reverse/terminal/host-admin RPC).
-//! Invite links are fetched only on explicit copy click, written once to the system clipboard,
-//! and never stored in `State`, logs, or UI.
+//! Session-scoped hosting and mobile pairing. The full invitation only crosses
+//! the private channel for QR rendering or an explicit clipboard copy.
+mod pair;
+mod pools;
+mod power;
 mod view;
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,6 +39,11 @@ pub(crate) struct PairedDevice {
     pub(crate) platform: String,
     #[serde(default)]
     pub(crate) online: bool,
+    #[serde(default)]
+    pub(crate) kind: String,
+    pub(crate) model: Option<String>,
+    pub(crate) last_connected_at: Option<i64>,
+    pub(crate) added_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -54,7 +59,12 @@ pub(crate) enum InviteState {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct IncomingPairing {
     pub(crate) code_id: u64,
+    pub(crate) request_id: Option<u64>,
     pub(crate) state: InviteState,
+    #[serde(default)]
+    link_revision: u64,
+    #[serde(default)]
+    approved: bool,
     #[serde(default)]
     pub(crate) expires_at: Option<i64>,
     #[serde(default)]
@@ -63,13 +73,71 @@ pub(crate) struct IncomingPairing {
     pub(crate) platform: Option<String>,
     #[serde(default)]
     pub(crate) code: Option<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) known: bool,
     #[serde(default)]
     pub(crate) reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct Discovery {
+    pub request_id: u64,
+    pub name: String,
+    pub platform: String,
+    pub kind: String,
+    pub code: String,
+    pub device_confirmed: bool,
+    pub approved: bool,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct RelayNode {
+    pub name: String,
+    pub state: String,
+    pub rtt: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct RelayPool {
+    pub slot: String,
+    pub name: Option<String>,
+    pub enabled: bool,
+    pub state: String,
+    pub connected: usize,
+    pub rtt: Option<u32>,
+    pub nodes: Vec<RelayNode>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct Relay {
+    pub pools: Vec<RelayPool>,
+    pub issue: Option<String>,
+    pub discoverable: bool,
+    pub listed: bool,
+    pub measuring: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub cloud: bool,
+    #[serde(default)]
+    pub direct_enabled: bool,
+    pub configured_port: Option<u16>,
+    #[serde(default)]
+    pub prevent_sleep: String,
+    #[serde(default)]
+    pub relay: Relay,
+    pub discovery: Option<Discovery>,
     pub(crate) revision: u64,
     pub(crate) state: HostState,
     #[serde(default)]
@@ -87,6 +155,33 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    fn relayed(&self) -> bool {
+        self.relay
+            .pools
+            .iter()
+            .any(|pool| pool.enabled && pool.connected > 0)
+    }
+    fn can_invite(&self) -> bool {
+        self.enabled
+            && (self.relayed() || self.state == HostState::Listening && !self.addresses.is_empty())
+    }
+    fn waiting(&self, id: u64, now: i64) -> bool {
+        self.enabled
+            && self.pairing.as_ref().is_some_and(|p| {
+                p.code_id == id
+                    && p.state == InviteState::Waiting
+                    && p.expires_at.is_some_and(|t| t > now)
+            })
+    }
+
+    fn current_link(&self, id: u64, revision: u64, now: i64) -> bool {
+        self.waiting(id, now)
+            && self
+                .pairing
+                .as_ref()
+                .is_some_and(|p| p.link_revision == revision)
+    }
+
     pub(crate) fn device(&self, device_id: &str) -> Option<&PairedDevice> {
         self.devices.iter().find(|d| d.id == device_id)
     }
@@ -95,6 +190,8 @@ impl Snapshot {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CopyLinkReply {
+    #[serde(default)]
+    link_revision: u64,
     code_id: u64,
     link: String,
     expires_at: i64,
@@ -124,11 +221,7 @@ impl PendingRevoke {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ActionNotice {
-    ListeningStarted,
-    ListeningStopped,
     InviteCopied,
-    DeviceApproved(String),
-    DeviceRejected(String),
     DeviceRevoked(String),
 }
 
@@ -136,6 +229,10 @@ pub(crate) enum ActionNotice {
 enum PendingKind {
     Load,
     Mutation(Option<ActionNotice>),
+    SaveName(String),
+    SavePort(String),
+    Invite,
+    Display { code_id: u64 },
     Copy { code_id: u64 },
 }
 
@@ -149,6 +246,7 @@ enum ReceiveOutcome {
     Ignored,
     Updated,
     WriteClipboard(String),
+    RenderQr(CopyLinkReply),
 }
 
 #[derive(Default)]
@@ -159,9 +257,22 @@ pub(crate) struct State {
     pub(crate) last_error: Option<String>,
     pub(crate) last_notice: Option<ActionNotice>,
     pub(crate) confirm_start: bool,
+    invite_after_start: bool,
     pub(crate) port_error: bool,
     pub(crate) confirm_revoke: Option<PendingRevoke>,
     pub(crate) port_input: Option<Entity<InputState>>,
+    name_input: Option<Entity<InputState>>,
+    name_error: bool,
+    expanded_device: Option<String>,
+    expanded_pool: Option<String>,
+    remove_pool: Option<String>,
+    add_pool: bool,
+    show_sharing: bool,
+    device_page: usize,
+    copied_address: Option<String>,
+    power: power::Inhibitor,
+    power_task: Option<gpui::Task<()>>,
+    pair: pair::Panel,
     inputs_locale_zh: Option<bool>,
     subscriptions: Vec<Subscription>,
 }
@@ -200,16 +311,26 @@ impl State {
             Some(pending.kind)
         };
 
-        if let Some(PendingKind::Copy { code_id }) = pending_kind {
+        if let Some(PendingKind::Display { code_id } | PendingKind::Copy { code_id }) = pending_kind
+        {
+            let display = matches!(pending_kind, Some(PendingKind::Display { .. }));
             return match result {
                 Ok(data) => match serde_json::from_value::<CopyLinkReply>(data) {
                     Ok(reply) if reply.code_id == code_id => {
                         if reply.expires_at <= now_ms {
                             self.record_error("invite_expired".to_owned());
                             ReceiveOutcome::Updated
+                        } else if !self.pair.open
+                            || !self.snapshot.as_ref().is_some_and(|s| {
+                                s.current_link(code_id, reply.link_revision, now_ms)
+                            })
+                        {
+                            ReceiveOutcome::Updated
                         } else if validate_pairing_link(&reply.link).is_err() {
                             self.record_error("request_failed".to_owned());
                             ReceiveOutcome::Updated
+                        } else if display {
+                            ReceiveOutcome::RenderQr(reply)
                         } else {
                             self.last_error = None;
                             self.last_notice = Some(ActionNotice::InviteCopied);
@@ -259,6 +380,9 @@ impl State {
             };
         }
 
+        if token != 0 {
+            self.last_error = None;
+        }
         self.apply_snapshot(snapshot, completed_notice);
         ReceiveOutcome::Updated
     }
@@ -278,27 +402,35 @@ impl State {
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, notice: Option<ActionNotice>) {
-        if snapshot.state == HostState::Listening {
+        if let Some(old) = &self.snapshot {
+            if old.pairing.as_ref().map(|p| p.link_revision)
+                != snapshot.pairing.as_ref().map(|p| p.link_revision)
+            {
+                self.pair.clear_code();
+                if matches!(self.last_notice, Some(ActionNotice::InviteCopied)) {
+                    self.last_notice = None;
+                }
+            }
+            if snapshot.relay.pools.len() > old.relay.pools.len() {
+                self.add_pool = false;
+            }
+            if snapshot.addresses != old.addresses {
+                self.copied_address = None;
+            }
+        }
+        self.pair.sync(&snapshot);
+        if snapshot.enabled || snapshot.state == HostState::Listening {
             self.confirm_start = false;
-            self.port_error = false;
         }
         if let Some(confirm) = &self.confirm_revoke
             && !confirm.still_valid_for(&snapshot)
         {
             self.confirm_revoke = None;
         }
-        let effective_notice = if snapshot.state == HostState::Failed
-            && matches!(notice, Some(ActionNotice::ListeningStarted))
-        {
-            None
-        } else {
-            notice
-        };
         self.snapshot = Some(snapshot);
         self.failed = false;
-        self.last_error = None;
-        if effective_notice.is_some() {
-            self.last_notice = effective_notice;
+        if notice.is_some() {
+            self.last_notice = notice;
         }
     }
 }
@@ -307,6 +439,10 @@ pub(crate) fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn valid_verification_code(code: &str) -> bool {
+    code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub(crate) fn parse_optional_port(raw: &str) -> Result<Option<u16>, ()> {
@@ -318,7 +454,7 @@ pub(crate) fn parse_optional_port(raw: &str) -> Result<Option<u16>, ()> {
         return Err(());
     }
     match trimmed.parse::<u16>() {
-        Ok(port) if port >= 1 => Ok(Some(port)),
+        Ok(port) if port >= 1024 => Ok(Some(port)),
         _ => Err(()),
     }
 }
@@ -357,8 +493,8 @@ pub(crate) fn fail_reason_message(t: Theme, reason: FailReason, port: Option<u16
             .to_owned(),
         FailReason::Other => t
             .tr(
-                "Could not start the local direct listener. Remote devices cannot connect to this computer right now.",
-                "未能启动本机直连监听，其他设备当前无法连接这台电脑。",
+                "Could not start the TCP listener. Check your network and try again.",
+                "直连端口监听失败，请检查网络后重试。",
             )
             .to_owned(),
     }
@@ -384,8 +520,8 @@ pub(crate) fn void_reason_message(t: Theme, reason: Option<&str>) -> &'static st
             "此邀请已被新邀请替换。",
         ),
         Some("stopped") => t.tr(
-            "Direct hosting stopped, so this invite is no longer active.",
-            "本机直连监听已停止，原邀请已失效。",
+            "Access or connection settings changed. Create a new invite.",
+            "远程访问或连接设置已更改，请重新生成邀请。",
         ),
         _ => t.tr(
             "This invite is no longer active. Create a new invite to pair a device.",
@@ -397,8 +533,8 @@ pub(crate) fn void_reason_message(t: Theme, reason: Option<&str>) -> &'static st
 pub(crate) fn safe_error_message(t: Theme, code: &str) -> &'static str {
     match code {
         "invite_expired" => t.tr(
-            "That invite already expired before copying. Create a new invite.",
-            "该邀请在复制前已过期，请重新生成邀请。",
+            "That invitation has expired. Create a new one.",
+            "该邀请已过期，请重新生成邀请。",
         ),
         "conflict" => t.tr(
             "Local hosting state changed before your action completed. Refresh and try again.",
@@ -413,20 +549,24 @@ pub(crate) fn safe_error_message(t: Theme, code: &str) -> &'static str {
             "另一项本机托管操作正在进行中，请稍候。",
         ),
         "invalid_request" | "unexpected_field" => t.tr(
-            "The hosting request could not be validated. Check the port and try again.",
-            "请求校验未通过，请检查端口输入后重试。",
+            "Check the name, port or relay link and try again.",
+            "请检查设备名、端口或中继链接后重试。",
+        ),
+        "auth_required" => t.tr(
+            "The relay refused its access key. Copy a current relay link and try again.",
+            "中继拒绝了访问密钥，请复制最新的中继链接后重试。",
         ),
         "operation_restricted" | "unsupported_op" | "agent_unavailable" => t.tr(
-            "Local direct hosting is unavailable in this session.",
-            "当前会话不可用本机直连托管功能。",
+            "This operation is unavailable. Check your connections and secure storage.",
+            "当前操作不可用，请检查连接和系统安全存储。",
         ),
         "host_start_failed" => t.tr(
-            "Could not load this computer’s device identity key for direct hosting.",
-            "无法加载本机身份密钥，未能启动直连托管。",
+            "Could not start remote access. Check the identity store and connection settings.",
+            "无法启动远程访问，请检查本机身份存储和连接设置。",
         ),
         _ => t.tr(
             "Could not complete the local hosting request.",
-            "无法完成该本机直连托管请求。",
+            "无法完成远程访问操作。",
         ),
     }
 }
@@ -441,7 +581,8 @@ pub(crate) fn device_platform_label(platform: &str) -> &str {
 
 pub(crate) fn device_platform_icon(platform: &str) -> &'static str {
     match platform {
-        "ios" | "android" => "SmartPhone01Icon",
+        "ios" => "AppleMark",
+        "android" | "harmonyos" | "mobile" => "SmartPhone01Icon",
         other => super::platform_icon(other),
     }
 }
@@ -486,40 +627,150 @@ impl Workbench {
         self.request_hosting(json!({ "action": "status" }), PendingKind::Load, cx);
     }
 
-    pub(crate) fn ensure_live_hosting_inputs(
+    fn sync_hosting_inputs(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+        previous: Option<(String, Option<u16>)>,
+        saved: Option<PendingKind>,
     ) {
+        let state = &mut self.live_hosts.incoming;
+        let Some(s) = &state.snapshot else { return };
         let t = self.theme;
-        let ph = t.tr("Optional port (default)", "选填端口（默认）");
-        if self.live_hosts.incoming.inputs_locale_zh != Some(t.zh) {
-            self.live_hosts.incoming.inputs_locale_zh = Some(t.zh);
-            if let Some(ent) = &self.live_hosts.incoming.port_input {
-                ent.update(cx, |s, cx| s.set_placeholder(ph, window, cx));
+        let placeholder = t.tr("Automatic", "自动选择");
+        if state.inputs_locale_zh != Some(t.zh) {
+            state.inputs_locale_zh = Some(t.zh);
+            if let Some(input) = &state.port_input {
+                input.update(cx, |v, cx| v.set_placeholder(placeholder, window, cx));
             }
         }
-        if self.live_hosts.incoming.port_input.is_none() {
-            let ent = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-            let sub = cx.subscribe_in(
+        let port = s.configured_port.map(|p| p.to_string()).unwrap_or_default();
+        if let Some(ent) = &state.port_input {
+            let input = ent.read(cx);
+            let restore = match &saved {
+                Some(PendingKind::SavePort(raw)) => input.value().as_str() == raw,
+                _ => previous.as_ref().is_some_and(|(_, p)| {
+                    *p != s.configured_port
+                        && input.value().as_str() == p.map(|n| n.to_string()).unwrap_or_default()
+                }),
+            };
+            if restore && !input.is_composing() {
+                state.port_error = false;
+                ent.update(cx, |input, cx| input.set_value(port, window, cx));
+            }
+        } else {
+            let ent = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(port)
+            });
+            state.subscriptions.push(cx.subscribe_in(
                 &ent,
                 window,
-                |this, state, event: &InputEvent, _window, cx| match event {
+                |app, input, ev: &InputEvent, _, cx| match ev {
                     InputEvent::Change => {
-                        if this.live_hosts.incoming.port_error {
-                            this.live_hosts.incoming.port_error = false;
-                            cx.notify();
-                        }
+                        app.live_hosts.incoming.port_error = false;
+                        cx.notify();
                     }
-                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
-                        this.confirm_start_live_hosting(cx);
+                    InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => {
+                        app.save_hosting_port(cx)
                     }
                     _ => {}
                 },
-            );
-            self.live_hosts.incoming.subscriptions.push(sub);
-            self.live_hosts.incoming.port_input = Some(ent);
+            ));
+            state.port_input = Some(ent);
         }
+        let name = s.name.clone();
+        if let Some(ent) = &state.name_input {
+            let input = ent.read(cx);
+            let restore = match &saved {
+                Some(PendingKind::SaveName(raw)) => input.value().as_str() == raw,
+                _ => previous
+                    .as_ref()
+                    .is_some_and(|(n, _)| n != &name && input.value().as_str() == n),
+            };
+            if restore && !input.is_composing() {
+                state.name_error = false;
+                ent.update(cx, |input, cx| input.set_value(name, window, cx));
+            }
+        } else {
+            let ent = cx.new(|cx| InputState::new(window, cx).default_value(name));
+            state.subscriptions.push(cx.subscribe_in(
+                &ent,
+                window,
+                |app, input, ev: &InputEvent, _, cx| match ev {
+                    InputEvent::Change => {
+                        app.live_hosts.incoming.name_error = false;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => {
+                        app.save_hosting_name(cx)
+                    }
+                    _ => {}
+                },
+            ));
+            state.name_input = Some(ent);
+        }
+    }
+
+    fn configure_hosting(
+        &mut self,
+        field: &str,
+        value: Value,
+        slot: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.live_hosts.incoming;
+        if state.is_busy() || state.snapshot.is_none() {
+            return;
+        }
+        state.last_notice = None;
+        state.confirm_revoke = None;
+        let mut data = json!({"action":"configure","field":field,"value":value,"confirmed":true});
+        if let Some(slot) = slot {
+            data["slot"] = json!(slot);
+        }
+        let pending = match (field, &state.name_input, &state.port_input) {
+            ("name", Some(input), _) => PendingKind::SaveName(input.read(cx).value().to_string()),
+            ("port", _, Some(input)) => PendingKind::SavePort(input.read(cx).value().to_string()),
+            _ => PendingKind::Mutation(None),
+        };
+        self.request_hosting(data, pending, cx);
+    }
+
+    fn save_hosting_port(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.live_hosts.incoming;
+        let Some(input) = &state.port_input else {
+            return;
+        };
+        if input.read(cx).is_composing() || state.is_busy() {
+            return;
+        }
+        let Ok(Some(port)) = parse_optional_port(&input.read(cx).value()) else {
+            state.port_error = true;
+            cx.notify();
+            return;
+        };
+        state.port_error = false;
+        self.configure_hosting("port", json!(port), None, cx);
+    }
+
+    fn save_hosting_name(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.live_hosts.incoming;
+        let Some(input) = &state.name_input else {
+            return;
+        };
+        if input.read(cx).is_composing() || state.is_busy() {
+            return;
+        }
+        let name = input.read(cx).value().trim().to_owned();
+        if name.chars().count() > 64 || name.chars().any(char::is_control) {
+            state.name_error = true;
+            cx.notify();
+            return;
+        }
+        state.name_error = false;
+        self.configure_hosting("name", json!((!name.is_empty()).then_some(name)), None, cx);
     }
 
     pub(crate) fn open_start_live_hosting_confirm(&mut self, cx: &mut Context<Self>) {
@@ -527,6 +778,7 @@ impl Workbench {
             return;
         }
         self.live_hosts.incoming.confirm_start = true;
+        self.live_hosts.incoming.invite_after_start = false;
         self.live_hosts.incoming.confirm_revoke = None;
         self.live_hosts.incoming.port_error = false;
         self.live_hosts.incoming.last_error = None;
@@ -536,6 +788,7 @@ impl Workbench {
     pub(crate) fn cancel_start_live_hosting(&mut self, cx: &mut Context<Self>) {
         if self.live_hosts.incoming.confirm_start {
             self.live_hosts.incoming.confirm_start = false;
+            self.live_hosts.incoming.invite_after_start = false;
             self.live_hosts.incoming.port_error = false;
             cx.notify();
         }
@@ -566,11 +819,7 @@ impl Workbench {
             return;
         };
         self.live_hosts.incoming.port_error = false;
-        self.request_hosting(
-            start_payload(port),
-            PendingKind::Mutation(Some(ActionNotice::ListeningStarted)),
-            cx,
-        );
+        self.request_hosting(start_payload(port), PendingKind::Mutation(None), cx);
     }
 
     pub(crate) fn stop_live_hosting(&mut self, cx: &mut Context<Self>) {
@@ -578,33 +827,28 @@ impl Workbench {
             return;
         }
         self.live_hosts.incoming.confirm_start = false;
+        self.live_hosts.incoming.invite_after_start = false;
         self.live_hosts.incoming.confirm_revoke = None;
-        self.request_hosting(
-            json!({ "action": "stop" }),
-            PendingKind::Mutation(Some(ActionNotice::ListeningStopped)),
-            cx,
-        );
+        self.request_hosting(json!({ "action": "stop" }), PendingKind::Mutation(None), cx);
     }
 
     pub(crate) fn create_live_hosting_invite(&mut self, cx: &mut Context<Self>) {
-        if self.live_hosts.incoming.is_busy() {
+        let state = &mut self.live_hosts.incoming;
+        if state.is_busy() {
             return;
         }
-        if !self
-            .live_hosts
-            .incoming
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.state == HostState::Listening)
-        {
+        let Some(snapshot) = state.snapshot.as_ref().filter(|s| s.enabled) else {
+            return;
+        };
+        state.confirm_revoke = None;
+        state.pair.begin();
+        state.last_notice = None;
+        if !snapshot.can_invite() {
+            state.pair.awaiting_route = true;
+            cx.notify();
             return;
         }
-        self.live_hosts.incoming.confirm_revoke = None;
-        self.request_hosting(
-            json!({ "action": "invite" }),
-            PendingKind::Mutation(None),
-            cx,
-        );
+        self.request_hosting(json!({ "action": "invite" }), PendingKind::Invite, cx);
     }
 
     pub(crate) fn copy_live_hosting_invite(&mut self, code_id: u64, cx: &mut Context<Self>) {
@@ -655,35 +899,32 @@ impl Workbench {
     pub(crate) fn answer_live_hosting_invite(
         &mut self,
         code_id: u64,
+        request_id: u64,
         accept: bool,
         cx: &mut Context<Self>,
     ) {
         if self.live_hosts.incoming.is_busy() {
             return;
         }
-        let Some(device_name) = self
+        if !self
             .live_hosts
             .incoming
             .snapshot
             .as_ref()
             .and_then(|s| s.pairing.as_ref())
-            .filter(|p| p.code_id == code_id && p.state == InviteState::Confirm)
-            .map(|p| {
-                p.name
-                    .clone()
-                    .unwrap_or_else(|| self.theme.tr("device", "设备").to_owned())
+            .is_some_and(|p| {
+                p.code_id == code_id
+                    && p.request_id == Some(request_id)
+                    && p.state == InviteState::Confirm
+                    && !p.approved
+                    && (!accept || p.code.as_deref().is_some_and(valid_verification_code))
             })
-        else {
+        {
             return;
-        };
-        let notice = if accept {
-            ActionNotice::DeviceApproved(device_name)
-        } else {
-            ActionNotice::DeviceRejected(device_name)
-        };
+        }
         self.request_hosting(
-            json!({ "action": "answer", "codeId": code_id, "accept": accept }),
-            PendingKind::Mutation(Some(notice)),
+            json!({ "action": "answer", "codeId": code_id, "requestId": request_id, "accept": accept }),
+            PendingKind::Mutation(None),
             cx,
         );
     }
@@ -774,22 +1015,44 @@ impl Workbench {
         id: usize,
         token: u32,
         result: Result<Value, String>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.receive_hosting_short(id, token, &result, cx) {
+            return;
+        }
+        // Only normalize the value the user submitted. A relay latency update
+        // or a late acknowledgement must not replace a newer draft.
+        let saved = self
+            .live_hosts
+            .incoming
+            .pending
+            .as_ref()
+            .filter(|pending| pending.id == id && pending.token == token && result.is_ok())
+            .map(|pending| pending.kind.clone());
+        let previous = self
+            .live_hosts
+            .incoming
+            .snapshot
+            .as_ref()
+            .map(|s| (s.name.clone(), s.configured_port));
         match self
             .live_hosts
             .incoming
             .receive(id, token, now_unix_ms(), result)
         {
-            ReceiveOutcome::Ignored => {}
+            ReceiveOutcome::Ignored => return,
             ReceiveOutcome::Updated => cx.notify(),
+            ReceiveOutcome::RenderQr(reply) => self.prepare_hosting_qr(reply, cx),
             ReceiveOutcome::WriteClipboard(link) => {
                 // Write directly to clipboard once without persisting link anywhere in State or UI.
                 cx.write_to_clipboard(ClipboardItem::new_string(link));
                 cx.notify();
             }
         }
+        self.sync_hosting_inputs(window, cx, previous, saved);
+        self.sync_hosting_power(cx);
+        self.sync_hosting_panel(window, cx);
     }
 }
 
@@ -829,6 +1092,8 @@ mod tests {
         assert_eq!(parse_optional_port(""), Ok(None));
         assert_eq!(parse_optional_port("44123"), Ok(Some(44123)));
         assert_eq!(parse_optional_port("0"), Err(()));
+        assert_eq!(parse_optional_port("1023"), Err(()));
+        assert_eq!(parse_optional_port("1024"), Ok(Some(1024)));
         assert_eq!(parse_optional_port("70000"), Err(()));
 
         let snap: Snapshot = serde_json::from_value(sample_snapshot(2, "listening")).unwrap();
@@ -849,6 +1114,73 @@ mod tests {
         );
         let newer: Snapshot = serde_json::from_value(sample_snapshot(3, "listening")).unwrap();
         assert!(!confirm.still_valid_for(&newer));
+    }
+
+    #[test]
+    fn relay_only_pairing_displays_only_the_current_invitation() {
+        let mut state = State::default();
+        let mut data = sample_snapshot(4, "off");
+        data["enabled"] = json!(true);
+        data["addresses"] = json!([]);
+        data["relay"] = json!({"pools":[{"slot":"community","enabled":true,"state":"connected","connected":1,"nodes":[]}],"measuring":false,"discoverable":true,"listed":true});
+        data["pairing"] = json!({"state":"waiting","codeId":8,"expiresAt":10000});
+        state.apply_snapshot(serde_json::from_value(data).unwrap(), None);
+        assert!(state.snapshot.as_ref().unwrap().can_invite());
+        state.pair.begin();
+        let reply = json!({"link":format!("https://kettu.sh/pair#{}", "B".repeat(160)),"codeId":8,"expiresAt":10000});
+        let request = |state: &mut State, kind: PendingKind| {
+            state.pending = Some(Pending {
+                id: 0,
+                token: 3,
+                kind,
+            });
+            state.receive(0, 3, 9900, Ok(reply.clone()))
+        };
+        assert!(matches!(
+            request(&mut state, PendingKind::Display { code_id: 8 }),
+            ReceiveOutcome::RenderQr(_)
+        ));
+        assert!(matches!(
+            request(&mut state, PendingKind::Copy { code_id: 8 }),
+            ReceiveOutcome::WriteClipboard(_)
+        ));
+        state.pair.open = false;
+        assert!(matches!(
+            request(&mut state, PendingKind::Copy { code_id: 8 }),
+            ReceiveOutcome::Updated
+        ));
+        state.pair.begin();
+        // Authorization can replace a LAN-only link while keeping the same code.
+        let old = state.snapshot.as_mut().unwrap().pairing.as_mut().unwrap();
+        old.link_revision += 1;
+        assert!(matches!(
+            request(&mut state, PendingKind::Display { code_id: 8 }),
+            ReceiveOutcome::Updated
+        ));
+        assert!(matches!(
+            request(&mut state, PendingKind::Copy { code_id: 8 }),
+            ReceiveOutcome::Updated
+        ));
+        state
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .pairing
+            .as_mut()
+            .unwrap()
+            .link_revision = 0;
+        state
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .pairing
+            .as_mut()
+            .unwrap()
+            .code_id = 9;
+        assert!(matches!(
+            request(&mut state, PendingKind::Display { code_id: 8 }),
+            ReceiveOutcome::Updated
+        ));
     }
 
     #[test]

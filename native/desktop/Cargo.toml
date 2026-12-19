@@ -20,6 +20,7 @@ gpui-component = "=0.13.0"
 gpui-kit-assets = "=0.13.0"
 psl = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
@@ -54,6 +55,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Graphics_Gdi",
   "Win32_Storage_FileSystem",
   "Win32_System_Console",
+  "Win32_System_Power",
   "Win32_System_WindowsProgramming",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",

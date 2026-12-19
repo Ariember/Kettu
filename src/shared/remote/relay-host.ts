@@ -549,12 +549,15 @@ class Control {
   }
 
   private wait(connection: RelayConnection, delay: number): void {
-    this.set(connection)
+    // A refusal callback can synchronously retire the pool or start a new sign-in.
+    // Never arm a retry on a retired control or replace a newer socket's timeout.
+    if (this.closed || !this.host.token || this.socket) return
     this.clearTimer()
     this.timer = setTimeout(() => {
       this.timer = null
       this.start()
     }, delay)
+    this.set(connection)
   }
 
   /** A try that ended before its sign-in, counted at most once per outage episode per local day. */

@@ -1,7 +1,7 @@
 // Standalone end-to-end verification of `HostingService` over real `RemoteServer`,
 // `PairingCodes`, `DeviceStore`, `ActivityLog`, `loadIdentity`, `HostClient`, and a
-// production `worker_threads` `MessageChannel` bridge using only a mock listener and
-// `memoryTransports` (zero real sockets, zero real network ports, zero real credentials).
+// production `worker_threads` `MessageChannel` bridge. Network tests are isolated
+// to a loopback socket and in-memory relays. No real credentials are used.
 // Run with `node native/desktop/preview/live-hosting.test.mjs`.
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
@@ -48,7 +48,10 @@ function assertNoSecrets(value, extraSecrets = []) {
     ...extraSecrets,
   ]) {
     if (!marker) continue
-    assert.ok(!serialized.includes(marker), `Payload/log leaked forbidden marker: ${marker}`)
+    assert.ok(
+      !serialized.includes(marker),
+      'Payload or log contains private pairing or identity data',
+    )
   }
   return value
 }
@@ -148,6 +151,40 @@ function createFakeAgentHost() {
         })
         return `port-${connections.length}`
       },
+    },
+  }
+}
+
+function createClientPort() {
+  let onMsg = null
+  let onClosed = null
+  const pending = new Map()
+  let reqId = 1
+  return {
+    send(message) {
+      if (message && (message.type === 'response' || message.type === 'error')) {
+        const entry = pending.get(message.id)
+        if (!entry) return
+        pending.delete(message.id)
+        if (message.type === 'response') entry.resolve(message.result)
+        else entry.reject(message.error)
+      }
+    },
+    onMessage(listener) {
+      onMsg = listener
+    },
+    onClose(listener) {
+      onClosed = listener
+    },
+    close() {
+      onClosed?.()
+    },
+    call(method, params) {
+      const id = reqId++
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject })
+        onMsg({ type: 'request', id, method, params })
+      })
     },
   }
 }
@@ -511,39 +548,8 @@ export async function verifyLiveHosting(deps) {
           return deviceSide
         },
         openMainPort: async () => {
-          let onMsg = null
-          let onClosed = null
-          const pending = new Map()
-          let reqId = 1
-          const port = {
-            send(message) {
-              if (message && (message.type === 'response' || message.type === 'error')) {
-                const entry = pending.get(message.id)
-                if (!entry) return
-                pending.delete(message.id)
-                if (message.type === 'response') entry.resolve(message.result)
-                else entry.reject(message.error)
-              }
-            },
-            onMessage(listener) {
-              onMsg = listener
-            },
-            onClose(listener) {
-              onClosed = listener
-            },
-            close() {
-              onClosed?.()
-            },
-            call(method, params) {
-              const id = reqId++
-              return new Promise((resolve, reject) => {
-                pending.set(id, { resolve, reject })
-                onMsg({ type: 'request', id, method, params })
-              })
-            },
-          }
-          clientMainPort = port
-          return port
+          clientMainPort = createClientPort()
+          return clientMainPort
         },
         changed: () => {},
         pairing: (pairId, state) => clientPairEvents.push({ pairId, state }),
@@ -578,6 +584,7 @@ export async function verifyLiveHosting(deps) {
         await service.handle(0, ++token, {
           action: 'answer',
           codeId: rejectCodeId,
+          requestId: hostConfirmReject.requestId,
           accept: false,
         }),
         [rejectCopy.link],
@@ -609,7 +616,12 @@ export async function verifyLiveHosting(deps) {
       )
       assert.equal(hostConfirm.code, clientConfirm.code)
 
-      await service.handle(0, ++token, { action: 'answer', codeId: acceptCodeId, accept: true })
+      await service.handle(0, ++token, {
+        action: 'answer',
+        codeId: acceptCodeId,
+        requestId: hostConfirm.requestId,
+        accept: true,
+      })
 
       const onlineSnap = await waitFor(
         () =>
@@ -981,6 +993,8 @@ export async function verifyLiveHosting(deps) {
       await service.close()
       assert.equal(events.length, 10)
     }
+    await verifyInboundRelay(deps, root, cleanups)
+    await verifyLoopbackPairing(deps, root, cleanups)
   } finally {
     for (const cleanup of cleanups.splice(0).reverse()) {
       await cleanup().catch(() => {})
@@ -1007,7 +1021,13 @@ if (import.meta.main) {
           if (id !== '\0virtual:live-hosting-entry') return null
           return [
             `export { HostingService } from ${toImportPath(path.join(previewDir, 'live-hosting.ts'))}`,
+            `export { AccountService } from ${toImportPath(path.join(previewDir, 'live-account.ts'))}`,
+            `export { LiveSettings } from ${toImportPath(path.join(previewDir, 'live-settings.ts'))}`,
+            `export { FakeRelays } from '@shared/remote/fake-relay'`,
+            `export { RELAY_URL } from '@shared/remote/relay'`,
+            `export { checkOwnRelay } from '@shared/remote/own-relay'`,
             `export { HostClient } from ${toImportPath(path.join(repoRoot, 'src/remote-host/client.ts'))}`,
+            `export { DirectListener,connectTransport } from ${toImportPath(path.join(repoRoot, 'src/remote-host/direct.ts'))}`,
             `export { HostStore } from ${toImportPath(path.join(repoRoot, 'src/remote-host/hosts.ts'))}`,
             `export { memoryTransports } from ${toImportPath(path.join(repoRoot, 'src/remote-host/testing/memory.ts'))}`,
             `export { generateKeyPair } from '@shared/remote/noise'`,
@@ -1021,4 +1041,761 @@ if (import.meta.main) {
   })
   await verifyLiveHosting(module)
   console.log('Live hosting checks passed.')
+}
+
+async function verifyInboundRelay(deps, root, cleanups) {
+  const {
+    HostingService,
+    LiveSettings,
+    FakeRelays,
+    HostClient,
+    HostStore,
+    generateKeyPair,
+    parsePairingLink,
+    RELAY_URL,
+    checkOwnRelay,
+  } = deps
+  const profile = path.join(root, 'relay-host')
+  await mkdir(profile)
+  const settings = new LiveSettings(profile, 'en')
+  await settings.load()
+  await settings.bind(async () => {})
+  const network = new FakeRelays()
+  const region = {
+    id: 'tokyo',
+    group: 'official',
+    name: 'Tokyo',
+    url: 'https://192.0.2.45',
+    pin: 'A'.repeat(43),
+  }
+  const premium = network.relay(region.url)
+  let entitled = false
+  let haveList = false
+  let failFlush = false
+  let measured = 0
+  const main = network.relay(RELAY_URL)
+  const credential = 'restricted-host-token-canary'
+  const refusedCredential = 'retired-host-token-canary'
+  const ownKey = 'private-owner-key-canary'
+  network.accounts.set(credential, 'family')
+  network.accounts.set('test-phone', 'family')
+  const ownUrl = 'https://relay.example.org'
+  const own = network.relay(ownUrl)
+  own.useAccessKey(ownKey)
+  const emitted = []
+  const logs = []
+  const controller = { applies: [], stops: 0, current: null }
+  const host = createFakeAgentHost()
+  const listeners = new Set()
+  let accountId = 'family'
+  let grants = 0
+  let rejectNextGrant = false
+  let pending = null
+  const account = {
+    relayAccountId: () => accountId,
+    onRelayAccountChange: (fn) => {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+    relayGrant: async () => {
+      grants++
+      if (pending) await pending.promise
+      const token = rejectNextGrant ? refusedCredential : credential
+      rejectNextGrant = false
+      return {
+        token,
+        account: 'family',
+        expiresAt: Date.now() + 3600000,
+        groups: entitled ? ['community', 'official'] : ['community'],
+      }
+    },
+  }
+  const minted = []
+  const revoked = []
+  const desktopRoutes = new Set()
+  let delayCode
+  let probe
+  const cipher = makeTestCipher()
+  const service = new HostingService(
+    { ...createCtx(profile, emitted), cloud: () => settings.cloud() },
+    host.host,
+    {
+      account: () => account,
+      settings,
+      native: {
+        attach(router) {
+          assert.equal(desktopRoutes.size, 0)
+          desktopRoutes.add(router)
+          return () => desktopRoutes.delete(router)
+        },
+      },
+      shortCodes: () => ({
+        issuePairingCode: async (link, expiresAt, signal) => {
+          assert.ok(parsePairingLink(link))
+          minted.push(signal)
+          if (delayCode) await delayCode.promise
+          return { code: delayCode ? 'ABCD-2345' : 'GHJK-6789', expiresAt: expiresAt + 60000 }
+        },
+        revokePairingCode: async (code) => {
+          revoked.push(code)
+        },
+      }),
+      createListener: createMockListenerFactory(controller),
+      openSocket: network.openSocket,
+      fetchInfo: network.fetchInfo,
+      loadRegions: async (options) =>
+        entitled
+          ? {
+              get offered() {
+                return haveList
+              },
+              planOfficial: () => (haveList ? [region] : []),
+              planCommunity: () => null,
+              regionGroup: (url) => (url === region.url ? 'official' : 'main'),
+              availableRegions: (connections) => connections,
+              update() {
+                options.planOfficial(haveList ? [region] : [])
+                options.planCommunity(null)
+              },
+              async measureNow() {
+                measured++
+                haveList = true
+                options.planOfficial([region])
+              },
+              hostMeasured() {},
+              hostConnected() {},
+              regionFailed() {},
+              hostDrained() {},
+              seen() {},
+              preferred() {},
+              regionsMessage: () => null,
+              async stop() {
+                if (failFlush) throw new Error('region cache flush failed')
+              },
+            }
+          : null,
+      checkOwnRelay: (options) => {
+        if (probe) {
+          probe.started = true
+          return probe.done.promise
+        }
+        return checkOwnRelay({
+          ...options,
+          openSocket: network.openSocket,
+          fetchInfo: network.fetchInfo,
+        })
+      },
+      cipher,
+      pickPort: () => 52477,
+      hostName: () => 'Office',
+      systemName: async () => 'Test OS',
+      writeLog: (...args) => logs.push(args),
+    },
+  )
+  cleanups.push(() => service.close())
+  let seq = 0
+  const send = (action, params = {}) => service.handle(0, ++seq, { action, ...params })
+  const configure = (field, value, slot) =>
+    send('configure', { confirmed: true, field, value, ...(slot ? { slot } : {}) })
+  const status = () => send('status')
+  const idle = await status()
+  assert.equal(idle.enabled, false)
+  assert.equal(grants, 0)
+  assert.equal(main.sockets.length, 0)
+  await assert.rejects(() => send('configure', { field: 'direct', value: false }), {
+    code: 'invalid_request',
+  })
+  await assert.rejects(() => configure('pool', true, 'own:bad/slot'), { code: 'invalid_request' })
+  await assert.rejects(() => configure('name', '\nBad'), { code: 'invalid_request' })
+  await configure('name', 'Studio')
+  await configure('port', 52488)
+  await configure('direct', false)
+  await configure('pool', true, 'official')
+  await configure('move', -1, 'community')
+  assert.equal(grants, 0)
+  assert.equal(main.sockets.length, 0)
+  assert.equal(controller.applies.length, 0)
+  const start = await send('start', { confirmed: true })
+  assert.equal(start.enabled, true)
+  assert.equal(start.state, 'off')
+  assert.equal(start.name, 'Studio')
+  const listed = () => main.listHosts('test-phone').body.hosts
+  await waitFor(() => listed().length === 1, { label: 'host registration on sponsored pool' })
+  assert.equal(listed()[0].name, 'Studio')
+  const connected = await status()
+  assert.equal(connected.relay.pools[0].slot, 'community')
+  assert.equal(connected.relay.pools[0].state, 'connected')
+  assert.equal(connected.relay.pools[1].state, 'upgrade')
+  assert.equal(connected.relay.listed, true)
+  assert.equal(desktopRoutes.size, 0, 'sponsored relay cannot carry desktop video')
+  assert.equal(connected.addresses.length, 0)
+  assert.equal(grants, 1)
+  assert.equal(connected.configuredPort, 52488)
+  await configure('name', 'Office PC')
+  await waitFor(() => listed()[0]?.name === 'Office PC', { label: 'profile rename' })
+  await configure('discoverable', false)
+  await waitFor(() => listed().length === 0, { label: 'unpublish host profile' })
+  await configure('discoverable', true)
+  await waitFor(() => listed().length === 1, { label: 'republish host profile' })
+  const createPhone = async (kind) => {
+    const folder = path.join(root, 'phone-' + kind)
+    await mkdir(folder)
+    const hosts = await HostStore.load(folder, () => {})
+    const events = []
+    let currentPort
+    const client = new HostClient({
+      key: await generateKeyPair(),
+      hosts,
+      client: {
+        kind,
+        version: '1.0.0',
+        platform: { ios: 'iOS 18', android: 'Android 15', harmonyos: 'HarmonyOS 5' }[kind],
+      },
+      openMainPort: async () => {
+        currentPort = createClientPort()
+        return currentPort
+      },
+      name: () => kind + ' phone',
+      networkCheckMs: null,
+      changed: () => {},
+      pairing: (_, state) => events.push(state),
+      log: () => {},
+      account: () => 'family',
+      relay: {
+        main: RELAY_URL,
+        token: () => 'test-phone',
+        openSocket: network.openSocket,
+        fetchJson: network.fetchJson,
+      },
+      timeoutMs: 5000,
+    })
+    client.start()
+    cleanups.push(() => client.stop())
+    const port = () => waitFor(() => currentPort, { label: kind + ' session channel' })
+    return { client, events, hosts, port }
+  }
+  const { client, events, hosts, port } = await createPhone('ios')
+  const staleId = (await send('invite')).pairing.codeId
+  delayCode = Promise.withResolvers()
+  const late = send('shortCode', { codeId: staleId, confirmed: true })
+  await assert.rejects(() => send('shortCode', { codeId: staleId, confirmed: true }), {
+    code: 'session_busy',
+  })
+  await send('cancel', { codeId: staleId })
+  assert.equal(minted[0].aborted, true)
+  delayCode.resolve()
+  await assert.rejects(late, { code: 'conflict' })
+  assert.deepEqual(revoked, ['ABCD-2345'])
+  delayCode = undefined
+  const invite = await send('invite')
+  const codeId = invite.pairing.codeId
+  const copy = await send('copy', { codeId })
+  assert.deepEqual(await send('display', { codeId }), copy)
+  assert.equal(minted.length, 1)
+  await assert.rejects(() => send('shortCode', { codeId }), { code: 'invalid_request' })
+  await assert.rejects(() => send('display', { codeId: staleId }), { code: 'not_found' })
+  const short = await send('shortCode', { codeId, confirmed: true })
+  assert.equal(short.expiresAt, invite.pairing.expiresAt)
+  assert.deepEqual(await send('shortCode', { codeId, confirmed: true }), short)
+  assert.equal(minted.length, 2)
+  assert.ok(!JSON.stringify([emitted, logs, await status()]).includes(short.code))
+  assert.ok(!JSON.stringify([emitted, logs, await status()]).includes(copy.link))
+  const payload = parsePairingLink(copy.link)
+  assert.deepEqual(payload.addresses, [])
+  assert.deepEqual(payload.relay.urls, [RELAY_URL])
+  assert.equal(payload.relay.id, listed()[0].id)
+  client.pair(1, payload, 'iPhone')
+  const question = await waitFor(
+    () => emitted.find(({ data }) => data.pairing?.state === 'confirm')?.data.pairing,
+    { label: 'iOS relay pairing question' },
+  )
+  const phoneCode = await waitFor(() => events.find((event) => event.state === 'confirm'), {
+    label: 'phone verification',
+  })
+  assert.equal(question.kind, 'ios')
+  assert.deepEqual(revoked, ['ABCD-2345', 'GHJK-6789'])
+  await assert.rejects(() => send('shortCode', { codeId, confirmed: true }), { code: 'conflict' })
+  assert.equal(question.code, phoneCode.code)
+  assert.equal(host.connections.length, 0)
+  await send('answer', { codeId, requestId: question.requestId, accept: true })
+  await waitFor(() => events.find((event) => event.state === 'added'), {
+    label: 'paired via relay',
+  })
+  const paired = await status()
+  assert.equal(paired.devices[0].kind, 'ios')
+  assert.equal(paired.devices[0].model, 'iPhone')
+  assert.ok(paired.devices[0].addedAt > 0)
+  assert.deepEqual(await (await port()).call('projects.list'), FAKE_PROJECTS)
+  const second = await createPhone('android')
+  const discovery = await second.client.discover(null)
+  assert.equal(discovery.state, 'ok')
+  second.client.pairDiscovered(1, discovery.hosts[0].relayId, null, 'Pixel')
+  const compare = await waitFor(() => second.events.find((event) => event.state === 'compare'), {
+    label: 'device account request',
+  })
+  const ask = await waitFor(() => emitted.find(({ data }) => data.discovery)?.data.discovery, {
+    label: 'host account request',
+  })
+  assert.equal(ask.kind, 'android')
+  assert.equal(ask.code, compare.code)
+  await assert.rejects(() => send('discovery', { requestId: ask.requestId + 1, accept: true }), {
+    code: 'conflict',
+  })
+  const accepted = await send('discovery', { requestId: ask.requestId, accept: true })
+  assert.equal(accepted.discovery.approved, true)
+  assert.equal(accepted.devices.length, 1, 'both sides must confirm')
+  second.client.matchPairing(1, true)
+  await waitFor(() => second.events.find((event) => event.state === 'added'), {
+    label: 'account pairing complete',
+  })
+  assert.equal((await status()).devices.length, 2)
+  assert.equal((await status()).discovery, undefined)
+  assert.deepEqual(await (await second.port()).call('projects.list'), FAKE_PROJECTS)
+
+  // HarmonyOS tablets use the same mobile link, verification and session protocol.
+  const tablet = await createPhone('harmonyos')
+  const tabletId = (await send('invite')).pairing.codeId
+  const qr = await send('display', { codeId: tabletId })
+  tablet.client.pair(1, parsePairingLink(qr.link), 'MatePad')
+  const matching = await waitFor(
+    () =>
+      emitted.find(
+        ({ data }) => data.pairing?.codeId === tabletId && data.pairing.state === 'confirm',
+      )?.data.pairing,
+    { label: 'HarmonyOS approval' },
+  )
+  const shown = await waitFor(() => tablet.events.find((event) => event.state === 'confirm'), {
+    label: 'HarmonyOS code',
+  })
+  assert.equal(matching.kind, 'harmonyos')
+  assert.equal(matching.code, shown.code)
+  await send('answer', { codeId: tabletId, requestId: matching.requestId, accept: true })
+  const tabletPort = await tablet.port()
+  assert.deepEqual(await tabletPort.call('projects.list'), FAKE_PROJECTS)
+  await assert.rejects(() => tabletPort.call('terminals.list', {}), {
+    code: 'terminal_not_allowed',
+  })
+  const allDevices = await status()
+  const pad = allDevices.devices.find((d) => d.kind === 'harmonyos')
+  assert.equal(pad.model, 'MatePad')
+  assert.equal(pad.online, true)
+  const afterRevoke = await send('revoke', {
+    deviceId: pad.id,
+    confirmed: true,
+    revision: allDevices.revision,
+  })
+  assert.equal(afterRevoke.devices.length, 2)
+  await waitFor(() => host.connections.find((c) => c.device.id === pad.id)?.closed, {
+    label: 'tablet channel revoked',
+  })
+  await tablet.client.stop()
+  await send('measure')
+  await configure('addRelay', ownUrl + '#key=' + ownKey)
+  await waitFor(() => own.hosts.size === 1, { label: 'self-hosted control connection' })
+  await waitFor(() => desktopRoutes.size === 1, {
+    label: 'private relay permits separate sharing approval',
+  })
+  const withOwn = await status()
+  const ownSlot = withOwn.relay.pools.find(({ slot }) => slot.startsWith('own:')).slot
+  assert.equal(main.hosts.size, 1)
+  await assert.rejects(() => configure('move', 'own:bad/slot', 'official'), {
+    code: 'invalid_request',
+  })
+  await assert.rejects(() => configure('move', ownSlot, ownSlot), { code: 'conflict' })
+  // A new private relay is inserted just before the sponsored pool. Drop it
+  // across both cloud rows and back, preserving the untouched rows' order.
+  assert.deepEqual(
+    withOwn.relay.pools.map(({ slot }) => slot),
+    [ownSlot, 'community', 'official'],
+  )
+  const movedDown = await configure('move', 'official', ownSlot)
+  assert.deepEqual(
+    movedDown.relay.pools.map(({ slot }) => slot),
+    ['community', 'official', ownSlot],
+  )
+  const dragged = await configure('move', 'community', ownSlot)
+  assert.deepEqual(
+    dragged.relay.pools.map(({ slot }) => slot),
+    [ownSlot, 'community', 'official'],
+  )
+  assert.equal(own.hosts.size, 1)
+  assert.equal(main.hosts.size, 1)
+  const disk = await readFile(path.join(profile, 'settings.json'), 'utf8')
+  assertNoSecrets(disk, [credential, refusedCredential, ownKey])
+  const restored = new LiveSettings(profile, 'en')
+  await restored.load()
+  assert.equal(restored.snapshot().remote.name, 'Office PC')
+  assert.equal(restored.snapshot().remote.direct.enabled, false)
+  assert.equal(restored.snapshot().remote.direct.port, 52488)
+  assert.equal(restored.snapshot().remote.enabled, false)
+  assert.deepEqual(restored.snapshot().remote.relayOrder, settings.snapshot().remote.relayOrder)
+  await configure('removeRelay', ownSlot.slice(4))
+  await waitFor(() => own.hosts.size === 0, { label: 'remove self-hosted relay' })
+  await assert.rejects(() => configure('move', ownSlot, 'official'), { code: 'conflict' })
+  assert.equal(desktopRoutes.size, 0, 'removing the only video route revokes sharing')
+  assert.equal(existsSync(path.join(profile, 'remote', 'relay-access-key.json')), false)
+  // On a deliberate change, the last cloud connection must deliver the new
+  // route to an already paired phone before the relay is disconnected.
+  await configure('pool', false, 'official')
+  await configure('pool', false, 'community')
+  await waitFor(() => main.hosts.size === 0, { label: 'last cloud pool retired' })
+  await waitFor(() => !hosts.list()[0].relay, { label: 'phone received relay removal' })
+  await configure('pool', true, 'community')
+  await waitFor(() => main.hosts.size === 1, { label: 'resume sponsored relay' })
+  pending = Promise.withResolvers()
+  await send('retryRelay')
+  assert.equal(grants, 3)
+  await settings.mutate((before) => ({ ...before, cloud: { enabled: false } }))
+  pending.resolve()
+  await waitFor(() => main.hosts.size === 0, { label: 'cloud disable disconnects sockets' })
+  assert.equal((await status()).relay.issue, 'cloud_disabled')
+  await assert.rejects(() => send('invite'), { code: 'host_start_failed' })
+  // A LAN invite opened before cloud authorization completes must gain the
+  // relay without replacing the secret or extending the original deadline.
+  await configure('direct', true)
+  pending = Promise.withResolvers()
+  await settings.mutate((before) => ({ ...before, cloud: { enabled: true } }))
+  const local = (await send('invite')).pairing
+  const lan = await send('display', { codeId: local.codeId })
+  const near = parsePairingLink(lan.link)
+  assert.equal(near.addresses.length, 1)
+  assert.ok(!near.relay)
+  pending.resolve()
+  await waitFor(() => main.hosts.size === 1, { label: 'resume current account' })
+  const remote = await send('display', { codeId: local.codeId })
+  assert.equal(remote.expiresAt, lan.expiresAt)
+  assert.ok(remote.linkRevision > lan.linkRevision)
+  const far = parsePairingLink(remote.link)
+  assert.equal(far.relay.id, payload.relay.id)
+  assert.ok(Buffer.from(far.secret).equals(near.secret))
+  assert.ok(!JSON.stringify(emitted).includes(remote.link))
+  pending = null
+  accountId = 'other'
+  for (const fn of listeners) fn()
+  await waitFor(() => main.hosts.size === 0, { label: 'account switch revokes old grant' })
+  assert.equal((await status()).relay.issue, 'account_changed')
+  assert.equal((await status()).pairing.state, 'void')
+  await send('stop')
+  assert.equal(listeners.size, 0)
+  // A 4401 during the initial sign-in must retire the refused credential and
+  // get a new one without requiring the user to switch the pool off and on.
+  accountId = 'family'
+  await configure('direct', false)
+  const beforeRefresh = grants
+  rejectNextGrant = true
+  await send('start', { confirmed: true })
+  await waitFor(() => main.hosts.size === 1, { label: 'automatic refresh after relay refusal' })
+  assert.equal(grants, beforeRefresh + 2)
+  assert.ok(emitted.some(({ data }) => data.relay?.issue === 'unauthorized'))
+  const refreshed = await status()
+  assert.equal(refreshed.relay.issue, undefined)
+  assert.equal(refreshed.relay.pools[0].state, 'connected')
+  await send('stop')
+  await waitFor(() => main.hosts.size === 0, { label: 'stop refreshed credential' })
+  // A premium-only deployment can have exclusively pinned IP regions. Clients
+  // must resolve their own trusted list, never receive the bare IP as a URL.
+  entitled = true
+  await configure('pool', true, 'official')
+  await configure('pool', false, 'community')
+  await send('start', { confirmed: true })
+  await waitFor(
+    () =>
+      emitted.some(({ data }) =>
+        data.relay?.pools.some(
+          (pool) => pool.slot === 'official' && pool.state === 'awaiting_regions',
+        ),
+      ),
+    { label: 'waiting for premium list' },
+  )
+  assert.equal(main.hosts.size, 0)
+  assert.equal(premium.hosts.size, 0)
+  await assert.rejects(() => send('invite'), { code: 'host_start_failed' })
+  await send('measure')
+  await waitFor(() => premium.hosts.size === 1, { label: 'pinned premium registration' })
+  await waitFor(() => desktopRoutes.size === 1, {
+    label: 'verified premium route permits sharing approval',
+  })
+  assert.ok([...network.pins.values()].includes(region.pin))
+  assert.equal(main.hosts.size, 0)
+  const premiumPool = (await status()).relay.pools.find(({ slot }) => slot === 'official')
+  assert.equal(premiumPool.connected, 1)
+  assert.equal(premiumPool.nodes[0].name, region.name)
+  assert.equal(measured, 1)
+  const paid = (await send('invite')).pairing
+  const paidLink = await send('display', { codeId: paid.codeId })
+  const route = parsePairingLink(paidLink.link).relay
+  assert.deepEqual(route.groups, ['official'])
+  assert.deepEqual(route.urls, [])
+  assert.deepEqual(route.policy.order, ['official'])
+  await configure('pool', true, 'community')
+  await waitFor(() => main.hosts.size === 1, { label: 'both pools active' })
+  assert.equal((await status()).pairing.state, 'void')
+  await configure('move', -1, 'official')
+  const both = (await send('invite')).pairing
+  const bothLink = await send('display', { codeId: both.codeId })
+  const combined = parsePairingLink(bothLink.link).relay
+  assert.deepEqual(combined.policy.order, ['official', 'community'])
+  assert.deepEqual(combined.urls, [RELAY_URL])
+  await configure('addRelay', ownUrl + '#key=' + ownKey)
+  await waitFor(() => own.hosts.size === 1, { label: 'private relay reconnected' })
+  const privateId = settings.snapshot().remote.ownRelays[0].id
+  const decrypt = cipher.decrypt
+  cipher.decrypt = makeTestCipher({ failDecrypt: true }).decrypt
+  await assert.rejects(() => configure('removeRelay', privateId), { code: 'request_failed' })
+  cipher.decrypt = decrypt
+  assert.equal(own.hosts.size, 0)
+  assert.equal(settings.snapshot().remote.ownRelays.length, 0)
+  assert.ok((await status()).relay.pools.every(({ slot }) => !slot.startsWith('own:')))
+  assert.equal(premium.hosts.size, 1)
+  assert.equal(main.hosts.size, 1)
+  assert.equal(desktopRoutes.size, 1)
+
+  // Teardown must stop accepting relay connections before an in-flight
+  // probe settles. A late successful probe cannot restore a removed route.
+  probe = { started: false, done: Promise.withResolvers() }
+  const adding = assert.rejects(configure('addRelay', ownUrl + '#key=' + ownKey), {
+    code: 'session_closed',
+  })
+  const server = controller.current.options.server
+  const stop = server.stop.bind(server)
+  let stoppedReason
+  server.stop = async (reason) => {
+    await stop(reason)
+    stoppedReason = reason
+  }
+  let closing
+  try {
+    await waitFor(() => probe.started, { label: 'private relay probe started' })
+    failFlush = true
+    closing = assert.rejects(service.close(), /region cache flush failed/)
+    assert.equal(
+      desktopRoutes.size,
+      0,
+      'closing the service detaches the native router immediately',
+    )
+    await waitFor(() => premium.hosts.size === 0 && main.hosts.size === 0, {
+      label: 'close relay connections while probing',
+    })
+  } finally {
+    probe.done.resolve({ ok: true })
+    await Promise.all([adding, closing])
+  }
+  assert.equal(stoppedReason, 'stopping', 'the server must still stop when the region cache fails')
+  assert.equal(settings.snapshot().remote.ownRelays.length, 0)
+  assertNoSecrets(
+    [emitted, logs],
+    [
+      credential,
+      refusedCredential,
+      ownKey,
+      copy.link,
+      copy.link.split('#')[1],
+      paidLink.link,
+      bothLink.link,
+      qr.link,
+    ],
+  )
+}
+
+async function verifyLoopbackPairing(deps, root, cleanups) {
+  const {
+    HostingService,
+    LiveSettings,
+    DirectListener,
+    connectTransport,
+    HostClient,
+    HostStore,
+    generateKeyPair,
+    parsePairingLink,
+  } = deps
+  const profile = path.join(root, 'direct-host')
+  const phone = path.join(root, 'direct-mobile')
+  await Promise.all([mkdir(profile), mkdir(phone)])
+  const settings = new LiveSettings(profile, 'en')
+  await settings.load()
+  let binding
+  let created = 0
+  const emitted = []
+  const logs = []
+  const host = createFakeAgentHost()
+  const service = new HostingService(createCtx(profile, emitted), host.host, {
+    settings,
+    prepareSettings: () => (binding ??= settings.bind(async () => {})),
+    cipher: makeTestCipher(),
+    systemName: async () => 'Test OS',
+    writeLog: (...args) => logs.push(args),
+    createListener(options) {
+      created++
+      // Bind an OS-selected port to loopback only. A synthetic private interface
+      // is advertised, and the client maps that single address back to loopback.
+      const listener = new DirectListener({
+        ...options,
+        host: '127.0.0.1',
+        interfaces: () => ({ lan: [{ internal: false, address: '192.168.2.7' }] }),
+      })
+      return {
+        get status() {
+          return listener.status
+        },
+        apply: (direct) => listener.apply({ ...direct, port: 0 }),
+        stop: () => listener.stop(),
+      }
+    },
+  })
+  cleanups.push(() => service.close())
+  let token = 0
+  const send = (action, params = {}) => service.handle(0, ++token, { action, ...params })
+  assert.equal((await send('status')).enabled, false)
+  assert.equal(binding, undefined)
+  assert.equal(created, 0)
+  const started = await send('start', { confirmed: true })
+  assert.equal(started.state, 'listening')
+  assert.equal(created, 1)
+  assert.ok(binding)
+  assert.deepEqual(started.addresses, ['192.168.2.7:' + started.port])
+  const { pairing } = await send('invite')
+  await assert.rejects(() => send('shortCode', { codeId: pairing.codeId, confirmed: true }), {
+    code: 'operation_restricted',
+  })
+  const link = await send('display', { codeId: pairing.codeId })
+  const payload = parsePairingLink(link.link)
+  assert.equal(payload.relay, undefined)
+  await verifyShortCodeApi(deps.AccountService, profile, link)
+  const events = []
+  const local = { host: '127.0.0.1', port: started.port }
+  const client = new HostClient({
+    key: await generateKeyPair(),
+    hosts: await HostStore.load(phone, () => {}),
+    client: { kind: 'android', version: '1.0.0', platform: 'Android' },
+    name: () => 'Test phone',
+    networkCheckMs: null,
+    timeoutMs: 5000,
+    changed: () => {},
+    log: () => {},
+    connect: (address, signal) => {
+      assert.deepEqual(address, { host: '192.168.2.7', port: started.port })
+      return connectTransport(local, signal)
+    },
+    pairing: (_, state) => events.push(state),
+  })
+  client.start()
+  cleanups.push(() => client.stop())
+  client.pair(1, payload, 'Android phone')
+  const asked = await waitFor(
+    () => emitted.find(({ data }) => data.pairing?.state === 'confirm')?.data.pairing,
+    { label: 'loopback host question' },
+  )
+  const compared = await waitFor(() => events.find((event) => event.state === 'confirm'), {
+    label: 'loopback mobile question',
+  })
+  assert.match(asked.code, /^\d{6}$/)
+  assert.equal(asked.code, compared.code)
+  assert.equal(host.connections.length, 0)
+  client.closePairing(1)
+  await waitFor(
+    () =>
+      emitted.some(
+        ({ data }) =>
+          data.pairing?.state === 'waiting' &&
+          data.pairing.codeId === asked.codeId &&
+          data.pairing.linkRevision > link.linkRevision,
+      ),
+    { label: 'release after disconnect' },
+  )
+  events.length = 0
+  client.pair(2, payload, 'Android phone')
+  const next = await waitFor(
+    () =>
+      emitted.find(
+        ({ data }) =>
+          data.pairing?.state === 'confirm' && data.pairing.requestId !== asked.requestId,
+      )?.data.pairing,
+    { label: 'second handshake with the same QR' },
+  )
+  const phoneQuestion = await waitFor(() => events.find((event) => event.state === 'confirm'), {
+    label: 'second phone verification',
+  })
+  assert.equal(next.codeId, asked.codeId)
+  assert.equal(next.code, phoneQuestion.code)
+  await assert.rejects(
+    () => send('answer', { codeId: asked.codeId, requestId: asked.requestId, accept: true }),
+    { code: 'conflict' },
+  )
+  assert.equal(host.connections.length, 0)
+  const answer = await send('answer', {
+    codeId: next.codeId,
+    requestId: next.requestId,
+    accept: true,
+  })
+  assert.equal(answer.pairing.approved, true)
+  await assert.rejects(
+    () => send('answer', { codeId: next.codeId, requestId: next.requestId, accept: true }),
+    {
+      code: 'conflict',
+    },
+  )
+  await waitFor(() => events.find((event) => event.state === 'added'), {
+    label: 'loopback pair success',
+  })
+  await waitFor(() => host.connections.length === 1, {
+    label: 'loopback agent port after approval',
+  })
+  const active = await send('status')
+  assert.ok(active.devices[0].online)
+  assert.equal(active.devices[0].kind, 'android')
+  const stopped = await send('stop')
+  assert.equal(stopped.enabled, false)
+  assert.equal(stopped.devices.length, 1)
+  assert.equal(stopped.devices[0].online, false)
+  await client.stop()
+  await assert.rejects(() => connectTransport(local, AbortSignal.timeout(3000)), {
+    code: 'ECONNREFUSED',
+  })
+  assertNoSecrets([emitted, logs], [link.link.split('#')[1]])
+}
+
+async function verifyShortCodeApi(AccountService, profile, invite) {
+  let enabled = false
+  const calls = []
+  const code = 'K7M9-P4X2'
+  class TestAccount extends AccountService {
+    async request(url, init) {
+      const { origin, pathname } = new URL(url)
+      const body = JSON.parse(init.body)
+      calls.push({
+        origin,
+        pathname,
+        method: init.method,
+        redirect: init.redirect,
+        ok: pathname.endsWith('/revoke')
+          ? body.code === code && Object.keys(body).length === 1
+          : body.link === invite.link && body.expiresAt === invite.expiresAt,
+      })
+      return Response.json({ code: 'k7m9p4x2', expiresAt: invite.expiresAt })
+    }
+  }
+  const account = new TestAccount({ ...createCtx(profile, []), cloud: () => enabled })
+  try {
+    const issue = () =>
+      account.issuePairingCode(invite.link, invite.expiresAt, new AbortController().signal)
+    await assert.rejects(issue, { code: 'operation_restricted' })
+    assert.equal(calls.length, 0)
+    enabled = true
+    const result = await issue()
+    assert.ok(result?.code === code)
+    assert.equal(result.expiresAt, invite.expiresAt)
+    await account.revokePairingCode(result.code)
+    assert.deepEqual(
+      calls,
+      ['/api/v1/pairing-codes', '/api/v1/pairing-codes/revoke'].map((pathname) => ({
+        origin: 'https://www.kettu.sh',
+        pathname,
+        method: 'POST',
+        redirect: 'error',
+        ok: true,
+      })),
+    )
+  } finally {
+    await account.close()
+  }
 }

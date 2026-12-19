@@ -1690,6 +1690,30 @@ mod tests {
     }
 
     #[test]
+    fn remote_desktop_sidebar_entry_round_trips_in_live_settings() {
+        let mut payload = capture(&Settings::default());
+        payload["appearance"]["sidebarHidden"] = json!(["remoteDesktop"]);
+        let saved: Snapshot = serde_json::from_value(payload).unwrap();
+        let mut settings = Settings::default();
+        saved.install(&mut settings);
+        let index = crate::sidebar::SIDEBAR_PAGES
+            .iter()
+            .position(|page| *page == crate::Page::RemoteDesktop)
+            .unwrap();
+        assert!(!settings.sidebar_pages[index]);
+        let hidden = capture(&settings);
+        assert_eq!(
+            hidden["appearance"]["sidebarHidden"],
+            json!(["remoteDesktop"])
+        );
+        settings.sidebar_pages[index] = true;
+        assert_eq!(
+            delta(&hidden, &capture(&settings)),
+            Some(json!({"appearance":{"sidebarHidden":[]}}))
+        );
+    }
+
+    #[test]
     fn zoom_follows_shared_settings_steps() {
         assert_eq!(step_zoom(110, true), 125);
         assert_eq!(step_zoom(150, false), 125);

@@ -1,4 +1,4 @@
-//! Live Settings > Remote & access page combining remote computer management
+//! Live Settings > Remote control page combining remote computer management
 //! (`hosts_live::State`) with local device & SSH access management (`access_live::State`).
 //! Remote computers load and operate independently of the local device/SSH access snapshot.
 use gpui::{AnyElement, Context, Div, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
@@ -430,7 +430,7 @@ fn render_devices_section(
 ) -> Div {
     let mut section = col().child(group_head(
         t,
-        t.tr("Allowed mobile devices", "已允许的移动设备"),
+        t.tr("Devices agents can use", "智能体可操作的移动设备"),
         snapshot.devices.count(),
         refresh_control,
         Some(t.tr(
@@ -934,10 +934,10 @@ impl Workbench {
 
         let mut page = col().child(page_header(
             t,
-            t.tr("Remote & access", "远程与访问权限"),
+            t.tr("Remote control", "远程控制"),
             t.tr(
-                "Connect to other computers and manage access to this one.",
-                "连接其他电脑，管理这台电脑的访问权限。",
+                "Connect phones and other computers to this computer. Manage devices, relays, direct connections and port forwarding.",
+                "让手机和其他电脑连到这台电脑，管理设备、中继、直连和端口转发。",
             ),
         ));
 
@@ -964,11 +964,10 @@ impl Workbench {
             ));
         }
 
-        // Always render remote host management, opt-in local hosting, and local desktop sharing independently of local access state.
+        // Hosting and outbound connections work independently of session permissions.
         page = page
-            .child(self.render_live_hosts_section(window, cx))
             .child(self.render_live_hosting_section(window, cx))
-            .child(self.render_live_sharing_section(cx));
+            .child(self.render_live_hosts_section(window, cx));
 
         let snapshot = self.live_access.snapshot.clone();
         let failed = self.live_access.failed;

@@ -25,6 +25,7 @@ import {
   relayTokenFamily,
   trustedRelay,
   type RelayRegion,
+  type RelayGroup,
 } from '@shared/remote/relay'
 import { NotSignedIn } from '../../../src/host-services/account'
 import type { HostClient, HostClientOptions, RelayClient } from '../../../src/remote-host/client'
@@ -38,7 +39,7 @@ import {
 import { PreviewError, toSafeErrorCode } from './protocol'
 
 export interface RelayAccount {
-  relayGrant(): Promise<{ account: string; token: string; expiresAt: number }>
+  relayGrant(): Promise<{ account: string; token: string; expiresAt: number; groups: RelayGroup[] }>
   relayAccountId(): string | null
   onRelayAccountChange(listener: () => void): () => void
 }

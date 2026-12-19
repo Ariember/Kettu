@@ -3565,6 +3565,7 @@ mod tests {
                 Page::Routines,
                 Page::Marketplace,
                 Page::Usage,
+                Page::RemoteDesktop,
             ]
         );
         for idx in 0..SIDEBAR_PAGES.len() {

@@ -250,8 +250,8 @@ pub(crate) fn safe_reason_message(t: Theme, code: &str) -> &'static str {
             "尚未安装官方签名的远程桌面组件。",
         ),
         "not_listening" | "offline" => t.tr(
-            "Direct local hosting is off. Enable direct hosting above before sharing this desktop.",
-            "本机直连监听尚未开启，请先在上方开启本机直连监听后再共享桌面。",
+            "Enable direct access or connect a premium or private relay to share this desktop.",
+            "请先开启直连，或连接优质中继或自建中继，再共享本机桌面。",
         ),
         "permissions_required"
         | "permission_denied"

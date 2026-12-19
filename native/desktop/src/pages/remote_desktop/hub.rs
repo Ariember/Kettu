@@ -137,8 +137,8 @@ fn summarize_local_sharing(
                 .into()
             } else if !snap.listening {
                 t.tr(
-                    "Off. Turn on direct hosting in Host settings to share this screen.",
-                    "已关闭，请在主机设置中开启直连监听后再共享本机桌面。",
+                    "Off. In Remote control, enable direct access or connect a premium or private relay.",
+                    "已关闭，请在「远程控制」中开启直连，或连接优质中继或自建中继。",
                 )
                 .into()
             } else {

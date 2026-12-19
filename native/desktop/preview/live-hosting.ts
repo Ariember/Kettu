@@ -1,9 +1,5 @@
-// Inbound direct-connection session hosting service for GPUI `--live` mode.
-// Off by default on every startup and starts only on explicit user confirmation.
-// Reuses RemoteServer, PairingCodes, DeviceStore, ActivityLog, DirectListener,
-// loadIdentity, and AgentHost.connect over a production worker_threads MessageChannel
-// bridge with strict capability isolation (no terminal, admin RPC, relay, reverse
-// control, side browser, or auto-approval).
+// Inbound access starts only on explicit confirmation. Direct and relay connections
+// use the same encrypted sessions, device store, approval flow and restricted agent port.
 import { randomInt } from 'node:crypto'
 import { chmod, lstat, mkdir, stat } from 'node:fs/promises'
 import { hostname } from 'node:os'
@@ -24,15 +20,17 @@ import {
   type PortDevice,
 } from '@shared/remote/device'
 import { importKeyPair } from '@shared/remote/noise'
+import type { DiscoveryRequestEvent } from '@shared/remote/discovery'
 import { PAIRING_URL, parsePairingLink, type PairingState } from '@shared/remote/pairing'
 import type { DirectAddress } from '@shared/remote/protocol'
-import type { DirectSettings } from '@shared/settings'
+import { DEFAULT_SETTINGS, type DirectSettings, type RemotePreventSleep } from '@shared/settings'
 import { version } from '../../../package.json'
 import type { AgentHost } from '../../../src/agent-host/host'
 import type { LogFn } from '../../../src/agent-host/storage'
 import { privateFolder } from '../../../src/daemon/key'
 import { readJsonFile } from '../../../src/host-services/json-file'
 import {
+  deleteAccessKeyFor,
   loadIdentity,
   type IdentityCipher,
   type RemoteIdentity,
@@ -41,11 +39,26 @@ import { nodeSystemNameForRun } from '../../../src/host-services/system-name'
 import { ActivityLog } from '../../../src/remote-host/activity'
 import { DeviceStore } from '../../../src/remote-host/devices'
 import { DirectListener, type DirectListenerOptions } from '../../../src/remote-host/direct'
+import { DiscoveryRequests } from '../../../src/remote-host/discovery'
+import type { checkRelayHere } from '../../../src/remote-host/relay-net'
 import { installNodeRemoteRuntime } from '../../../src/remote-host/node-channel'
 import { PairingCodes } from '../../../src/remote-host/pairing'
 import { RemoteServer } from '../../../src/remote-host/server'
 import { clearUploads } from '../../../src/remote-host/uploads'
 import { liveIdentityCipher } from './live-identity-cipher'
+import type { AccountService } from './live-account'
+import {
+  HostingRelays,
+  idleRelay,
+  type HostingRelayOptions,
+  type WireHostingRelay,
+} from './live-hosting-relay'
+import {
+  editHostingSettings,
+  parseHostingEdit,
+  type HostingSettings,
+  type HostingEdit,
+} from './live-hosting-settings'
 import type { ServiceContext } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 
@@ -68,9 +81,12 @@ const START_KEYS = new Set(['action', 'confirmed', 'port'])
 const STOP_KEYS = new Set(['action'])
 const INVITE_KEYS = new Set(['action'])
 const CANCEL_KEYS = new Set(['action', 'codeId'])
-const ANSWER_KEYS = new Set(['action', 'codeId', 'accept'])
+const ANSWER_KEYS = new Set(['action', 'codeId', 'requestId', 'accept'])
 const REVOKE_KEYS = new Set(['action', 'deviceId', 'confirmed', 'revision'])
 const COPY_KEYS = new Set(['action', 'codeId'])
+const SHORT_KEYS = new Set(['action', 'codeId', 'confirmed'])
+const CONFIG_KEYS = new Set(['action', 'confirmed', 'field', 'value', 'slot'])
+const DISCOVERY_KEYS = new Set(['action', 'requestId', 'accept'])
 
 const PAIRING_LINK_PREFIX = `${PAIRING_URL}#`.toLowerCase()
 
@@ -156,20 +172,47 @@ export interface WireHostingDevice {
   name: string
   platform: string
   online: boolean
+  kind?: string
+  model?: string
+  lastConnectedAt?: number
+  addedAt?: number
 }
 
 export interface WireHostingPairing {
   codeId: number
+  requestId?: number
   state: WireHostingPairingState
+  linkRevision?: number
+  approved?: boolean
   expiresAt?: number
   name?: string
   platform?: string
+  kind?: string
+  model?: string
+  known?: boolean
   code?: string
   reason?: string
 }
 
 export interface WireHostingSnapshot {
   revision: number
+  enabled: boolean
+  name: string
+  cloud: boolean
+  directEnabled: boolean
+  configuredPort?: number
+  preventSleep: RemotePreventSleep
+  relay: WireHostingRelay
+  discovery?: {
+    requestId: number
+    name: string
+    platform: string
+    kind: string
+    code: string
+    deviceConfirmed: boolean
+    approved: boolean
+    expiresAt: number
+  }
   state: WireHostingState
   port?: number
   reason?: WireHostingFailureReason
@@ -181,6 +224,7 @@ export interface WireHostingSnapshot {
 
 export interface WireHostingCopyResult {
   codeId: number
+  linkRevision: number
   link: string
   expiresAt: number
 }
@@ -196,7 +240,11 @@ export interface HostingNativeBridge {
 }
 
 /** Optional runtime native bridge (`native`) and dependency overrides for isolated unit tests. */
-export interface HostingServiceOptions {
+export interface HostingServiceOptions extends HostingRelayOptions {
+  shortCodes?: () => Pick<AccountService, 'issuePairingCode' | 'revokePairingCode'>
+  settings?: HostingSettings
+  prepareSettings?: () => Promise<void>
+  checkOwnRelay?: typeof checkRelayHere
   cipher?: IdentityCipher
   loadKey?: (userDataPath: string, cipher: IdentityCipher) => Promise<RemoteIdentity>
   createListener?: (options: DirectListenerOptions) => HostingDirectListener
@@ -216,17 +264,23 @@ type SnapshotBody = Omit<WireHostingSnapshot, 'revision'>
 
 type ParsedRequest =
   | { action: 'status' }
+  | { action: 'configure'; edit: HostingEdit }
+  | { action: 'retryRelay' | 'measure' }
+  | { action: 'discovery'; requestId: number; accept: boolean }
   | { action: 'start'; port?: number }
   | { action: 'stop' }
   | { action: 'invite' }
   | { action: 'cancel'; codeId: number }
-  | { action: 'answer'; codeId: number; accept: boolean }
+  | { action: 'answer'; codeId: number; requestId: number; accept: boolean }
   | { action: 'revoke'; deviceId: string; revision: number }
-  | { action: 'copy'; codeId: number }
+  | { action: 'copy' | 'display'; codeId: number }
+  | { action: 'shortCode'; codeId: number }
 
 interface ActiveHosting {
   readonly generation: number
   readonly server: RemoteServer
+  readonly relays: HostingRelays
+  readonly discovery: DiscoveryRequests
   readonly pairing: PairingCodes
   readonly listener: HostingDirectListener
   readonly devices: DeviceStore
@@ -239,6 +293,8 @@ interface ActiveHosting {
 
 interface PendingInviteLink {
   codeId: number
+  linkRevision: number
+  hasRelay: boolean
   link: string
   expiresAt: number
 }
@@ -291,6 +347,27 @@ function parseRequest(data: unknown): ParsedRequest {
     throw new PreviewError('invalid_request')
   }
   switch (data.action) {
+    case 'configure':
+      checkAllowedKeys(data, CONFIG_KEYS)
+      if (
+        data.field === 'name' &&
+        typeof data.value === 'string' &&
+        (hasControlOrSurrogate(data.value) || hasSensitiveMarker(data.value))
+      )
+        throw new PreviewError('invalid_request')
+      return { action: 'configure', edit: parseHostingEdit(data) }
+    case 'measure':
+    case 'retryRelay':
+      checkAllowedKeys(data, STATUS_KEYS)
+      return { action: data.action }
+    case 'discovery':
+      checkAllowedKeys(data, DISCOVERY_KEYS)
+      if (typeof data.accept !== 'boolean') throw new PreviewError('invalid_request')
+      return {
+        action: 'discovery',
+        requestId: requirePositiveInt(data.requestId),
+        accept: data.accept,
+      }
     case 'status':
       checkAllowedKeys(data, STATUS_KEYS)
       return { action: 'status' }
@@ -317,6 +394,7 @@ function parseRequest(data: unknown): ParsedRequest {
       return {
         action: 'answer',
         codeId: requirePositiveInt(data.codeId),
+        requestId: requirePositiveInt(data.requestId),
         accept: data.accept,
       }
     case 'revoke':
@@ -329,9 +407,14 @@ function parseRequest(data: unknown): ParsedRequest {
         deviceId: parseDeviceIdParam(data.deviceId),
         revision: requirePositiveInt(data.revision),
       }
+    case 'shortCode':
+      checkAllowedKeys(data, SHORT_KEYS)
+      if (data.confirmed !== true) throw new PreviewError('invalid_request')
+      return { action: 'shortCode', codeId: requirePositiveInt(data.codeId) }
+    case 'display':
     case 'copy':
       checkAllowedKeys(data, COPY_KEYS)
-      return { action: 'copy', codeId: requirePositiveInt(data.codeId) }
+      return { action: data.action, codeId: requirePositiveInt(data.codeId) }
     default:
       throw new PreviewError('invalid_request')
   }
@@ -403,6 +486,21 @@ async function prepareHostingFolder(profile: string): Promise<void> {
     await mkdir(remoteDir, { recursive: true })
   } else {
     await privateFolder(remoteDir)
+  }
+}
+
+async function checkRelayFiles(profile: string): Promise<void> {
+  await checkProfilePath(join(profile, 'remote'), true)
+  for (const name of [
+    'relay-key',
+    'relay-access-key',
+    'relay-regions',
+    'relay-preferences',
+    'relay-stats',
+  ]) {
+    const file = join(profile, 'remote', name + '.json')
+    await checkProfilePath(file)
+    await checkProfilePath(file + '.tmp')
   }
 }
 
@@ -513,10 +611,29 @@ async function peekStoredDevices(
       name: sanitizeText(raw.name, MAX_LABEL_CHARS) ?? raw.id,
       platform: sanitizeText(raw.platform, MAX_PLATFORM_CHARS) ?? 'unknown',
       online: false,
+      ...deviceDetails(raw),
     })
     if (out.length >= MAX_DEVICES_SHOWN) break
   }
   return out
+}
+
+function deviceDetails(raw: {
+  kind?: unknown
+  model?: unknown
+  lastConnectedAt?: unknown
+  addedAt?: unknown
+}) {
+  const kind = sanitizeText(raw.kind, MAX_PLATFORM_CHARS)
+  const model = sanitizeText(raw.model, MAX_LABEL_CHARS)
+  const validTime = (v: unknown): v is number =>
+    typeof v === 'number' && Number.isSafeInteger(v) && v > 0
+  return {
+    ...(kind ? { kind } : {}),
+    ...(model ? { model } : {}),
+    ...(validTime(raw.lastConnectedAt) ? { lastConnectedAt: raw.lastConnectedAt } : {}),
+    ...(validTime(raw.addedAt) ? { addedAt: raw.addedAt } : {}),
+  }
 }
 
 function projectDevice(device: PairedDevice, onlineIds: ReadonlySet<string>): WireHostingDevice {
@@ -525,6 +642,7 @@ function projectDevice(device: PairedDevice, onlineIds: ReadonlySet<string>): Wi
     name: sanitizeText(device.name, MAX_LABEL_CHARS) ?? device.id,
     platform: sanitizeText(device.platform, MAX_PLATFORM_CHARS) ?? 'unknown',
     online: onlineIds.has(device.id),
+    ...deviceDetails(device),
   }
 }
 
@@ -627,12 +745,19 @@ export class HostingService {
   private active: ActiveHosting | null = null
   private revision = 0
   private nextCodeId = 0
+  private nextRequestId = 0
+  private discovery?: WireHostingSnapshot['discovery']
+  private unsubscribeCloud?: () => void
   private lastPort: number | null = null
   private plainTextKey = false
   private offDevices: WireHostingDevice[] = []
   private activePairing: WireHostingPairing | null = null
   private lastAddedDeviceId: string | null = null
   private pendingLink: PendingInviteLink | null = null
+  private linkRevision = 0
+  private short?: { codeId: number; code: string; expiresAt: number; revoke(): Promise<void> }
+  private minting?: AbortController
+  private readonly revocations = new Set<Promise<void>>()
   private pendingConfirmName: string | null = null
   private suppressEmit = false
   private lastBody: SnapshotBody | null = null
@@ -653,6 +778,19 @@ export class HostingService {
     this.storageLog = createStorageLog(this.logWriter)
     this.listenerLog = createListenerLog(this.logWriter)
     this.serverLog = createServerLog(this.logWriter)
+    this.unsubscribeCloud = options.settings?.onCloudChange?.((enabled) => {
+      const current = this.active
+      if (!enabled) {
+        current?.pairing.stop()
+        current?.relays.cloudDisabled()
+      } else if (current) {
+        void this.enqueue(async () => {
+          if (!this.closed && current === this.active && this.ctx.cloud() && this.remote.relay)
+            await current.relays.apply(this.remote)
+        }).catch(() => this.logWriter('error', 'hosting', 'hosting_server_error'))
+      }
+      this.emitIfChanged()
+    })
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -665,56 +803,151 @@ export class HostingService {
   }
 
   private clearSecrets(): void {
+    this.clearShortCode()
     this.pendingLink = null
     this.pendingConfirmName = null
   }
 
+  private clearShortCode(): void {
+    this.minting?.abort()
+    this.minting = undefined
+    const short = this.short
+    this.short = undefined
+    if (short && this.ctx.cloud()) {
+      const task = short
+        .revoke()
+        .catch(() => this.logWriter('warn', 'hosting', 'hosting_server_warn'))
+        .finally(() => this.revocations.delete(task))
+      this.revocations.add(task)
+    }
+  }
+
+  private async issueShortCode(codeId: number) {
+    if (!this.ctx.cloud() || !this.options.shortCodes)
+      throw new PreviewError('operation_restricted')
+    if (this.minting) throw new PreviewError('session_busy')
+    const pending = this.pendingLink
+    if (!pending || pending.codeId !== codeId || this.now() >= pending.expiresAt)
+      throw new PreviewError('conflict')
+    if (this.short && this.short.codeId === codeId && this.short.expiresAt > this.now()) {
+      return { codeId, code: this.short.code, expiresAt: this.short.expiresAt }
+    }
+    const controller = new AbortController()
+    this.minting = controller
+    try {
+      const account = this.options.shortCodes()
+      const result = await account.issuePairingCode(
+        pending.link,
+        pending.expiresAt,
+        controller.signal,
+      )
+      if (!result) throw new PreviewError('request_failed')
+      const expiresAt = Math.min(result.expiresAt, pending.expiresAt)
+      if (
+        controller.signal.aborted ||
+        this.closed ||
+        this.pendingLink !== pending ||
+        !this.ctx.cloud() ||
+        !Number.isSafeInteger(expiresAt) ||
+        expiresAt <= this.now()
+      ) {
+        if (this.ctx.cloud()) await account.revokePairingCode(result.code)
+        throw new PreviewError('conflict')
+      }
+      this.short = {
+        codeId,
+        code: result.code,
+        expiresAt,
+        revoke: () => account.revokePairingCode(result.code),
+      }
+      return { codeId, code: result.code, expiresAt }
+    } catch (error) {
+      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
+    } finally {
+      if (this.minting === controller) this.minting = undefined
+    }
+  }
+
+  private get remote() {
+    return this.options.settings?.snapshot().remote ?? DEFAULT_SETTINGS.remote
+  }
+
+  private get computerName(): string {
+    return this.remote.name ?? normalizeDeviceName((this.options.hostName ?? hostname)()) ?? 'Kettu'
+  }
+
   private buildBody(): SnapshotBody {
     const active = this.active
-    if (!active) {
-      return {
-        state: 'off',
-        plainTextKey: this.plainTextKey,
-        addresses: [],
-        devices: this.offDevices.map((device) => ({ ...device, online: false })),
-        pairing: null,
-      }
-    }
-    const direct = active.listener.status
-    const onlineIds = new Set(active.server.online())
-    const devices = active.devices
-      .list()
-      .slice(0, MAX_DEVICES_SHOWN)
-      .map((device) => projectDevice(device, onlineIds))
-    const pairing = this.activePairing ? { ...this.activePairing } : null
-    if (direct.state === 'listening') {
-      return {
-        state: 'listening',
-        port: direct.port,
-        plainTextKey: this.plainTextKey,
-        addresses: projectAddresses(direct.addresses),
-        devices,
-        pairing,
-      }
-    }
-    if (direct.state === 'failed') {
-      return {
-        state: 'failed',
-        port: direct.port,
-        reason: direct.reason,
-        plainTextKey: this.plainTextKey,
-        addresses: [],
-        devices,
-        pairing,
-      }
-    }
+    const direct = active?.listener.status
+    const remote = this.remote
+    const port = remote.direct.port ?? this.lastPort
+    const online = new Set(active?.server.online())
     return {
-      state: 'off',
-      plainTextKey: this.plainTextKey,
-      addresses: [],
-      devices,
-      pairing,
+      enabled: active !== null,
+      name: this.computerName,
+      directEnabled: remote.direct.enabled,
+      ...(port !== null ? { configuredPort: port } : {}),
+      preventSleep: remote.preventSleep,
+      cloud: this.ctx.cloud(),
+      relay: active?.relays.snapshot() ?? idleRelay(remote),
+      ...(active && this.discovery ? { discovery: { ...this.discovery } } : {}),
+      state: direct?.state ?? 'off',
+      ...(direct && direct.state !== 'off' ? { port: direct.port } : {}),
+      ...(direct?.state === 'failed' ? { reason: direct.reason } : {}),
+      plainTextKey: this.plainTextKey || !!active?.relays.plainTextKey,
+      addresses: direct?.state === 'listening' ? projectAddresses(direct.addresses) : [],
+      devices: active
+        ? active.devices
+            .list()
+            .slice(0, MAX_DEVICES_SHOWN)
+            .map((device) => projectDevice(device, online))
+        : this.offDevices.map((device) => ({ ...device, online: false })),
+      pairing: this.activePairing ? { ...this.activePairing } : null,
     }
+  }
+
+  private applyDiscovery(generation: number, event: DiscoveryRequestEvent): void {
+    if (this.closed || this.active?.generation !== generation) return
+    const { request } = event
+    if (request.state === 'closed') {
+      this.discovery = undefined
+    } else {
+      this.discovery = {
+        requestId: this.discovery?.requestId ?? ++this.nextRequestId,
+        name: sanitizeText(request.device.name, MAX_LABEL_CHARS) ?? 'Device',
+        platform: sanitizeText(request.device.platform, MAX_PLATFORM_CHARS) ?? 'unknown',
+        kind: sanitizeText(request.device.kind, MAX_PLATFORM_CHARS) ?? 'unknown',
+        deviceConfirmed: request.deviceConfirmed,
+        expiresAt: request.expiresAt,
+        approved: false,
+        code: request.code,
+      }
+    }
+    this.emitIfChanged()
+  }
+
+  private answerDiscovery(requestId: number, accept: boolean): WireHostingSnapshot {
+    const active = this.active
+    const pending = active?.discovery.pending()
+    const shown = this.discovery
+    if (
+      !active ||
+      !pending ||
+      !shown ||
+      shown.requestId !== requestId ||
+      shown.expiresAt <= this.now() ||
+      pending.request.state !== 'confirm' ||
+      pending.request.code !== shown.code ||
+      !active.discovery.answer(
+        pending.requestId,
+        accept,
+        normalizeDeviceName(shown.name) ?? 'Device',
+      )
+    ) {
+      throw new PreviewError('conflict')
+    }
+    if (accept && this.discovery) this.discovery.approved = true
+    return this.commitSnapshot(this.buildBody(), true)!
   }
 
   private commitSnapshot(body: SnapshotBody, alwaysIncrement: boolean): WireHostingSnapshot | null {
@@ -740,14 +973,22 @@ export class HostingService {
   private applyPairingState(generation: number, codeId: number, state: PairingState): void {
     if (this.closed || this.active?.generation !== generation) return
     if (this.activePairing && codeId < this.activePairing.codeId) return
+    this.clearShortCode()
     switch (state.state) {
       case 'waiting':
-        this.pendingLink = { codeId, link: state.link, expiresAt: state.expiresAt }
+        this.pendingLink = {
+          codeId,
+          linkRevision: ++this.linkRevision,
+          hasRelay: !!this.active.relays.payload(true),
+          link: state.link,
+          expiresAt: state.expiresAt,
+        }
         this.pendingConfirmName = null
         this.lastAddedDeviceId = null
         this.activePairing = {
           codeId,
           state: 'waiting',
+          linkRevision: this.pendingLink.linkRevision,
           expiresAt: state.expiresAt,
         }
         break
@@ -758,7 +999,12 @@ export class HostingService {
         this.activePairing = {
           codeId,
           state: 'confirm',
+          // A disconnect can release this same invite for a different handshake.
+          // Bind the owner's answer to the exact question on their screen.
+          requestId: ++this.nextRequestId,
           name: sanitizeText(state.device.name, MAX_LABEL_CHARS) ?? 'Device',
+          ...deviceDetails(state.device),
+          known: state.device.known,
           platform: sanitizeText(state.device.platform, MAX_PLATFORM_CHARS) ?? 'unknown',
           ...(typeof state.code === 'string' && /^\d{6}$/.test(state.code)
             ? { code: state.code }
@@ -832,7 +1078,7 @@ export class HostingService {
     }
   }
 
-  private attachNativeSync(active: ActiveHosting, boundPort: number): void {
+  private attachNativeSync(active: ActiveHosting, boundPort: number | null): void {
     const native = this.options.native
     if (!native) return
     try {
@@ -856,15 +1102,16 @@ export class HostingService {
       return
     }
     const status = active.listener.status
-    if (status.state !== 'listening') {
+    const directPort = status.state === 'listening' ? status.port : null
+    if (directPort === null && !active.relays.canShareDesktop) {
       this.unbindNativeSync(active)
       return
     }
-    if (active.unbindNative !== null && active.boundPort === status.port) {
+    if (active.unbindNative !== null && active.boundPort === directPort) {
       return
     }
     this.unbindNativeSync(active)
-    this.attachNativeSync(active, status.port)
+    this.attachNativeSync(active, directPort)
   }
 
   private async teardownActive(
@@ -872,15 +1119,8 @@ export class HostingService {
     reason: 'remote_off' | 'stopping',
   ): Promise<void> {
     this.unbindNativeSync(current)
-    const remaining = current.devices
-      .list()
-      .slice(0, MAX_DEVICES_SHOWN)
-      .map((device) => ({
-        id: device.id,
-        name: sanitizeText(device.name, MAX_LABEL_CHARS) ?? device.id,
-        platform: sanitizeText(device.platform, MAX_PLATFORM_CHARS) ?? 'unknown',
-        online: false,
-      }))
+    this.discovery = undefined
+    const stopping = current.relays.stop()
     this.clearSecrets()
     this.activePairing = null
     this.lastAddedDeviceId = null
@@ -896,7 +1136,11 @@ export class HostingService {
         port.close()
       }
       current.openPorts.clear()
-      this.offDevices = remaining
+      this.offDevices = current.devices
+        .list()
+        .slice(0, MAX_DEVICES_SHOWN)
+        .map((device) => projectDevice(device, new Set()))
+      await stopping
     }
   }
 
@@ -912,6 +1156,7 @@ export class HostingService {
 
   private async resolvePort(profile: string, requested?: number): Promise<number> {
     if (requested !== undefined) return requested
+    if (this.remote.direct.port !== null) return this.remote.direct.port
     if (this.lastPort !== null) return this.lastPort
     const configured = await readConfiguredDirectPort(profile)
     if (configured !== null) return configured
@@ -920,6 +1165,57 @@ export class HostingService {
       throw new PreviewError('host_start_failed')
     }
     return picked
+  }
+
+  private async saveEdit(edit: HostingEdit): Promise<void> {
+    const { settings, cipher, checkOwnRelay } = this.options
+    if (!settings) throw new PreviewError('operation_restricted')
+    const profile = validateProfileRoot(this.ctx.profile)
+    await editHostingSettings(
+      settings,
+      edit,
+      profile,
+      cipher ?? liveIdentityCipher,
+      () => checkRelayFiles(profile),
+      () => this.closed,
+      checkOwnRelay,
+    )
+  }
+
+  private async handleConfigure(edit: HostingEdit): Promise<WireHostingSnapshot> {
+    const current = this.active
+    if (edit.field === 'addRelay') await prepareHostingFolder(this.ctx.profile)
+    await this.saveEdit(edit)
+    try {
+      if (this.closed) throw new PreviewError('session_closed')
+      if (edit.field === 'port') this.lastPort = edit.value
+      if (current) {
+        if (edit.field === 'port' && current.port !== edit.value) {
+          return this.handleStart(edit.value)
+        }
+        if (edit.field === 'name') current.server.setHostName(this.computerName)
+        if (['pool', 'direct', 'move', 'addRelay', 'removeRelay'].includes(edit.field)) {
+          current.pairing.stop()
+        }
+        if (edit.field === 'direct') {
+          if (!edit.value) this.unbindNativeSync(current)
+          await current.listener.apply({ ...this.remote.direct, port: current.port })
+          this.syncNativeAttachment(current)
+        }
+        if (edit.field !== 'preventSleep' && edit.field !== 'direct' && edit.field !== 'port') {
+          await current.relays.apply(this.remote)
+        }
+      }
+    } finally {
+      if (edit.field === 'removeRelay') {
+        // Retire the live route before purging its key. Even a locked credential
+        // store must not leave a deleted relay accepting new connections.
+        const profile = validateProfileRoot(this.ctx.profile)
+        await checkRelayFiles(profile)
+        await deleteAccessKeyFor(profile, this.options.cipher ?? liveIdentityCipher, edit.value)
+      }
+    }
+    return this.commitSnapshot(this.buildBody(), true)!
   }
 
   private async handleStart(requestedPort?: number): Promise<WireHostingSnapshot> {
@@ -949,7 +1245,7 @@ export class HostingService {
         this.lastPort = port
         this.suppressEmit = true
         try {
-          await current.listener.apply({ enabled: true, port, addresses: [] })
+          await current.listener.apply({ ...this.remote.direct, port })
         } finally {
           this.suppressEmit = false
         }
@@ -957,7 +1253,11 @@ export class HostingService {
           this.unbindNativeSync(current)
           throw new PreviewError('operation_restricted')
         }
-        if (current.listener.status.state !== 'listening' && isPairingActive(this.activePairing)) {
+        if (
+          current.listener.status.state !== 'listening' &&
+          !current.relays.connected &&
+          isPairingActive(this.activePairing)
+        ) {
           current.pairing.stop()
         }
         this.syncNativeAttachment(current)
@@ -1019,11 +1319,16 @@ export class HostingService {
       throw new PreviewError('operation_restricted')
     }
 
-    const hostName = normalizeDeviceName((this.options.hostName ?? hostname)()) ?? 'Kettu'
+    const hostName = this.computerName
+    const discovery = new DiscoveryRequests({
+      send: (event) => this.applyDiscovery(generation, event),
+      now: this.now,
+    })
     let serverRef: RemoteServer | null = null
     const pairing = new PairingCodes({
       hostKey: staticKey.publicKey,
       addresses: () => serverRef?.addresses ?? [],
+      relay: () => relays.payload(true),
       send: (codeId, state) => this.applyPairingState(generation, codeId, state),
       now: this.now,
       ...(this.options.ttlMs !== undefined ? { ttlMs: this.options.ttlMs } : {}),
@@ -1033,8 +1338,14 @@ export class HostingService {
       if (this.closed || this.active?.generation !== generation) return
       const current = this.active
       const status = current.listener.status
+      // Do not delay local pairing while waiting for account authorization.
+      // Once granted, replace the displayed route without extending its lifetime.
+      if (this.pendingLink && !this.pendingLink.hasRelay && current.relays.payload(true)) {
+        current.pairing.refreshLink()
+      }
       if (
         (status.state !== 'listening' || status.addresses.length === 0) &&
+        !current.relays.payload() &&
         isPairingActive(this.activePairing)
       ) {
         current.pairing.stop()
@@ -1045,16 +1356,19 @@ export class HostingService {
       this.emitIfChanged()
     }
 
-    // Inbound sessions only: explicitly disable terminal, admin RPC, relay, discovery,
-    // P2P, reverse control, notifications, and mobile device host. Explicit per-session
-    // desktop sharing is gated separately via the attached native data-lane router, so
-    // direct hosting itself never enables remote desktop RPC permissions.
+    // Sharing still requires its own explicit approval. The remote desktop service
+    // checks each lane's actual transport and refuses main and community relays.
     const hostPlatform: Platform = this.options.platform ?? process.platform
     const server = new RemoteServer({
       staticKey,
       devices,
       activity,
       pairing,
+      discovery,
+      account: () => relays.accountId,
+      clientId: () => relays.clientId,
+      relay: () => relays.payload(),
+      relayId: () => relays.relayId,
       host: {
         name: hostName,
         platform: hostPlatform,
@@ -1071,6 +1385,18 @@ export class HostingService {
       ...(this.options.resumeMs !== undefined ? { resumeMs: this.options.resumeMs } : {}),
     })
     serverRef = server
+    const relays: HostingRelays = new HostingRelays(server, {
+      ...this.options,
+      profile,
+      cipher,
+      remote: this.remote,
+      now: this.now,
+      cloud: () => this.ctx.cloud(),
+      locale: () => this.ctx.locale(),
+      changed: onChanged,
+      checkFiles: () => checkRelayFiles(profile),
+    })
+    server.options.regions = relays.regionBridge
 
     const listenerOptions: DirectListenerOptions = {
       server,
@@ -1084,6 +1410,8 @@ export class HostingService {
     const active: ActiveHosting = {
       generation,
       server,
+      relays,
+      discovery,
       pairing,
       listener,
       devices,
@@ -1103,7 +1431,12 @@ export class HostingService {
 
     this.suppressEmit = true
     try {
-      await listener.apply({ enabled: true, port, addresses: [] })
+      await listener.apply({ ...this.remote.direct, port })
+      if (this.options.settings && this.remote.direct.port !== port) {
+        await this.saveEdit({ field: 'port', value: port })
+      }
+      if (!aborted()) await relays.apply(this.remote)
+      if (!aborted()) server.startSweeping()
     } catch (error) {
       this.suppressEmit = false
       await this.teardownActive(active, 'stopping').catch(() => {})
@@ -1143,11 +1476,9 @@ export class HostingService {
     const active = this.active
     if (!active) throw new PreviewError('session_not_started')
     const status = active.listener.status
-    if (status.state !== 'listening') {
-      throw new PreviewError('host_start_failed')
-    }
-    if (status.addresses.length === 0) {
-      throw new PreviewError('agent_unavailable')
+    if (!active.relays.connected) {
+      if (status.state !== 'listening') throw new PreviewError('host_start_failed')
+      if (status.addresses.length === 0) throw new PreviewError('agent_unavailable')
     }
     const codeId = ++this.nextCodeId
     this.suppressEmit = true
@@ -1177,22 +1508,32 @@ export class HostingService {
     return this.commitSnapshot(this.buildBody(), true)!
   }
 
-  private async handleAnswer(codeId: number, accept: boolean): Promise<WireHostingSnapshot> {
+  private async handleAnswer(
+    codeId: number,
+    requestId: number,
+    accept: boolean,
+  ): Promise<WireHostingSnapshot> {
     const active = this.active
     if (!active) throw new PreviewError('session_not_started')
-    if (active.listener.status.state !== 'listening') {
+    if (active.listener.status.state !== 'listening' && !active.relays.payload()) {
       throw new PreviewError('operation_restricted')
     }
     if (!this.activePairing || this.activePairing.codeId !== codeId) {
       throw new PreviewError('not_found')
     }
-    if (this.activePairing.state !== 'confirm') {
+    if (
+      this.activePairing.state !== 'confirm' ||
+      this.activePairing.requestId !== requestId ||
+      this.activePairing.approved
+    ) {
       throw new PreviewError('conflict')
     }
+    if (accept && !this.activePairing.code) throw new PreviewError('operation_restricted')
     const name = this.pendingConfirmName ?? this.activePairing.name ?? 'Device'
     this.suppressEmit = true
     try {
       active.pairing.answer(codeId, { add: accept, name })
+      if (accept) this.activePairing.approved = true
     } finally {
       this.suppressEmit = false
     }
@@ -1202,7 +1543,7 @@ export class HostingService {
   private async handleCopy(codeId: number): Promise<WireHostingCopyResult> {
     const active = this.active
     if (!active) throw new PreviewError('session_not_started')
-    if (active.listener.status.state !== 'listening') {
+    if (active.listener.status.state !== 'listening' && !active.relays.payload()) {
       throw new PreviewError('operation_restricted')
     }
     const pending = this.pendingLink
@@ -1213,7 +1554,7 @@ export class HostingService {
       throw new PreviewError('conflict')
     }
     if (this.now() >= pending.expiresAt) {
-      this.pendingLink = null
+      this.clearSecrets()
       this.activePairing = { codeId, state: 'void', reason: 'expired' }
       this.emitIfChanged()
       throw new PreviewError('conflict')
@@ -1224,6 +1565,7 @@ export class HostingService {
     }
     return {
       codeId: pending.codeId,
+      linkRevision: pending.linkRevision,
       link: pending.link,
       expiresAt: pending.expiresAt,
     }
@@ -1275,12 +1617,7 @@ export class HostingService {
     this.offDevices = devices
       .list()
       .slice(0, MAX_DEVICES_SHOWN)
-      .map((device) => ({
-        id: device.id,
-        name: sanitizeText(device.name, MAX_LABEL_CHARS) ?? device.id,
-        platform: sanitizeText(device.platform, MAX_PLATFORM_CHARS) ?? 'unknown',
-        online: false,
-      }))
+      .map((device) => projectDevice(device, new Set()))
     return this.commitSnapshot(this.buildBody(), true)!
   }
 
@@ -1288,12 +1625,30 @@ export class HostingService {
     if (this.closed) throw new PreviewError('operation_restricted')
     if (id !== 0) throw new PreviewError('invalid_session_id')
     const request = parseRequest(data)
+    // Generating a short code is optional and may be cancelled while the request is in flight.
+    if (request.action === 'shortCode') return this.issueShortCode(request.codeId)
     return this.enqueue(async () => {
       if (this.closed) throw new PreviewError('operation_restricted')
       try {
+        // The live host binds settings after CLI detection. Do not open a
+        // listener or import a relay key until its settings can be committed.
+        if (request.action === 'start' || request.action === 'configure') {
+          await this.options.prepareSettings?.()
+          if (this.closed) throw new PreviewError('operation_restricted')
+        }
         switch (request.action) {
           case 'status':
             return await this.handleStatus()
+          case 'configure':
+            return await this.handleConfigure(request.edit)
+          case 'discovery':
+            return this.answerDiscovery(request.requestId, request.accept)
+          case 'retryRelay':
+          case 'measure':
+            if (!this.active) throw new PreviewError('session_not_started')
+            if (request.action === 'retryRelay') await this.active.relays.apply(this.remote, true)
+            else this.active.relays.measure()
+            return this.commitSnapshot(this.buildBody(), true)!
           case 'start':
             return await this.handleStart(request.port)
           case 'stop':
@@ -1303,9 +1658,10 @@ export class HostingService {
           case 'cancel':
             return await this.handleCancel(request.codeId)
           case 'answer':
-            return await this.handleAnswer(request.codeId, request.accept)
+            return await this.handleAnswer(request.codeId, request.requestId, request.accept)
           case 'revoke':
             return await this.handleRevoke(request.deviceId, request.revision)
+          case 'display':
           case 'copy':
             return await this.handleCopy(request.codeId)
         }
@@ -1321,6 +1677,7 @@ export class HostingService {
 
   private async closeOnce(): Promise<void> {
     this.closed = true
+    this.unsubscribeCloud?.()
     this.generation++
     this.clearSecrets()
     this.activePairing = null
@@ -1330,11 +1687,19 @@ export class HostingService {
       this.active.pairing.stop()
       this.active.listener.stop()
     }
-    // Wait for any in-flight serialized command to observe cancellation and settle.
-    await this.queue.catch(() => {})
-    this.clearSecrets()
-    if (this.active) {
-      await this.teardownActive(this.active, 'stopping')
+    // Stop accepting relayed devices immediately, even when a serialized
+    // settings change is still awaiting a self-hosted relay probe.
+    try {
+      await this.active?.relays.stop()
+    } finally {
+      // A failed region-cache flush must not strand the server or its ports.
+      await this.queue
+      this.clearSecrets()
+      try {
+        if (this.active) await this.teardownActive(this.active, 'stopping')
+      } finally {
+        await Promise.all(this.revocations)
+      }
     }
   }
 }
