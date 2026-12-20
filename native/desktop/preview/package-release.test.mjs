@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { releasePlan, uploadRelease } from '../../../tools/workflow/release.mjs'
+import { installerArtifact, releasePlan, uploadRelease } from '../../../tools/workflow/release.mjs'
 
 const env = {
   GITHUB_REF: 'refs/heads/main',
@@ -27,7 +27,20 @@ for (const VERSION of ['v1.2.3', '1.2', '01.2.3', '1.2.3\nextra']) {
   assert.throws(() => releasePlan({ ...env, VERSION }), /version/)
 }
 
-const files = ['Kettu-GPUI-win32-x64.zip', 'sha256sums.txt']
+const files = ['Kettu-1.2.3-x64-setup.exe', 'sha256sums.txt']
+assert.deepEqual(
+  all.include.map((entry) => [entry.target, installerArtifact(entry.target, '1.2.3')]),
+  [
+    ['win32-x64', 'Kettu-1.2.3-x64-setup.exe'],
+    ['win32-arm64', 'Kettu-1.2.3-arm64-setup.exe'],
+    ['darwin-arm64', 'Kettu-1.2.3-arm64.dmg'],
+    ['darwin-x64', 'Kettu-1.2.3-x64.dmg'],
+    ['linux-x64', 'Kettu-1.2.3-amd64.deb'],
+    ['linux-arm64', 'Kettu-1.2.3-arm64.deb'],
+  ],
+)
+assert.throws(() => installerArtifact('invalid', '1.2.3'), /target/)
+assert.throws(() => installerArtifact('win32-x64', 'v1.2.3'), /version/)
 const calls = []
 function record(previous) {
   calls.length = 0

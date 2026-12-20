@@ -35,6 +35,33 @@ export function releasePlan(env) {
 }
 
 /**
+ * Native desktop installer filename for a build target and version.
+ * @param {string} target
+ * @param {string} version
+ */
+export function installerArtifact(target, version) {
+  if (!/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(version)) {
+    throw new Error(`Invalid installer version: ${version}`)
+  }
+  switch (target) {
+    case 'win32-x64':
+      return `Kettu-${version}-x64-setup.exe`
+    case 'win32-arm64':
+      return `Kettu-${version}-arm64-setup.exe`
+    case 'darwin-arm64':
+      return `Kettu-${version}-arm64.dmg`
+    case 'darwin-x64':
+      return `Kettu-${version}-x64.dmg`
+    case 'linux-x64':
+      return `Kettu-${version}-amd64.deb`
+    case 'linux-arm64':
+      return `Kettu-${version}-arm64.deb`
+    default:
+      throw new Error(`Unknown desktop target: ${target}`)
+  }
+}
+
+/**
  * A retry can finish an interrupted upload, but changing platforms in a draft
  * would leave old binaries next to the new checksums.
  * @param {NodeJS.ProcessEnv} env
@@ -62,16 +89,14 @@ export function uploadRelease(env, files, run) {
   if (previous?.assets.some((name) => !files.includes(name))) {
     throw new Error('The draft has other assets. Review it or choose another version.')
   }
-  const notes =
-    NOTES?.trim() ||
-    'Extract the entire archive and keep the runtime folder next to the executable.'
+  const notes = NOTES?.trim() || 'Install Kettu using the installer for your platform.'
   const options = [
     '--target',
     GITHUB_SHA,
     '--title',
-    'Kettu GPUI ' + VERSION,
+    'Kettu ' + VERSION,
     '--notes',
-    `Independent desktop build from ${env.GITHUB_REPOSITORY}. Desktop archives are unsigned.\n\n${notes}`,
+    `Independent desktop build from ${env.GITHUB_REPOSITORY}. Desktop installers are unsigned.\n\n${notes}`,
     '--prerelease=' + (CHANNEL === 'beta'),
   ]
   if (previous) {

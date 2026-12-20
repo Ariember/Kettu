@@ -157,14 +157,28 @@ jobs:
           else
             node tools/daemon/package.mjs --out daemon-package
           fi
+      - name: Ensure NSIS is installed
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command makensis -ErrorAction SilentlyContinue) -and !(Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe') -and !(Test-Path 'C:\Program Files\NSIS\makensis.exe')) {
+            if (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install nsis -y --no-progress
+            } else {
+              winget install --id NSIS.NSIS --silent --accept-package-agreements --accept-source-agreements
+            }
+          }
       - name: Package the standalone desktop
         run: pnpm package:gpui
-      - name: Archive and test the standalone desktop
-        run: node tools/workflow/archive-gpui.mjs ${{ matrix.target }}
+      - name: Build and test the desktop installer
+        run: node tools/workflow/installer-gpui.mjs ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:
           name: release-gpui-${{ matrix.target }}
-          path: dist/Kettu-GPUI-${{ matrix.target }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }}
+          path: |
+            dist/Kettu-*-setup.exe
+            dist/Kettu-*.dmg
+            dist/Kettu-*.deb
           compression-level: 0
           if-no-files-found: error
       - if: inputs.target == 'full-signed' && runner.os != 'Windows' && matrix.target != 'darwin-x64'
@@ -296,17 +310,18 @@ jobs:
         with:
           path: artifacts
           pattern: release-*
-      - name: Collect the selected desktop archives
+      - name: Collect the selected desktop installers
         env:
           MATRIX: ${{ needs.version.outputs.matrix }}
+          VERSION: ${{ inputs.version }}
         run: |
           mkdir release
+          release_version="${VERSION:-$(node -p "require('./package.json').version")}"
           for target in $(jq -r '.include[].target' <<< "$MATRIX"); do
-            extension=tar.gz
-            if [[ "$target" == win32-* ]]; then extension=zip; fi
-            cp "artifacts/release-gpui-$target/Kettu-GPUI-$target.$extension" release/
+            file="$(node -e "import('./tools/workflow/release.mjs').then(m => console.log(m.installerArtifact(process.argv[1], process.argv[2])))" "$target" "$release_version")"
+            cp "artifacts/release-gpui-$target/$file" release/
           done
-          (cd release && sha256sum Kettu-GPUI-* > sha256sums.txt)
+          (cd release && sha256sum Kettu-* > sha256sums.txt)
       - name: Collect daemon and protocol bridge assets
         if: inputs.target == 'full-signed'
         run: |

@@ -29,6 +29,8 @@ impl Target {
     fn command(self) -> Result<Command, &'static str> {
         let mut node = if cfg!(feature = "bundled-host") {
             let path = std::env::current_exe().map_err(|_| "missing_runtime")?;
+            #[cfg(unix)]
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
             self.bundled_command(path.parent().ok_or("missing_runtime")?)?
         } else {
             let mut node = Command::new("node");
@@ -68,12 +70,9 @@ impl Target {
             return Err("unsupported_op");
         }
         // Do not search the launch directory, PATH or a development checkout.
-        let runtime = root.join("runtime");
+        let runtime = bundled_runtime_dir(root).ok_or("missing_runtime")?;
         let node = runtime.join(if cfg!(windows) { "node.exe" } else { "node" });
         let entry = runtime.join("desktop.cjs");
-        if !node.is_file() || !entry.is_file() {
-            return Err("missing_runtime");
-        }
         let mut cmd = Command::new(node);
         cmd.current_dir(runtime)
             .env_remove("NODE_OPTIONS")
@@ -90,6 +89,22 @@ impl Target {
             Self::Live { .. } | Self::LiveWithLanguage { .. } => LIVE_SHUTDOWN,
         }
     }
+}
+
+fn bundled_runtime_dir(root: &Path) -> Option<PathBuf> {
+    let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+    let valid = |dir: PathBuf| {
+        (dir.join(node_name).is_file() && dir.join("desktop.cjs").is_file()).then_some(dir)
+    };
+    if let Some(dir) = valid(root.join("runtime")) {
+        return Some(dir);
+    }
+    if root.file_name().and_then(|name| name.to_str()) == Some("MacOS")
+        && let Some(contents) = root.parent()
+    {
+        return valid(contents.join("Resources").join("runtime"));
+    }
+    None
 }
 
 pub(super) struct Connection {
@@ -522,6 +537,24 @@ mod tests {
             Target::Test.bundled_command(&root).unwrap_err(),
             "unsupported_op"
         );
+    }
+
+    #[test]
+    fn packaged_launch_accepts_macos_app_bundle_resources_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("Kettu.app").join("Contents");
+        let macos = contents.join("MacOS");
+        let runtime = contents.join("Resources").join("runtime");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(&runtime).unwrap();
+        let node = runtime.join(if cfg!(windows) { "node.exe" } else { "node" });
+        let entry = runtime.join("desktop.cjs");
+        std::fs::write(&node, []).unwrap();
+        std::fs::write(&entry, []).unwrap();
+        let cmd = Target::Live { zh: false }.bundled_command(&macos).unwrap();
+        assert_eq!(cmd.get_program(), node);
+        assert_eq!(cmd.get_current_dir(), Some(runtime.as_path()));
+        assert_eq!(cmd.get_args().last(), Some(entry.as_os_str()));
     }
 
     #[test]
