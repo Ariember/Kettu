@@ -26,6 +26,7 @@ pub(super) struct GroupedProjects<'a> {
 }
 
 pub(super) struct PartitionedProjects<'a> {
+    pub no_project: Option<&'a str>,
     pub grouped: Vec<GroupedProjects<'a>>,
     pub ungrouped: Vec<&'a str>,
 }
@@ -109,19 +110,36 @@ pub(super) fn activity_tasks<'a>(tasks: &[SidebarTask<'a>]) -> ActivityTasks<'a>
     }
 }
 
-/// Apply persisted host project order for Manual mode while keeping No project last.
+/// Apply persisted host project order for Manual mode while keeping No project first.
 pub(super) fn order_manual_projects(
     projects: &mut [&str],
     meta_by_path: &HashMap<String, ProjectMeta>,
 ) {
     projects.sort_by_key(|&path| {
         if path.trim().is_empty() {
-            return (2u8, usize::MAX);
+            return (0u8, 0usize);
         }
         match meta_by_path.get(path).and_then(|meta| meta.order) {
-            Some(order) => (0u8, order),
-            None => (1u8, usize::MAX),
+            Some(order) => (1u8, order),
+            None => (2u8, usize::MAX),
         }
+    });
+}
+
+/// Apply Activity sort order for unpinned folders while keeping No project first.
+pub(super) fn order_activity_projects<'a>(
+    projects: &mut [&'a str],
+    meta_by_path: &HashMap<String, ProjectMeta>,
+    mut stats_of: impl FnMut(&'a str) -> FolderStats,
+) {
+    projects.sort_by_cached_key(|&path| {
+        let is_project = !path.trim().is_empty();
+        let stats = stats_of(path);
+        let last_activity = meta_by_path.get(path).and_then(|m| m.last_activity_at);
+        (
+            is_project,
+            Reverse((stats.waiting, stats.running, stats.unread, last_activity)),
+        )
     });
 }
 
@@ -138,19 +156,14 @@ pub(super) fn order_pinned_projects(projects: &mut [&str], pinned_order: &[Strin
     });
 }
 
-/// Match `src/shared/project-groups.ts::partitionProjectsByGroup`: named groups first
-/// in display order, followed by ungrouped projects (including No project and orphan IDs).
+/// Partition unpinned projects into the built-in No project folder (always first),
+/// named groups in display order, and remaining ungrouped projects (including orphan IDs).
 pub(super) fn partition_projects_by_group<'a>(
     projects: &[&'a str],
     groups: &'a [ProjectGroup],
     meta_by_path: &HashMap<String, ProjectMeta>,
 ) -> PartitionedProjects<'a> {
-    if groups.is_empty() {
-        return PartitionedProjects {
-            grouped: Vec::new(),
-            ungrouped: projects.to_vec(),
-        };
-    }
+    let mut no_project = None;
     let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(groups.len());
     let mut grouped: Vec<GroupedProjects<'a>> = Vec::with_capacity(groups.len());
     for (idx, group) in groups.iter().enumerate() {
@@ -162,8 +175,11 @@ pub(super) fn partition_projects_by_group<'a>(
     }
     let mut ungrouped = Vec::new();
     for &path in projects {
-        if !path.trim().is_empty()
-            && let Some(group_id) = meta_by_path.get(path).and_then(|m| m.group_id.as_deref())
+        if path.trim().is_empty() {
+            if no_project.is_none() {
+                no_project = Some(path);
+            }
+        } else if let Some(group_id) = meta_by_path.get(path).and_then(|m| m.group_id.as_deref())
             && let Some(&bucket) = index_by_id.get(group_id)
         {
             grouped[bucket].projects.push(path);
@@ -171,7 +187,11 @@ pub(super) fn partition_projects_by_group<'a>(
             ungrouped.push(path);
         }
     }
-    PartitionedProjects { grouped, ungrouped }
+    PartitionedProjects {
+        no_project,
+        grouped,
+        ungrouped,
+    }
 }
 
 pub(super) fn globally_pinned(session: &Session) -> bool {
@@ -182,8 +202,10 @@ pub(super) fn in_folder(session: &Session, path: &str, include_pinned: bool) -> 
     session.project == path && (include_pinned || !globally_pinned(session))
 }
 
-/// Live projects exist independently of their sessions. A global session pin
-/// stays in Pinned even when its project moves there too.
+/// Live projects exist independently of their sessions. The built-in No project
+/// folder (`""`) is always present at the top of unpinned folders, even before
+/// any scratch session exists. A global session pin stays in Pinned even when
+/// its project moves there too.
 pub(super) fn project_rows<'a>(
     live: Option<&'a Live>,
     local_pins: &'a [String],
@@ -192,11 +214,15 @@ pub(super) fn project_rows<'a>(
 ) -> ProjectRows<'a> {
     let mut seen = HashSet::new();
     let mut pinned = Vec::new();
-    let mut unpinned_projects = Vec::new();
+    let mut unpinned_projects = vec![""];
     let mut pinned_sessions = Vec::new();
+    seen.insert("");
     if let Some(live) = live {
         for project in &live.projects {
             let path = project.path.as_str();
+            if path.trim().is_empty() {
+                continue;
+            }
             seen.insert(path);
             if let Some(at) = project.pinned_at() {
                 pinned.push((at, path));
@@ -207,10 +233,11 @@ pub(super) fn project_rows<'a>(
     }
     for &id in ids {
         let session = &sessions[id];
-        let local_pin = live.is_none() && local_pins.contains(&session.project);
+        let is_scratch = session.project.trim().is_empty();
+        let local_pin = live.is_none() && !is_scratch && local_pins.contains(&session.project);
         if globally_pinned(session) && !local_pin {
             pinned_sessions.push(id);
-        } else if seen.insert(session.project.as_str()) && !local_pin {
+        } else if !is_scratch && seen.insert(session.project.as_str()) && !local_pin {
             unpinned_projects.push(session.project.as_str());
         }
     }
@@ -221,7 +248,7 @@ pub(super) fn project_rows<'a>(
         local_pins
             .iter()
             .map(String::as_str)
-            .filter(|path| seen.contains(path))
+            .filter(|path| !path.trim().is_empty() && seen.contains(path))
             .collect()
     };
     ProjectRows {
@@ -399,11 +426,16 @@ mod tests {
                 .unwrap(),
             );
         }
-        let local = ["/ordinary".into()];
+        let local = ["/ordinary".into(), String::new()];
         let rows = project_rows(Some(&live), &local, &[], &[]);
         assert_eq!(rows.pinned_projects, ["/earliest", "/a", "/z"]);
-        assert_eq!(rows.unpinned_projects, ["/ordinary"]);
+        assert_eq!(rows.unpinned_projects, ["", "/ordinary"]);
         assert!(rows.pinned_sessions.is_empty());
+
+        let empty_pins = [String::new()];
+        let empty_rows = project_rows(None, &empty_pins, &[], &[]);
+        assert!(empty_rows.pinned_projects.is_empty());
+        assert_eq!(empty_rows.unpinned_projects, [""]);
     }
 
     #[test]
@@ -431,7 +463,12 @@ mod tests {
             let ids = [0, 1, 2, 3];
             let rows = project_rows(Some(&live), &[], &sessions, &ids);
             assert_eq!(rows.pinned_projects.is_empty(), at.is_none());
-            assert_eq!(rows.unpinned_projects.is_empty(), at.is_some());
+            let expected_unpinned: Vec<&str> = if at.is_some() {
+                vec![""]
+            } else {
+                vec!["", "/a"]
+            };
+            assert_eq!(rows.unpinned_projects, expected_unpinned);
             assert_eq!(rows.pinned_sessions, [0]);
             let mut folder: Vec<_> = ids
                 .into_iter()
@@ -560,17 +597,36 @@ mod tests {
             },
         );
 
-        let mut projects = vec!["", "/a", "/orphan", "/b"];
+        let mut projects = vec!["/a", "/orphan", "", "/b"];
         order_manual_projects(&mut projects, &meta);
-        assert_eq!(projects, ["/b", "/orphan", "/a", ""]);
+        assert_eq!(projects, ["", "/b", "/orphan", "/a"]);
 
         let partitioned = partition_projects_by_group(&projects, &groups, &meta);
+        assert_eq!(partitioned.no_project, Some(""));
         assert_eq!(partitioned.grouped.len(), 2);
         assert_eq!(partitioned.grouped[0].group.id, "g1");
         assert_eq!(partitioned.grouped[0].projects, ["/b", "/a"]);
         assert_eq!(partitioned.grouped[1].group.id, "g2");
         assert!(partitioned.grouped[1].projects.is_empty());
-        assert_eq!(partitioned.ungrouped, ["/orphan", ""]);
+        assert_eq!(partitioned.ungrouped, ["/orphan"]);
+
+        meta.get_mut("/a").unwrap().last_activity_at = Some(500);
+        meta.get_mut("/b").unwrap().last_activity_at = Some(100);
+        let mut activity = vec!["/b", "/a", ""];
+        order_activity_projects(&mut activity, &meta, |path| match path {
+            "/a" => FolderStats {
+                waiting: 1,
+                running: 0,
+                unread: 0,
+            },
+            "/b" => FolderStats {
+                waiting: 0,
+                running: 1,
+                unread: 0,
+            },
+            _ => FolderStats::default(),
+        });
+        assert_eq!(activity, ["", "/a", "/b"]);
     }
 
     #[test]

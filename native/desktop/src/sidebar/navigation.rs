@@ -2,7 +2,6 @@
 //! Mirrors the exact presentation order of `sidebar.rs` (Pinned, project groups/sort,
 //! collapsed sections, row limits, expanded parent-child trees, and Activity view).
 
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use super::{
@@ -206,11 +205,8 @@ pub(super) fn collect_visible_sessions(ctx: &OrderContext<'_>) -> Vec<usize> {
     }
 
     if ctx.project_sort == ProjectSortMode::Activity {
-        let meta_by_path = &ctx.projects_meta.by_path;
-        unpinned_projects.sort_by_cached_key(|&path| {
-            let stats = folder_stats(ctx, &real_indices, &hierarchy, path, false);
-            let last_activity = meta_by_path.get(path).and_then(|m| m.last_activity_at);
-            Reverse((stats.waiting, stats.running, stats.unread, last_activity))
+        rows::order_activity_projects(&mut unpinned_projects, &ctx.projects_meta.by_path, |path| {
+            folder_stats(ctx, &real_indices, &hierarchy, path, false)
         });
     } else if ctx.live.is_some() {
         rows::order_manual_projects(&mut unpinned_projects, &ctx.projects_meta.by_path);
@@ -240,6 +236,9 @@ pub(super) fn collect_visible_sessions(ctx: &OrderContext<'_>) -> Vec<usize> {
             &ctx.projects_meta.groups,
             &ctx.projects_meta.by_path,
         );
+        if let Some(proj_key) = partitioned.no_project {
+            append_folder_order(&mut out, proj_key, false, &real_indices, &hierarchy, ctx);
+        }
         for section in partitioned.grouped {
             if ctx.collapsed_groups.contains(&section.group.id) {
                 continue;
@@ -442,24 +441,24 @@ mod tests {
             })
         };
 
-        // Pinned tree (2 -> 3), open group /a (4; child 5 collapsed), ungrouped scratch (7).
+        // Pinned tree (2 -> 3), built-in No project (7), open group /a (4; child 5 collapsed).
         // Draft 0, archived 1, and collapsed group /c (6) are skipped.
         assert_eq!(
             collect(&sessions, &expanded_parents, false, false),
-            vec![2, 3, 4, 7]
+            vec![2, 3, 7, 4]
         );
 
         // Expanding parent 4 brings its child 5 immediately after 4.
         expanded_parents.insert("a-new".into(), true);
         assert_eq!(
             collect(&sessions, &expanded_parents, false, false),
-            vec![2, 3, 4, 5, 7]
+            vec![2, 3, 7, 4, 5]
         );
 
         // Collapsing Pinned omits pinned parent and its nested child.
         assert_eq!(
             collect(&sessions, &expanded_parents, true, false),
-            vec![4, 5, 7]
+            vec![7, 4, 5]
         );
 
         // Activity view orders strictly by Waiting -> Running -> Unread buckets.
@@ -470,6 +469,46 @@ mod tests {
             collect(&sessions, &expanded_parents, false, true),
             vec![7, 3, 4]
         );
+    }
+
+    #[test]
+    fn activity_project_sort_still_keeps_no_project_above_all_folders() {
+        let mut sessions = vec![
+            saved_session("/busy", "busy-1", 500, None),
+            saved_session("", "scratch-1", 10, None),
+            saved_session("/idle", "idle-1", 5, None),
+        ];
+        sessions[0].waiting = true;
+
+        let mut live = Live::default();
+        for path in ["/idle", "/busy"] {
+            live.projects.push(
+                serde_json::from_value(serde_json::json!({
+                    "path": path, "name": path, "missing": false
+                }))
+                .unwrap(),
+            );
+        }
+
+        let order = collect_visible_sessions(&OrderContext {
+            sessions: &sessions,
+            live: Some(&live),
+            demo: false,
+            active_real_chat_idx: None,
+            activity_view: false,
+            pinned_collapsed: false,
+            project_sort: ProjectSortMode::Activity,
+            pinned_sort: SessionSortMode::Activity,
+            pinned_projects: &[],
+            collapsed_projects: &HashSet::new(),
+            expanded_all_rows: &HashSet::new(),
+            expanded_parents: &HashMap::new(),
+            title_sorted_projects: &HashSet::new(),
+            collapsed_groups: &HashSet::new(),
+            projects_meta: &ProjectsMetaState::default(),
+            project_task_stats: &HashMap::new(),
+        });
+        assert_eq!(order, vec![1, 0, 2]);
     }
 
     #[test]

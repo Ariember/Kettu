@@ -810,6 +810,9 @@ impl Workbench {
     }
 
     pub(super) fn open_archive_project_confirm(&mut self, path: String, cx: &mut Context<Self>) {
+        if path.trim().is_empty() {
+            return;
+        }
         self.sidebar.close_popups();
         self.sidebar.projects.close_editor();
         self.sidebar.projects.confirm_archive = Some(path);

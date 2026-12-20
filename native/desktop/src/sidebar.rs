@@ -359,6 +359,9 @@ impl SidebarState {
     }
 
     fn toggle_project_pinned(&mut self, project: &str) {
+        if project.trim().is_empty() {
+            return;
+        }
         if let Some(pos) = self.pinned_projects.iter().position(|p| p == project) {
             self.pinned_projects.remove(pos);
         } else {
@@ -1749,12 +1752,11 @@ impl Workbench {
         }
 
         if self.sidebar.project_sort == ProjectSortMode::Activity {
-            let meta_by_path = &self.sidebar.projects.meta.by_path;
-            unpinned_projects.sort_by_cached_key(|&path| {
-                let stats = self.project_folder_stats(path, data, false);
-                let last_activity = meta_by_path.get(path).and_then(|m| m.last_activity_at);
-                std::cmp::Reverse((stats.waiting, stats.running, stats.unread, last_activity))
-            });
+            rows::order_activity_projects(
+                &mut unpinned_projects,
+                &self.sidebar.projects.meta.by_path,
+                |path| self.project_folder_stats(path, data, false),
+            );
         } else if self.live.is_some() {
             rows::order_manual_projects(
                 &mut unpinned_projects,
@@ -1999,7 +2001,12 @@ impl Workbench {
                         .gap(px(2.))
                         .flex_shrink_0()
                         .when(
-                            (projects_hovered || sort_active) && unpinned_projects.len() > 1,
+                            (projects_hovered || sort_active)
+                                && unpinned_projects
+                                    .iter()
+                                    .filter(|p| !p.trim().is_empty())
+                                    .count()
+                                    > 1,
                             |el| {
                                 let fg = if sort_active {
                                     t.c("shell-ink")
@@ -2143,6 +2150,10 @@ impl Workbench {
                 &self.sidebar.projects.meta.groups,
                 &self.sidebar.projects.meta.by_path,
             );
+            if let Some(proj_key) = partitioned.no_project {
+                scroller = self
+                    .append_project_folder(scroller, proj_key, false, data, child_ix, window, cx);
+            }
             for section in partitioned.grouped {
                 scroller = self.append_project_group_section(
                     scroller,
@@ -2171,18 +2182,6 @@ impl Workbench {
                     );
                 }
             }
-        } else if unpinned_projects.is_empty() {
-            scroller = scroller.child(
-                row()
-                    .w_full()
-                    .h(m.snap(26.0))
-                    .px(m.row_pad)
-                    .flex_shrink_0()
-                    .text_size(px(t.ui))
-                    .text_color(t.c("shell-faint"))
-                    .child(t.tr("Sessions appear here.", "会话会显示在这里。")),
-            );
-            *child_ix += 1;
         } else {
             for proj_key in unpinned_projects {
                 scroller = self
@@ -2471,7 +2470,11 @@ impl Workbench {
                                     6.,
                                     "Add01Icon",
                                     14.,
-                                    t.tr("New session in project", "在此项目新建会话"),
+                                    if is_scratch {
+                                        t.tr("New session without project", "新建无项目会话")
+                                    } else {
+                                        t.tr("New session in project", "在此项目新建会话")
+                                    },
                                     t.c("shell-muted"),
                                     chip,
                                     t,
@@ -3954,6 +3957,7 @@ impl Workbench {
                         .children(self.render_group_popup_items(&group_id, cx)),
                 ),
             SidebarPopup::Project { project, pos } => {
+                let is_scratch = project.trim().is_empty();
                 let pin = self.render_project_pin(&project, cx);
                 let live_extras = self.render_live_project_menu_extras(&project, cx);
                 let by_title = self.sidebar.title_sorted_projects.contains(&project);
@@ -4007,34 +4011,46 @@ impl Workbench {
                                 ))
                             })
                             .children(live_extras)
-                            .child(menu_divider(t))
-                            .child(self.render_popup_item(
-                                "proj-menu-files",
-                                "Folder01Icon",
-                                t.tr("Open Files", "打开文件面板"),
-                                None,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.open_project_pane(&p_files, Pane::Files, window, cx)
-                                }),
-                            ))
-                            .child(self.render_popup_item(
-                                "proj-menu-git",
-                                "GitBranchIcon",
-                                t.tr("Open Git", "打开 Git 面板"),
-                                None,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.open_project_pane(&p_git, Pane::Git, window, cx)
-                                }),
-                            ))
-                            .child(self.render_popup_item(
-                                "proj-menu-term",
-                                "ComputerTerminal01Icon",
-                                t.tr("Open in terminal", "在终端中打开"),
-                                None,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.open_project_pane(&p_terminal, Pane::Terminal, window, cx)
-                                }),
-                            ))
+                            .when(!is_scratch, |el| {
+                                el.child(menu_divider(t))
+                                    .child(self.render_popup_item(
+                                        "proj-menu-files",
+                                        "Folder01Icon",
+                                        t.tr("Open Files", "打开文件面板"),
+                                        None,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_project_pane(
+                                                &p_files,
+                                                Pane::Files,
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                    ))
+                                    .child(self.render_popup_item(
+                                        "proj-menu-git",
+                                        "GitBranchIcon",
+                                        t.tr("Open Git", "打开 Git 面板"),
+                                        None,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_project_pane(&p_git, Pane::Git, window, cx)
+                                        }),
+                                    ))
+                                    .child(self.render_popup_item(
+                                        "proj-menu-term",
+                                        "ComputerTerminal01Icon",
+                                        t.tr("Open in terminal", "在终端中打开"),
+                                        None,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_project_pane(
+                                                &p_terminal,
+                                                Pane::Terminal,
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                    ))
+                            })
                             .when(has_unread, |el| {
                                 el.child(menu_divider(t)).child(self.render_popup_item(
                                     "proj-menu-read",
@@ -4060,6 +4076,9 @@ impl Workbench {
     }
 
     fn project_is_pinned(&self, path: &str) -> bool {
+        if path.trim().is_empty() {
+            return false;
+        }
         self.live.as_ref().map_or_else(
             || self.sidebar.is_project_pinned(path),
             |live| live.project(path).is_some_and(|p| p.pinned_at().is_some()),
@@ -4067,6 +4086,9 @@ impl Workbench {
     }
 
     fn render_project_pin(&self, path: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if path.trim().is_empty() {
+            return None;
+        }
         let t = self.theme;
         let target = if let Some(live) = &self.live {
             let pending = live.project_pin_pending(path);
@@ -4494,6 +4516,16 @@ mod tests {
         assert_eq!(overview_badge_count(true, 1, 3, 0), 4);
         assert_eq!(overview_badge_count(true, 1, 3, 2), 6);
         assert_eq!(overview_badge_count(false, 2, 5, 3), 2);
+    }
+
+    #[test]
+    fn no_project_cannot_be_pinned_locally() {
+        let mut sidebar = super::SidebarState::default();
+        sidebar.toggle_project_pinned("");
+        sidebar.toggle_project_pinned("   ");
+        assert!(sidebar.pinned_projects.is_empty());
+        sidebar.toggle_project_pinned("/repo/a");
+        assert_eq!(sidebar.pinned_projects, vec!["/repo/a"]);
     }
 
     #[test]

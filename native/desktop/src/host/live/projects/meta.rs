@@ -282,6 +282,9 @@ impl Workbench {
     pub(crate) fn project_archive_blocker(&self, path: &str) -> Option<&'static str> {
         let live = self.live.as_ref()?;
         let t = self.theme;
+        if path.trim().is_empty() {
+            return Some(t.tr("No project cannot be archived.", "无项目不可归档。"));
+        }
         if !self.services_ready() {
             return Some(t.tr("Connect to local services first.", "请先连接本机服务。"));
         }
