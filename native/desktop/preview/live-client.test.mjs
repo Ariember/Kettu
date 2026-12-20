@@ -2126,6 +2126,152 @@ export async function verifyTerminalRowAndReplyCommand(LiveClient) {
   }
 }
 
+export async function verifySummaryCacheProjection(LiveClient) {
+  const project = await realpath(tmpdir())
+  const base = {
+    projectPath: project,
+    status: 'ready',
+    origin: 'user',
+    createdAt: 1000,
+    updatedAt: 2000,
+    permissionCount: 0,
+    pinnedAt: null,
+    archivedAt: null,
+  }
+  const noCache = {
+    ...base,
+    id: 'cache-none',
+    agentId: 'codex',
+    title: 'Hello',
+    cache: null,
+    model: 'gpt-5.4',
+  }
+  const codexEstimated = {
+    ...base,
+    id: 'cache-codex',
+    agentId: 'codex',
+    title: 'Codex warm',
+    cache: { lastRequestAt: 2_000, ttl: null },
+    model: 'gpt-5.6',
+  }
+  const claudeEstimated = {
+    ...base,
+    id: 'cache-claude',
+    agentId: 'claude-code',
+    title: 'Claude warm',
+    cache: { lastRequestAt: 1_000, ttl: null },
+    model: 'claude-sonnet-4-5',
+  }
+  const explicitTtl = {
+    ...base,
+    id: 'cache-explicit',
+    agentId: 'claude-code',
+    title: 'Explicit 1h',
+    cache: { lastRequestAt: 5_000, ttl: 3_600_000 },
+    model: 'claude-sonnet-4-5',
+  }
+  const malformed = {
+    ...base,
+    id: 'cache-bad',
+    agentId: 'claude-code',
+    title: 'Malformed',
+    cache: { lastRequestAt: -1, ttl: 300_000 },
+    model: 'claude-sonnet-4-5',
+  }
+
+  const frames = []
+  const port = {
+    async request(method) {
+      if (method === 'projects.list') {
+        return [{ path: project, name: 'cache-proj', missing: false }]
+      }
+      if (method === 'sessions.list') {
+        return [noCache, codexEstimated, claudeEstimated, explicitTtl, malformed]
+      }
+      if (method === 'agents.list') {
+        return [
+          {
+            id: 'codex',
+            name: 'Codex',
+            state: 'ready',
+            account: { kind: 'account', email: 'private@example.com', label: 'Pro' },
+          },
+          {
+            id: 'claude-code',
+            name: 'Claude Code',
+            state: 'ready',
+            account: { kind: 'account', email: 'claude@example.com', label: 'Max' },
+          },
+        ]
+      }
+      throw new Error(`unexpected ${method}`)
+    },
+  }
+
+  const client = new LiveClient(port, (frame) => frames.push(frame))
+  await client.start()
+  const catalog = frames.find((f) => f.op === 'catalog')
+  assert.ok(catalog)
+  const byId = new Map(catalog.sessions.map((s) => [s.id, s]))
+  assert.deepEqual(byId.get('cache-none')?.cache, { state: 'none' })
+  assert.equal(byId.get('cache-codex')?.cache, undefined)
+  assert.deepEqual(byId.get('cache-claude')?.cache, {
+    state: 'known',
+    lastRequestAt: 1_000,
+    ttl: 300_000,
+    expiresAt: 301_000,
+    estimate: true,
+  })
+  assert.deepEqual(byId.get('cache-explicit')?.cache, {
+    state: 'known',
+    lastRequestAt: 5_000,
+    ttl: 3_600_000,
+    expiresAt: 3_605_000,
+    estimate: false,
+  })
+  assert.equal(byId.get('cache-bad')?.cache, undefined)
+
+  // Loading agent statuses learns Codex's OpenAI account kind and re-emits its estimated expiry.
+  frames.length = 0
+  await client.loadAgents()
+  const codexUpdate = frames.find((f) => f.op === 'summary' && f.session.id === 'cache-codex')
+  assert.ok(codexUpdate)
+  assert.deepEqual(codexUpdate.session.cache, {
+    state: 'known',
+    lastRequestAt: 2_000,
+    ttl: 1_800_000,
+    expiresAt: 1_802_000,
+    estimate: true,
+  })
+  assert.equal(JSON.stringify(frames).includes('private@example.com'), false)
+  // Unchanged sessions are not re-emitted.
+  assert.equal(
+    frames.some((f) => f.op === 'summary' && f.session.id === 'cache-none'),
+    false,
+  )
+
+  // Switching Claude Code to a gateway account clears estimated expiry while preserving explicit TTL.
+  frames.length = 0
+  client.receive({
+    type: 'agent.status',
+    status: {
+      id: 'claude-code',
+      name: 'Claude Code',
+      state: 'ready',
+      account: { kind: 'gateway', email: null, label: 'Gateway' },
+    },
+  })
+  const claudeCleared = frames.find((f) => f.op === 'summary' && f.session.id === 'cache-claude')
+  assert.ok(claudeCleared)
+  assert.equal(claudeCleared.session.cache, undefined)
+  assert.equal(
+    frames.some((f) => f.op === 'summary' && f.session.id === 'cache-explicit'),
+    false,
+  )
+
+  await client.close()
+}
+
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
   const options = {
@@ -2148,5 +2294,6 @@ if (import.meta.main) {
   )
   await verifyLinkpreviewProjection(module.LiveClient)
   await verifyTerminalRowAndReplyCommand(module.LiveClient)
+  await verifySummaryCacheProjection(module.LiveClient)
   console.log('Live client checks passed.')
 }

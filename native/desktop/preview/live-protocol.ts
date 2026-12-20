@@ -1,9 +1,15 @@
 // Only these operations cross the local desktop pipe. No generic host RPC.
 import { platform } from 'node:process'
-import { hasActiveBackgroundWork, type Project, type SessionSummary } from '@shared/agent-host'
+import {
+  hasActiveBackgroundWork,
+  type AgentAccount,
+  type Project,
+  type SessionSummary,
+} from '@shared/agent-host'
 import { branchProblem } from '@shared/branch-name'
 import type { WorktreeState } from '@shared/git'
 import type { Platform } from '@shared/platform'
+import { expiryOf, knownExpiry } from '@shared/prompt-cache'
 import { isAbsolutePath } from '../../../src/agent-host/paths'
 import type { LiveAgent } from './live-agents'
 import type { SideRequest } from './side'
@@ -156,6 +162,75 @@ function projectLiveWorktree(worktree: SessionSummary['worktree']): LiveWorktree
   }
 }
 
+export type LiveSummaryCache =
+  | { state: 'none' }
+  | {
+      state: 'known'
+      lastRequestAt: number
+      ttl: number
+      expiresAt: number
+      estimate: boolean
+    }
+
+type CacheProjectionInput = Pick<SessionSummary, 'agentId' | 'origin'> & {
+  cache?: SessionSummary['cache']
+  model?: SessionSummary['model']
+}
+
+export function projectLiveSummaryCache(
+  session: CacheProjectionInput,
+  accountKind: AgentAccount['kind'] | null = null,
+): LiveSummaryCache | undefined {
+  if (session.origin === 'subagent') return undefined
+  if (session.cache === null) return { state: 'none' }
+  if (!session.cache || typeof session.cache !== 'object') return undefined
+  const { lastRequestAt, ttl } = session.cache
+  if (
+    typeof lastRequestAt !== 'number' ||
+    !Number.isSafeInteger(lastRequestAt) ||
+    lastRequestAt <= 0
+  ) {
+    return undefined
+  }
+  if (ttl !== null && (typeof ttl !== 'number' || !Number.isSafeInteger(ttl) || ttl <= 0)) {
+    return undefined
+  }
+  const model = typeof session.model === 'string' && session.model.trim() ? session.model : null
+  const account = accountKind === null ? null : { kind: accountKind, email: null, label: '' }
+  const expiry = knownExpiry(expiryOf(session.agentId, { lastRequestAt, ttl }, model, account))
+  if (
+    !expiry ||
+    !Number.isSafeInteger(expiry.ttl) ||
+    expiry.ttl <= 0 ||
+    !Number.isSafeInteger(expiry.expiresAt) ||
+    expiry.expiresAt <= expiry.lastRequestAt
+  ) {
+    return undefined
+  }
+  return {
+    state: 'known',
+    lastRequestAt: expiry.lastRequestAt,
+    ttl: expiry.ttl,
+    expiresAt: expiry.expiresAt,
+    estimate: expiry.estimate,
+  }
+}
+
+export function sameLiveSummaryCache(
+  a: LiveSummaryCache | undefined,
+  b: LiveSummaryCache | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.state !== b.state) return false
+  if (a.state === 'none' || b.state === 'none') return true
+  return (
+    a.lastRequestAt === b.lastRequestAt &&
+    a.ttl === b.ttl &&
+    a.expiresAt === b.expiresAt &&
+    a.estimate === b.estimate
+  )
+}
+
 type LiveSummary = Pick<
   SessionSummary,
   | 'id'
@@ -177,6 +252,7 @@ type LiveSummary = Pick<
   scratch?: true
   handle?: string
   worktree?: LiveWorktree
+  cache?: LiveSummaryCache
 }
 
 export type LiveResponse =
@@ -226,10 +302,15 @@ export function liveProject(
   }
 }
 
-export function liveSummary(session: SessionSummary, parentId?: string): LiveSummary {
+export function liveSummary(
+  session: SessionSummary,
+  parentId?: string,
+  accountKind: AgentAccount['kind'] | null = null,
+): LiveSummary {
   const { id, agentId, projectPath, title, status, createdAt, updatedAt, permissionCount } = session
   const scratch = session.scratch === true
   const worktree = projectLiveWorktree(session.worktree)
+  const cache = projectLiveSummaryCache(session, accountKind)
   return {
     id,
     agentId,
@@ -248,6 +329,7 @@ export function liveSummary(session: SessionSummary, parentId?: string): LiveSum
     ...(session.attention != null && { unread: session.attention === 'unread' }),
     ...(scratch && { scratch: true as const }),
     ...(worktree !== undefined && { worktree }),
+    ...(cache !== undefined && { cache }),
   }
 }
 

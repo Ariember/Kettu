@@ -1,27 +1,54 @@
 import { randomUUID } from 'node:crypto'
-import type { SessionSummary } from '@shared/agent-host'
-import { harnessOf, isAgentId } from '@shared/agents'
+import type { AgentAccount, SessionSummary } from '@shared/agent-host'
+import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
 import { PortRequestError } from '@shared/port-rpc'
-import { liveProject, liveSummary } from './live-protocol'
+import {
+  liveProject,
+  liveSummary,
+  projectLiveSummaryCache,
+  sameLiveSummaryCache,
+} from './live-protocol'
 import type { ServiceContext } from './live-services'
 import { ArchivedLibrary } from './live-admin-archives'
 import { parseEntryId, parseU32, PreviewError, toSafeErrorCode } from './protocol'
 
 type Summary = ReturnType<typeof liveSummary> & { handle: string; unread?: boolean }
+interface CacheSource {
+  origin: SessionSummary['origin']
+  cache?: SessionSummary['cache']
+  model?: SessionSummary['model']
+}
+
 interface Entry {
   summary: Summary
   hostProjectPath: string
   rawParentId: string | null
+  cacheSource: CacheSource
   row?: number
   archiving: boolean
 }
 
-function projectSummary(s: SessionSummary, handle: string, parentId?: string): Summary {
-  const base = liveSummary(s, parentId) as ReturnType<typeof liveSummary> & { unread?: boolean }
+function projectSummary(
+  s: SessionSummary,
+  handle: string,
+  parentId?: string,
+  accountKind: AgentAccount['kind'] | null = null,
+): Summary {
+  const base = liveSummary(s, parentId, accountKind) as ReturnType<typeof liveSummary> & {
+    unread?: boolean
+  }
   if (typeof base.unread === 'boolean') return { ...base, handle }
   return s.attention === undefined
     ? { ...base, handle }
     : { ...base, unread: s.attention === 'unread', handle }
+}
+
+function cacheSourceOf(s: SessionSummary): CacheSource {
+  return {
+    origin: s.origin,
+    cache: s.cache === undefined ? undefined : s.cache ? { ...s.cache } : null,
+    model: s.model,
+  }
 }
 
 function validParentId(sessionId: string, parentId: string | null | undefined): string | null {
@@ -123,7 +150,30 @@ export class SessionDirectory {
       anchor: string,
     ) => string | undefined,
     private readonly publish?: (summary: Summary) => void,
+    private readonly accountKindOf?: (agentId: AgentId) => AgentAccount['kind'] | null,
   ) {}
+
+  refreshAgentCache(agentId: AgentId): void {
+    const accountKind = this.accountKindOf?.(agentId) ?? null
+    for (const entry of this.entries.values()) {
+      if (entry.summary.agentId !== agentId || entry.summary.archivedAt != null) continue
+      const nextCache = projectLiveSummaryCache(
+        {
+          agentId,
+          origin: entry.cacheSource.origin,
+          cache: entry.cacheSource.cache,
+          model: entry.cacheSource.model,
+        },
+        accountKind,
+      )
+      if (sameLiveSummaryCache(entry.summary.cache, nextCache)) continue
+      const next: Summary = { ...entry.summary }
+      if (nextCache !== undefined) next.cache = nextCache
+      else delete next.cache
+      entry.summary = next
+      this.publish?.(next)
+    }
+  }
 
   onChildrenChanged(listener: ((sessions: Summary[]) => void) | undefined): void {
     this.childListener = listener
@@ -304,6 +354,7 @@ export class SessionDirectory {
   track(s: SessionSummary): Summary {
     this.deferred.delete(s.id)
     const rawParentId = validParentId(s.id, s.parentId)
+    const accountKind = this.accountKindOf?.(s.agentId) ?? null
     const known = this.entries.get(s.id)
     if (known) {
       if (!this.matches(s)) throw new PreviewError('invalid_session_id')
@@ -317,7 +368,8 @@ export class SessionDirectory {
         },
         rawParentId,
       )
-      known.summary = projectSummary(s, known.summary.handle, parentId)
+      known.cacheSource = cacheSourceOf(s)
+      known.summary = projectSummary(s, known.summary.handle, parentId, accountKind)
       this.reconcileDescendantsOf(s.id, true)
       return known.summary
     }
@@ -331,11 +383,12 @@ export class SessionDirectory {
       },
       rawParentId,
     )
-    const summary = projectSummary(s, randomUUID(), parentId)
+    const summary = projectSummary(s, randomUUID(), parentId, accountKind)
     const entry: Entry = {
       summary,
       hostProjectPath: s.projectPath,
       rawParentId: null,
+      cacheSource: cacheSourceOf(s),
       archiving: false,
     }
     this.entries.set(s.id, entry)

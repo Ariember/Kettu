@@ -1242,6 +1242,46 @@ mod tests {
     }
 
     #[test]
+    fn summary_deserializes_prompt_cache_states() {
+        let mut row = saved();
+        assert_eq!(
+            row.live.summary_cache(),
+            crate::session::SummaryCache::Unknown
+        );
+
+        row.apply_summary(summary(json!({"cache":{"state":"none"}})), "Untitled");
+        assert_eq!(row.live.summary_cache(), crate::session::SummaryCache::None);
+
+        row.apply_summary(
+            summary(json!({
+                "cache": {
+                    "state": "known",
+                    "lastRequestAt": 1000,
+                    "ttl": 300000,
+                    "expiresAt": 301000,
+                    "estimate": true
+                }
+            })),
+            "Untitled",
+        );
+        assert_eq!(
+            row.live.summary_cache(),
+            crate::session::SummaryCache::Known {
+                last_request_at: 1000,
+                ttl: 300_000,
+                expires_at: 301_000,
+                estimate: true,
+            }
+        );
+
+        row.apply_summary(summary(json!({})), "Untitled");
+        assert_eq!(
+            row.live.summary_cache(),
+            crate::session::SummaryCache::Unknown
+        );
+    }
+
+    #[test]
     fn archive_retains_the_draft_and_restore_requires_a_fresh_replica() {
         let mut row = saved();
         row.draft = "unsent".into();

@@ -104,6 +104,8 @@ pub(super) struct Summary {
     pub(super) unread: Option<bool>,
     #[serde(default)]
     worktree: Option<crate::composer::worktree::SessionWorktree>,
+    #[serde(default)]
+    cache: crate::session::SummaryCache,
 }
 
 #[derive(Deserialize)]
@@ -199,12 +201,18 @@ pub(crate) struct Slot {
     parent_id: Option<String>,
     summary_busy: bool,
     unlisted: bool,
+    summary_cache: crate::session::SummaryCache,
     change: Option<sessions::Pending>,
 }
 
 impl Slot {
-    pub(crate) fn is_child(&self) -> bool {
-        self.child
+    pub(crate) fn summary_cache(&self) -> crate::session::SummaryCache {
+        self.summary_cache
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_summary_cache(&mut self, cache: crate::session::SummaryCache) {
+        self.summary_cache = cache;
     }
 
     fn accepts_agent(&self, token: u32) -> bool {
@@ -352,6 +360,7 @@ impl Session {
         }
         self.project = summary.project_path;
         self.worktree = summary.worktree;
+        self.live.summary_cache = summary.cache;
         self.started_at = time::OffsetDateTime::from_unix_timestamp_nanos(
             i128::from(summary.created_at) * 1_000_000,
         )

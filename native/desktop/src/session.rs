@@ -47,6 +47,21 @@ pub(crate) struct PromptCacheExpiry {
     pub(crate) estimate: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub(crate) enum SummaryCache {
+    #[default]
+    Unknown,
+    None,
+    #[serde(rename_all = "camelCase")]
+    Known {
+        last_request_at: i64,
+        ttl: i64,
+        expires_at: i64,
+        estimate: bool,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CacheDropReason {
     ModelChanged,

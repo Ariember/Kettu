@@ -1,6 +1,12 @@
 import { realpath, stat } from 'node:fs/promises'
 import { platform as localPlatform } from 'node:process'
-import type { AgentOptions, AgentStatus, HostEvent, SessionSummary } from '@shared/agent-host'
+import type {
+  AgentAccount,
+  AgentOptions,
+  AgentStatus,
+  HostEvent,
+  SessionSummary,
+} from '@shared/agent-host'
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
 import type { Platform } from '@shared/platform'
 import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
@@ -78,6 +84,7 @@ const REMOTE_ALLOWED_SERVICES: ReadonlySet<ServiceName> = new Set([
 // hold a replica. Each new subscription gets its own epoch, even for the same row.
 export class LiveClient {
   private readonly agentCatalog = new LiveAgentCatalog(() => this.emitAgents())
+  private readonly accountKinds = new Map<AgentId, AgentAccount['kind'] | null>()
   private readonly savedModels?: (id: AgentId) => readonly string[]
   private readonly options = new Map<AgentId, AgentOptions>()
   private readonly watchAgentOptions?: DesktopRuntime['watchAgentOptions']
@@ -102,6 +109,7 @@ export class LiveClient {
     (session) => {
       if (!this.closing) this.emit({ v: 1, op: 'summary', session })
     },
+    (agentId) => this.accountKinds.get(agentId) ?? null,
   )
   private readonly beforeCatalog = new Map<string, SessionSummary | null>()
   private readonly bindings = new Map<number, string>()
@@ -328,6 +336,15 @@ export class LiveClient {
     this.services.resumeHosting()
   }
 
+  private recordAgentAccount(status: AgentStatus): void {
+    if (!isAgentId(status.id) || harnessOf(status.id) === 'fake-agent') return
+    const next = status.account?.kind ?? null
+    const prev = this.accountKinds.get(status.id) ?? null
+    if (this.accountKinds.has(status.id) && prev === next) return
+    this.accountKinds.set(status.id, next)
+    if (this.catalogSent) this.sessions.refreshAgentCache(status.id)
+  }
+
   async loadAgents(): Promise<void> {
     const seq = this.agentCatalog.beginLoad()
     let statuses: AgentStatus[]
@@ -340,6 +357,20 @@ export class LiveClient {
     const agents = this.agentCatalog.calibrate(seq, statuses, (status) => {
       if (!this.closing) this.replicas.receiveAgentStatus(status, true)
     })
+    if (agents) {
+      const seen = new Set<AgentId>()
+      for (const status of statuses) {
+        if (isAgentId(status.id) && harnessOf(status.id) !== 'fake-agent') {
+          seen.add(status.id)
+          this.recordAgentAccount(status)
+        }
+      }
+      for (const agentId of [...this.accountKinds.keys()]) {
+        if (seen.has(agentId)) continue
+        this.accountKinds.delete(agentId)
+        if (this.catalogSent) this.sessions.refreshAgentCache(agentId)
+      }
+    }
     // Always emit one calibrated snapshot without discovering when agents.list finishes.
     if (agents && !this.closing) this.emitAgentsFrame({ agents })
   }
@@ -435,14 +466,17 @@ export class LiveClient {
     if (event.type === 'agent.status') {
       this.replicas.receiveAgentStatus(event.status)
       this.agentCatalog.receiveStatus(event.status)
+      this.recordAgentAccount(event.status)
       this.emitAgents()
     } else if (event.type === 'agent.removed') {
       this.options.delete(event.agentId)
+      const hadAccount = this.accountKinds.delete(event.agentId)
       for (const draft of this.drafts.values()) {
         if (draft.req.agent === event.agentId) this.releaseDraft(draft)
       }
       if (this.preview?.req.agent === event.agentId) this.releaseDraft(this.preview)
       this.agentCatalog.receiveRemoved(event.agentId)
+      if (hadAccount && this.catalogSent) this.sessions.refreshAgentCache(event.agentId)
       this.emitAgents()
     } else if (!this.remote && event.type === 'agent.options') {
       const entry = event.options

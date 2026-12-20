@@ -245,6 +245,7 @@ pub(crate) struct SidebarState {
     pending_scroll_active: Cell<bool>,
     toolbar_fold_count: Cell<Option<usize>>,
     hierarchy: RefCell<children::SessionHierarchy>,
+    cache_wakeup: RefCell<Option<(i64, gpui::Task<()>)>>,
     pub(super) kept_plan_card: RefCell<Option<plan_ring::RingCardRef>>,
     pub(super) plan_ring_hovered: bool,
 }
@@ -280,6 +281,7 @@ impl Default for SidebarState {
             pending_scroll_active: Cell::new(false),
             toolbar_fold_count: Cell::new(None),
             hierarchy: RefCell::new(children::SessionHierarchy::default()),
+            cache_wakeup: RefCell::new(None),
             kept_plan_card: RefCell::new(None),
             plan_ring_hovered: false,
         }
@@ -298,6 +300,7 @@ impl SidebarState {
 
     pub(crate) fn disconnect_projects(&mut self) {
         self.projects.disconnect();
+        self.cache_wakeup.borrow_mut().take();
         if matches!(
             self.popup,
             Some(
@@ -308,6 +311,28 @@ impl SidebarState {
         ) {
             self.popup = None;
         }
+    }
+
+    fn schedule_cache_wakeup(&self, deadline: i64, now: i64, cx: &mut Context<Workbench>) {
+        if deadline <= now {
+            return;
+        }
+        let mut slot = self.cache_wakeup.borrow_mut();
+        if slot.as_ref().is_some_and(|(at, _)| *at <= now) {
+            *slot = None;
+        }
+        if slot.as_ref().is_some_and(|(at, _)| *at <= deadline) {
+            return;
+        }
+        let delay = Duration::from_millis((deadline - now) as u64);
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.sidebar.cache_wakeup.borrow_mut().take();
+                cx.notify();
+            });
+        });
+        *slot = Some((deadline, timer));
     }
 
     fn toggle_project_collapsed(&mut self, project: &str) {
@@ -358,17 +383,155 @@ pub(crate) fn agent_mark_color(agent: &str, t: Theme) -> Hsla {
     }
 }
 
+const CACHE_MINUTE_MS: i64 = 60_000;
+const CACHE_HOUR_MS: i64 = 60 * CACHE_MINUTE_MS;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarCacheState {
+    Unknown,
+    None,
+    Warm { expires_at: i64, ttl: i64 },
+    Ending { expires_at: i64, estimate: bool },
+    Expired { estimate: bool },
+}
+
+fn cache_ending_window(ttl: i64) -> i64 {
+    if ttl >= CACHE_HOUR_MS {
+        5 * CACHE_MINUTE_MS
+    } else {
+        CACHE_MINUTE_MS
+    }
+}
+
+impl SidebarCacheState {
+    fn is_gone(self) -> bool {
+        matches!(self, Self::None | Self::Expired { .. })
+    }
+
+    fn next_wakeup_at(self, now: i64) -> Option<i64> {
+        match self {
+            Self::Warm { expires_at, ttl } => {
+                let ending_at = expires_at.saturating_sub(cache_ending_window(ttl));
+                Some(if ending_at > now {
+                    ending_at
+                } else {
+                    expires_at
+                })
+            }
+            Self::Ending { expires_at, .. } => {
+                let left = expires_at - now;
+                if left <= 0 {
+                    return None;
+                }
+                let minutes = left / CACHE_MINUTE_MS;
+                if minutes <= 0 {
+                    Some(expires_at)
+                } else {
+                    let tick = expires_at - minutes * CACHE_MINUTE_MS + 1;
+                    Some(tick.min(expires_at))
+                }
+            }
+            Self::Unknown | Self::None | Self::Expired { .. } => None,
+        }
+    }
+
+    fn gone_label(self, t: Theme) -> Option<&'static str> {
+        match self {
+            Self::None => Some(t.tr("No prompt cache", "没有提示词缓存")),
+            Self::Expired { estimate: true } => {
+                Some(t.tr("Prompt cache probably expired", "提示词缓存可能已过期"))
+            }
+            Self::Expired { estimate: false } => {
+                Some(t.tr("Prompt cache expired", "提示词缓存已过期"))
+            }
+            Self::Unknown | Self::Warm { .. } | Self::Ending { .. } => None,
+        }
+    }
+}
+
+fn sidebar_cache_state(session: &Session, now: i64) -> SidebarCacheState {
+    if session.waiting || session_is_running(session) {
+        return SidebarCacheState::Unknown;
+    }
+    let host_known = session.host_info.cache_expiry.and_then(|cache| {
+        let ttl = cache.expires_at.saturating_sub(cache.last_request_at);
+        (cache.last_request_at > 0 && ttl > 0).then_some((
+            cache.last_request_at,
+            ttl,
+            cache.expires_at,
+            cache.estimate,
+        ))
+    });
+    let resolved = match (session.live.summary_cache(), host_known) {
+        (
+            crate::session::SummaryCache::Known {
+                last_request_at,
+                ttl,
+                expires_at,
+                estimate,
+            },
+            host,
+        ) if last_request_at > 0 && ttl > 0 && expires_at > last_request_at => {
+            let summary = (last_request_at, ttl, expires_at, estimate);
+            Some(match host {
+                Some(h) if h.0 > summary.0 => h,
+                _ => summary,
+            })
+        }
+        (crate::session::SummaryCache::None, None) => return SidebarCacheState::None,
+        (_, Some(h)) => Some(h),
+        _ => None,
+    };
+    let Some((_, ttl, expires_at, estimate)) = resolved else {
+        return SidebarCacheState::Unknown;
+    };
+    if now >= expires_at {
+        SidebarCacheState::Expired { estimate }
+    } else if expires_at - now <= cache_ending_window(ttl) {
+        SidebarCacheState::Ending {
+            expires_at,
+            estimate,
+        }
+    } else {
+        SidebarCacheState::Warm { expires_at, ttl }
+    }
+}
+
+#[cfg(test)]
 fn dim_agent_mark(session: &Session, now: i64) -> bool {
-    // A catalog-only row has no expiry information. Idle alone says nothing
-    // about the provider's cache lifetime.
-    !session.waiting
-        && !session_is_running(session)
-        && !session.live.is_child()
-        && session.host_info.cache_expiry.is_some_and(|cache| {
-            cache.last_request_at > 0
-                && cache.expires_at > cache.last_request_at
-                && now >= cache.expires_at
-        })
+    sidebar_cache_state(session, now).is_gone()
+}
+
+fn cache_ring_label(expires_at: i64, estimate: bool, now: i64, t: Theme) -> String {
+    let minutes = (expires_at - now).max(0) / CACHE_MINUTE_MS;
+    if minutes == 0 {
+        if estimate {
+            t.tr(
+                "Prompt cache probably expires in under a minute",
+                "提示词缓存可能在一分钟内过期",
+            )
+            .to_owned()
+        } else {
+            t.tr(
+                "Prompt cache expires in under a minute",
+                "提示词缓存将在一分钟内过期",
+            )
+            .to_owned()
+        }
+    } else if t.zh {
+        if estimate {
+            format!("提示词缓存约 {minutes} 分钟后过期")
+        } else {
+            format!("提示词缓存 {minutes} 分钟后过期")
+        }
+    } else {
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        if estimate {
+            format!("Prompt cache expires in about {minutes} {unit}")
+        } else {
+            format!("Prompt cache expires in {minutes} {unit}")
+        }
+    }
 }
 
 pub(crate) fn page_icon(page: Page) -> &'static str {
@@ -588,6 +751,32 @@ fn render_unread_dot(t: Theme) -> Div {
         .justify_center()
         .flex_shrink_0()
         .child(div().size(px(6.)).rounded_full().bg(t.c("shell-accent")))
+}
+
+fn render_cache_ring(
+    id: impl Into<ElementId>,
+    expires_at: i64,
+    estimate: bool,
+    now: i64,
+    t: Theme,
+) -> Stateful<Div> {
+    let label = SharedString::from(cache_ring_label(expires_at, estimate, now, t));
+    let tip = label.clone();
+    row()
+        .id(id)
+        .role(Role::Status)
+        .aria_label(label)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .size(px(16.))
+        .justify_center()
+        .flex_shrink_0()
+        .child(
+            div()
+                .size(px(8.))
+                .rounded_full()
+                .border(px(1.5))
+                .border_color(t.c("warning")),
+        )
 }
 
 // TurnDots' “working” phase (turn-dot-patterns.ts): the bright cell walks
@@ -947,6 +1136,14 @@ impl Workbench {
         let remote_workspace = self.is_remote_workspace();
 
         let (real_indices, mut total_stats, approvals) = rows::visible_rows(&self.sessions);
+        let now = plan_ring::now_ms();
+        if let Some(deadline) = real_indices
+            .iter()
+            .filter_map(|&idx| sidebar_cache_state(&self.sessions[idx], now).next_wakeup_at(now))
+            .min()
+        {
+            self.sidebar.schedule_cache_wakeup(deadline, now, cx);
+        }
         let live_tasks = if self.live.is_some() && !remote_workspace {
             self.live_tasks.sidebar_tasks()
         } else {
@@ -2432,13 +2629,23 @@ impl Workbench {
             sess.title.clone()
         };
 
+        let now = plan_ring::now_ms();
+        let cache_state = sidebar_cache_state(sess, now);
+        let cache_gone = cache_state.is_gone();
+        let cache_ending = match cache_state {
+            SidebarCacheState::Ending {
+                expires_at,
+                estimate,
+            } => Some((expires_at, estimate)),
+            _ => None,
+        };
+        let cache_gone_label = cache_state.gone_label(t);
+
         let left_mark: AnyElement = if let Some((done, total)) = progress {
             render_task_progress_ring(done, total, sess.waiting, is_running, t).into_any_element()
         } else {
             icon(agent, 14., row_fg)
-                .when(dim_agent_mark(sess, plan_ring::now_ms()), |mark| {
-                    mark.grayscale().opacity(0.4)
-                })
+                .when(cache_gone, |mark| mark.grayscale().opacity(0.4))
                 .into_any_element()
         };
 
@@ -2473,6 +2680,17 @@ impl Workbench {
                 SharedString::from(format!("sess-dots:{scope}:{index}")),
                 t,
             ))
+        } else if let Some((expires_at, estimate)) = cache_ending {
+            Some(
+                render_cache_ring(
+                    SharedString::from(format!("sess-cache-ring:{scope}:{index}")),
+                    expires_at,
+                    estimate,
+                    now,
+                    t,
+                )
+                .into_any_element(),
+            )
         } else if effective_unread {
             Some(render_unread_dot(t).into_any_element())
         } else {
@@ -2635,8 +2853,20 @@ impl Workbench {
                                 el.aria_description(t.tr("Running", "运行中"))
                             })
                             .when(
-                                !effective_waiting && !effective_running && effective_unread,
+                                !effective_waiting
+                                    && !effective_running
+                                    && cache_ending.is_none()
+                                    && effective_unread,
                                 |el| el.aria_description(t.tr("Unread", "未读")),
+                            )
+                            .when_some(
+                                (!effective_waiting
+                                    && !effective_running
+                                    && cache_ending.is_none()
+                                    && !effective_unread)
+                                    .then_some(cache_gone_label)
+                                    .flatten(),
+                                |el, label| el.aria_description(label),
                             )
                             .on_drag(crate::split::SessionDrag(index), self.session_drag(index))
                             .on_key_down(cx.listener(
@@ -3966,27 +4196,122 @@ mod tests {
     use crate::Page;
 
     #[test]
-    fn idle_agent_marks_keep_their_color_until_cache_expiry() {
+    fn idle_agent_marks_reflect_prompt_cache_lifecycle() {
+        use super::{SidebarCacheState, cache_ring_label, dim_agent_mark, sidebar_cache_state};
+        use crate::session::{PromptCacheExpiry, SummaryCache};
+
         let mut session = crate::Session::new(String::new(), "Chat", "CodexMark", vec![]);
-        assert!(!super::dim_agent_mark(&session, 200));
-        session.host_info.cache_expiry = Some(crate::session::PromptCacheExpiry {
-            used: 10000,
-            last_request_at: 100,
-            expires_at: 200,
-            estimate: false,
+        // Demo / unknown rows keep their color.
+        assert_eq!(
+            sidebar_cache_state(&session, 200),
+            SidebarCacheState::Unknown
+        );
+        assert!(!dim_agent_mark(&session, 200));
+
+        // Sessions with no recorded prompt cache turn grey while idle.
+        session.live.set_test_summary_cache(SummaryCache::None);
+        assert_eq!(sidebar_cache_state(&session, 200), SidebarCacheState::None);
+        assert!(dim_agent_mark(&session, 200));
+
+        // A 5-minute summary cache is warm -> ending (last 1m) -> expired.
+        session.live.set_test_summary_cache(SummaryCache::Known {
+            last_request_at: 1_000,
+            ttl: 300_000,
+            expires_at: 301_000,
+            estimate: true,
         });
-        assert!(!super::dim_agent_mark(&session, 199));
-        assert!(super::dim_agent_mark(&session, 200));
+        assert_eq!(
+            sidebar_cache_state(&session, 200_000),
+            SidebarCacheState::Warm {
+                expires_at: 301_000,
+                ttl: 300_000,
+            }
+        );
+        assert_eq!(
+            sidebar_cache_state(&session, 200_000).next_wakeup_at(200_000),
+            Some(241_000)
+        );
+        assert!(!dim_agent_mark(&session, 200_000));
+
+        assert_eq!(
+            sidebar_cache_state(&session, 241_000),
+            SidebarCacheState::Ending {
+                expires_at: 301_000,
+                estimate: true,
+            }
+        );
+        assert_eq!(
+            sidebar_cache_state(&session, 241_000).next_wakeup_at(241_000),
+            Some(241_001)
+        );
+        assert_eq!(
+            sidebar_cache_state(&session, 241_001).next_wakeup_at(241_001),
+            Some(301_000)
+        );
+        assert!(!dim_agent_mark(&session, 241_000));
+
+        assert_eq!(
+            sidebar_cache_state(&session, 301_000),
+            SidebarCacheState::Expired { estimate: true }
+        );
+        assert_eq!(
+            sidebar_cache_state(&session, 301_000).next_wakeup_at(301_000),
+            None
+        );
+        assert!(dim_agent_mark(&session, 301_000));
+
+        // Running or waiting sessions always keep full color.
         session.running = true;
-        assert!(!super::dim_agent_mark(&session, 201));
+        assert!(!dim_agent_mark(&session, 301_001));
         session.running = false;
         session.waiting = true;
-        assert!(!super::dim_agent_mark(&session, 201));
+        assert!(!dim_agent_mark(&session, 301_001));
         session.waiting = false;
+
+        // Forked user child sessions still reflect their own cache expiry.
         session
             .live
             .bind_test_hierarchy("child", Some("parent"), false);
-        assert!(!super::dim_agent_mark(&session, 201));
+        assert!(dim_agent_mark(&session, 301_001));
+
+        // A 1-hour cache enters its ending window 5 minutes before expiry.
+        session.host_info.cache_expiry = Some(PromptCacheExpiry {
+            used: 25_000,
+            last_request_at: 10_000,
+            expires_at: 3_610_000,
+            estimate: false,
+        });
+        assert_eq!(
+            sidebar_cache_state(&session, 3_309_999),
+            SidebarCacheState::Warm {
+                expires_at: 3_610_000,
+                ttl: 3_600_000,
+            }
+        );
+        assert_eq!(
+            sidebar_cache_state(&session, 3_310_000),
+            SidebarCacheState::Ending {
+                expires_at: 3_610_000,
+                estimate: false,
+            }
+        );
+        let en = crate::ui::Theme {
+            dark: false,
+            zh: false,
+            ui: 13.,
+            prose: 14.,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let zh = crate::ui::Theme { zh: true, ..en };
+        assert_eq!(
+            cache_ring_label(3_610_000, false, 3_430_000, en),
+            "Prompt cache expires in 3 minutes"
+        );
+        assert_eq!(
+            cache_ring_label(3_610_000, true, 3_560_000, zh),
+            "提示词缓存可能在一分钟内过期"
+        );
     }
 
     #[test]
