@@ -212,6 +212,29 @@ async fn run(
         view.read(cx).demo && window.viewport_size().width >= gpui::px(1060.)
     })? {
         completions::exercise(path, &view, cx).await?;
+        for id in ["nav-new", "nav-overview"] {
+            let point = controls::bounds(id)?.center();
+            input::hover_at(
+                point.x.as_f32(),
+                point.y.as_f32(),
+                Duration::from_millis(320),
+                cx,
+            )
+            .await?;
+            assert!(controls::bounds("sidebar-fill")?.contains(&point));
+        }
+        let ring = controls::bounds("plan-ring")?.center();
+        input::hover_at(
+            ring.x.as_f32(),
+            ring.y.as_f32(),
+            Duration::from_millis(700),
+            cx,
+        )
+        .await?;
+        assert!(cx.update(|_, cx| view.read(cx).sidebar.plan_ring_hovered)?);
+        save_current_frame(path, "plan-waves", cx)?.await?;
+        input::hover_at(10., 10., Duration::from_millis(240), cx).await?;
+        assert!(!cx.update(|_, cx| view.read(cx).sidebar.plan_ring_hovered)?);
         split::exercise(path, &view, cx).await?;
     }
     for (name, pane) in [

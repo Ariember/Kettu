@@ -20,12 +20,28 @@ pub(super) enum PickerHint {
     Context,
 }
 
+pub(super) fn hover_index(
+    target: &mut Option<usize>,
+    index: usize,
+    over: bool,
+    cx: &mut Context<Workbench>,
+) {
+    if over || *target == Some(index) {
+        *target = over.then_some(index);
+        cx.notify();
+    }
+}
+
 pub(super) struct Picker {
     pub(super) input: Entity<InputState>,
     _change: Subscription,
     pub(super) words: Vec<String>,
     pub(super) highlighted: Option<usize>,
     pub(super) hovered_model: Option<usize>,
+    pub(super) hovered_agent: Option<usize>,
+    pub(super) hovered_more: Option<usize>,
+    more_hover: crate::ui::motion::HoverPair,
+    more_pinned: bool,
     pub(super) hint: Option<PickerHint>,
     pub(super) effort_expanded: bool,
     pub(super) effort_pinned: bool,
@@ -47,6 +63,8 @@ impl Picker {
             let text = input.read(cx).text().to_string();
             let picker = &mut this.composer.model_picker;
             picker.saving_model = None;
+            picker.hovered_model = None;
+            picker.hovered_more = None;
             picker.words = text.split_whitespace().map(str::to_lowercase).collect();
             picker.highlighted = None;
             picker.scroll.scroll_to_top_of_item(0);
@@ -61,6 +79,10 @@ impl Picker {
             words: Vec::new(),
             highlighted: None,
             hovered_model: None,
+            hovered_agent: None,
+            hovered_more: None,
+            more_hover: Default::default(),
+            more_pinned: false,
             hint: None,
             effort_expanded: false,
             effort_pinned: false,
@@ -78,6 +100,10 @@ impl Picker {
         self.words.clear();
         self.highlighted = None;
         self.hovered_model = None;
+        self.hovered_agent = None;
+        self.hovered_more = None;
+        self.more_hover = Default::default();
+        self.more_pinned = false;
         self.hint = None;
         self.effort_expanded = false;
         self.effort_pinned = false;
@@ -105,6 +131,7 @@ impl Composer {
         };
         picker.highlighted = picker.highlighted.and_then(remap);
         picker.hovered_model = picker.hovered_model.and_then(remap);
+        picker.hovered_more = picker.hovered_more.and_then(remap);
     }
 
     pub(crate) fn reset_model_filter(&mut self) {
@@ -238,9 +265,49 @@ impl Workbench {
             )
     }
 
+    pub(super) fn hover_more_models(
+        &mut self,
+        part: crate::ui::motion::HoverPart,
+        over: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let picker = &mut self.composer.model_picker;
+        let over = picker.more_hover.update(part, over);
+        if picker.more_open == over || picker.more_pinned || picker.has_filter() {
+            return;
+        }
+        // Leave enough time to cross the gap from the trigger to the flyout.
+        let delay = std::time::Duration::from_millis(if over { 90 } else { 220 });
+        picker.more_hover.timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.model_open() {
+                    return;
+                }
+                let picker = &mut this.composer.model_picker;
+                if !picker.more_pinned && !picker.has_filter() {
+                    picker.more_open = over;
+                    picker.highlighted = None;
+                    picker.hovered_more = None;
+                    picker.more_scroll.scroll_to_top_of_item(0);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn pin_more_models(&mut self) {
+        let picker = &mut self.composer.model_picker;
+        picker.more_hover = Default::default();
+        picker.more_pinned = true;
+    }
+
     pub(super) fn toggle_more_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picker = &mut self.composer.model_picker;
-        picker.more_open = !picker.more_open;
+        picker.more_hover = Default::default();
+        picker.more_open = !picker.more_pinned;
+        picker.more_pinned = picker.more_open;
+        picker.hovered_more = None;
         picker.words.clear();
         picker.highlighted = None;
         picker.more_scroll.scroll_to_top_of_item(0);
@@ -266,10 +333,14 @@ impl Workbench {
         if !self.model_open() || !self.composer.model_picker.more_open {
             return false;
         }
-        self.composer.model_picker.more_open = false;
-        self.composer.model_picker.words.clear();
-        self.composer.model_picker.highlighted = None;
-        self.composer.model_picker.input.update(cx, |state, cx| {
+        let picker = &mut self.composer.model_picker;
+        picker.more_hover = Default::default();
+        picker.more_pinned = false;
+        picker.more_open = false;
+        picker.hovered_more = None;
+        picker.words.clear();
+        picker.highlighted = None;
+        picker.input.update(cx, |state, cx| {
             if state.text().len() > 0 {
                 state.set_value("", window, cx);
             }
@@ -314,7 +385,10 @@ impl Workbench {
                 (false, i) => (i.unwrap_or(0) + rows.len() - 1) % rows.len(),
             };
             picker.highlighted = Some(rows[next].0);
+            picker.hovered_model = None;
+            picker.hovered_more = None;
             if picker.more_open {
+                picker.more_pinned = true;
                 picker.more_scroll.scroll_to_item(next);
             } else {
                 picker.scroll.scroll_to_item(next);

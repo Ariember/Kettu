@@ -330,7 +330,6 @@ pub(super) struct PickerPlacement {
     pub layout: PickerLayout,
     pub left: f32,
     pub top: f32,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub side: PickerSide,
     pub flyout: FlyoutLayout,
 }

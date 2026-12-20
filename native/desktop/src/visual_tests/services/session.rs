@@ -10,7 +10,7 @@ use crate::{
     visual_tests::{
         FORM_CONTROLS, clear_targets,
         controls::{bounds, hit},
-        input::{click, key},
+        input::{click, hover_at, key},
     },
 };
 use gpui::{AsyncWindowContext, Bounds, Context, Entity, Pixels, Result, Window};
@@ -426,6 +426,25 @@ pub(super) async fn exercise(
     })
     .await?;
     frame(path, "draft-models", cx).await?;
+    for id in ["picker-first", "picker-second", "live-effort-row"] {
+        let point = bounds(id)?.center();
+        hover_at(
+            point.x.as_f32(),
+            point.y.as_f32(),
+            Duration::from_millis(500),
+            cx,
+        )
+        .await?;
+        if id == "live-effort-row" {
+            let thumb = bounds("effort-thumb")?;
+            assert!(thumb.size.width > gpui::px(30.) && thumb.center().x > point.x);
+            super::super::save_current_frame(path, "effort-expanded", cx)?.await?;
+        } else {
+            assert!(bounds("model-fill")?.contains(&point));
+        }
+    }
+    hover_at(10., 10., Duration::from_millis(380), cx).await?;
+    assert!(bounds("effort-thumb").is_err());
     for stroke in ["n", "e", "o", "n", "down"] {
         key(stroke, cx).await?;
     }
@@ -468,6 +487,20 @@ pub(super) async fn exercise(
         ultra(app) == Some(true) && app.composer.open_menu == Some(ComposerMenu::Model)
     })
     .await?;
+    for id in ["picker-more", "picker-flyout"] {
+        let point = bounds(id)?.center();
+        hover_at(
+            point.x.as_f32(),
+            point.y.as_f32(),
+            Duration::from_millis(400),
+            cx,
+        )
+        .await?;
+        bounds("picker-flyout")
+            .map_err(|err| io::Error::other(format!("After hovering {id}: {err}")))?;
+    }
+    hover_at(10., 10., Duration::from_millis(400), cx).await?;
+    assert!(bounds("picker-flyout").is_err());
     hit("picker-more", cx).await?;
     frame(path, "more-models", cx).await?;
     key("escape", cx).await?;

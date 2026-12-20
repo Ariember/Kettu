@@ -555,7 +555,12 @@ async fn returned_during_composition(
 
 // A capture window can also receive physical pointer events. Count only
 // continuous time at the test point, without moving the OS cursor.
-async fn hover_at(x: f32, y: f32, duration: Duration, cx: &mut AsyncWindowContext) -> Result<()> {
+pub(super) async fn hover_at(
+    x: f32,
+    y: f32,
+    duration: Duration,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
     use gpui::{point, px};
     use std::time::Instant;
 

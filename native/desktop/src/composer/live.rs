@@ -360,11 +360,19 @@ impl Workbench {
                 )
             })
             .child(row().ml(px(-2.)).flex_shrink_0().child(if locked {
-                icon("SquareLock02Icon", 14., t.c("composer-faint"))
-            } else if model_open {
-                icon("ArrowUp01Icon", 14., t.c("composer-ink"))
+                icon("SquareLock02Icon", 14., t.c("composer-faint")).into_any_element()
             } else {
-                icon("ArrowDown01Icon", 14., t.c("composer-muted"))
+                crate::ui::chevron_down_up(
+                    ("model-trigger", index),
+                    model_open,
+                    14.,
+                    t.c(if model_open {
+                        "composer-ink"
+                    } else {
+                        "composer-muted"
+                    }),
+                    t,
+                )
             }));
 
         let is_draft = session.is_draft();

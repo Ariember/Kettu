@@ -1,5 +1,6 @@
 pub(crate) mod agents;
 mod disclosure;
+pub(crate) mod motion;
 
 pub(crate) use disclosure::{chevron, chevron_down_up, disclosure_enter, disclosure_opt};
 

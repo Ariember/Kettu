@@ -115,6 +115,9 @@ pub(crate) enum SessionSortMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HoveredItem {
+    Nav((&'static str, usize)),
+    More(String),
+    Task(String, &'static str),
     BotsHead,
     PinnedHead,
     ProjectsHead,
@@ -241,6 +244,7 @@ pub(crate) struct SidebarState {
     pub(crate) projects: projects::SidebarProjectsState,
     pub(crate) host_name: String,
     hovered: Option<HoveredItem>,
+    hover_fill: crate::ui::motion::GlideFill,
     popup: Option<SidebarPopup>,
     pending_scroll_active: Cell<bool>,
     toolbar_fold_count: Cell<Option<usize>>,
@@ -248,6 +252,7 @@ pub(crate) struct SidebarState {
     cache_wakeup: RefCell<Option<(i64, gpui::Task<()>)>>,
     pub(super) kept_plan_card: RefCell<Option<plan_ring::RingCardRef>>,
     pub(super) plan_ring_hovered: bool,
+    plan_hover: crate::ui::motion::HoverPair,
 }
 
 impl Default for SidebarState {
@@ -277,6 +282,7 @@ impl Default for SidebarState {
             projects: projects::SidebarProjectsState::default(),
             host_name,
             hovered: None,
+            hover_fill: Default::default(),
             popup: None,
             pending_scroll_active: Cell::new(false),
             toolbar_fold_count: Cell::new(None),
@@ -284,6 +290,7 @@ impl Default for SidebarState {
             cache_wakeup: RefCell::new(None),
             kept_plan_card: RefCell::new(None),
             plan_ring_hovered: false,
+            plan_hover: Default::default(),
         }
     }
 }
@@ -294,6 +301,7 @@ impl SidebarState {
     }
 
     pub(crate) fn close_popups(&mut self) -> bool {
+        self.plan_hover = Default::default();
         self.plan_ring_hovered = false;
         self.popup.take().is_some()
     }
@@ -1183,7 +1191,8 @@ impl Workbench {
         let active_real_chat_idx =
             (self.page == Page::Chat && !active_is_empty_chat).then_some(self.active);
 
-        let mut child_ix = 0usize;
+        // The absolute glide layer is the first child in the scroll handle.
+        let mut child_ix = 1usize;
         let mut scroller = col()
             .id("sidebar-nav-scroll")
             .flex_1()
@@ -1193,7 +1202,12 @@ impl Workbench {
             .line_height(m.snap(19.2))
             .overflow_y_scroll()
             .track_scroll(&self.sidebar.scroll_handle)
-            .scrollbar_width(px(0.));
+            .scrollbar_width(px(0.))
+            .child(
+                self.sidebar
+                    .hover_fill
+                    .layer(crate::ui::motion::Fill::Sidebar, t),
+            );
 
         let new_key = self.settings.shortcuts.label("newSession");
         scroller = scroller.child(
@@ -1204,6 +1218,7 @@ impl Workbench {
                 active_is_empty_chat,
                 false,
                 m,
+                cx,
                 Some(
                     div()
                         .ml_auto()
@@ -1248,6 +1263,7 @@ impl Workbench {
                 self.page == nav_page,
                 true,
                 m,
+                cx,
                 end,
                 cx.listener(move |this, _, window, cx| {
                     this.sidebar.close_popups();
@@ -1302,7 +1318,7 @@ impl Workbench {
             .map(|r| r.card.card_key().to_owned());
         let plan_hover_card = resolved_plan_ring
             .as_ref()
-            .and_then(|r| self.render_plan_ring_hover_card(r));
+            .and_then(|r| self.render_plan_ring_hover_card(r, cx));
 
         col()
             .id("sidebar-root")
@@ -1482,6 +1498,7 @@ impl Workbench {
         active: bool,
         gap_top: bool,
         m: Metrics,
+        cx: &Context<Self>,
         end: Option<Div>,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
@@ -1493,6 +1510,12 @@ impl Workbench {
         };
 
         row()
+            .when(id == ("top-nav", 0), |row| {
+                crate::ui::test_target(row, "nav-new")
+            })
+            .when(id == ("top-nav", 1), |row| {
+                crate::ui::test_target(row, "nav-overview")
+            })
             .id(id)
             .role(Role::Button)
             .aria_label(label)
@@ -1514,14 +1537,14 @@ impl Workbench {
             .when(active, |el| {
                 el.bg(t.c("shell-select")).font_weight(FontWeight::MEDIUM)
             })
-            .hover(|s| {
-                let next = s.text_color(t.c("shell-ink"));
-                if active {
-                    next
-                } else {
-                    next.bg(t.c("shell-hover"))
-                }
-            })
+            .hover(|s| s.text_color(t.c("shell-ink")))
+            .when(
+                !active && self.sidebar.hovered == Some(HoveredItem::Nav(id)),
+                |el| el.child(self.sidebar.hover_fill.target()),
+            )
+            .on_hover(cx.listener(move |this, &over, _, cx| {
+                this.set_hovered(HoveredItem::Nav(id), over, cx)
+            }))
             .on_click(on_click)
             .child(
                 row()
@@ -2353,7 +2376,8 @@ impl Workbench {
                 .rounded(px(crate::settings::themes::radius("sidebar-item-radius", ROW_RADIUS)))
                 .flex_shrink_0()
                 .text_color(row_fg)
-                .when(show_tools, |el| el.bg(t.c("shell-hover")))
+                .when(menu_open, |el| el.bg(t.c("shell-hover")))
+                .when(hovered && !menu_open, |el| el.child(self.sidebar.hover_fill.target()))
                 .on_hover(cx.listener(move |this, &hov, _, cx| {
                     this.set_hovered(HoveredItem::Project(p_hov.clone()), hov, cx);
                 }))
@@ -2547,6 +2571,7 @@ impl Workbench {
                         }
 
                         if hidden > 0 || (all_shown && total > rows::ROWS_SHOWN) {
+                            let more = HoveredItem::More(proj.clone());
                             let more_label = if all_shown {
                                 t.tr("Show less", "收起").to_string()
                             } else if t.zh {
@@ -2574,9 +2599,13 @@ impl Workbench {
                                     .tab_stop(true)
                                     .focus_visible(|s| s.bg(t.c("control-on-tint")))
                                     .text_color(t.c("shell-muted"))
-                                    .hover(|s| {
-                                        s.bg(t.c("shell-hover")).text_color(t.c("shell-ink"))
+                                    .hover(|s| s.text_color(t.c("shell-ink")))
+                                    .when(self.sidebar.hovered.as_ref() == Some(&more), |el| {
+                                        el.child(self.sidebar.hover_fill.target())
                                     })
+                                    .on_hover(cx.listener(move |this, &over, _, cx| {
+                                        this.set_hovered(more.clone(), over, cx)
+                                    }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !this.sidebar.expanded_all_rows.remove(&proj) {
                                             this.sidebar.expanded_all_rows.insert(proj.clone());
@@ -2759,7 +2788,9 @@ impl Workbench {
             .when(active, |el| {
                 el.bg(t.c("shell-select")).font_weight(FontWeight::NORMAL)
             })
-            .when(!active && hovered, |el| el.bg(t.c("shell-hover")))
+            .when(!active && hovered, |el| {
+                el.child(self.sidebar.hover_fill.target())
+            })
             .on_hover(cx.listener(move |this, &hov, _, cx| {
                 this.set_hovered(HoveredItem::Session { index, scope }, hov, cx);
             }))

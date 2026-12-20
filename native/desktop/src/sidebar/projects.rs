@@ -1108,7 +1108,10 @@ impl Workbench {
                     .rounded(px(6.))
                     .justify_between()
                     .flex_shrink_0()
-                    .when(show_tools, |el| el.bg(t.c("shell-hover")))
+                    .when(menu_open, |el| el.bg(t.c("shell-hover")))
+                    .when(hovered && !menu_open, |el| {
+                        el.child(self.sidebar.hover_fill.target())
+                    })
                     .on_hover(cx.listener(move |this, &hov, _, cx| {
                         this.set_hovered(HoveredItem::ProjectGroup(g_hov.clone()), hov, cx);
                     }))

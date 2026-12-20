@@ -2,8 +2,10 @@
 //! infer counts from percentages or show another model's quota on the tray.
 
 use std::{
+    cell::Cell,
     cmp::Reverse,
     f32::consts::{FRAC_PI_2, TAU},
+    time::Instant,
 };
 
 use super::{ComposerMenu, agent_mark_color, inset_ring};
@@ -15,7 +17,7 @@ use crate::{
         UsageCost, UsagePlan,
     },
     settings::TokenUnit,
-    ui::{Theme, col, icon, row, test_target},
+    ui::{Theme, col, icon, motion::Tween, row, test_target},
 };
 use gpui::{
     Anchor, Context, Div, FontWeight, Hsla, LineCap, MouseButton, MouseDownEvent, PathBuilder,
@@ -475,23 +477,37 @@ fn tier(limit: &PlanLimit) -> &'static str {
     }
 }
 
-fn wave_edges(width: f32, height: f32, y: f32, share: f32, phase: f32) -> (f32, f32, f32) {
+fn wave_level(share: f32, width: f32) -> f32 {
+    if share <= 0. {
+        -12.
+    } else if share >= 0.99 {
+        width + 4.8
+    } else {
+        (share * width).max(12.).min(width - 4.)
+    }
+}
+
+fn wave_phases(seed: f32, seconds: f32) -> (f32, f32) {
+    // The two crests travel in opposite directions at independent speeds.
+    (
+        seed + TAU * (seconds % 5.4) / 5.4,
+        seed * 1.7 + 1. - TAU * (seconds % 7.2) / 7.2,
+    )
+}
+
+fn wave_edges(width: f32, height: f32, y: f32, level: f32, phases: (f32, f32)) -> (f32, f32, f32) {
     // GPUI's overflow mask is rectangular. Intersect both wave layers with
     // the 10px corner arcs before painting, including almost-full cards.
     let radius = 10_f32.min(width * 0.5).min(height * 0.5);
     let dy = (radius - y.min(height - y)).clamp(0., radius);
     let left = radius - (radius * radius - dy * dy).sqrt();
     let right = width - left;
-    if share >= 0.99 {
-        return (left, right, right);
-    }
-    let level = (share * width).max(12.).min(width - 4.);
-    let front = level + 2.8 * (TAU * y / 40. + phase).cos();
-    let back = level + 3.6 + 2.24 * (TAU * y / 58. + phase * 1.7 + 1.).cos();
+    let front = level + 2.8 * (TAU * y / 40. + phases.0).cos();
+    let back = level + 3.6 + 2.24 * (TAU * y / 58. + phases.1).cos();
     (left, front.clamp(left, right), back.clamp(left, right))
 }
 
-fn wave(share: f32, limit: &PlanLimit, t: Theme) -> impl IntoElement {
+fn wave(share: f32, limit: &PlanLimit, key: &str, t: Theme) -> impl IntoElement + use<> {
     let tier = tier(limit);
     let color = t.c(tier);
     let alt = t.c(&format!("{tier}-alt"));
@@ -502,20 +518,43 @@ fn wave(share: f32, limit: &PlanLimit, t: Theme) -> impl IntoElement {
         (true, false) => (0.14, 0.30, 0.16, 0.52),
         (true, true) => (0.14, 0.36, 0.16, 0.62),
     };
-    // Use a stable phase per window. Static readings never schedule redraws.
-    let hash = limit
-        .window
+    let hash = key
         .bytes()
         .fold(0u32, |h, b| (h ^ b as u32).wrapping_mul(2_654_435_761));
     let phase = hash as f32 / u32::MAX as f32 * TAU;
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| {
+        move |bounds, _, window, cx| {
             let w = bounds.size.width.as_f32();
             let h = bounds.size.height.as_f32();
-            if w <= 0. || h <= 0. {
+            if w <= 0. || h <= 0. || !bounds.intersects(&window.content_mask().bounds) {
                 return;
             }
+            let now = Instant::now();
+            let target = wave_level(share, w);
+            let state = window.use_keyed_state("water", cx, |_, _| {
+                (now, Cell::new(Tween::new([target], now)))
+            });
+            let (start, tween) = state.read(cx);
+            let mut motion = tween.get();
+            let ([level], moving) =
+                motion.sample([target], now, 320., [0.22, 1., 0.36, 1.], t.reduce_motion);
+            tween.set(motion);
+            let flowing = moving || (share > 0. && share < 0.99);
+            if flowing && !t.reduce_motion && window.is_window_active() {
+                window.request_animation_frame();
+            }
+            if level <= -6. {
+                return;
+            }
+            let phases = wave_phases(
+                phase,
+                if t.reduce_motion {
+                    0.
+                } else {
+                    now.duration_since(*start).as_secs_f32()
+                },
+            );
             let steps = h.ceil() as usize;
             let mut front = PathBuilder::fill();
             let mut back = PathBuilder::fill();
@@ -524,7 +563,7 @@ fn wave(share: f32, limit: &PlanLimit, t: Theme) -> impl IntoElement {
             let mut left_edge = Vec::with_capacity(steps + 1);
             for i in 0..=steps {
                 let y = i as f32 / steps as f32 * h;
-                let (left, x1, x2) = wave_edges(w, h, y, share, phase);
+                let (left, x1, x2) = wave_edges(w, h, y, level, phases);
                 left_edge.push(pos(left, y));
                 if i == 0 {
                     front.move_to(pos(x1, y));
@@ -562,7 +601,8 @@ fn wave(share: f32, limit: &PlanLimit, t: Theme) -> impl IntoElement {
                     ),
                 );
             }
-            if share < 0.99
+            if level > 0.
+                && level < w
                 && let Ok(path) = stroke.build()
             {
                 window.paint_path(path, color.opacity(edge));
@@ -1764,11 +1804,12 @@ fn limit_tile(
                 .text_color(accent.unwrap_or_else(|| t.c("composer-strong")))
                 .child(percentage),
         );
+    let key = SharedString::new(format!(
+        "{id_prefix}-limit-{:?}-{:?}-{}",
+        limit.provider, limit.scope, limit.window
+    ));
     col()
-        .id(SharedString::new(format!(
-            "{id_prefix}-limit-{}",
-            limit.window
-        )))
+        .id(key.clone())
         .relative()
         .flex_1()
         .min_w_0()
@@ -1781,8 +1822,8 @@ fn limit_tile(
         .pb(px(8.5))
         .gap(px(2.5))
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-        .when_some(shown.filter(|n| *n > 0), |d, n| {
-            d.child(wave(n.min(100) as f32 / 100., limit, t))
+        .when_some(shown, |d, n| {
+            d.child(wave(n.min(100) as f32 / 100., limit, &key, t))
         })
         .child(head)
         .when(meta, |d| {
@@ -1960,7 +2001,8 @@ mod tests {
     fn wave_paths_stay_inside_the_same_rounded_corners_at_every_level() {
         for share in [0.01, 0.07, 0.32, 0.68, 0.98, 1.] {
             for y in [0., 1., 10., 25., 40., 49., 50.] {
-                let (left, front, back) = wave_edges(142., 50., y, share, 0.);
+                let (left, front, back) =
+                    wave_edges(142., 50., y, wave_level(share, 142.), wave_phases(0., 0.));
                 if y == 0. || y == 50. {
                     assert_eq!(left, 10.);
                 }
@@ -1973,6 +2015,28 @@ mod tests {
                     assert_eq!(front, 142. - left);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn crests_flow_in_opposite_directions_and_repeat_without_a_jump() {
+        let edges = |y, seconds| wave_edges(142., 50., y, 68., wave_phases(0.7, seconds));
+        let (_, front, back) = edges(25., 0.);
+        assert!((edges(25. - 40. / 5.4, 1.).1 - front).abs() < 0.001);
+        assert!((edges(25. + 58. / 7.2, 1.).2 - back).abs() < 0.001);
+        assert!((edges(25., 5.4).1 - front).abs() < 0.001);
+        assert!((edges(25., 7.2).2 - back).abs() < 0.001);
+        assert_eq!(wave_level(0.01, 142.), 12.);
+        for seconds in [0., 1., 4., 9.] {
+            let phases = wave_phases(0., seconds);
+            assert_eq!(
+                wave_edges(142., 50., 22., wave_level(0., 142.), phases),
+                (0., 0., 0.)
+            );
+            assert_eq!(
+                wave_edges(142., 50., 22., wave_level(0.99, 142.), phases),
+                (0., 142., 142.)
+            );
         }
     }
 

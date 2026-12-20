@@ -1344,10 +1344,12 @@ impl Workbench {
         if self.composer.open_menu == Some(ComposerMenu::Worktree) {
             self.composer.worktree.reset_for_open();
         }
-        if kind == ComposerMenu::Model && self.live.is_some() {
-            self.sessions[self.active].live.preview = None;
+        if kind == ComposerMenu::Model {
             self.composer.model_picker.reset();
-            self.check_initial_agent(cx);
+            if self.live.is_some() {
+                self.sessions[self.active].live.preview = None;
+                self.check_initial_agent(cx);
+            }
         }
         cx.notify();
     }
@@ -2223,10 +2225,21 @@ impl Workbench {
                 }
             }));
 
-        let y_offset = match anchor {
+        let y_offset: f32 = match anchor {
             Anchor::TopLeft | Anchor::TopRight => 6.,
             _ if kind == ComposerMenu::Context => -8.,
             _ => -6.,
+        };
+        let surface = if matches!(kind, ComposerMenu::Context | ComposerMenu::Model) {
+            crate::ui::motion::enter(
+                surface,
+                "composer-pop-in",
+                (0., -y_offset.signum() * 4.),
+                320,
+                t,
+            )
+        } else {
+            surface.into_any_element()
         };
         deferred(
             anchored()
@@ -2498,37 +2511,41 @@ impl Workbench {
         let pop_w = (width - 16.).clamp(260., 380.);
         let show_bars = pop_w >= 340.;
 
-        let mut panel = col().gap(px(0.)).child(
-            row()
-                .h(px(30.))
-                .px(px(8.))
-                .pt(px(2.))
-                .justify_between()
-                .items_center()
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-primary"))
-                        .child(t.tr("Agent & model", "智能体和模型")),
-                )
-                .child(
-                    div()
-                        .id("composer-manage-agents")
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .text_size(px(11.5))
-                        .text_color(t.c("text-tertiary"))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.composer.open_menu = None;
-                            this.navigate(Page::Settings, window, cx);
-                        }))
-                        .child(t.tr("Manage…", "管理…")),
-                ),
-        );
+        let fill = crate::ui::motion::GlideFill::default();
+        let mut panel = col()
+            .gap(px(0.))
+            .child(fill.layer(crate::ui::motion::Fill::Model, t))
+            .child(
+                row()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .pt(px(2.))
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.c("text-primary"))
+                            .child(t.tr("Agent & model", "智能体和模型")),
+                    )
+                    .child(
+                        div()
+                            .id("composer-manage-agents")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .text_size(px(11.5))
+                            .text_color(t.c("text-tertiary"))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("text-primary")))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.composer.open_menu = None;
+                                this.navigate(Page::Settings, window, cx);
+                            }))
+                            .child(t.tr("Manage…", "管理…")),
+                    ),
+            );
 
         for (idx, item) in MODELS.iter().copied().enumerate() {
             let selected = idx == selected_idx;
@@ -2543,7 +2560,17 @@ impl Workbench {
                     .rounded(px(6.))
                     .items_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(t.c("bg-selected")))
+                    .when(self.composer.model_picker.hovered_model == Some(idx), |d| {
+                        d.child(fill.target())
+                    })
+                    .on_hover(cx.listener(move |this, &over, _, cx| {
+                        models::hover_index(
+                            &mut this.composer.model_picker.hovered_model,
+                            idx,
+                            over,
+                            cx,
+                        );
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.active != index {
                             return;
@@ -2600,7 +2627,15 @@ impl Workbench {
                     )
                     .when(show_bars, |d| {
                         d.when_some(rating, |d, r| {
-                            d.child(live::render_rating_bars(t, r, selected))
+                            d.child(live::render_rating_bars(
+                                t,
+                                r,
+                                self.composer
+                                    .model_picker
+                                    .hovered_model
+                                    .unwrap_or(selected_idx)
+                                    == idx,
+                            ))
                         })
                     }),
             );
@@ -4717,11 +4752,14 @@ impl Workbench {
                                                                 14.,
                                                                 t.c("composer-faint"),
                                                             )
+                                                            .into_any_element()
                                                         } else {
-                                                            icon(
-                                                                "ArrowDown01Icon",
+                                                            crate::ui::chevron_down_up(
+                                                                "demo-model-trigger",
+                                                                model_open,
                                                                 14.,
                                                                 t.c("composer-muted"),
+                                                                t,
                                                             )
                                                         },
                                                     ),

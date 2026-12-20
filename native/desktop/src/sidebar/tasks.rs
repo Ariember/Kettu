@@ -244,6 +244,7 @@ impl Workbench {
             t.c("shell-row")
         };
         let task_id = task.id.to_owned();
+        let hover = super::HoveredItem::Task(task_id.clone(), scope);
         let progress_text =
             (task.step_total > 0).then(|| format!("{}/{}", task.step_done, task.step_total));
         let tooltip_text = SharedString::from(match progress_text.as_deref() {
@@ -302,7 +303,13 @@ impl Workbench {
             .text_color(row_fg)
             .when(params.is_active, |el| el.bg(t.c("shell-select")))
             .when(!params.is_active, |el| {
-                el.hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
+                el.hover(|s| s.text_color(t.c("shell-ink")))
+                    .when(self.sidebar.hovered.as_ref() == Some(&hover), |el| {
+                        el.child(self.sidebar.hover_fill.target())
+                    })
+                    .on_hover(cx.listener(move |this, &over, _, cx| {
+                        this.set_hovered(hover.clone(), over, cx)
+                    }))
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.sidebar.close_popups();

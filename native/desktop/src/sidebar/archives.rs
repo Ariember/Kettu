@@ -33,6 +33,7 @@ impl Workbench {
             visible,
             true,
             m,
+            cx,
             None,
             cx.listener(move |this, _, _, cx| {
                 this.sidebar.close_popups();
@@ -134,6 +135,7 @@ impl Workbench {
                     false,
                     false,
                     m,
+                    cx,
                     None,
                     cx.listener(|this, _, window, cx| {
                         if this.services_ready() {
@@ -300,6 +302,7 @@ impl Workbench {
                     false,
                     false,
                     m,
+                    cx,
                     None,
                     cx.listener(move |this, _, window, cx| {
                         if this.services_ready() {

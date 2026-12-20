@@ -1,11 +1,16 @@
 //! Effort selector used by the actual model menu and by its settings preview.
 use super::*;
 use crate::settings::{EffortLevel, EffortStyle};
+use crate::ui::motion::{Fill, GlideFill, PICKER_EASE, Tween};
 use gpui::{
     Animation, AnimationExt, Empty, KeyDownEvent, PathBuilder, canvas, linear_color_stop,
     linear_gradient, point, relative,
 };
-use std::{f32::consts::TAU, time::Duration};
+use std::{
+    cell::Cell,
+    f32::consts::TAU,
+    time::{Duration, Instant},
+};
 
 const LEVELS: [EffortLevel; 4] = [
     EffortLevel::Low,
@@ -219,6 +224,56 @@ pub(crate) struct EffortOptions<'a> {
 #[derive(Clone, Copy)]
 struct Scrub(&'static str);
 
+#[derive(IntoElement)]
+struct Dial {
+    expanded: bool,
+    title: Div,
+    compact: Stateful<Div>,
+    track: Div,
+    t: Theme,
+}
+
+impl RenderOnce for Dial {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let now = Instant::now();
+        let target = [if self.expanded { 1. } else { 0. }];
+        let state =
+            window.use_keyed_state("effort-dial", cx, |_, _| Cell::new(Tween::new(target, now)));
+        let mut tween = state.read(cx).get();
+        let ([p], moving) = tween.sample(target, now, 280., PICKER_EASE, self.t.reduce_motion);
+        state.read(cx).set(tween);
+        if moving {
+            window.request_animation_frame();
+        }
+        // Preserve the measured compact word as the minimum capsule width.
+        // Only the free space moves between the label and the capsule.
+        row()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(self.title.flex_grow(1. - p).opacity((1. - p * 1.6).max(0.)))
+            .child(
+                row()
+                    .relative()
+                    .flex_grow(p)
+                    .min_w_0()
+                    .h_full()
+                    .bg(self.t.c("composer-chip"))
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .child(self.compact.opacity((1. - p * 2.).max(0.)))
+                    .when(self.expanded || moving, |d| {
+                        d.child(
+                            self.track
+                                .absolute()
+                                .inset_0()
+                                .opacity(((p - 0.28) / 0.72).clamp(0., 1.)),
+                        )
+                    }),
+            )
+    }
+}
+
 pub(crate) fn effort_control(
     t: Theme,
     style: EffortStyle,
@@ -252,7 +307,7 @@ pub(crate) fn effort_control(
         .text_size(px(13.))
         .text_color(t.c("composer-ink"))
         .child(label);
-    let mut group = col()
+    let mut group = crate::ui::test_target(col(), id)
         .id(id)
         .aria_label(label)
         .w_full()
@@ -261,13 +316,21 @@ pub(crate) fn effort_control(
         .py(px(if morph { 4. } else { 5. }))
         .gap(px(5.))
         .when(disabled, |el| el.opacity(0.5));
+    let thumb = GlideFill::default();
+    let border = if style == EffortStyle::Spectrum && rank > 1 {
+        accent.opacity(0.46)
+    } else {
+        t.c("composer-line-strong")
+    };
     let mut track = row()
         .relative()
         .h(px(if morph { 24. } else { 28. }))
         .p(px(2.))
         .gap(px(1.))
         .rounded(px(7.))
-        .bg(if morph || style == EffortStyle::Classic {
+        .bg(if morph {
+            gpui::transparent_black()
+        } else if style == EffortStyle::Classic {
             t.c("composer-chip")
         } else {
             t.c("effort-well")
@@ -280,6 +343,7 @@ pub(crate) fn effort_control(
                 .child(spectrum(t, rank).w(relative((active + 1) as f32 / count as f32))),
         );
     }
+    track = track.child(thumb.layer(Fill::Thumb(border), t));
     for (index, &name) in levels.iter().enumerate() {
         let checked = index == active;
         let color = if checked && pending {
@@ -306,13 +370,7 @@ pub(crate) fn effort_control(
             .text_color(color)
             .font_weight(FontWeight::MEDIUM)
             .when(checked, |el| {
-                el.bg(t.c("composer-thumb"))
-                    .border(px(0.5))
-                    .border_color(if style == EffortStyle::Spectrum && rank > 1 {
-                        accent.opacity(0.46)
-                    } else {
-                        t.c("composer-line-strong")
-                    })
+                el.child(thumb.target())
                     .when(style == EffortStyle::Vernier, |el| {
                         el.relative().child(
                             div()
@@ -325,7 +383,7 @@ pub(crate) fn effort_control(
                         )
                     })
             })
-            .when(!disabled, |el| {
+            .when(!disabled && (!morph || expanded), |el| {
                 el.cursor_pointer()
                     .focusable()
                     .tab_stop(true)
@@ -363,45 +421,47 @@ pub(crate) fn effort_control(
         track = track.child(button);
     }
     if morph {
-        let mut line =
-            row()
-                .gap(px(8.))
-                .h(px(24.))
-                .child(row().w(px(20.)).justify_center().child(icon(
-                    "BulbIcon",
-                    16.,
-                    t.c("composer-muted"),
-                )));
-        if expanded {
-            line = line.child(track.flex_1().min_w_0());
-        } else {
-            line = line.child(title).child(
-                row()
-                    .id("effort-compact")
-                    .h(px(24.))
-                    .rounded(px(6.))
-                    .bg(t.c("composer-chip"))
-                    .pl(px(5.))
-                    .pr(px(8.))
-                    .gap(px(3.))
-                    .role(Role::Button)
-                    .aria_label(format!("{label} {level}"))
-                    .when(!disabled, |el| {
-                        el.cursor_pointer()
-                            .focusable()
-                            .tab_stop(true)
-                            .on_click(cx.listener(move |this, _, _, cx| on_expand(this, cx)))
-                    })
-                    .child(icon("ArrowLeft01Icon", 12., t.c("composer-muted")))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(t.c("composer-text"))
-                            .child(level.to_owned()),
-                    ),
+        let line = row()
+            .gap(px(8.))
+            .h(px(24.))
+            .child(row().w(px(20.)).justify_center().child(icon(
+                "BulbIcon",
+                16.,
+                t.c(if expanded {
+                    "composer-ink"
+                } else {
+                    "composer-muted"
+                }),
+            )));
+        let compact = row()
+            .id("effort-compact")
+            .h(px(24.))
+            .pl(px(5.))
+            .pr(px(8.))
+            .gap(px(3.))
+            .when(!expanded, |el| {
+                el.role(Role::Button).aria_label(format!("{label} {level}"))
+            })
+            .when(!expanded && !disabled, |el| {
+                el.cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .on_click(cx.listener(move |this, _, _, cx| on_expand(this, cx)))
+            })
+            .child(icon("ArrowLeft01Icon", 12., t.c("composer-muted")))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.c("composer-text"))
+                    .child(level.to_owned()),
             );
-        }
-        return group.child(line);
+        return group.child(line.child(Dial {
+            expanded,
+            title,
+            compact,
+            track,
+            t,
+        }));
     }
     let mut head = row()
         .h(px(17.))

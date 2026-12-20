@@ -14,7 +14,7 @@ use crate::{
     pages::kit::{px_val, stroke_arc_path},
     session::{LimitAmount as SessionLimitAmount, PlanLimit as SessionPlanLimit},
     sidebar::{SidebarPopup, agent_mark_color, popover_shadows},
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, motion::HoverPart, row},
     usage_live::{PlanAmount, PlanBalance, PlanCard, PlanLimit},
 };
 
@@ -1582,6 +1582,21 @@ impl Workbench {
         })
     }
 
+    fn hover_plan_ring(&mut self, part: HoverPart, over: bool, cx: &mut Context<Self>) {
+        let over = self.sidebar.plan_hover.update(part, over);
+        if self.sidebar.plan_ring_hovered == over || (over && self.sidebar.has_popup()) {
+            return;
+        }
+        let delay = std::time::Duration::from_millis(if over { 350 } else { 120 });
+        self.sidebar.plan_hover.timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.sidebar.plan_ring_hovered = over && !this.sidebar.has_popup();
+                cx.notify();
+            });
+        }));
+    }
+
     pub(crate) fn render_plan_ring_button(
         &self,
         resolved: &ResolvedPlanRing,
@@ -1593,38 +1608,36 @@ impl Workbench {
         let usage_active = self.page == Page::Usage || pop_open;
         let hover_bg = t.c("shell-hover");
 
-        let mut btn = row()
-            .id("sidebar-plan-rings")
-            .role(gpui::Role::Button)
-            .aria_label(resolved.aria_label.clone())
-            .aria_expanded(pop_open)
-            .h(px(28.))
-            .rounded(px(8.))
-            .justify_center()
-            .flex_shrink_0()
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(|s| s.bg(t.c("control-on-tint")))
-            .when(usage_active, |b| b.bg(t.c("shell-select")))
-            .hover(move |s| s.bg(hover_bg))
-            .on_hover(cx.listener(|this, &over, _, cx| {
-                let next = over && !matches!(this.sidebar.popup, Some(SidebarPopup::PlanLimits));
-                if this.sidebar.plan_ring_hovered != next {
-                    this.sidebar.plan_ring_hovered = next;
+        let mut btn =
+            crate::ui::test_target(row(), "plan-ring")
+                .id("sidebar-plan-rings")
+                .role(gpui::Role::Button)
+                .aria_label(resolved.aria_label.clone())
+                .aria_expanded(pop_open)
+                .h(px(28.))
+                .rounded(px(8.))
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                .when(usage_active, |b| b.bg(t.c("shell-select")))
+                .hover(move |s| s.bg(hover_bg))
+                .on_hover(cx.listener(|this, &over, _, cx| {
+                    this.hover_plan_ring(HoverPart::Trigger, over, cx)
+                }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar.plan_hover = Default::default();
+                    this.sidebar.plan_ring_hovered = false;
+                    if matches!(this.sidebar.popup, Some(SidebarPopup::PlanLimits)) {
+                        this.sidebar.popup = None;
+                    } else {
+                        this.sidebar.popup = Some(SidebarPopup::PlanLimits);
+                        this.refresh_live_plan_limits(None, cx);
+                    }
                     cx.notify();
-                }
-            }))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.sidebar.plan_ring_hovered = false;
-                if matches!(this.sidebar.popup, Some(SidebarPopup::PlanLimits)) {
-                    this.sidebar.popup = None;
-                } else {
-                    this.sidebar.popup = Some(SidebarPopup::PlanLimits);
-                    this.refresh_live_plan_limits(None, cx);
-                }
-                cx.notify();
-            }));
+                }));
 
         if let Some(bal) = &resolved.balance {
             btn = btn.px(px(6.)).child(
@@ -1653,10 +1666,9 @@ impl Workbench {
     pub(crate) fn render_plan_ring_hover_card(
         &self,
         resolved: &ResolvedPlanRing,
+        cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !self.sidebar.plan_ring_hovered
-            || matches!(self.sidebar.popup, Some(SidebarPopup::PlanLimits))
-        {
+        if !self.sidebar.plan_ring_hovered || self.sidebar.has_popup() {
             return None;
         }
         let t = self.theme;
@@ -1717,6 +1729,10 @@ impl Workbench {
 
         let body = col()
             .id("sidebar-plan-hover-card")
+            .occlude()
+            .on_hover(
+                cx.listener(|this, &over, _, cx| this.hover_plan_ring(HoverPart::Popup, over, cx)),
+            )
             .w(px(308.0))
             .p(px(12.0))
             .rounded(px(12.0))
@@ -1775,7 +1791,13 @@ impl Workbench {
                     .position(point(px(10.0), px(99999.0)))
                     .anchor(Anchor::BottomLeft)
                     .snap_to_window_with_margin(px(52.0))
-                    .child(body),
+                    .child(crate::ui::motion::enter(
+                        body,
+                        "plan-hover-in",
+                        (0., 4.),
+                        200,
+                        t,
+                    )),
             )
             .with_priority(29)
             .into_any_element(),

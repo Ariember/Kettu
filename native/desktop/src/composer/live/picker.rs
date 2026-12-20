@@ -1,26 +1,34 @@
 //! Unified GPUI agent + model picker popover matching upstream Kettu's visual layout.
 use super::model::{
     BodyView, DotTone, FlyoutLayout, FlyoutSide, HeaderTagTone, HeaderView, ModelRating,
-    OptionsView, PickerContext, PickerLayout, RailItem, RectF, SessionSnapshot, SpeedTone,
-    StateCard, StateCardAction, build_header, build_rail, classify_body, draft_display_name,
-    draft_model_label, model_mark, model_rating, partition_models, plan_header_meta,
-    show_model_filter, speed_badge_tone, split_qualifier,
+    OptionsView, PickerContext, PickerLayout, PickerSide, RailItem, RectF, SessionSnapshot,
+    SpeedTone, StateCard, StateCardAction, build_header, build_rail, classify_body,
+    draft_display_name, draft_model_label, model_mark, model_rating, partition_models,
+    plan_header_meta, show_model_filter, speed_badge_tone, split_qualifier,
 };
 use crate::{
     Page, Workbench,
-    composer::{ComposerMenu, inset_ring, models::PickerHint, popover_shadow},
+    composer::{
+        ComposerMenu, inset_ring,
+        models::{PickerHint, hover_index},
+        popover_shadow,
+    },
     host::live::{
         Choice, Live,
         options::{self, Group, Kind, Pick},
     },
     settings::SectionId,
     sidebar::agent_mark_color,
-    ui::{Theme, col, icon, row},
+    ui::{
+        Theme, col, icon,
+        motion::{self, Fill, GlideFill, HoverPart},
+        row,
+    },
 };
 use gpui::{
-    Anchor, AnyElement, Bounds, Context, CursorStyle, Div, FontWeight, Hsla, MouseButton,
-    MouseDownEvent, Pixels, SharedString, Size, Stateful, anchored, deferred, div, point,
-    prelude::*, px,
+    Anchor, Animation, AnimationExt, AnyElement, Bounds, Context, CursorStyle, Div, FontWeight,
+    Hsla, MouseButton, MouseDownEvent, Pixels, SharedString, Size, Stateful, anchored, deferred,
+    div, point, prelude::*, px,
 };
 use gpui_component::tooltip::Tooltip;
 use std::cell::Cell;
@@ -99,33 +107,61 @@ fn segment_thumb_border(t: Theme) -> Hsla {
 /// Three 5-segment capability meters (Speed / Quality / Cost) matching upstream `.ui-mdpc__bars`.
 pub(in crate::composer) fn render_rating_bars(t: Theme, rating: ModelRating, lit: bool) -> Div {
     let levels = [rating.speed, rating.quality, rating.cost];
-    let on_color = if lit {
-        t.c("control-on")
-    } else {
-        t.c("text-primary")
-            .opacity(if t.dark { 0.26 } else { 0.22 })
-    };
-    let off_color = t
+    let idle = t
+        .c("text-primary")
+        .opacity(if t.dark { 0.26 } else { 0.22 });
+    let off = t
         .c("text-primary")
         .opacity(if t.dark { 0.09 } else { 0.085 });
-    row()
-        .flex_shrink_0()
-        .gap(px(8.))
-        .items_center()
-        .children(levels.into_iter().map(|level| {
-            row()
-                .w(px(40.))
-                .h(px(4.))
-                .gap(px(2.))
-                .items_center()
-                .children((0..5_u8).map(|seg| {
-                    div().flex_1().h_full().rounded(px(1.)).bg(if seg < level {
-                        on_color
-                    } else {
-                        off_color
-                    })
-                }))
-        }))
+    let accent = t.c("control-on");
+    let meters = move |ms: f32| {
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                for (column, level) in levels.into_iter().enumerate() {
+                    for segment in 0..5 {
+                        let (color, height) = if segment >= level {
+                            (off, 4.)
+                        } else if !lit {
+                            (idle, 4.)
+                        } else {
+                            let (light, height) = meter_segment(ms, column, segment);
+                            (idle.blend(accent.opacity(light)), height)
+                        };
+                        let x = column as f32 * 48. + segment as f32 * 8.4;
+                        let rect = Bounds::new(
+                            point(bounds.left() + px(x), bounds.center().y - px(height * 0.5)),
+                            gpui::size(px(6.4), px(height)),
+                        );
+                        window.paint_quad(gpui::fill(rect, color).corner_radii(px(1.)));
+                    }
+                }
+            },
+        )
+        .size_full()
+    };
+    let bars = div().flex_shrink_0().w(px(136.)).h(px(4.));
+    if !lit || t.reduce_motion {
+        bars.child(meters(680.))
+    } else {
+        bars.child(div().size_full().with_animation(
+            "rating-in",
+            Animation::new(std::time::Duration::from_millis(680)),
+            move |el, p| el.child(meters(p * 680.)),
+        ))
+    }
+}
+
+fn meter_segment(ms: f32, column: usize, segment: u8) -> (f32, f32) {
+    use crate::shell::glide::bezier;
+    let elapsed = ms - (column as f32 * 70. + segment as f32 * 45.);
+    let light = bezier(elapsed / 180., [0.25, 0.1, 0.25, 1.]);
+    let pulse = if elapsed < 162. {
+        bezier(elapsed / 162., motion::PICKER_EASE)
+    } else {
+        1. - bezier((elapsed - 162.) / 198., motion::PICKER_EASE)
+    };
+    (light, 4. + 2.4 * pulse)
 }
 
 fn kbd_cap(t: Theme, label: &'static str, nudge_up: bool) -> Div {
@@ -187,10 +223,28 @@ fn model_tooltip(
     SharedString::from(text)
 }
 
-fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
+fn model_row(
+    t: Theme,
+    style: RowStyle<'_>,
+    fill: &GlideFill,
+    cx: &Context<Workbench>,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    let index = style.index;
+    let opacity = if style.disabled || style.dimmed {
+        0.55_f32
+    } else {
+        1.
+    };
     let active_bg = (style.highlighted || style.hovered) && !style.disabled;
     let tip = model_tooltip(style.title, style.subtitle, style.rating, t);
     row()
+        .when(style.index == 0, |d| {
+            crate::ui::test_target(d, "picker-first")
+        })
+        .when(style.index == 1, |d| {
+            crate::ui::test_target(d, "picker-second")
+        })
         .id((style.key, style.index))
         .min_h(px(style.min_height))
         .w_full()
@@ -202,19 +256,25 @@ fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
         .aria_label(SharedString::new(style.title))
         .aria_selected(style.selected)
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .when(active_bg, |d| d.bg(t.c("bg-selected")))
+        .when(active_bg, |d| d.child(fill.target()))
         .when(style.highlighted && !style.disabled, |d| {
             d.shadow(inset_ring(t.c("focus-ring-color")))
         })
         .when(style.disabled, |d| d.role(gpui::Role::Group))
-        .when(style.disabled || style.dimmed, |d| d.opacity(0.55))
         .when(!style.disabled, |d| {
-            d.cursor_pointer()
-                .role(gpui::Role::Button)
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                .hover(|s| s.bg(t.c("bg-selected")))
+            d.on_hover(cx.listener(move |this, &over, _, cx| {
+                let picker = &mut this.composer.model_picker;
+                if over {
+                    picker.hint = None;
+                }
+                hover_index(&mut picker.hovered_model, index, over, cx);
+            }))
+            .on_click(on_click)
+            .cursor_pointer()
+            .role(gpui::Role::Button)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
         })
         .when(style.show_mark, |d| {
             d.child(
@@ -288,6 +348,12 @@ fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
                 d.child(render_rating_bars(t, r, style.lit))
             })
         })
+        .with_spring(
+            ("model-emphasis", index),
+            gpui::SpringAnimation::new(gpui::SpringConfig::new(1024., 64., 1.)).to(opacity),
+            |row, alpha| row.opacity(alpha),
+        )
+        .into_any_element()
 }
 
 fn skeleton_rows(t: Theme, compact: bool) -> Div {
@@ -478,13 +544,40 @@ impl Workbench {
                     cx.notify();
                 }
             }))
-            .child(surface);
+            .child(motion::enter(
+                surface,
+                "model-menu-in",
+                (
+                    0.,
+                    if placement.side == PickerSide::Above {
+                        4.
+                    } else {
+                        -4.
+                    },
+                ),
+                320,
+                t,
+            ));
         if let Some(items) = flyout {
             if placement.flyout.side == FlyoutSide::Left {
                 left -= placement.flyout.width + 6.;
                 container = container.flex_row_reverse();
             }
-            container = container.child(self.render_more_flyout(id, items, placement.flyout, cx));
+            let flyout = self.render_more_flyout(id, items, placement.flyout, cx);
+            container = container.child(motion::enter(
+                flyout,
+                "more-models-in",
+                (
+                    match placement.flyout.side {
+                        FlyoutSide::Left => 4.,
+                        FlyoutSide::Right => -4.,
+                        FlyoutSide::Inside => 0.,
+                    },
+                    0.,
+                ),
+                200,
+                t,
+            ));
         }
 
         deferred(
@@ -527,6 +620,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
+        let selected = GlideFill::default();
+        let hover = GlideFill::default();
         let mut list = col()
             .id("live-agent-rail")
             .flex_1()
@@ -534,7 +629,9 @@ impl Workbench {
             .w_full()
             .py(px(6.))
             .gap(px(3.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .child(selected.layer(Fill::SelectedAgent, t))
+            .child(hover.layer(Fill::Rail, t));
 
         if loading_skeleton {
             list = list.children((0..3).map(|_| {
@@ -568,7 +665,7 @@ impl Workbench {
                     .rounded(px(8.))
                     .aria_label(SharedString::new(entry.name.clone()))
                     .aria_selected(entry.selected)
-                    .when(entry.selected, |d| d.bg(t.c("bg-selected")))
+                    .when(entry.selected, |d| d.child(selected.target()))
                     .when(entry.disabled, |d| {
                         d.role(gpui::Role::Group)
                             .aria_description(aria_desc)
@@ -580,7 +677,19 @@ impl Workbench {
                             .focusable()
                             .tab_stop(true)
                             .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
-                            .when(!entry.selected, |s| s.hover(|h| h.bg(t.c("bg-hover"))))
+                            .when(
+                                !entry.selected
+                                    && self.composer.model_picker.hovered_agent == Some(n),
+                                |d| d.child(hover.target()),
+                            )
+                            .on_hover(cx.listener(move |this, &over, _, cx| {
+                                hover_index(
+                                    &mut this.composer.model_picker.hovered_agent,
+                                    n,
+                                    over,
+                                    cx,
+                                );
+                            }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.active == id && this.sessions[id].is_draft() {
                                     this.preview_agent(agent_id.clone(), cx);
@@ -1117,6 +1226,7 @@ impl Workbench {
             partition_models(choices.len(), selected_idx, main_cap)
         };
 
+        let fill = GlideFill::default();
         let pointing = picker.hovered_model.or(picker.highlighted);
         let lit_index = pointing.or(selected_idx);
         let show_bars = layout.show_bars();
@@ -1139,7 +1249,7 @@ impl Workbench {
                 let choice = &choices[index];
                 let active = self.sessions[id].live.preview.is_none()
                     && selected == Some(choice.id.as_str());
-                let highlighted = self.model_highlighted(index);
+                let highlighted = picker.hovered_model.is_none() && self.model_highlighted(index);
                 let hovered = picker.hovered_model == Some(index);
                 let lit = lit_index == Some(index);
                 let (short_title, qualifier) = draft_model_label(choice);
@@ -1165,40 +1275,33 @@ impl Workbench {
                     pending: false,
                     disabled: false,
                 };
-                list = list.child(
-                    model_row(t, style)
-                        .on_hover(cx.listener(move |this, is_hovered, _, cx| {
-                            if *is_hovered {
-                                this.composer.model_picker.hovered_model = Some(index);
-                                this.composer.model_picker.hint = None;
-                                cx.notify();
-                            } else if this.composer.model_picker.hovered_model == Some(index) {
-                                this.composer.model_picker.hovered_model = None;
-                                cx.notify();
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.active != id
-                                || !this.sessions[id].is_draft()
-                                || this.composer.open_menu != Some(ComposerMenu::Model)
-                            {
-                                return;
-                            }
-                            if active {
-                                this.composer.open_menu = None;
-                                this.composer.focus(window, cx);
-                                cx.notify();
-                            } else {
-                                this.pick_draft_option(
-                                    ComposerMenu::Model,
-                                    &agent,
-                                    key.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })),
-                );
+                list = list.child(model_row(
+                    t,
+                    style,
+                    &fill,
+                    cx,
+                    cx.listener(move |this, _, window, cx| {
+                        if this.active != id
+                            || !this.sessions[id].is_draft()
+                            || this.composer.open_menu != Some(ComposerMenu::Model)
+                        {
+                            return;
+                        }
+                        if active {
+                            this.composer.open_menu = None;
+                            this.composer.focus(window, cx);
+                            cx.notify();
+                        } else {
+                            this.pick_draft_option(
+                                ComposerMenu::Model,
+                                &agent,
+                                key.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                    }),
+                ));
             }
         }
 
@@ -1211,6 +1314,7 @@ impl Workbench {
             .flex_1()
             .min_h_0()
             .w_full()
+            .child(fill.layer(Fill::Model, t))
             .when(filtering, |d| d.child(self.model_filter_bar()))
             .when(mount_hidden_input, |d| {
                 d.child(self.hidden_model_filter_input())
@@ -1325,6 +1429,7 @@ impl Workbench {
             partition_models(group.choices.len(), selected_idx, main_cap)
         };
 
+        let fill = GlideFill::default();
         let pointing = picker.hovered_model.or(picker.highlighted);
         let lit_index = pointing.or(selected_idx);
         let show_bars = layout.show_bars();
@@ -1351,7 +1456,7 @@ impl Workbench {
                     index,
                 };
                 let unchanged = choice.pending || (choice.selected && !queued);
-                let highlighted = self.model_highlighted(index);
+                let highlighted = picker.hovered_model.is_none() && self.model_highlighted(index);
                 let hovered = picker.hovered_model == Some(index);
                 let lit = lit_index == Some(index);
                 let (short_title, qualifier) = split_qualifier(&choice.name);
@@ -1375,35 +1480,25 @@ impl Workbench {
                     pending: choice.pending,
                     disabled: group.disabled,
                 };
-                list = list.child(
-                    model_row(t, style)
-                        .on_hover(cx.listener(move |this, is_hovered, _, cx| {
-                            if *is_hovered {
-                                this.composer.model_picker.hovered_model = Some(index);
-                                this.composer.model_picker.hint = None;
-                                cx.notify();
-                            } else if this.composer.model_picker.hovered_model == Some(index) {
-                                this.composer.model_picker.hovered_model = None;
-                                cx.notify();
-                            }
-                        }))
-                        .when(!group.disabled, |d| {
-                            d.on_click(cx.listener(move |this, _, window, cx| {
-                                if this.active != id
-                                    || this.composer.open_menu != Some(ComposerMenu::Model)
-                                {
-                                    return;
-                                }
-                                if unchanged {
-                                    this.composer.open_menu = None;
-                                    this.composer.focus(window, cx);
-                                    cx.notify();
-                                } else {
-                                    this.change_option(id, pick, false, cx);
-                                }
-                            }))
-                        }),
-                );
+                list = list.child(model_row(
+                    t,
+                    style,
+                    &fill,
+                    cx,
+                    cx.listener(move |this, _, window, cx| {
+                        if this.active != id || this.composer.open_menu != Some(ComposerMenu::Model)
+                        {
+                            return;
+                        }
+                        if unchanged {
+                            this.composer.open_menu = None;
+                            this.composer.focus(window, cx);
+                            cx.notify();
+                        } else {
+                            this.change_option(id, pick, false, cx);
+                        }
+                    }),
+                ));
             }
         }
 
@@ -1415,6 +1510,7 @@ impl Workbench {
             .flex_1()
             .min_h_0()
             .w_full()
+            .child(fill.layer(Fill::Model, t))
             .when(filtering, |d| d.child(self.model_filter_bar()))
             .when(mount_hidden_input, |d| {
                 d.child(self.hidden_model_filter_input())
@@ -1465,6 +1561,9 @@ impl Workbench {
                     .cursor_pointer()
                     .when(open, |d| d.bg(t.c("bg-selected")))
                     .hover(|s| s.bg(t.c("bg-selected")))
+                    .on_hover(cx.listener(|this, &over, _, cx| {
+                        this.hover_more_models(HoverPart::Trigger, over, cx)
+                    }))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_more_models(window, cx);
                     }))
@@ -1502,6 +1601,9 @@ impl Workbench {
     ) -> Stateful<Div> {
         let t = self.theme;
 
+        let fill = GlideFill::default();
+        let picker = &self.composer.model_picker;
+        let pointing = picker.hovered_more.or(picker.highlighted);
         let mut list = col()
             .id("live-more-list")
             .max_h(px(flyout.max_list_height))
@@ -1538,7 +1640,7 @@ impl Workbench {
                     list = list.child(
                         row()
                             .id(("live-more-choice", index))
-                            .when(self.model_highlighted(index), |d| d.bg(t.c("bg-selected")))
+                            .when(pointing == Some(index), |d| d.child(fill.target()))
                             .w_full()
                             .min_h(px(32.))
                             .flex_shrink_0()
@@ -1550,7 +1652,14 @@ impl Workbench {
                             .aria_label(SharedString::new(choice.name.clone()))
                             .aria_selected(active)
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .hover(|s| s.bg(t.c("bg-selected")))
+                            .on_hover(cx.listener(move |this, &over, _, cx| {
+                                hover_index(
+                                    &mut this.composer.model_picker.hovered_more,
+                                    index,
+                                    over,
+                                    cx,
+                                );
+                            }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.active != id
                                     || !this.sessions[id].is_draft()
@@ -1619,7 +1728,7 @@ impl Workbench {
                     list = list.child(
                         row()
                             .id(("live-more-model", index))
-                            .when(self.model_highlighted(index), |d| d.bg(t.c("bg-selected")))
+                            .when(pointing == Some(index), |d| d.child(fill.target()))
                             .w_full()
                             .min_h(px(32.))
                             .flex_shrink_0()
@@ -1633,7 +1742,14 @@ impl Workbench {
                             .when(!group.disabled, |d| {
                                 d.cursor_pointer()
                                     .role(gpui::Role::Button)
-                                    .hover(|s| s.bg(t.c("bg-selected")))
+                                    .on_hover(cx.listener(move |this, &over, _, cx| {
+                                        hover_index(
+                                            &mut this.composer.model_picker.hovered_more,
+                                            index,
+                                            over,
+                                            cx,
+                                        );
+                                    }))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if this.active != id
                                             || this.composer.open_menu != Some(ComposerMenu::Model)
@@ -1678,7 +1794,7 @@ impl Workbench {
             list = list.child(empty_match_row(t));
         }
 
-        col()
+        crate::ui::test_target(col(), "picker-flyout")
             .id("live-more-flyout")
             .when(flyout.side == FlyoutSide::Inside, |d| {
                 d.absolute().bottom(px(0.)).right(px(6.))
@@ -1692,15 +1808,31 @@ impl Workbench {
             .text_color(t.c("text-primary"))
             .shadow(popover_shadow(t))
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
+            .on_hover(
+                cx.listener(|this, &over, _, cx| {
+                    this.hover_more_models(HoverPart::Popup, over, cx)
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pin_more_models();
+                    cx.stop_propagation();
+                }),
+            )
             .child(self.model_filter_bar())
-            .child(div().relative().child(list).child(crate::ui::scrollbar(
-                "picker-more-scroll",
-                &self.composer.model_picker.more_scroll,
-                t,
-            )))
+            .child(
+                div()
+                    .relative()
+                    .overflow_hidden()
+                    .child(fill.layer(Fill::Model, t))
+                    .child(list)
+                    .child(crate::ui::scrollbar(
+                        "picker-more-scroll",
+                        &self.composer.model_picker.more_scroll,
+                        t,
+                    )),
+            )
             .children(self.custom_model_button(id, cx))
     }
 
@@ -2421,6 +2553,7 @@ impl Workbench {
             },
         };
 
+        let caption = SharedString::from(caption);
         row()
             .h(px(34.))
             .flex_shrink_0()
@@ -2431,15 +2564,19 @@ impl Workbench {
             .justify_between()
             .border_t_1()
             .border_color(t.c("border-subtle"))
-            .child(
+            .child(motion::enter(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.))
                     .text_color(t.c("text-tertiary"))
-                    .child(caption),
-            )
+                    .child(caption.clone()),
+                caption,
+                (0., 2.),
+                220,
+                t,
+            ))
             .when(!layout.compact, |d| {
                 d.child(
                     row()
@@ -2449,5 +2586,19 @@ impl Workbench {
                         .child(kbd_cap(t, "↵", true)),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::meter_segment;
+
+    #[test]
+    fn meters_light_in_sequence_and_settle_at_their_original_height() {
+        assert!(meter_segment(40., 0, 0).0 > 0.);
+        assert_eq!(meter_segment(40., 0, 1), (0., 4.));
+        assert_eq!(meter_segment(65., 1, 0), (0., 4.));
+        assert_eq!(meter_segment(162., 0, 0).1, 6.4);
+        assert_eq!(meter_segment(680., 2, 4), (1., 4.));
     }
 }
