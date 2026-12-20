@@ -42,7 +42,7 @@ import {
   type WireMessage,
 } from './protocol'
 import { validateMarketBrowserUrl } from './authorization-url'
-import { modeLabel } from './live-agents'
+import { modeLabel, modeLook } from './live-agents'
 import { projectInterruption } from './live-recovery'
 import { hasReplyCommandInMarkdown } from './live-terminal-binding'
 import { NO_RECORDS, RecordReads, type WireRecords } from './records'
@@ -1508,6 +1508,7 @@ export class ReplicaManager {
       if (mode && typeof mode.value === 'string') {
         nextSnapshot.info.mode =
           modeLabel(slot.state.session.agentId, mode, mode.value) ?? nextSnapshot.info.mode
+        nextSnapshot.info.modeLook = modeLook(mode.value)
       }
     }
     const useFull = forceFull || slot.forceFullEmit

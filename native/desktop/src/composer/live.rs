@@ -5,7 +5,10 @@ pub(super) use model::{model_rating, partition_models, show_model_filter};
 pub(super) use picker::render_rating_bars;
 
 use self::model::{DotTone, SessionSnapshot, SpeedTone, build_trigger};
-use super::{ComposerMenu, host_controls_notice, inset_ring};
+use super::{
+    ComposerMenu, PermissionRow, host_controls_notice, inset_ring, permission_alert_divider,
+    permission_menu_header, permission_menu_row,
+};
 use crate::{
     Page, Workbench,
     host::live::{
@@ -57,15 +60,6 @@ fn item(
                 .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
                 .hover(|s| s.bg(t.c("bg-hover")))
         })
-}
-
-fn text(t: Theme, name: String) -> Div {
-    div()
-        .min_w_0()
-        .flex_1()
-        .truncate()
-        .text_size(px(t.ui))
-        .child(name)
 }
 
 impl Workbench {
@@ -400,6 +394,7 @@ impl Workbench {
         let id = self.active;
         let t = self.theme;
         let queued = group.choices.iter().any(|c| c.pending);
+        let highlighted = self.composer.permission_highlight;
         let hint = if group.disabled {
             Some(t.tr("Available when the agent is idle.", "智能体空闲后可选。"))
         } else if queued {
@@ -413,8 +408,12 @@ impl Workbench {
         let mut section = col()
             .flex_shrink_0()
             .gap(px(2.))
-            .child(heading(t, t.tr("Permission mode", "权限模式")))
+            .child(permission_menu_header(
+                t,
+                !group.disabled && group.choices.len() > 1,
+            ))
             .when_some(hint, |d, hint| d.child(heading(t, hint)));
+        let mut prev_alert = false;
         for (index, choice) in group.choices.iter().enumerate() {
             let pick = Pick {
                 token,
@@ -422,24 +421,26 @@ impl Workbench {
                 index,
             };
             let name = choice.name.clone();
-            let full = choice.full_access;
+            let look = choice.effective_look();
+            let full = choice.full_access || look.is_alert();
+            if full && index > 0 && !prev_alert {
+                section = section.child(permission_alert_divider(t));
+            }
+            prev_alert = full;
             let unchanged = choice.pending || (choice.selected && !queued);
-            let button = item(
+            let button = permission_menu_row(
                 t,
-                "live-mode",
-                index,
-                name.clone(),
-                choice.selected,
-                group.disabled,
-            )
-            .when(full, |d| d.child(icon("Alert02Icon", 15., t.c("danger"))))
-            .child(text(t, name.clone()))
-            .when(choice.pending, |d| {
-                d.child(heading(t, t.tr("Queued", "待切换")))
-            })
-            .when(choice.selected, |d| {
-                d.child(icon("Tick02Icon", 14., t.c("text-primary")))
-            });
+                PermissionRow {
+                    key: "live-mode",
+                    idx: index,
+                    label: name.clone(),
+                    look,
+                    selected: choice.selected,
+                    highlighted: highlighted == Some(index),
+                    pending: choice.pending,
+                    disabled: group.disabled,
+                },
+            );
             section = section.child(button.when(!group.disabled, |d| {
                 d.on_click(cx.listener(move |this, _, window, cx| {
                     if this.active != id
@@ -449,10 +450,12 @@ impl Workbench {
                     }
                     if unchanged {
                         this.composer.open_menu = None;
+                        this.composer.permission_highlight = None;
                         this.composer.focus(window, cx);
                         cx.notify();
                     } else {
                         this.confirm_live_mode(&name, full, window, cx, move |this, _, cx| {
+                            this.composer.permission_highlight = None;
                             this.change_option(id, pick, true, cx);
                         });
                     }
@@ -563,8 +566,113 @@ impl Workbench {
             _ => return,
         }
         self.composer.open_menu = None;
+        self.composer.permission_highlight = None;
         self.composer.focus(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn live_permission_len_and_selected(&self) -> Option<(usize, Option<usize>)> {
+        let session = self.sessions.get(self.active)?;
+        if session.is_draft() {
+            let agent = session.live.checked.as_ref()?;
+            let selected = agent
+                .mode
+                .as_deref()
+                .and_then(|active| agent.modes.iter().position(|c| c.id == active));
+            return Some((agent.modes.len(), selected));
+        }
+        let Phase::Ready(menu) = &session.option_state()?.phase else {
+            return None;
+        };
+        let group = menu
+            .groups
+            .iter()
+            .find(|g| g.kind == Kind::Mode && !g.choices.is_empty())?;
+        if group.disabled {
+            return None;
+        }
+        let selected = group
+            .choices
+            .iter()
+            .position(|c| c.pending)
+            .or_else(|| group.choices.iter().position(|c| c.selected));
+        Some((group.choices.len(), selected))
+    }
+
+    pub(super) fn pick_live_permission_index(
+        &mut self,
+        choice_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = self.active;
+        let Some(session) = self.sessions.get(id) else {
+            return false;
+        };
+        if session.is_draft() {
+            let Some(agent) = session.live.checked.as_ref() else {
+                return false;
+            };
+            let Some(choice) = agent.modes.get(choice_idx) else {
+                return false;
+            };
+            let active = agent.mode.as_ref() == Some(&choice.id);
+            let key = choice.id.clone();
+            let agent_id = agent.id.clone();
+            let name = choice.name.clone();
+            let full = choice.full_access || choice.effective_look().is_alert();
+            if active {
+                self.composer.open_menu = None;
+                self.composer.permission_highlight = None;
+                self.composer.focus(window, cx);
+                cx.notify();
+            } else {
+                self.confirm_live_mode(&name, full, window, cx, move |this, window, cx| {
+                    this.pick_draft_option(ComposerMenu::Permission, &agent_id, key, window, cx);
+                });
+            }
+            return true;
+        }
+        let Some(state) = session.option_state() else {
+            return false;
+        };
+        let Phase::Ready(menu) = &state.phase else {
+            return false;
+        };
+        let Some(group) = menu
+            .groups
+            .iter()
+            .find(|g| g.kind == Kind::Mode && !g.choices.is_empty())
+        else {
+            return false;
+        };
+        if group.disabled {
+            return false;
+        }
+        let Some(choice) = group.choices.get(choice_idx) else {
+            return false;
+        };
+        let queued = group.choices.iter().any(|c| c.pending);
+        let unchanged = choice.pending || (choice.selected && !queued);
+        let name = choice.name.clone();
+        let full = choice.full_access || choice.effective_look().is_alert();
+        let pick = Pick {
+            token: state.token,
+            kind: Kind::Mode,
+            index: choice_idx,
+        };
+        if unchanged {
+            self.composer.open_menu = None;
+            self.composer.permission_highlight = None;
+            self.composer.focus(window, cx);
+            cx.notify();
+        } else {
+            self.confirm_live_mode(&name, full, window, cx, move |this, _, cx| {
+                this.composer.permission_highlight = None;
+                this.change_option(id, pick, true, cx);
+            });
+        }
+        true
     }
 
     pub(super) fn live_permission_popover(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -573,66 +681,79 @@ impl Workbench {
         let session = &self.sessions[id];
         let slot = &session.live;
         let draft = session.is_draft();
+        let highlighted = self.composer.permission_highlight;
         let mut list = col()
             .id("live-options")
             .gap(px(2.))
-            .max_h(px(300.))
+            .max_h(px(360.))
             .overflow_y_scroll();
 
         if !draft {
             list = list.child(self.render_permission_options(cx));
         }
         if draft && let Some(agent) = &slot.checked {
-            list = list.child(heading(t, t.tr("Permission mode", "权限模式")));
+            list = list.child(permission_menu_header(t, agent.modes.len() > 1));
             if agent.modes.is_empty() {
                 list = list.child(heading(t, t.tr("Using the host default", "使用主机默认值")));
             }
+            let mut prev_alert = false;
             for (n, choice) in agent.modes.iter().enumerate() {
                 let active = agent.mode.as_ref() == Some(&choice.id);
                 let key = choice.id.clone();
                 let agent_id = agent.id.clone();
                 let name = choice.name.clone();
-                let full = choice.full_access;
+                let look = choice.effective_look();
+                let full = choice.full_access || look.is_alert();
+                if full && n > 0 && !prev_alert {
+                    list = list.child(permission_alert_divider(t));
+                }
+                prev_alert = full;
                 list = list.child(
-                    item(t, "live-choice", n, choice.name.clone(), active, false)
-                        .when(choice.full_access, |d| {
-                            d.child(icon("Alert02Icon", 15., t.c("danger")))
-                        })
-                        .child(text(t, choice.name.clone()))
-                        .when(active, |d| {
-                            d.child(icon("Tick02Icon", 14., t.c("text-primary")))
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.active != id
-                                || !this.sessions[id].is_draft()
-                                || this.composer.open_menu != Some(ComposerMenu::Permission)
-                            {
-                                return;
-                            }
-                            if active {
-                                this.composer.open_menu = None;
-                                this.composer.focus(window, cx);
-                                cx.notify();
-                            } else {
-                                let agent_id = agent_id.clone();
-                                let key = key.clone();
-                                this.confirm_live_mode(
-                                    &name,
-                                    full,
-                                    window,
-                                    cx,
-                                    move |this, window, cx| {
-                                        this.pick_draft_option(
-                                            ComposerMenu::Permission,
-                                            &agent_id,
-                                            key,
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                );
-                            }
-                        })),
+                    permission_menu_row(
+                        t,
+                        PermissionRow {
+                            key: "live-choice",
+                            idx: n,
+                            label: choice.name.clone(),
+                            look,
+                            selected: active,
+                            highlighted: highlighted == Some(n),
+                            pending: false,
+                            disabled: false,
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.active != id
+                            || !this.sessions[id].is_draft()
+                            || this.composer.open_menu != Some(ComposerMenu::Permission)
+                        {
+                            return;
+                        }
+                        if active {
+                            this.composer.open_menu = None;
+                            this.composer.permission_highlight = None;
+                            this.composer.focus(window, cx);
+                            cx.notify();
+                        } else {
+                            let agent_id = agent_id.clone();
+                            let key = key.clone();
+                            this.confirm_live_mode(
+                                &name,
+                                full,
+                                window,
+                                cx,
+                                move |this, window, cx| {
+                                    this.pick_draft_option(
+                                        ComposerMenu::Permission,
+                                        &agent_id,
+                                        key,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            );
+                        }
+                    })),
                 );
             }
         } else if draft && let Some(reason) = self.live_reason(id) {
@@ -643,7 +764,7 @@ impl Workbench {
             ComposerMenu::Permission,
             "live-permissions",
             Anchor::BottomLeft,
-            (width - 16.).clamp(240., 320.),
+            (width - 16.).clamp(240., 284.),
             div().child(list),
             cx,
         )
@@ -651,7 +772,13 @@ impl Workbench {
     }
 
     pub(super) fn cycle_live_mode(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.live.is_none() || self.page != Page::Chat || self.composer.open_menu.is_some() {
+        if self.live.is_none()
+            || self.page != Page::Chat
+            || self
+                .composer
+                .open_menu
+                .is_some_and(|menu| menu != ComposerMenu::Permission)
+        {
             return false;
         }
         let id = self.active;

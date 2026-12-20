@@ -62,13 +62,13 @@ impl PermissionMode {
         Self::FullAccess,
     ];
 
-    fn icon_name(self) -> &'static str {
+    fn look(self) -> crate::host::live::ModeLook {
         match self {
-            Self::AskBeforeEdits => "Shield01Icon",
-            Self::AcceptEdits => "PencilEdit01Icon",
-            Self::PlanOnly => "ViewIcon",
-            Self::Auto => "SecurityCheckIcon",
-            Self::FullAccess => "Alert02Icon",
+            Self::AskBeforeEdits => crate::host::live::ModeLook::Asks,
+            Self::AcceptEdits => crate::host::live::ModeLook::Edits,
+            Self::PlanOnly => crate::host::live::ModeLook::Plan,
+            Self::Auto => crate::host::live::ModeLook::Auto,
+            Self::FullAccess => crate::host::live::ModeLook::Full,
         }
     }
 
@@ -80,35 +80,6 @@ impl PermissionMode {
             Self::Auto => t.tr("Auto", "自动"),
             Self::FullAccess => t.tr("Full access", "完全访问"),
         }
-    }
-
-    fn description(self, t: Theme) -> &'static str {
-        match self {
-            Self::AskBeforeEdits => t.tr(
-                "Asks before it changes a file or runs a command",
-                "修改文件、运行命令前先询问",
-            ),
-            Self::AcceptEdits => t.tr(
-                "Edits files freely; still asks before commands",
-                "可直接修改文件；运行命令前仍会询问",
-            ),
-            Self::PlanOnly => t.tr(
-                "Reads and plans. Changes nothing",
-                "只读取和做计划，不做任何修改",
-            ),
-            Self::Auto => t.tr(
-                "Approves safe tools automatically; asks before risky actions",
-                "自动放行安全操作，敏感操作前询问",
-            ),
-            Self::FullAccess => t.tr(
-                "Never asks. Use it in a sandbox or a worktree",
-                "从不询问。请在沙箱或工作树里使用",
-            ),
-        }
-    }
-
-    fn is_alert(self) -> bool {
-        matches!(self, Self::FullAccess)
     }
 
     // Shift+Tab cycles non-destructive modes and never lands on Full access unexpectedly.
@@ -738,6 +709,133 @@ fn menu_item(
         })
 }
 
+struct PermissionRow {
+    key: &'static str,
+    idx: usize,
+    label: String,
+    look: crate::host::live::ModeLook,
+    selected: bool,
+    highlighted: bool,
+    pending: bool,
+    disabled: bool,
+}
+
+fn permission_menu_header(t: Theme, show_cycle_hint: bool) -> Div {
+    let cycle_hint = if cfg!(target_os = "macos") {
+        t.tr("⇧ ⇥ cycles modes", "⇧ ⇥ 切换模式")
+    } else {
+        t.tr("Shift Tab cycles modes", "Shift Tab 切换模式")
+    };
+    row()
+        .px(px(10.))
+        .pt(px(6.))
+        .pb(px(6.))
+        .justify_between()
+        .items_center()
+        .gap(px(12.))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(t.c("text-tertiary"))
+                .child(t.tr("Permission mode", "权限模式")),
+        )
+        .when(show_cycle_hint, |d| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .text_color(t.c("composer-faint"))
+                    .child(cycle_hint),
+            )
+        })
+}
+
+fn permission_alert_divider(t: Theme) -> Div {
+    div()
+        .mx(px(4.))
+        .my(px(4.))
+        .h(px(1.))
+        .flex_shrink_0()
+        .bg(t.c("composer-line"))
+}
+
+fn permission_menu_row(t: Theme, spec: PermissionRow) -> Stateful<Div> {
+    let alert = spec.look.is_alert();
+    let icon_color = if alert {
+        t.c("danger")
+    } else {
+        t.c("icon-default")
+    };
+    let label_color = if alert {
+        t.c("danger")
+    } else if spec.selected {
+        t.c("composer-strong")
+    } else {
+        t.c("composer-ink")
+    };
+    let hover_bg = if spec.selected {
+        t.c("bg-selected")
+    } else {
+        t.c("bg-hover")
+    };
+    row()
+        .id((spec.key, spec.idx))
+        .h(px(34.))
+        .flex_shrink_0()
+        .px(px(10.))
+        .gap(px(10.))
+        .rounded(px(8.))
+        .items_center()
+        .aria_label(SharedString::new(spec.label.clone()))
+        .when(spec.selected, |d| d.bg(t.c("bg-selected")))
+        .when(!spec.selected && spec.highlighted, |d| {
+            d.bg(t.c("bg-hover"))
+        })
+        .when(spec.disabled, |d| d.role(gpui::Role::Group).opacity(0.45))
+        .when(!spec.disabled, |d| {
+            d.cursor_pointer()
+                .role(gpui::Role::Button)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.shadow(inset_ring(t.c("focus-ring-color"))))
+                .hover(move |s| s.bg(hover_bg))
+        })
+        .child(icon(spec.look.icon_name(), 16., icon_color))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_size(px(t.ui))
+                .when(spec.selected, |d| d.font_weight(FontWeight::MEDIUM))
+                .text_color(label_color)
+                .child(spec.label),
+        )
+        .when(spec.pending, |d| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr("Queued", "待切换")),
+            )
+        })
+        .when(spec.selected, |d| {
+            d.child(icon("Tick02Icon", 15., t.c("composer-ink")))
+        })
+        .when(!spec.selected && !spec.disabled && spec.idx < 9, |d| {
+            d.child(
+                div()
+                    .w(px(16.))
+                    .flex_shrink_0()
+                    .text_center()
+                    .text_size(px(11.5))
+                    .text_color(t.c("composer-faint"))
+                    .child(format!("{}", spec.idx + 1)),
+            )
+        })
+}
+
 pub(crate) struct Composer {
     // gpui-component 0.13 exposes multiline editing on TextareaState/Textarea (backed by Input).
     input: Entity<TextareaState>,
@@ -762,6 +860,7 @@ pub(crate) struct Composer {
     attachment_copies: Vec<std::sync::Weak<[u8]>>,
     pub(crate) lightbox: Option<lightbox::ImageLightbox>,
     pub(crate) open_menu: Option<ComposerMenu>,
+    permission_highlight: Option<usize>,
     pub(crate) worktree: worktree::State,
     cache_notice: cache_notice::State,
     usage: usage::State,
@@ -883,6 +982,7 @@ impl Composer {
             attachment_copies: Vec::new(),
             lightbox: None,
             open_menu: None,
+            permission_highlight: None,
             worktree,
             cache_notice: cache_notice::State::default(),
             usage: usage::State::default(),
@@ -1338,6 +1438,7 @@ impl Workbench {
             }
         }
         self.composer.open_menu = (self.composer.open_menu != Some(kind)).then_some(kind);
+        self.composer.permission_highlight = None;
         if self.composer.open_menu == Some(ComposerMenu::Project) {
             self.composer.project_search_reset = true;
         }
@@ -2221,6 +2322,7 @@ impl Workbench {
                     }
                     this.composer.dismissed_at = Some((kind, ev.position));
                     this.composer.open_menu = None;
+                    this.composer.permission_highlight = None;
                     cx.notify();
                 }
             }));
@@ -2394,102 +2496,48 @@ impl Workbench {
         let t = self.theme;
         let index = self.active;
         let current = self.composer.drafts.current.permission;
-        let pop_w = (width - 16.).clamp(240., 356.);
+        let highlighted = self.composer.permission_highlight;
+        let pop_w = (width - 16.).clamp(240., 284.);
 
-        let mut panel = col().gap(px(2.)).child(
-            row()
-                .px(px(8.))
-                .py(px(5.))
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.c("text-tertiary"))
-                        .child(t.tr("Permission mode", "权限模式")),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(t.c("text-tertiary"))
-                        .child(t.tr("Shift+Tab cycles modes", "Shift+Tab 切换模式")),
-                ),
-        );
+        let mut panel = col()
+            .gap(px(2.))
+            .child(permission_menu_header(t, PermissionMode::ALL.len() > 1));
 
+        let mut prev_alert = false;
         for (idx, mode) in PermissionMode::ALL.into_iter().enumerate() {
+            let look = mode.look();
+            let alert = look.is_alert();
+            if alert && idx > 0 && !prev_alert {
+                panel = panel.child(permission_alert_divider(t));
+            }
+            prev_alert = alert;
             let selected = mode == current;
-            let alert = mode.is_alert();
-            let fg = if alert {
-                t.c("danger")
-            } else {
-                t.c("text-primary")
-            };
-            let icon_fg = if alert {
-                t.c("danger")
-            } else if selected {
-                t.c("text-primary")
-            } else {
-                t.c("text-secondary")
-            };
-            let hover_bg = if alert {
-                t.c("danger").opacity(0.09)
-            } else {
-                t.c("bg-hover")
-            };
+            let row_highlighted = highlighted == Some(idx);
 
             panel = panel.child(
-                row()
-                    .id(("composer-perm-item", idx))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .items_start()
-                    .cursor_pointer()
-                    .when(selected && !alert, |d| d.bg(t.c("bg-selected")))
-                    .when(selected && alert, |d| d.bg(t.c("danger").opacity(0.08)))
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.active != index {
-                            return;
-                        }
-                        this.composer.drafts.current.permission = mode;
-                        this.composer.open_menu = None;
-                        this.composer.focus(window, cx);
-                        cx.notify();
-                    }))
-                    .child(div().pt(px(2.)).child(icon(mode.icon_name(), 15., icon_fg)))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(t.ui))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(fg)
-                                    .child(mode.label(t)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(mode.description(t)),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .pt(px(2.))
-                            .gap(px(6.))
-                            .when(selected, |d| d.child(icon("Tick02Icon", 14., fg)))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(format!("{}", idx + 1)),
-                            ),
-                    ),
+                permission_menu_row(
+                    t,
+                    PermissionRow {
+                        key: "composer-perm-item",
+                        idx,
+                        label: mode.label(t).to_owned(),
+                        look,
+                        selected,
+                        highlighted: row_highlighted,
+                        pending: false,
+                        disabled: false,
+                    },
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.active != index {
+                        return;
+                    }
+                    this.composer.drafts.current.permission = mode;
+                    this.composer.open_menu = None;
+                    this.composer.permission_highlight = None;
+                    this.composer.focus(window, cx);
+                    cx.notify();
+                })),
             );
         }
 
@@ -3061,6 +3109,19 @@ impl Workbench {
         focused: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let wash = self.theme.c("composer-hover-fill").opacity(0.65);
+        self.toolbar_menu_button_with_wash(id, kind, label, focused, wash, cx)
+    }
+
+    fn toolbar_menu_button_with_wash(
+        &self,
+        id: &'static str,
+        kind: ComposerMenu,
+        label: impl Into<SharedString>,
+        focused: bool,
+        wash: Hsla,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let t = self.theme;
         let base = row().id(id).h(px(28.));
         if !focused {
@@ -3074,7 +3135,6 @@ impl Workbench {
                 .cursor(CursorStyle::OperationNotAllowed)
                 .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx));
         }
-        let wash = t.c("composer-hover-fill").opacity(0.65);
         let open = self.composer.open_menu == Some(kind);
         base.role(gpui::Role::Button)
             .aria_expanded(open)
@@ -3097,6 +3157,92 @@ impl Workbench {
                     cx.stop_propagation();
                 }
             }))
+    }
+
+    fn permission_menu_open(&self) -> bool {
+        self.page == Page::Chat && self.composer.open_menu == Some(ComposerMenu::Permission)
+    }
+
+    fn permission_menu_len_and_selected(&self) -> Option<(usize, Option<usize>)> {
+        if self.live.is_some() {
+            return self.live_permission_len_and_selected();
+        }
+        if self.host.is_none() {
+            let sel = PermissionMode::ALL
+                .iter()
+                .position(|&m| m == self.composer.drafts.current.permission);
+            return Some((PermissionMode::ALL.len(), sel));
+        }
+        None
+    }
+
+    fn step_permission(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        if !self.permission_menu_open() || self.composer.is_composing(cx) {
+            return false;
+        }
+        cx.stop_propagation();
+        if let Some((len, sel)) = self.permission_menu_len_and_selected()
+            && len > 0
+        {
+            let cur = self
+                .composer
+                .permission_highlight
+                .filter(|&i| i < len)
+                .or(sel);
+            let next = match (down, cur) {
+                (true, Some(i)) => (i + 1) % len,
+                (true, None) => 0,
+                (false, Some(i)) => (i + len - 1) % len,
+                (false, None) => len - 1,
+            };
+            self.composer.permission_highlight = Some(next);
+            cx.notify();
+        }
+        true
+    }
+
+    fn pick_permission_by_index(
+        &mut self,
+        choice_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.permission_menu_open() {
+            return false;
+        }
+        if self.live.is_some() {
+            return self.pick_live_permission_index(choice_idx, window, cx);
+        }
+        if self.host.is_none() {
+            let Some(&mode) = PermissionMode::ALL.get(choice_idx) else {
+                return false;
+            };
+            self.composer.drafts.current.permission = mode;
+            self.composer.open_menu = None;
+            self.composer.permission_highlight = None;
+            self.composer.focus(window, cx);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn accept_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.permission_menu_open() || self.composer.is_composing(cx) {
+            return false;
+        }
+        let Some((len, sel)) = self.permission_menu_len_and_selected() else {
+            return false;
+        };
+        let Some(idx) = self
+            .composer
+            .permission_highlight
+            .filter(|&i| i < len)
+            .or(sel)
+        else {
+            return false;
+        };
+        self.pick_permission_by_index(idx, window, cx)
     }
 
     fn render_attachment_tray(
@@ -3798,16 +3944,18 @@ impl Workbench {
         } else {
             None
         };
-        let perm = if session.host_info.full_access
-            || session
-                .live
-                .checked
-                .as_ref()
-                .is_some_and(|a| a.full_access())
-        {
-            PermissionMode::FullAccess
+        let active_look = if self.host.is_some() {
+            if session.is_draft() {
+                session
+                    .live
+                    .checked
+                    .as_ref()
+                    .map_or(crate::host::live::ModeLook::Asks, |a| a.mode_look())
+            } else {
+                session.host_info.effective_mode_look()
+            }
         } else {
-            state.permission
+            state.permission.look()
         };
         let show_perm_label = width > 400.;
         let (model_mark, _, model_name) = self.session_agent_model(index);
@@ -3827,7 +3975,7 @@ impl Workbench {
             let mode = mode.or_else(|| session.live.checked.as_ref()?.label(true));
             (mode.unwrap_or(t.tr("Host permissions", "主机权限")), level)
         } else {
-            (perm.label(t), Some(effort.button_label()))
+            (state.permission.label(t), Some(effort.button_label()))
         };
         let show_effort_on_btn = width >= 320.;
         let model_title = match effort_name {
@@ -4261,6 +4409,45 @@ impl Workbench {
             .when(focused, |d| {
                 d.capture_key_down(cx.listener(
                     move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if this.permission_menu_open()
+                            && this.active == index
+                            && !event.is_held
+                            && !this.composer.is_composing(cx)
+                        {
+                            let mods = event.keystroke.modifiers;
+                            if !mods.control
+                                && !mods.alt
+                                && !mods.platform
+                                && !mods.function
+                                && !mods.shift
+                            {
+                                let key = event.keystroke.key.as_str();
+                                if key.len() == 1
+                                    && let Some(digit) = key.as_bytes().first().copied()
+                                    && (b'1'..=b'9').contains(&digit)
+                                    && this.pick_permission_by_index(
+                                        (digit - b'1') as usize,
+                                        window,
+                                        cx,
+                                    )
+                                {
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                    return;
+                                }
+                                if (key == "home" || key == "end")
+                                    && let Some((len, _)) = this.permission_menu_len_and_selected()
+                                    && len > 0
+                                {
+                                    this.composer.permission_highlight =
+                                        Some(if key == "home" { 0 } else { len - 1 });
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
                         if this.try_empty_composer_queue_send(index, event, window, cx) {
                             cx.stop_propagation();
                             window.prevent_default();
@@ -4316,7 +4503,7 @@ impl Workbench {
                 // GPUI dispatches input actions before raw key events. Capture only
                 // unmodified choices here, before the textarea can move or submit.
                 .capture_action(cx.listener(move |this, _: &MoveDown, window, cx| {
-                    if this.step_model(true, cx) {
+                    if this.step_permission(true, cx) || this.step_model(true, cx) {
                         return;
                     }
                     if this.inline_open(cx) {
@@ -4326,7 +4513,7 @@ impl Workbench {
                     }
                 }))
                 .capture_action(cx.listener(move |this, _: &MoveUp, window, cx| {
-                    if this.step_model(false, cx) {
+                    if this.step_permission(false, cx) || this.step_model(false, cx) {
                         return;
                     }
                     if this.inline_open(cx) {
@@ -4346,7 +4533,7 @@ impl Workbench {
                     }
                 }))
                 .capture_action(cx.listener(|this, action: &Enter, window, cx| {
-                    if this.accept_model(window, cx) {
+                    if this.accept_permission(window, cx) || this.accept_model(window, cx) {
                         cx.stop_propagation();
                     } else if this.composer.is_composing(cx) {
                         this.composer.input.update(cx, |state, cx| {
@@ -4384,13 +4571,14 @@ impl Workbench {
                     }
                 }))
                 .capture_action(cx.listener(move |this, _: &OutdentInline, window, cx| {
+                    let perm_menu = this.composer.open_menu == Some(ComposerMenu::Permission);
                     if this.page != Page::Chat
                         || this.active != index
                         || this.onboarding.is_some()
                         || this.sessions.get(index).is_none_or(|s| s.archived)
-                        || !this.composer.editor_focused(window, cx)
+                        || (!perm_menu && !this.composer.editor_focused(window, cx))
                         || this.composer.is_composing(cx)
-                        || this.composer.open_menu.is_some()
+                        || (this.composer.open_menu.is_some() && !perm_menu)
                         || this.inline_open(cx)
                         || this.composer.lightbox.is_some()
                         || this.overlay.is_some()
@@ -4404,11 +4592,13 @@ impl Workbench {
                     }
                     if this.live.is_some() {
                         if this.cycle_live_mode(cx) {
+                            this.composer.permission_highlight = None;
                             cx.stop_propagation();
                         }
                     } else if this.host.is_none() {
                         this.composer.drafts.current.permission =
                             this.composer.drafts.current.permission.cycle_safe();
+                        this.composer.permission_highlight = None;
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -4424,6 +4614,7 @@ impl Workbench {
                     if this.close_more_models(window, cx) {
                         cx.stop_propagation();
                     } else if this.composer.open_menu.take().is_some() {
+                        this.composer.permission_highlight = None;
                         this.composer.clear_mention_browse();
                         this.composer.focus(window, cx);
                         cx.stop_propagation();
@@ -4587,19 +4778,32 @@ impl Workbench {
                                             .relative()
                                             .flex_shrink_0()
                                             .child({
-                                                let fg = if perm.is_alert() {
+                                                let is_alert = active_look.is_alert();
+                                                let fg = if is_alert {
                                                     t.c("danger")
                                                 } else if perm_open {
                                                     t.c("composer-ink")
                                                 } else {
                                                     t.c("composer-muted").opacity(0.86)
                                                 };
-                                                let perm_wash = t.c("danger").opacity(0.08);
-                                                self.toolbar_menu_button(
+                                                let icon_fg = if is_alert {
+                                                    t.c("danger")
+                                                } else if perm_open {
+                                                    t.c("composer-ink")
+                                                } else {
+                                                    t.c("icon-default")
+                                                };
+                                                let perm_wash = if is_alert {
+                                                    t.c("danger").opacity(0.08)
+                                                } else {
+                                                    t.c("composer-hover-fill").opacity(0.65)
+                                                };
+                                                self.toolbar_menu_button_with_wash(
                                                     "composer-permission-btn",
                                                     ComposerMenu::Permission,
                                                     SharedString::new(permission_name),
                                                     focused,
+                                                    perm_wash,
                                                     cx,
                                                 )
                                                 .when(show_perm_label, |d| {
@@ -4612,11 +4816,7 @@ impl Workbench {
                                                     d.w(px(28.)).justify_center()
                                                 })
                                                 .rounded_full()
-                                                .when(perm.is_alert() && self.host.is_none(), |d| {
-                                                    d.when(perm_open, |d| d.bg(perm_wash))
-                                                        .hover(move |s| s.bg(perm_wash))
-                                                })
-                                                .child(icon(perm.icon_name(), 16., fg))
+                                                .child(icon(active_look.icon_name(), 16., icon_fg))
                                                 .when(show_perm_label, |d| {
                                                     d.child(
                                                         div()

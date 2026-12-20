@@ -48,6 +48,7 @@ fn refresh_choices(agent: &mut Agent, models: &[String]) {
                 id: id.to_owned(),
                 name: format!("Custom/{id}"),
                 full_access: false,
+                look: None,
             });
         }
     }

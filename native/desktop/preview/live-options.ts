@@ -4,7 +4,7 @@ import { clearTimeout, setTimeout } from 'node:timers'
 import type { HostEvent } from '@shared/agent-host'
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
 import { booleanConfigValue, isConfigValue, type ConfigOption } from '@shared/thread'
-import { controlKind, selectChoices, type ControlKind } from './live-agents'
+import { controlKind, selectChoices, type ControlKind, type ModeLook } from './live-agents'
 import type { ServiceContext } from './live-services'
 import { parseEntryId, parseU32, PreviewError, toSafeErrorCode } from './protocol'
 import type { ActiveOptions } from './replica'
@@ -17,7 +17,7 @@ interface Group {
   pending?: string
   toggle?: boolean
   disabled: boolean
-  choices: { id: string | boolean; name: string; fullAccess?: boolean }[]
+  choices: { id: string | boolean; name: string; fullAccess?: boolean; look?: ModeLook }[]
 }
 
 interface PickRequest {
@@ -159,11 +159,12 @@ function menu(revision: string, groups: Group[]) {
       ...(toggle !== undefined && { toggle }),
       kind,
       disabled,
-      choices: choices.map(({ id, name, fullAccess }) => ({
+      choices: choices.map(({ id, name, fullAccess, look }) => ({
         name,
         selected: id === value,
         pending: id === pending,
         ...(fullAccess && { fullAccess }),
+        ...(kind === 'mode' && look && { look }),
       })),
     })),
   }

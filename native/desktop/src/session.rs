@@ -10,6 +10,8 @@ pub(crate) struct HostInfo {
     pub(crate) status: Option<crate::host::live::Status>,
     #[serde(default)]
     pub(crate) full_access: bool,
+    #[serde(default)]
+    pub(crate) mode_look: Option<crate::host::live::ModeLook>,
     title: Option<String>,
     created_at: Option<i64>,
     pub(crate) updated_at: Option<i64>,
@@ -36,6 +38,16 @@ pub(crate) struct HostInfo {
     pub(crate) swarm: Option<SwarmSnapshot>,
     #[serde(default)]
     pub(crate) background_digest: Option<String>,
+}
+
+impl HostInfo {
+    pub(crate) fn effective_mode_look(&self) -> crate::host::live::ModeLook {
+        if self.full_access {
+            crate::host::live::ModeLook::Full
+        } else {
+            self.mode_look.unwrap_or(crate::host::live::ModeLook::Asks)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]

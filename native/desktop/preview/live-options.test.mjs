@@ -162,8 +162,8 @@ export async function verifyLiveOptions(LiveClient) {
     ['model', 'mode', 'effort', 'speed'],
   )
   assert.deepEqual(first.groups[1].choices, [
-    { name: 'Read-only', selected: true, pending: false },
-    { name: 'Full access', selected: false, pending: false, fullAccess: true },
+    { name: 'Read-only', selected: true, pending: false, look: 'asks' },
+    { name: 'Full access', selected: false, pending: false, fullAccess: true, look: 'full' },
   ])
   assert.ok(!JSON.stringify(first).includes('engine'))
   const setMode = pick(first, 'mode', 1)

@@ -39,6 +39,18 @@ pub(crate) struct Item {
     pub pending: bool,
     #[serde(default)]
     pub full_access: bool,
+    #[serde(default)]
+    pub look: Option<super::ModeLook>,
+}
+
+impl Item {
+    pub(crate) fn effective_look(&self) -> super::ModeLook {
+        if self.full_access {
+            super::ModeLook::Full
+        } else {
+            self.look.unwrap_or(super::ModeLook::Asks)
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, PartialEq, Eq)]
@@ -69,7 +81,8 @@ impl Menu {
                     || group.choices.iter().filter(|c| c.selected).count() > 1
                     || group.choices.iter().filter(|c| c.pending).count() > 1
                     || group.choices.iter().any(|c| {
-                        c.name.trim().is_empty() || (c.full_access && group.kind != Kind::Mode)
+                        c.name.trim().is_empty()
+                            || ((c.full_access || c.look.is_some()) && group.kind != Kind::Mode)
                     })
             })
         {
@@ -573,6 +586,61 @@ mod tests {
         assert_eq!(
             state.change(pick, true).unwrap(),
             json!({"action":"set","epoch":8,"revision":"current","kind":"mode","index":1,"confirmed":true})
+        );
+    }
+
+    #[test]
+    fn mode_look_is_accepted_only_on_mode_choices_and_maps_icons() {
+        use super::super::ModeLook;
+
+        let valid = json!({
+            "revision": "r1",
+            "groups": [{
+                "kind": "mode", "disabled": false,
+                "choices": [
+                    {"name":"Read-only","selected":false,"pending":false,"look":"asks"},
+                    {"name":"Workspace","selected":false,"pending":false,"look":"edits"},
+                    {"name":"Auto review","selected":true,"pending":false,"look":"auto"},
+                    {"name":"Full access","selected":false,"pending":false,"fullAccess":true,"look":"full"}
+                ]
+            }]
+        });
+        let menu = Menu::parse(valid, false).unwrap();
+        let looks: Vec<_> = menu.groups[0]
+            .choices
+            .iter()
+            .map(|c| (c.effective_look(), c.effective_look().icon_name()))
+            .collect();
+        assert_eq!(
+            looks,
+            vec![
+                (ModeLook::Asks, "Shield01Icon"),
+                (ModeLook::Edits, "PencilEdit01Icon"),
+                (ModeLook::Auto, "SecurityCheckIcon"),
+                (ModeLook::Full, "Alert02Icon"),
+            ]
+        );
+
+        let rejected = json!({
+            "revision": "r2",
+            "groups": [{
+                "kind": "model", "disabled": false,
+                "choices": [
+                    {"name":"Model A","selected":true,"pending":false,"look":"edits"}
+                ]
+            }]
+        });
+        assert!(Menu::parse(rejected, false).is_err());
+        assert_eq!(ModeLook::from_mode_id("read-only", false), ModeLook::Asks);
+        assert_eq!(
+            ModeLook::from_mode_id("workspace-write", false),
+            ModeLook::Edits
+        );
+        assert_eq!(ModeLook::from_mode_id("plan", false), ModeLook::Plan);
+        assert_eq!(ModeLook::from_mode_id("agent", false), ModeLook::Auto);
+        assert_eq!(
+            ModeLook::from_mode_id("agent-full-access", false),
+            ModeLook::Full
         );
     }
 

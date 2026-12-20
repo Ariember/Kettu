@@ -2176,6 +2176,7 @@ export function displayCacheDrop(raw: SessionView['cacheDrop']): DisplayCacheDro
 export interface DisplayInfo {
   status?: SessionStatus
   fullAccess?: boolean
+  modeLook?: 'asks' | 'edits' | 'plan' | 'auto' | 'full'
   title: string | null
   createdAt: number
   updatedAt: number

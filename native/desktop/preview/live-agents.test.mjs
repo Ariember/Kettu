@@ -112,6 +112,10 @@ export async function verifyLiveAgents(LiveAgents) {
     checked.modes.map((mode) => !!mode.fullAccess),
     [false, true],
   )
+  assert.deepEqual(
+    checked.modes.map((mode) => mode.look),
+    ['asks', 'full'],
+  )
   assert.deepEqual(checked.models, [
     { id: 'one', name: 'ONE' },
     { id: 'two', name: 'TWO' },

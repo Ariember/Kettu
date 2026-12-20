@@ -1608,6 +1608,7 @@ mod tests {
             id: "opus".into(),
             name: "Claude Opus".into(),
             full_access: false,
+            look: None,
         });
         let mut snap = base_draft(None);
         snap.agent_id = &agy.id;
@@ -1830,6 +1831,7 @@ mod tests {
             id: "opus".into(),
             name: "Claude Opus 4.6".into(),
             full_access: false,
+            look: None,
         });
         checked_agent.model = Some("opus".into());
 
@@ -1844,12 +1846,14 @@ mod tests {
                         selected: false,
                         pending: false,
                         full_access: false,
+                        look: None,
                     },
                     Item {
                         name: "Max".into(),
                         selected: true,
                         pending: false,
                         full_access: false,
+                        look: None,
                     },
                 ],
             },
@@ -1863,12 +1867,14 @@ mod tests {
                         selected: false,
                         pending: false,
                         full_access: false,
+                        look: None,
                     },
                     Item {
                         name: "Fast".into(),
                         selected: true,
                         pending: false,
                         full_access: false,
+                        look: None,
                     },
                 ],
             },
@@ -1988,6 +1994,7 @@ mod tests {
                     selected: label == "快速",
                     pending: false,
                     full_access: false,
+                    look: None,
                 })
                 .into(),
         };
@@ -2003,6 +2010,7 @@ mod tests {
             id: "kettu-provider:relay/codex/gpt-6.1-terra".into(),
             name: "Relay · GPT-6.1 Terra".into(),
             full_access: false,
+            look: None,
         };
         assert_eq!(
             draft_model_label(&gateway),

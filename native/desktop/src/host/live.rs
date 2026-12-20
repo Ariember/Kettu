@@ -11,6 +11,46 @@ pub(crate) use projects::Project;
 use serde::Deserialize;
 use std::collections::HashMap;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ModeLook {
+    #[default]
+    Asks,
+    Edits,
+    Plan,
+    Auto,
+    Full,
+}
+
+impl ModeLook {
+    pub(crate) fn icon_name(self) -> &'static str {
+        match self {
+            Self::Asks => "Shield01Icon",
+            Self::Edits => "PencilEdit01Icon",
+            Self::Plan => "ViewIcon",
+            Self::Auto => "SecurityCheckIcon",
+            Self::Full => "Alert02Icon",
+        }
+    }
+
+    pub(crate) fn is_alert(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    pub(crate) fn from_mode_id(id: &str, full_access: bool) -> Self {
+        if full_access {
+            return Self::Full;
+        }
+        match id {
+            "workspace-write" | "acceptEdits" | "accept-edits" => Self::Edits,
+            "plan" => Self::Plan,
+            "auto" | "agent" => Self::Auto,
+            "full-access" | "agent-full-access" | "bypassPermissions" | "yolo" => Self::Full,
+            _ => Self::Asks,
+        }
+    }
+}
+
 #[derive(Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Choice {
@@ -18,6 +58,19 @@ pub(crate) struct Choice {
     pub name: String,
     #[serde(default)]
     pub full_access: bool,
+    #[serde(default)]
+    pub look: Option<ModeLook>,
+}
+
+impl Choice {
+    pub(crate) fn effective_look(&self) -> ModeLook {
+        if self.full_access {
+            ModeLook::Full
+        } else {
+            self.look
+                .unwrap_or_else(|| ModeLook::from_mode_id(&self.id, self.full_access))
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,10 +97,15 @@ pub(crate) struct Agent {
 }
 
 impl Agent {
-    pub fn full_access(&self) -> bool {
+    pub fn mode_look(&self) -> ModeLook {
+        let Some(value) = self.mode.as_deref() else {
+            return ModeLook::Asks;
+        };
         self.modes
             .iter()
-            .any(|mode| mode.full_access && self.mode.as_ref() == Some(&mode.id))
+            .find(|mode| mode.id == value)
+            .map(Choice::effective_look)
+            .unwrap_or_else(|| ModeLook::from_mode_id(value, false))
     }
 
     pub fn label(&self, permission: bool) -> Option<&str> {
@@ -1321,9 +1379,11 @@ mod tests {
         assert_eq!(row.live.checking.take(), Some(token));
         assert_eq!(agent.label(false), Some("First"));
         assert_eq!(agent.label(true), Some("Read only"));
-        assert!(!agent.full_access());
+        assert_eq!(agent.mode_look(), ModeLook::Asks);
+        assert!(!agent.mode_look().is_alert());
         agent.mode = Some("agent-full-access".into());
-        assert!(agent.full_access());
+        assert_eq!(agent.mode_look(), ModeLook::Full);
+        assert!(agent.mode_look().is_alert());
         row.live.checked = Some(agent);
         assert_eq!(row.live_blocker(), None);
         row.live.begin_creation(8);

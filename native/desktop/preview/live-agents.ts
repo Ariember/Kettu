@@ -32,10 +32,31 @@ import { workflowAgents } from '../../../src/agent-host/workflow/host-agents'
 import { parseEntryId, PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
+export type ModeLook = 'asks' | 'edits' | 'plan' | 'auto' | 'full'
+
+const MODE_LOOKS: Record<string, ModeLook> = {
+  ask: 'asks',
+  default: 'asks',
+  'read-only': 'asks',
+  'workspace-write': 'edits',
+  acceptEdits: 'edits',
+  'accept-edits': 'edits',
+  plan: 'plan',
+  auto: 'auto',
+  agent: 'auto',
+  'full-access': 'full',
+}
+
+export function modeLook(value: string | undefined): ModeLook {
+  if (isFullAccessMode(value)) return 'full'
+  return (value !== undefined && Object.hasOwn(MODE_LOOKS, value) && MODE_LOOKS[value]) || 'asks'
+}
+
 interface Choice {
   id: string
   name: string
   fullAccess?: boolean
+  look?: ModeLook
 }
 
 export interface LiveAgent {
@@ -338,6 +359,7 @@ export function selectChoices(agentId: AgentId, option: ConfigOption): Choice[] 
     choices.set(value, {
       id: value,
       name: validId(title) ? title : value,
+      ...(category === 'mode' && { look: modeLook(value) }),
       ...(category === 'mode' && isFullAccessMode(value) && { fullAccess: true }),
     })
   }
