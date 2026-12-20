@@ -1312,6 +1312,8 @@ export class LiveSettings {
     if (next.marketplace !== this.current.marketplace) managedSkillsForDisk(next, this.profile)
     // Refuse an unprotectable proxy before applying its credentials to the host.
     if (next.proxy !== this.current.proxy) await this.network.stored(next.proxy)
+    if (next.browser.proxy !== this.current.browser.proxy)
+      await this.browserNetwork.stored(next.browser.proxy)
     if (next.agentProxies !== this.current.agentProxies)
       await this.agentNetwork.stored(next.agentProxies)
     const prevRestore = this.current.general.restoreLastSession
