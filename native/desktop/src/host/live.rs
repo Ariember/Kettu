@@ -63,16 +63,7 @@ impl Agent {
     }
 }
 
-pub(crate) fn mark(agent: &str) -> &'static str {
-    match agent.split('~').next().unwrap_or_default() {
-        "codex" => "CodexMark",
-        "antigravity" => "AntigravityMark",
-        "claude-code" => "ClaudeMark",
-        "opencode" => "OpenCodeMark",
-        "devin" => "DevinMark",
-        _ => "ComputerTerminal01Icon",
-    }
-}
+pub(crate) use crate::ui::agents::mark;
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -212,6 +203,10 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    pub(crate) fn is_child(&self) -> bool {
+        self.child
+    }
+
     fn accepts_agent(&self, token: u32) -> bool {
         self.is_draft()
             && (self.checking == Some(token)

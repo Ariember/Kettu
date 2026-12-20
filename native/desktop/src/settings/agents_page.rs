@@ -5,18 +5,17 @@ pub(crate) use add::AddDialog;
 mod google;
 mod keys;
 pub(crate) use keys::KeyDialog;
-mod marks;
 mod models;
 mod proxy;
 mod signin;
 pub(crate) use proxy::AgentProxyEditor;
 
+pub(super) use crate::ui::agents::agent_mark;
 use gpui::{
     AnyElement, BoxShadow, Context, Div, Entity, FontWeight, Hsla, SharedString, Window, div,
     prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
-pub(super) use marks::agent_mark;
 use serde_json::json;
 
 use crate::{

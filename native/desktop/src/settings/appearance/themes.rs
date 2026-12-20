@@ -16,7 +16,7 @@ pub(crate) mod visual;
 mod wire;
 pub(crate) use paint::radius as length;
 pub(crate) use paint::{
-    color, custom, file_icon, heading, protected, radius, secure_dialog, ui_icon,
+    agent_icon, color, custom, file_icon, heading, protected, radius, secure_dialog, ui_icon,
 };
 
 use super::*;

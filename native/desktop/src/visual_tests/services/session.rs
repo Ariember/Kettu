@@ -69,16 +69,17 @@ pub(super) fn agents() -> Value {
 }
 
 pub(super) fn draft_agent(id: usize, token: u32) -> Value {
+    // Keep both vendors visible in the unfiltered picker capture.
     json!({"op":"agent","id":id,"token":token,"agent":{
         "id":"antigravity", "name":"Google Antigravity","state":"available","modes":[],
         "model":"neon","models":[
             {"id":"carbon","name":"Gemini 4 Carbon"},
             {"id":"neon","name":"Gemini 4 Neon"},
+            {"id":"opus","name":"Claude Opus"},
+            {"id":"sonnet","name":"Claude Sonnet"},
             {"id":"hydrogen","name":"Gemini 4 Hydrogen"},
             {"id":"orchestrator","name":"Orchestrator (Carbon)"},
-            {"id":"neon-orchestrator","name":"Orchestrator (Neon)"},
-            {"id":"opus","name":"Claude Opus"},
-            {"id":"sonnet","name":"Claude Sonnet"}
+            {"id":"neon-orchestrator","name":"Orchestrator (Neon)"}
         ]
     }})
 }

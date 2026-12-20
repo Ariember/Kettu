@@ -3,6 +3,7 @@
 //! parser, remote reference, or user-supplied expression runs in the client.
 use super::pack::Pack;
 use super::*;
+use crate::ui::agents;
 use gpui::RenderImage;
 use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
 
@@ -23,6 +24,8 @@ struct Surface {
     heading: Option<&'static str>,
     custom: bool,
     icons: Pack,
+    // Keep protected controls on their own copy of the built-in palette.
+    agents: [agents::Cache; 2],
     values: HashMap<String, f32>,
     syntax: BTreeMap<String, super::syntax::Rule>,
 }
@@ -137,6 +140,7 @@ pub(super) fn install(package: &Package) {
         Surface {
             palette,
             icons,
+            agents: Default::default(),
             values,
             custom,
             heading: package.face("heading"),
@@ -176,6 +180,15 @@ pub(crate) fn ui_icon(name: &str) -> Option<Arc<RenderImage>> {
         return None;
     }
     ACTIVE.with_borrow(|s| s[usize::from(DARK.get())].icons.ui.get(name).cloned())
+}
+
+pub(crate) fn agent_icon(name: &'static str, size: f32) -> Option<gpui::ImageSource> {
+    let mark = agents::by_glyph(name)?;
+    let dark = DARK.get();
+    ACTIVE.with_borrow(|s| {
+        let cache = &s[usize::from(dark)].agents[usize::from(PROTECTED.get())];
+        Some(cache.source(mark, size, dark))
+    })
 }
 
 pub(crate) fn file_icon(path: &str, folder: bool, open: bool) -> Option<Arc<RenderImage>> {

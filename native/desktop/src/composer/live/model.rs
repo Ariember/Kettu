@@ -205,7 +205,11 @@ pub(crate) fn model_mark(id: &str, name: &str, fallback_agent: &str) -> &'static
         || has_word(&text, "argon")
         || text.contains("orchestrator")
     {
-        return "AntigravityMark";
+        return if fallback_agent.split('~').next() == Some("gemini") {
+            mark("gemini")
+        } else {
+            "AntigravityMark"
+        };
     }
     if text.contains("opencode") {
         return "OpenCodeMark";
@@ -1419,7 +1423,9 @@ pub(super) fn build_trigger(snap: &SessionSnapshot<'_>, width: f32, t: Theme) ->
             None => label.clone(),
         };
         return TriggerView {
-            mark: Some(snap.session_mark),
+            mark: Some(snap.host_model.map_or(snap.session_mark, |name| {
+                model_mark("", name, snap.agent_id)
+            })),
             loading_icon: false,
             dot,
             label,
@@ -1482,10 +1488,11 @@ pub(super) fn build_trigger(snap: &SessionSnapshot<'_>, width: f32, t: Theme) ->
     }
 
     if let Some(checked) = snap.checked {
-        let label = checked
+        let selected = checked
             .models
             .iter()
-            .find(|choice| Some(&choice.id) == checked.model.as_ref())
+            .find(|choice| Some(&choice.id) == checked.model.as_ref());
+        let label = selected
             .map(draft_display_name)
             .unwrap_or_else(|| {
                 if checked.models.is_empty() {
@@ -1508,7 +1515,9 @@ pub(super) fn build_trigger(snap: &SessionSnapshot<'_>, width: f32, t: Theme) ->
             None => label.clone(),
         };
         return TriggerView {
-            mark: Some(icon_name),
+            mark: Some(selected.map_or(icon_name, |choice| {
+                model_mark(&choice.id, &choice.name, snap.agent_id)
+            })),
             loading_icon: false,
             dot: None,
             label,
@@ -1590,6 +1599,41 @@ mod tests {
             live_reason: None,
             options: OptionsView::Missing,
         }
+    }
+
+    #[test]
+    fn trigger_follows_the_selected_model_without_changing_the_agent_mark() {
+        let mut agy = make_agent("antigravity~work", "AGY", Availability::Available);
+        agy.model = Some("opus".into());
+        agy.models.push(Choice {
+            id: "opus".into(),
+            name: "Claude Opus".into(),
+            full_access: false,
+        });
+        let mut snap = base_draft(None);
+        snap.agent_id = &agy.id;
+        snap.checked = Some(&agy);
+        snap.session_mark = mark(&agy.id);
+        assert_eq!(
+            build_trigger(&snap, 420., theme(true)).mark,
+            Some("ClaudeMark")
+        );
+        snap.is_draft = false;
+        snap.host_model = Some("Claude Sonnet");
+        assert_eq!(
+            build_trigger(&snap, 420., theme(false)).mark,
+            Some("ClaudeMark")
+        );
+        snap.host_model = Some("Gemini Neon");
+        assert_eq!(
+            build_trigger(&snap, 420., theme(false)).mark,
+            Some("AntigravityMark")
+        );
+        assert_eq!(snap.session_mark, "AntigravityMark");
+        assert_eq!(
+            model_mark("neon", "Gemini Neon", "gemini~work"),
+            "GeminiMark"
+        );
     }
 
     #[test]

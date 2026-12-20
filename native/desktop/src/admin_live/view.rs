@@ -1159,18 +1159,7 @@ fn render_archived_subpage(this: &Workbench, cx: &mut Context<Workbench>) -> Div
                 .flex_1()
                 .min_w_0()
                 .gap(px(10.))
-                .child(icon(
-                    if matches!(
-                        session.agent,
-                        "ClaudeMark" | "CodexMark" | "OpenCodeMark" | "AntigravityMark"
-                    ) {
-                        session.agent
-                    } else {
-                        "ComputerTerminal01Icon"
-                    },
-                    16.,
-                    t.c("shell-ink"),
-                ))
+                .child(icon(session.agent, 16., t.c("shell-ink")))
                 .child(
                     col()
                         .flex_1()

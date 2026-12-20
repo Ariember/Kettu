@@ -16,7 +16,7 @@ use std::time::Duration;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, BoxShadow, ClickEvent, Context, Div,
     ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, LineCap, MouseButton,
-    MouseDownEvent, ParentElement, PathBuilder, PathStyle, Pixels, Point, Rgba, Role, ScrollHandle,
+    MouseDownEvent, ParentElement, PathBuilder, PathStyle, Pixels, Point, Role, ScrollHandle,
     SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled, Window,
     WindowControlArea, anchored, canvas, deferred, div, point, prelude::FluentBuilder as _, px,
 };
@@ -352,26 +352,23 @@ pub(crate) fn page_label(page: Page, t: Theme) -> &'static str {
 pub(crate) fn agent_mark_color(agent: &str, t: Theme) -> Hsla {
     match agent {
         "ClaudeMark" => t.c("brand-claude"),
-        "CodexMark" => {
-            let (c2, c3) = (
-                Rgba::from(t.c("brand-codex-2")),
-                Rgba::from(t.c("brand-codex-3")),
-            );
-            Hsla::from(Rgba {
-                r: c2.r * 0.4 + c3.r * 0.6,
-                g: c2.g * 0.4 + c3.g * 0.6,
-                b: c2.b * 0.4 + c3.b * 0.6,
-                a: 1.0,
-            })
-        }
+        "CodexMark" => t.c("brand-codex-2"),
         "AntigravityMark" => t.c("brand-antigravity-blue"),
         _ => t.c("shell-ink"),
     }
 }
 
-fn idle_agent_mark_color(agent: &str, t: Theme) -> Hsla {
-    let base = agent_mark_color(agent, t);
-    Hsla { s: 0.0, ..base }.opacity(0.42)
+fn dim_agent_mark(session: &Session, now: i64) -> bool {
+    // A catalog-only row has no expiry information. Idle alone says nothing
+    // about the provider's cache lifetime.
+    !session.waiting
+        && !session_is_running(session)
+        && !session.live.is_child()
+        && session.host_info.cache_expiry.is_some_and(|cache| {
+            cache.last_request_at > 0
+                && cache.expires_at > cache.last_request_at
+                && now >= cache.expires_at
+        })
 }
 
 pub(crate) fn page_icon(page: Page) -> &'static str {
@@ -2426,7 +2423,6 @@ impl Workbench {
         };
         let is_pinned = sess.pinned;
         let is_running = session_is_running(sess);
-        let is_live = sess.waiting || is_running;
         let has_branch = sess.branch;
         let progress = sess.progress.filter(|&(_, total)| total > 0);
         let agent = sess.agent;
@@ -2439,16 +2435,11 @@ impl Workbench {
         let left_mark: AnyElement = if let Some((done, total)) = progress {
             render_task_progress_ring(done, total, sess.waiting, is_running, t).into_any_element()
         } else {
-            let mark_fg = if agent == crate::session::FAKE_AGENT {
-                // The test agent uses a currentColor dashed square. Its
-                // summary has no cache-expiration signal to gray it out.
-                row_fg
-            } else if is_live {
-                agent_mark_color(agent, t)
-            } else {
-                idle_agent_mark_color(agent, t)
-            };
-            icon(agent, 14., mark_fg).into_any_element()
+            icon(agent, 14., row_fg)
+                .when(dim_agent_mark(sess, plan_ring::now_ms()), |mark| {
+                    mark.grayscale().opacity(0.4)
+                })
+                .into_any_element()
         };
 
         let rolled = tree.rolled_up.unwrap_or_default();
@@ -3973,6 +3964,30 @@ mod tests {
         dot_opacity, overview_badge_count, page_icon, show_host_menu_add, show_top_nav_page,
     };
     use crate::Page;
+
+    #[test]
+    fn idle_agent_marks_keep_their_color_until_cache_expiry() {
+        let mut session = crate::Session::new(String::new(), "Chat", "CodexMark", vec![]);
+        assert!(!super::dim_agent_mark(&session, 200));
+        session.host_info.cache_expiry = Some(crate::session::PromptCacheExpiry {
+            used: 10000,
+            last_request_at: 100,
+            expires_at: 200,
+            estimate: false,
+        });
+        assert!(!super::dim_agent_mark(&session, 199));
+        assert!(super::dim_agent_mark(&session, 200));
+        session.running = true;
+        assert!(!super::dim_agent_mark(&session, 201));
+        session.running = false;
+        session.waiting = true;
+        assert!(!super::dim_agent_mark(&session, 201));
+        session.waiting = false;
+        session
+            .live
+            .bind_test_hierarchy("child", Some("parent"), false);
+        assert!(!super::dim_agent_mark(&session, 201));
+    }
 
     #[test]
     fn working_dots_travel_clockwise_with_a_dim_centre_and_fading_tail() {

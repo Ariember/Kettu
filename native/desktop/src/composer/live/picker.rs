@@ -150,6 +150,7 @@ struct RowStyle<'a> {
     min_height: f32,
     mark_name: &'static str,
     show_mark: bool,
+    dimmed: bool,
     title: &'a str,
     subtitle: Option<&'a str>,
     rating: Option<ModelRating>,
@@ -205,7 +206,8 @@ fn model_row(t: Theme, style: RowStyle<'_>) -> Stateful<Div> {
         .when(style.highlighted && !style.disabled, |d| {
             d.shadow(inset_ring(t.c("focus-ring-color")))
         })
-        .when(style.disabled, |d| d.role(gpui::Role::Group).opacity(0.55))
+        .when(style.disabled, |d| d.role(gpui::Role::Group))
+        .when(style.disabled || style.dimmed, |d| d.opacity(0.55))
         .when(!style.disabled, |d| {
             d.cursor_pointer()
                 .role(gpui::Role::Button)
@@ -1151,6 +1153,7 @@ impl Workbench {
                     min_height: layout.row_height,
                     mark_name,
                     show_mark,
+                    dimmed: pointing.is_some() && !lit,
                     title: short_title,
                     subtitle: qualifier.as_deref(),
                     rating,
@@ -1360,6 +1363,7 @@ impl Workbench {
                     min_height: layout.row_height,
                     mark_name,
                     show_mark,
+                    dimmed: pointing.is_some() && !lit,
                     title: short_title,
                     subtitle: qualifier,
                     rating,

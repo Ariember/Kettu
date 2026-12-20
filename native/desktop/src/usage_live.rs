@@ -1829,18 +1829,7 @@ pub(crate) fn format_reset_relative(resets_at_ms: i64, now_ms: i64, t: Theme) ->
     }
 }
 
-pub(crate) fn live_agent_mark(agent_id: &str) -> &'static str {
-    let base = agent_id.split('~').next().unwrap_or(agent_id);
-    match base {
-        "claude-code" => "ClaudeMark",
-        "codex" => "CodexMark",
-        "opencode" => "OpenCodeMark",
-        "antigravity" => "AntigravityMark",
-        "devin" => "DevinMark",
-        "copilot" => "CopilotMark",
-        _ => "ComputerTerminal01Icon",
-    }
-}
+pub(crate) use crate::ui::agents::mark as live_agent_mark;
 
 pub(crate) fn display_agent_name(agent_id: &str, names: &BTreeMap<String, String>) -> String {
     if let Some(name) = names.get(agent_id) {
