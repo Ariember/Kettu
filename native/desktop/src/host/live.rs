@@ -147,25 +147,24 @@ impl Live {
         self.agents.as_deref().unwrap_or_default()
     }
 
-    fn initial_agent(&self) -> Option<&str> {
-        if self.discovering {
-            return None;
-        }
+    fn initial_agent(&self, preferred: Option<&str>, menu_open: bool) -> Option<&str> {
         let mut usable = self.agents().iter().filter(|agent| {
             matches!(
                 agent.state,
                 Availability::Available | Availability::Unchecked
             )
         });
-        if let Some(id) = &self.default_agent {
-            return usable
-                .clone()
-                .find(|a| &a.id == id)
-                .or_else(|| usable.next())
-                .map(|a| a.id.as_str());
+        if let Some(id) = preferred
+            && let Some(agent) = usable.clone().find(|a| a.id == id)
+        {
+            return Some(&agent.id);
+        }
+        // Only suggest a fallback after the user opens the complete list.
+        if self.discovering || !menu_open {
+            return None;
         }
         let first = usable.next()?;
-        usable.next().is_none().then_some(first.id.as_str())
+        (preferred.is_some() || usable.next().is_none()).then_some(first.id.as_str())
     }
 
     pub(super) fn token(&mut self) -> u32 {
@@ -191,6 +190,9 @@ pub(crate) struct Slot {
     key: Option<String>,
     pub agent_id: String,
     pub checked: Option<Box<Agent>>,
+    checked_token: Option<u32>,
+    pub(crate) picked_model: bool,
+    pub(crate) picked_mode: bool,
     pub checking: Option<u32>,
     pub preview: Option<Box<AgentPreview>>,
     options: Option<Box<options::State>>,
@@ -210,6 +212,37 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    fn accepts_agent(&self, token: u32) -> bool {
+        self.is_draft()
+            && (self.checking == Some(token)
+                || (self.checked.is_some() && self.checked_token == Some(token)))
+    }
+
+    fn install_agent(&mut self, token: u32, mut agent: Box<Agent>) {
+        if let Some(previous) = &self.checked {
+            if self.picked_model
+                && let Some(model) = &previous.model
+                && agent.models.iter().any(|m| &m.id == model)
+            {
+                agent.model = Some(model.clone());
+            } else {
+                self.picked_model = false;
+            }
+            if self.picked_mode
+                && let Some(mode) = &previous.mode
+                && agent.modes.iter().any(|m| &m.id == mode)
+            {
+                agent.mode = Some(mode.clone());
+            } else {
+                self.picked_mode = false;
+            }
+        }
+        self.checking = None;
+        self.checked_token = Some(token);
+        self.checked = Some(agent);
+        self.clear_options();
+    }
+
     pub(crate) fn picker_agent(&self) -> Option<&Agent> {
         match &self.preview {
             Some(preview) => preview.checked.as_deref(),
@@ -411,30 +444,51 @@ impl Workbench {
                 },
             );
         }
-        self.sessions.get(id)?.live_blocker()
+        let row = self.sessions.get(id)?;
+        if row.is_draft()
+            && row.live.agent_id.is_empty()
+            && (live.discovering
+                || (!self.is_remote_workspace()
+                    && !self.live_settings.loaded()
+                    && !self.live_settings.failed))
+        {
+            return Some("detecting");
+        }
+        row.live_blocker()
     }
 
-    /// Only opening the model menu may start the default CLI for option discovery.
     pub(crate) fn check_initial_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = &self.live else { return };
+        let menu_open = self.composer.open_menu == Some(crate::composer::ComposerMenu::Model);
+        let local_settings = !self.is_remote_workspace() && self.live_settings.loaded();
         let row = &self.sessions[self.active];
-        if self.page == Page::Chat
-            && self.composer.open_menu == Some(crate::composer::ComposerMenu::Model)
-            && row.is_draft()
-            && row.live.preview.is_none()
-            && row.live.checked.is_none()
-            && row.live.checking.is_none()
-            && row.live.error.is_none()
+        if self.page != Page::Chat
+            || self.onboarding.is_some()
+            || !self.services_ready()
+            || (!local_settings && !menu_open)
+            || live
+                .startup_project
+                .as_ref()
+                .is_some_and(|(id, _)| *id == self.active)
+            || !row.is_draft()
+            || row.live.preview.is_some()
+            || row.live.checked.is_some()
+            || row.live.checking.is_some()
+            || row.live.error.is_some()
         {
-            // Settings may invalidate the selected agent's model sources while the menu
-            // is closed. Preserve its identity and re-check only on the next open.
-            let agent = if row.live.agent_id.is_empty() {
-                self.live.as_ref().and_then(Live::initial_agent)
-            } else {
-                Some(row.live.agent_id.as_str())
-            };
-            if let Some(agent) = agent {
-                self.check_live_agent(agent.to_owned(), cx);
-            }
+            return;
+        }
+        // Preferences and the first usable CLI can arrive in either order.
+        // Keep the draft's own agent across reconnects and provider changes.
+        let agent = if !row.live.agent_id.is_empty() {
+            live.initial_agent(Some(&row.live.agent_id), false)
+        } else if local_settings {
+            live.initial_agent(self.settings.default_agent_id.as_deref(), menu_open)
+        } else {
+            live.initial_agent(live.default_agent.as_deref(), menu_open)
+        };
+        if let Some(agent) = agent {
+            self.check_live_agent(agent.to_owned(), cx);
         }
     }
 
@@ -498,6 +552,7 @@ impl Workbench {
             return;
         }
         let token = live.token();
+        let picked_model = model.is_some();
         let request = Request::CheckAgent {
             agent: agent.clone(),
             project: session.project.clone(),
@@ -522,6 +577,8 @@ impl Workbench {
             }
             session.live.preview = None;
             session.agent = mark(&agent);
+            session.live.picked_model = picked_model;
+            session.live.picked_mode = false;
             session.live.agent_id = agent;
             session.live.clear_options();
             session.live.checked = None;
@@ -553,6 +610,7 @@ impl Workbench {
                 self.composer.reset_launch_mode();
             }
         }
+        self.check_initial_agent(cx);
         self.composer.focus(window, cx);
         cx.notify();
     }
@@ -676,6 +734,8 @@ impl Workbench {
             }
         }
         self.remember_live_selection(cx);
+        self.check_initial_agent(cx);
+        self.ensure_draft_options(cx);
     }
 }
 
@@ -695,11 +755,13 @@ impl Workbench {
                 }
                 live.update_project_catalog(projects)?;
                 host.ready = true;
-                let selected = live.startup_project.take();
+                let selected = live.startup_project.clone();
                 self.update_session_catalog(sessions, window, cx)?;
                 self.sync_live_sessions(cx);
-                if let Some((id, path)) = selected {
-                    self.send_host_for(id, Request::AddProject { path }, cx);
+                if let Some((id, path)) = selected
+                    && !self.send_host_for(id, Request::AddProject { path }, cx)
+                {
+                    self.live.as_mut().unwrap().startup_project = None;
                 }
                 self.load_live_settings(cx);
             }
@@ -734,10 +796,11 @@ impl Workbench {
                         preview.checked = None;
                         preview.error = Some(error.into());
                     }
-                    if row.live.checked.is_some()
+                    if (row.live.checked.is_some() || row.live.checking.is_some())
                         && let Some(error) = invalid(&row.live.agent_id)
                     {
                         row.live.clear_options();
+                        row.live.checking = None;
                         row.live.checked = None;
                         row.live.error = Some(error.into());
                     }
@@ -747,6 +810,7 @@ impl Workbench {
             Update::Project { id, project } => {
                 let path = project.path.clone();
                 live.add_project(project)?;
+                live.startup_project.take_if(|(row, _)| *row == id);
                 if id == self.active {
                     self.select_live_project(path, window, cx);
                 } else {
@@ -758,21 +822,35 @@ impl Workbench {
                 if let Some(preview) = &mut row.live.preview
                     && preview.token == token
                     && preview.id == agent.id
+                    && preview.error.is_none()
                 {
-                    preview.error = None;
+                    if id == self.active
+                        && let Some(previous) = preview.checked.as_deref()
+                    {
+                        self.composer.remap_model_highlight(previous, &agent);
+                    }
+                    preview.options = None;
                     preview.checked = Some(agent);
                     return Ok(());
                 }
-                if row.live.checking != Some(token) || row.live.agent_id != agent.id {
+                if !row.live.accepts_agent(token) || row.live.agent_id != agent.id {
                     return Ok(());
                 }
-                row.live.checking = None;
                 if agent.state == Availability::Available {
-                    row.live.checked = Some(agent);
+                    if id == self.active
+                        && row.live.preview.is_none()
+                        && let Some(previous) = row.live.checked.as_deref()
+                    {
+                        self.composer.remap_model_highlight(previous, &agent);
+                    }
+                    row.live.install_agent(token, agent);
                     if self.active == id {
-                        self.load_options(cx);
+                        self.ensure_draft_options(cx);
                     }
                 } else {
+                    row.live.checking = None;
+                    row.live.checked = None;
+                    row.live.clear_options();
                     row.live.error = Some("agent_unavailable".into());
                 }
             }
@@ -843,12 +921,16 @@ impl Workbench {
                 if let Some(preview) = &mut row.live.preview
                     && Some(preview.token) == token
                 {
+                    preview.checked = None;
+                    preview.options = None;
                     preview.error = Some(error);
                     return Ok(());
                 }
-                if row.live.checking != token {
+                if !token.is_some_and(|token| row.live.accepts_agent(token)) {
                     return Ok(());
                 }
+                row.live.checked = None;
+                row.live.clear_options();
                 row.live.checking = None;
                 row.live.error = Some(error.clone());
             }
@@ -919,7 +1001,13 @@ impl Workbench {
                 self.page_failed(id, &error, cx);
                 return Ok(());
             }
-            "addproject" | "detach" | "sendnow" | "resume" | "retry" => {}
+            "addproject" => {
+                if let Some(live) = &mut self.live {
+                    live.startup_project.take_if(|(row, _)| *row == id);
+                }
+                self.check_initial_agent(cx);
+            }
+            "detach" | "sendnow" | "resume" | "retry" => {}
             _ => return Err("unsupported_version"),
         }
         self.notice(
@@ -961,6 +1049,7 @@ pub(crate) fn label(reason: &str, t: Theme) -> &'static str {
             "Folder selected. Connecting to local services…",
             "已选择文件夹，正在连接本机服务…",
         ),
+        "detecting" => t.tr("Detecting agents…", "正在检测智能体…"),
         "checking" => t.tr("Checking agent and models…", "正在检查智能体和模型…"),
         "opening" => t.tr("Loading conversation…", "正在载入会话…"),
         "archiving" => t.tr("Archiving session…", "正在归档会话…"),
@@ -1070,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn initial_agent_waits_for_discovery_and_honors_the_host_preference() {
+    fn initial_agent_loads_only_the_usable_preference_before_opening_the_menu() {
         let mut live = Live {
             discovering: true,
             agents: Some(from_value(json!([
@@ -1081,15 +1170,19 @@ mod tests {
             default_agent: Some("antigravity".into()),
             ..Default::default()
         };
-        assert_eq!(live.initial_agent(), None);
+        let preferred = live.default_agent.as_deref();
+        assert_eq!(live.initial_agent(preferred, false), Some("antigravity"));
+        assert_eq!(live.initial_agent(Some("claude-code"), false), None);
+        assert_eq!(live.initial_agent(Some("claude-code"), true), None);
+        assert_eq!(live.initial_agent(None, false), None);
         live.discovering = false;
-        assert_eq!(live.initial_agent(), Some("antigravity"));
-        live.default_agent = None;
-        assert_eq!(live.initial_agent(), None);
+        assert_eq!(live.initial_agent(preferred, true), Some("antigravity"));
+        assert_eq!(live.initial_agent(None, true), None);
         live.agents.as_mut().unwrap()[2].state = Availability::AuthRequired;
-        assert_eq!(live.initial_agent(), Some("codex"));
-        live.default_agent = Some("antigravity".into());
-        assert_eq!(live.initial_agent(), Some("codex"));
+        assert_eq!(live.initial_agent(None, false), None);
+        assert_eq!(live.initial_agent(preferred, false), None);
+        assert_eq!(live.initial_agent(None, true), Some("codex"));
+        assert_eq!(live.initial_agent(preferred, true), Some("codex"));
         assert_eq!(mark("antigravity~work"), "AntigravityMark");
     }
 
@@ -1165,6 +1258,44 @@ mod tests {
         assert!(!row.live.current());
         row.waiting = false;
         assert!(!row.needs_live_thread(Page::Overview, true));
+    }
+
+    #[test]
+    fn option_pushes_follow_the_current_check_and_keep_valid_manual_choices() {
+        let agent = |model: &str| -> Box<Agent> {
+            from_value(json!({
+                "id":"claude-code", "name":"Claude Code", "state":"available",
+                "model":model, "models":[{"id":"one","name":"One"},{"id":"two","name":"Two"}],
+                "mode":"ask", "modes":[{"id":"ask","name":"Ask"},{"id":"plan","name":"Plan"}]
+            }))
+            .unwrap()
+        };
+        let mut slot = Slot {
+            checking: Some(7),
+            ..Default::default()
+        };
+        slot.install_agent(7, agent("one"));
+        assert!(slot.accepts_agent(7));
+        assert!(!slot.accepts_agent(6));
+        slot.install_agent(7, agent("two"));
+        assert_eq!(slot.picker_agent().unwrap().label(false), Some("Two"));
+        slot.picked_model = true;
+        slot.picked_mode = true;
+        slot.checked.as_mut().unwrap().mode = Some("plan".into());
+        slot.install_agent(7, agent("one"));
+        assert_eq!(slot.picker_agent().unwrap().label(false), Some("Two"));
+        assert_eq!(slot.picker_agent().unwrap().label(true), Some("Plan"));
+        let mut removed = agent("one");
+        removed.models.pop();
+        removed.modes.pop();
+        slot.install_agent(7, removed);
+        assert_eq!(slot.picker_agent().unwrap().label(false), Some("One"));
+        assert_eq!(slot.picker_agent().unwrap().label(true), Some("Ask"));
+        assert!(!slot.picked_model && !slot.picked_mode);
+        slot.begin_creation(8);
+        assert!(!slot.accepts_agent(7));
+        slot.disconnect();
+        assert!(!slot.accepts_agent(7));
     }
 
     #[test]

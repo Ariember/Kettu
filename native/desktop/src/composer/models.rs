@@ -93,6 +93,20 @@ impl Picker {
 }
 
 impl Composer {
+    pub(crate) fn remap_model_highlight(
+        &mut self,
+        previous: &crate::host::live::Agent,
+        next: &crate::host::live::Agent,
+    ) {
+        let picker = &mut self.model_picker;
+        let remap = |index: usize| {
+            let model = previous.models.get(index)?;
+            next.models.iter().position(|choice| choice.id == model.id)
+        };
+        picker.highlighted = picker.highlighted.and_then(remap);
+        picker.hovered_model = picker.hovered_model.and_then(remap);
+    }
+
     pub(crate) fn reset_model_filter(&mut self) {
         self.model_picker.reset();
     }
@@ -160,7 +174,6 @@ impl Workbench {
         if !self.composer.model_picker.reset {
             return;
         }
-        self.refresh_custom_draft_models();
         let custom = self.custom_models_enabled();
         let rows = self.model_rows();
         if rows.is_empty() && !custom {

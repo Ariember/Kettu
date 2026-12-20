@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { unwatchFile, watchFile, type Stats } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 import { platform } from 'node:process'
 import type { AgentOptions, AgentStatus, HostParams } from '@shared/agent-host'
 import {
@@ -25,6 +27,7 @@ import { isValidAgyModelId } from '../../../src/agent-host/acp/agy-model'
 import { modeOf } from '../../../src/agent-host/codex/config'
 import { t } from '../../../src/agent-host/i18n'
 import { pathKey } from '../../../src/agent-host/paths'
+import type { WatchTarget } from '../../../src/agent-host/prepared'
 import { workflowAgents } from '../../../src/agent-host/workflow/host-agents'
 import { parseEntryId, PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
@@ -55,6 +58,28 @@ export interface LiveAgentsFrame {
 export interface CheckAgentOptions {
   retry?: boolean
   stale?: () => boolean
+  cached?: AgentOptions
+}
+
+// The host checks content fingerprints asynchronously. Only monitor file
+// metadata here, including files created or replaced after opening the draft.
+export function watchAgentSettings(targets: WatchTarget[], changed: () => void): () => void {
+  const files = new Set<string>()
+  for (const { dir, names } of targets) {
+    // A scratch draft has no project and must never watch the adapter's cwd.
+    if (!isAbsolute(dir)) continue
+    for (const name of names) {
+      const file = join(dir, name)
+      if (!targets.some((target) => target.dir === file)) files.add(file)
+    }
+  }
+  const onChange = (now: Stats, before: Stats) => {
+    if (now.nlink || before.nlink) changed()
+  }
+  for (const file of files) watchFile(file, { persistent: false, interval: 1000 }, onChange)
+  return () => {
+    for (const file of files) unwatchFile(file, onChange)
+  }
 }
 
 interface Selection {
@@ -395,12 +420,16 @@ function draftControls(checked: CheckedAgent, key?: string) {
     )
       throw new PreviewError('operation_restricted')
     const pick = picks.get(kind)
-    const picked =
+    const candidate =
       kind === 'speed'
         ? (speedValueForOption(option, pick && { [pick.id]: pick.value }) ?? undefined)
         : kind === 'effort'
           ? checked.efforts.get(key)
-          : pick?.value
+          : pick?.id === option.id
+            ? pick.value
+            : undefined
+    const picked =
+      candidate !== undefined && isConfigValue(option, candidate) ? candidate : undefined
     const remembered =
       kind === 'speed'
         ? speedValueForOption(option, entry?.remembered)
@@ -641,56 +670,90 @@ export class LiveAgents {
         }
       }
 
-      // Only the host knows if the CLI config or the project's defaults have
-      // changed since observation. Its readOptions already skips fresh probes.
-      const cached = (await this.port.request('agents.options', undefined)).find(
-        (item) => item.agentId === agent,
-      )
-      if (stale()) throw new PreviewError('agent_unavailable')
-      if ((!cached || cached.provisional) && canBootstrapFirstOptions(agent, installed)) {
-        await this.port.request('agents.readFirstOptions', params)
-      } else {
-        await this.port.request('agents.readOptions', { ...params, projectPath: project })
+      let entry = options?.cached
+      if (forceCheck || entry?.agentId !== agent || entry.provisional) {
+        // Only binary agents eligible for first-run discovery need a snapshot
+        // before the read. The host checks project defaults and config freshness.
+        let bootstrap = false
+        if (canBootstrapFirstOptions(agent, installed)) {
+          const cached = (await this.port.request('agents.options', undefined)).find(
+            (item) => item.agentId === agent,
+          )
+          if (stale()) throw new PreviewError('agent_unavailable')
+          bootstrap = !cached || cached.provisional === true
+        }
+        if (bootstrap) {
+          await this.port.request('agents.readFirstOptions', params)
+        } else {
+          await this.port.request('agents.readOptions', { ...params, projectPath: project })
+        }
+        if (stale()) throw new PreviewError('agent_unavailable')
+        entry = (await this.port.request('agents.options', undefined)).find(
+          (item) => item.agentId === agent,
+        )
       }
       if (stale()) throw new PreviewError('agent_unavailable')
-      const entry = (await this.port.request('agents.options', undefined)).find(
-        (item) => item.agentId === agent,
-      )
       // Both option reads can resolve after marking the agent as requiring sign-in.
       const status = requireStatusInstalled(await this.resolveStatus(agent))
       if (stale()) throw new PreviewError('agent_unavailable')
-      const sources = await this.modelSources(
-        status,
-        entry,
-        selection(entry, project, 'model', this.hostPlatform),
-      )
-      if (stale()) throw new PreviewError('agent_unavailable')
-      const { model, customModelStart } = sources
-      const mode = selection(entry, project, 'mode', this.hostPlatform)
+      const result = await this.applyOptions(status, project, entry, stale)
       this.clearFailed(agent)
-      this.checked = {
-        agentId: agent,
-        project,
-        ...sources,
-        mode,
-        entry,
-        revisions: new Map(),
-        picks: new Map(),
-        efforts: new Map(),
-      }
-      return {
-        id: agent,
-        name: status.name,
-        state: 'available',
-        models: this.modelChoices(),
-        ...(customModelStart !== undefined && { customModelStart }),
-        modes: structuredClone(mode?.choices ?? []),
-        ...(model?.value && { model: model.value }),
-        ...(mode?.value && { mode: mode.value }),
-      }
+      return result
     } catch (error) {
       if (visibleAgent && !stale()) this.markFailed(visibleAgent)
       throw new PreviewError(toSafeErrorCode(error, 'agent_unavailable'))
+    }
+  }
+
+  private async applyOptions(
+    status: AgentStatus,
+    project: string | null,
+    entry: AgentOptions | undefined,
+    stale: () => boolean,
+  ): Promise<LiveAgent> {
+    const sources = await this.modelSources(
+      status,
+      entry,
+      selection(entry, project, 'model', this.hostPlatform),
+    )
+    if (stale()) throw new PreviewError('agent_unavailable')
+    this.catalog?.assertUsable(status.id)
+    const { model, customModelStart } = sources
+    const mode = selection(entry, project, 'mode', this.hostPlatform)
+    this.checked = {
+      agentId: status.id,
+      project,
+      ...sources,
+      mode,
+      entry,
+      revisions: new Map(),
+      picks: this.checked?.picks ?? new Map(),
+      efforts: this.checked?.efforts ?? new Map(),
+    }
+    return {
+      id: status.id,
+      name: status.name,
+      state: 'available',
+      models: this.modelChoices(),
+      ...(customModelStart !== undefined && { customModelStart }),
+      modes: structuredClone(mode?.choices ?? []),
+      ...(model?.value && { model: model.value }),
+      ...(mode?.value && { mode: mode.value }),
+    }
+  }
+
+  async refresh(entry?: AgentOptions): Promise<LiveAgent | undefined> {
+    const checked = this.checked
+    if (!checked || (entry && checked.agentId !== entry.agentId)) return
+    const revision = ++this.revision
+    const stale = () => revision !== this.revision
+    try {
+      const status = requireStatusInstalled(this.catalog?.statusOf(checked.agentId))
+      return await this.applyOptions(status, checked.project, entry ?? checked.entry, stale)
+    } catch (error) {
+      if (stale()) return
+      this.checked = undefined
+      throw error
     }
   }
 

@@ -235,6 +235,11 @@ impl Workbench {
             },
             cx,
         ) {
+            if !self.live_settings.loaded()
+                && let Some(live) = &mut self.live
+            {
+                live.startup_project = Some((self.active, path.to_owned()));
+            }
             self.live_settings.skip_session_restore();
         }
     }

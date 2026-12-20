@@ -51,7 +51,7 @@ pub(super) async fn exercise(
     })?;
     frame(path, "welcome-local", cx).await?;
     super::input::key("enter", cx).await?;
-    cx.update(|window, cx| {
+    let initial_check = cx.update(|window, cx| {
         view.update(cx, |app, cx| {
             assert!(app.onboarding.is_none());
             app.open_live_project("/workspace/Superseded", cx);
@@ -64,9 +64,6 @@ pub(super) async fn exercise(
                 {"id":"antigravity","name":"Google Antigravity","state":"unchecked","models":[],"modes":[]}
             ]}), window, cx);
             assert!(app.live.as_ref().unwrap().discovering);
-            app.fixture_update(session::agents(), window, cx);
-            assert!(!app.live.as_ref().unwrap().discovering);
-            assert_eq!(app.live.as_ref().unwrap().agents()[0].id, "codex");
             let open = commands.try_recv().expect("missing startup project");
             assert_eq!(open.id, app.active);
             assert!(matches!(open.request, Request::AddProject {path} if path == PROJECT));
@@ -78,17 +75,26 @@ pub(super) async fn exercise(
             };
             assert_eq!(data["action"], "get");
             let mut saved = crate::settings_live::capture(&app.settings);
+            saved["general"]["defaultAgent"] = json!("antigravity");
             saved["general"]["restoreLastSession"] = json!(true);
             saved["lastSession"] = json!("release");
             app.receive_settings(settings.id, token, Ok(saved), window, cx);
             assert_eq!(app.active, open.id);
             assert!(app.sessions[open.id].is_draft());
+            assert!(app.sessions[open.id].live.checking.is_none());
             app.fixture_update(
                 json!({"op":"project","id":open.id,"project":{"path":PROJECT,"name":"Orbit","missing":false,"git":true}}),
                 window,
                 cx,
             );
             assert_eq!(app.sessions[app.active].project, PROJECT);
+            let checking = app.sessions[app.active].live.checking.expect("default agent must load before opening the menu");
+            assert!(app.composer.open_menu.is_none());
+            app.fixture_update(session::agents(), window, cx);
+            assert!(!app.live.as_ref().unwrap().discovering);
+            assert_eq!(app.live.as_ref().unwrap().agents()[0].id, "codex");
+            assert_eq!(app.sessions[app.active].live.checking, Some(checking));
+            checking
         })
     })?;
     let tracker = pages::Tracker::default();
@@ -523,6 +529,44 @@ pub(super) async fn exercise(
         app.live_settings.loaded() && app.live_settings.today.is_some()
     })
     .await?;
+    wait_for(
+        "default model and effort before opening the picker",
+        view,
+        cx,
+        |app| {
+            let row = &app.sessions[app.active];
+            app.composer.open_menu.is_none()
+                && row.live.agent_id == "antigravity"
+                && row.active_model_name() == Some("neon")
+                && row.draft_effort() == Some("High")
+                && app.live_reason(app.active).is_none()
+        },
+    )
+    .await?;
+    frame(path, "default-model", cx).await?;
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            let menu = crate::composer::ComposerMenu::Model;
+            app.toggle_composer_menu(menu, Default::default(), cx);
+            let id = app.active;
+            assert!(app.sessions[id].live.checking.is_none());
+            let mut update = session::draft_agent(id, initial_check);
+            update["agent"]["models"][0] = json!({"id":"new","name":"Added model"});
+            app.fixture_update(update, window, cx);
+            assert_eq!(
+                app.sessions[id].live.picker_agent().unwrap().models[0].id,
+                "new"
+            );
+            app.fixture_update(session::draft_agent(id, initial_check), window, cx);
+            assert_eq!(
+                app.sessions[id].live.picker_agent().unwrap().models[0].id,
+                "carbon"
+            );
+            assert_eq!(app.composer.open_menu, Some(menu));
+            app.toggle_composer_menu(menu, Default::default(), cx);
+            app.composer.focus(window, cx);
+        })
+    })?;
     for (name, section) in [
         ("preferences", SectionId::General),
         ("shortcuts", SectionId::Shortcuts),

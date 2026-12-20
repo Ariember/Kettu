@@ -1,7 +1,10 @@
 // Run alone with node native/desktop/preview/live-agents.test.mjs or pass the bundled class.
 import assert from 'node:assert/strict'
 import console from 'node:console'
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 const project = path.resolve('preview-fixture')
 const codex = {
@@ -245,10 +248,12 @@ export async function verifyLiveAgents(LiveAgents) {
   ]
   responses['agents.options'] = []
   await agents.check('codex', project)
-  assert.deepEqual(
-    calls.map(([method]) => method),
-    ['agents.list', 'agents.options', 'agents.readOptions', 'agents.options', 'agents.list'],
-  )
+  assert.deepEqual(calls, [
+    ['agents.list', undefined],
+    ['agents.readOptions', { agentId: 'codex', projectPath: project }],
+    ['agents.options', undefined],
+    ['agents.list', undefined],
+  ])
   responses['agents.list'] = [codex, agy]
 
   // A project's default must not leak into a different folder.
@@ -422,5 +427,26 @@ if (import.meta.main) {
     logLevel: 'silent',
   })
   await verifyLiveAgents(module.LiveAgents)
+  const dir = await mkdtemp(path.join(tmpdir(), 'kettu-agent-config-'))
+  const settings = path.join(dir, 'settings.json')
+  await writeFile(settings, '{"models":[]}')
+  const changed = Promise.withResolvers()
+  const stop = module.watchAgentSettings([{ dir, names: ['settings.json'] }], changed.resolve)
+  const timeout = new AbortController()
+  try {
+    const next = path.join(dir, 'next.json')
+    await writeFile(next, '{"models":["two"]}')
+    await rename(next, settings)
+    await Promise.race([
+      changed.promise,
+      delay(5000, null, { signal: timeout.signal }).then(() =>
+        assert.fail('missing config update'),
+      ),
+    ])
+  } finally {
+    timeout.abort()
+    stop()
+    await rm(dir, { recursive: true, force: true })
+  }
   console.log('Live agent checks passed.')
 }

@@ -2,6 +2,7 @@
 import process from 'node:process'
 import type { AgentStatus } from '@shared/agent-host'
 import { createRedactor } from '@shared/log/redact'
+import { writeLog } from '@shared/log/process-log'
 import { LiveClient } from './live-client'
 import type { LiveResponse } from './live-protocol'
 import { startLiveService } from './live-service'
@@ -68,6 +69,10 @@ export async function startLiveHost(): Promise<void> {
     client = new LiveClient(service.port, write, service.runtime)
     for (const status of early.values()) client.receive({ type: 'agent.status', status })
     early.clear()
+    // A cache miss still has the normal per-agent read path.
+    void client
+      .loadAgentOptions()
+      .catch(() => writeLog('warn', 'live-host', 'agent_options_cache_failed'))
     await client.start()
     if (stopped) return
     // Serve workspace requests while CLI discovery runs. A failed discovery must

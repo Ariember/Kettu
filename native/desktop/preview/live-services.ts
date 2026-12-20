@@ -2,6 +2,7 @@
 // session key, filesystem root or account object is accepted directly from the wire.
 import { platform as localPlatform } from 'node:process'
 import type { HostEvent } from '@shared/agent-host'
+import type { AgentId } from '@shared/agents'
 import type { Locale } from '@shared/locale'
 import type { SessionView, ThreadEntry } from '@shared/thread'
 import type { AgentHost } from '../../../src/agent-host/host'
@@ -64,6 +65,7 @@ export interface DesktopRuntime {
   profile: string
   settings: LiveSettings
   agentsReady(): Promise<void>
+  watchAgentOptions?(agent: AgentId, project: string | null, changed: () => void): () => void
   remoteHub?: RemoteHub
   marketCalls?: LiveMarketCalls
   mcpInstaller?: LiveMcpInstall

@@ -97,11 +97,16 @@ enum Target {
 }
 
 impl Target {
-    fn current(row: &Session) -> Option<Self> {
+    fn current(row: &Session, preview: bool) -> Option<Self> {
         if row.is_draft() {
-            let agent = row.live.picker_agent()?;
+            let (agent, token) = if preview {
+                let preview = row.live.preview.as_ref()?;
+                (preview.checked.as_deref()?, Some(preview.token))
+            } else {
+                (row.live.checked.as_deref()?, None)
+            };
             return Some(Self::Draft {
-                preview: row.live.preview.as_ref().map(|p| p.token),
+                preview: token,
                 project: row.project.clone(),
                 agent: agent.id.clone(),
                 model: agent.model.clone(),
@@ -340,22 +345,44 @@ pub(crate) fn error_label(error: &str, t: Theme) -> &'static str {
 }
 
 impl Workbench {
+    // A background check may finish while the picker previews another agent.
+    // Keep the composer's effort and speed independent of that preview.
+    pub(crate) fn ensure_draft_options(&mut self, cx: &mut Context<Self>) {
+        let row = &self.sessions[self.active];
+        if row.is_draft() && row.live.checked.is_some() && row.option_state().is_none() {
+            self.load_options_for(false, cx);
+        }
+    }
+
     pub(crate) fn load_options(&mut self, cx: &mut Context<Self>) {
+        self.load_options_for(self.sessions[self.active].live.preview.is_some(), cx);
+    }
+
+    fn load_options_for(&mut self, preview: bool, cx: &mut Context<Self>) {
         let id = self.active;
         let row = &self.sessions[id];
+        let state = if preview {
+            row.picker_option_state()
+        } else {
+            row.option_state()
+        };
         if self.live.is_none()
             || self.page != Page::Chat
-            || row
-                .picker_option_state()
-                .is_some_and(|s| matches!(s.phase, Phase::Saving(_)))
+            || state.is_some_and(|s| matches!(s.phase, Phase::Saving(_)))
         {
             return;
         }
-        let Some(target) = Target::current(row) else {
+        let Some(target) = Target::current(row, preview) else {
             return;
         };
         let token = self.send_service("options", id, target.read(), cx);
-        *self.sessions[id].live.picker_options_mut() = Some(Box::new(State {
+        let slot = &mut self.sessions[id].live;
+        let options = if preview {
+            slot.picker_options_mut()
+        } else {
+            &mut slot.options
+        };
+        *options = Some(Box::new(State {
             target,
             token: token.unwrap_or_default(),
             phase: if token.is_some() {

@@ -1,7 +1,7 @@
 import { realpath, stat } from 'node:fs/promises'
 import { platform as localPlatform } from 'node:process'
-import type { AgentStatus, HostEvent, SessionSummary } from '@shared/agent-host'
-import { harnessOf, type AgentId } from '@shared/agents'
+import type { AgentOptions, AgentStatus, HostEvent, SessionSummary } from '@shared/agent-host'
+import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
 import type { Platform } from '@shared/platform'
 import { LiveAgentCatalog, LiveAgents, type LiveAgent, type LiveAgentsFrame } from './live-agents'
 import { sendLiveMessage } from './live-attachments'
@@ -37,6 +37,7 @@ export { UsageService } from './live-usage'
 
 type Command = Exclude<LiveRequest, PanelRequest | { op: 'service' }>
 type AgentCheck = Extract<Command, { op: 'checkagent' }>
+type Draft = { req: AgentCheck; draft: LiveAgents; agent?: LiveAgent; unwatch?: () => void }
 const fallback: Record<Command['op'], SafeErrorCode> = {
   addproject: 'project_add_failed',
   checkagent: 'agent_check_failed',
@@ -78,10 +79,12 @@ const REMOTE_ALLOWED_SERVICES: ReadonlySet<ServiceName> = new Set([
 export class LiveClient {
   private readonly agentCatalog = new LiveAgentCatalog(() => this.emitAgents())
   private readonly savedModels?: (id: AgentId) => readonly string[]
-  private readonly drafts = new Map<number, LiveAgents>()
+  private readonly options = new Map<AgentId, AgentOptions>()
+  private readonly watchAgentOptions?: DesktopRuntime['watchAgentOptions']
+  private readonly drafts = new Map<number, Draft>()
   private readonly activeDraftChecks = new Map<number, AgentCheck>()
   // Only one picker can be open. Browsing it leaves the draft and its effort intact.
-  private preview?: { req: AgentCheck; draft: LiveAgents; agent?: LiveAgent }
+  private preview?: Draft
   private readonly checkTasks = new Set<Promise<void>>()
   private readonly replicas: ReplicaManager
   private readonly services: LiveServices
@@ -115,6 +118,7 @@ export class LiveClient {
     this.projects = new ProjectDirectory(this.hostPlatform, this.remote)
     if (!this.remote && runtime?.settings) {
       this.savedModels = (id) => runtime.settings.snapshot().workflow.customModels[id] ?? []
+      this.watchAgentOptions = runtime.watchAgentOptions
     }
     this.services = new LiveServices(
       {
@@ -163,7 +167,7 @@ export class LiveClient {
               ? active.draft
               : undefined
           }
-          if (!this.activeDraftChecks.has(id)) return this.drafts.get(id)
+          if (!this.activeDraftChecks.has(id)) return this.drafts.get(id)?.draft
         },
         project: (path) => {
           if (typeof path !== 'string') throw new PreviewError('invalid_path')
@@ -331,6 +335,90 @@ export class LiveClient {
     if (agents && !this.closing) this.emitAgentsFrame({ agents })
   }
 
+  async loadAgentOptions(): Promise<void> {
+    if (this.remote) return
+    const list = await this.port.request('agents.options', undefined)
+    // An event may have superseded the initial snapshot while it was in flight.
+    for (const entry of list) {
+      if (!this.options.has(entry.agentId) && !this.agentCatalog.wasRemoved(entry.agentId))
+        this.options.set(entry.agentId, entry)
+    }
+  }
+
+  private currentDraft(target: Draft): boolean {
+    const { req } = target
+    return !this.closing && (req.preview ? this.preview : this.drafts.get(req.id)) === target
+  }
+
+  private releaseDraft(target?: Draft): void {
+    if (!target) return
+    target.unwatch?.()
+    if (target.req.preview) this.preview = undefined
+    else this.drafts.delete(target.req.id)
+  }
+
+  private refreshFailed(target: Draft, error: unknown): void {
+    if (!this.currentDraft(target)) return
+    const { id, token, agent } = target.req
+    if (isAgentId(agent)) this.agentCatalog.markFailed(agent)
+    this.releaseDraft(target)
+    this.emit({
+      v: 1,
+      op: 'failure',
+      action: 'checkagent',
+      id,
+      token,
+      error: toSafeErrorCode(error, fallback.checkagent),
+    })
+  }
+
+  private refreshDraft(target: Draft, entry?: AgentOptions): void {
+    const { req, draft } = target
+    if (entry && req.agent !== entry.agentId) return
+    const { id, token } = req
+    const task = draft
+      .refresh(entry)
+      .then((agent) => {
+        if (!agent || !this.currentDraft(target)) return
+        if (req.preview) target.agent = agent
+        this.emit({ v: 1, op: 'agent', id, token, agent })
+      })
+      .catch((error: unknown) => this.refreshFailed(target, error))
+      .finally(() => this.checkTasks.delete(task))
+    this.checkTasks.add(task)
+  }
+
+  private watchOptions(target: Draft, agentId: AgentId, project: string | null): () => void {
+    // The host shares an outstanding read. A save during that read must
+    // trigger a new fingerprint check after it finishes.
+    let reading = false
+    let changed = false
+    const probe = async () => {
+      reading = true
+      try {
+        do {
+          changed = false
+          await this.port.request('agents.readOptions', { agentId, projectPath: project })
+        } while (changed && this.currentDraft(target))
+      } catch (error) {
+        this.refreshFailed(target, error)
+      } finally {
+        reading = false
+      }
+    }
+    const read = () => {
+      if (!this.currentDraft(target)) return
+      if (reading) {
+        changed = true
+        return
+      }
+      const task = probe().finally(() => this.checkTasks.delete(task))
+      this.checkTasks.add(task)
+    }
+    target.unwatch = this.watchAgentOptions?.(agentId, project, read)
+    return read
+  }
+
   receive(event: HostEvent): void {
     if (this.closing) return
     if (event.type === 'projects.changed') this.projects.revokeArchived(event.projects)
@@ -340,8 +428,30 @@ export class LiveClient {
       this.agentCatalog.receiveStatus(event.status)
       this.emitAgents()
     } else if (event.type === 'agent.removed') {
+      this.options.delete(event.agentId)
+      for (const draft of this.drafts.values()) {
+        if (draft.req.agent === event.agentId) this.releaseDraft(draft)
+      }
+      if (this.preview?.req.agent === event.agentId) this.releaseDraft(this.preview)
       this.agentCatalog.receiveRemoved(event.agentId)
       this.emitAgents()
+    } else if (!this.remote && event.type === 'agent.options') {
+      const entry = event.options
+      if (this.agentCatalog.wasRemoved(entry.agentId)) return
+      this.options.set(entry.agentId, entry)
+      for (const draft of this.drafts.values()) this.refreshDraft(draft, entry)
+      if (this.preview?.agent) this.refreshDraft(this.preview, entry)
+    } else if (
+      this.savedModels &&
+      (event.type === 'providers.changed' || event.type === 'agentProviders.changed')
+    ) {
+      const refresh = (target: Draft) => {
+        const id = target.req.agent
+        if (isAgentId(id) && (event.type === 'providers.changed' || event.agentId === id))
+          this.refreshDraft(target, this.options.get(id))
+      }
+      for (const draft of this.drafts.values()) refresh(draft)
+      if (this.preview?.agent) refresh(this.preview)
     }
     if (event.type === 'session.patches') this.replicas.receivePatchBatch(event.batch)
     if (event.type === 'session.summary' && this.sessions.matches(event.summary)) {
@@ -472,11 +582,12 @@ export class LiveClient {
         ? preview.draft
         : new LiveAgents(this.port, this.agentCatalog, this.hostPlatform, this.savedModels)
     if (req.preview) {
+      this.releaseDraft(preview)
       this.preview = { req, draft }
     } else {
       this.activeDraftChecks.set(id, req)
-      if (req.accept === undefined) this.drafts.delete(id)
-      if (preview?.req.id === id) this.preview = undefined
+      if (req.accept === undefined) this.releaseDraft(this.drafts.get(id))
+      if (preview?.req.id === id) this.releaseDraft(preview)
     }
     const current = () =>
       !this.closing && (req.preview ? this.preview?.req : this.activeDraftChecks.get(id)) === req
@@ -486,6 +597,12 @@ export class LiveClient {
         this.sessions.checkRow(id, 'checkagent')
         if (this.bindings.has(id)) throw new PreviewError('invalid_session_id')
         const project = this.projectOrScratch(req.project)
+        if (!isAgentId(req.agent)) throw new PreviewError('invalid_request')
+        const before = this.options.get(req.agent)
+        const cached =
+          before && !before.provisional && !this.agentCatalog.needsRetry(req.agent)
+            ? before
+            : undefined
         let agent: LiveAgent
         if (req.accept !== undefined) {
           if (!preview?.agent || preview.req.id !== id || preview.req.token !== req.accept)
@@ -497,17 +614,24 @@ export class LiveClient {
           draft.createParams(req.agent, project, req.model)
           agent = { ...preview.agent, model: req.model, models: draft.modelChoices() }
         } else {
-          agent = await draft.check(req.agent, project, { stale: () => !current() })
+          agent = await draft.check(req.agent, project, { cached, stale: () => !current() })
         }
         if (!current()) return
         this.sessions.checkRow(id, 'checkagent')
+        const target: Draft = { req, draft, agent }
+        const read = this.watchOptions(target, req.agent, project)
         if (req.preview) {
-          this.preview = { req, draft, agent }
+          this.preview = target
         } else {
-          this.drafts.set(id, draft)
+          this.releaseDraft(this.drafts.get(id))
+          this.drafts.set(id, target)
           this.activeDraftChecks.delete(id)
         }
         this.emit({ v: 1, op: 'agent', id, token: req.token, agent })
+        const latest = this.options.get(req.agent)
+        if (latest && latest !== before) this.refreshDraft(target, latest)
+        // The cached list is already usable while the host checks project defaults.
+        if (cached && req.accept === undefined) read()
       })
       .catch((error: unknown) => {
         if (!current()) return
@@ -530,9 +654,9 @@ export class LiveClient {
     if (!this.sessions.has(session)) throw new PreviewError('not_found')
     this.sessions.bind(id, session)
     this.bindings.set(id, session)
-    if (this.preview?.req.id === id) this.preview = undefined
+    if (this.preview?.req.id === id) this.releaseDraft(this.preview)
     this.activeDraftChecks.delete(id)
-    this.drafts.delete(id)
+    this.releaseDraft(this.drafts.get(id))
     if (this.replicas.hasSession(id)) await this.replicas.detach(id)
     this.epochs.set(id, epoch)
     try {
@@ -602,7 +726,7 @@ export class LiveClient {
       case 'create': {
         if (this.bindings.has(id)) throw new PreviewError('invalid_session_id')
         if (this.activeDraftChecks.has(id)) throw new PreviewError('agent_unavailable')
-        const draft = this.drafts.get(id)
+        const draft = this.drafts.get(id)?.draft
         if (!draft) throw new PreviewError('agent_unavailable')
         const project = this.projectOrScratch(req.project)
         const options = draft.createParams(req.agent, project, req.model, req.mode)
@@ -613,7 +737,7 @@ export class LiveClient {
           async (prompt) => {
             await draft.validateModelSource(req.agent, project, req.model)
             if (this.closing) throw new PreviewError('session_closed')
-            if (this.drafts.get(id) !== draft || this.activeDraftChecks.has(id))
+            if (this.drafts.get(id)?.draft !== draft || this.activeDraftChecks.has(id))
               throw new PreviewError('agent_unavailable')
             this.agentCatalog.assertUsable(options.agentId)
             return this.port.request('sessions.create', {
@@ -624,9 +748,9 @@ export class LiveClient {
           },
         )
         const summary = this.sessions.track(session)
-        if (this.preview?.req.id === id) this.preview = undefined
+        if (this.preview?.req.id === id) this.releaseDraft(this.preview)
         this.activeDraftChecks.delete(id)
-        this.drafts.delete(id)
+        this.releaseDraft(this.drafts.get(id))
         this.emit({ v: 1, op: 'created', id, session: summary })
         // Creation accepted the prompt. A failed subscription can only be
         // recovered by opening this session, never by repeating the prompt.
@@ -750,6 +874,8 @@ export class LiveClient {
 
   async close(): Promise<void> {
     this.closing = true
+    this.releaseDraft(this.preview)
+    for (const draft of this.drafts.values()) this.releaseDraft(draft)
     if (this.remote) {
       // Remote workspaces fence ordinary in-flight RPCs on teardown; run service and
       // replica unwatch cleanups immediately instead of blocking behind stalled prompts.

@@ -540,6 +540,7 @@ impl Workbench {
 
     fn finish_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.onboarding = None;
+        self.check_initial_agent(cx);
         self.composer.focus(window, cx);
         cx.notify();
     }

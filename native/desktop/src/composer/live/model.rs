@@ -1205,7 +1205,9 @@ pub(super) fn classify_body<'a>(snap: &SessionSnapshot<'a>, t: Theme) -> BodyVie
     }
 
     // Draft session states.
-    if snap.live_agents.is_none() && snap.agent_id.is_empty() {
+    if snap.agent_id.is_empty()
+        && (snap.live_agents.is_none() || snap.live_reason == Some("detecting"))
+    {
         return BodyView::Skeleton;
     }
     if snap.live_agents.is_some_and(|list| list.is_empty()) && snap.agent_id.is_empty() {
@@ -1432,7 +1434,8 @@ pub(super) fn build_trigger(snap: &SessionSnapshot<'_>, width: f32, t: Theme) ->
 
     // Draft trigger states.
     if snap.agent_id.is_empty() {
-        let detecting = snap.live_agents.is_none() && snap.live_error.is_none();
+        let detecting = (snap.live_agents.is_none() || snap.live_reason == Some("detecting"))
+            && snap.live_error.is_none();
         let label = if detecting {
             t.tr("Detecting agents…", "正在检测智能体…")
         } else {
@@ -1764,6 +1767,20 @@ mod tests {
         let trig = build_trigger(&detecting, 500., theme(true));
         assert!(trig.mark.is_none() && trig.loading_icon && trig.muted_label);
         assert_eq!(trig.label, "正在检测智能体…");
+
+        let agents = [make_agent("codex", "Codex", Availability::Available)];
+        let mut partial = base_draft(Some(&agents));
+        partial.live_reason = Some("detecting");
+        assert!(build_trigger(&partial, 500., theme(true)).loading_icon);
+        assert!(matches!(
+            classify_body(&partial, theme(true)),
+            BodyView::Skeleton
+        ));
+        partial.live_reason = Some("select_agent");
+        assert_eq!(
+            build_trigger(&partial, 500., theme(true)).label,
+            "选择智能体"
+        );
 
         let mut checked_agent = make_agent("claude-code", "Claude Code", Availability::Available);
         checked_agent.models.push(Choice {

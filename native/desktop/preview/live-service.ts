@@ -13,6 +13,7 @@ import { configureAgyWorker } from '../../../src/agent-host/acp/agy-worker-clien
 import { createGitService } from '../../../src/agent-host/git'
 import { AgentHost } from '../../../src/agent-host/host'
 import { isAbsolutePath, isInside, samePath } from '../../../src/agent-host/paths'
+import { settingsTargets } from '../../../src/agent-host/prepared'
 import { nodeThreadWorker } from '../../../src/agent-host/threads/store'
 import { nodeUsageWorker } from '../../../src/agent-host/usage/store'
 import {
@@ -44,6 +45,7 @@ import {
 import type { DesktopRuntime } from './live-services'
 import { AdapterPort } from './adapter-port'
 import type { HostRequester } from './replica'
+import { watchAgentSettings } from './live-agents'
 
 class ServiceError extends Error {
   constructor(readonly code: 'profile_busy' | 'host_start_failed' | 'cleanup_failed') {
@@ -342,6 +344,17 @@ export async function startLiveService(
           claimOwner: (id, accountId) => local.claimArtifactOwner(id, accountId),
         },
         agentsReady,
+        watchAgentOptions(agent, project, changed) {
+          const targets = settingsTargets(
+            agent,
+            project ?? '',
+            (name) => local.env.get(name, agent),
+            homedir(),
+            process.platform,
+            local.agents.runningConfig(agent)?.chosen ?? null,
+          )
+          return watchAgentSettings(targets, changed)
+        },
         remoteHub,
         marketCalls,
         mcpInstaller,

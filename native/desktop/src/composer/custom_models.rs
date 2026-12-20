@@ -70,18 +70,26 @@ impl Workbench {
                 .is_some_and(|a| a.custom_model_start.is_some())
     }
 
-    pub(super) fn refresh_custom_draft_models(&mut self) {
-        if !self.custom_models_enabled() || self.live_settings.pending.is_some() {
+    pub(crate) fn refresh_custom_draft_models(&mut self) {
+        if !self.live_settings.loaded() || self.live_settings.pending.is_some() {
             return;
         }
-        let slot = &mut self.sessions[self.active].live;
-        let checked = match &mut slot.preview {
-            Some(p) => p.checked.as_deref_mut(),
-            None => slot.checked.as_deref_mut(),
-        };
-        if let Some(agent) = checked {
-            let models = self.settings.workflow.models(&agent.id);
-            refresh_choices(agent, models);
+        for session in &mut self.sessions {
+            if !session.is_draft() {
+                continue;
+            }
+            let slot = &mut session.live;
+            if let Some(agent) = slot.checked.as_deref_mut() {
+                let models = self.settings.workflow.models(&agent.id);
+                refresh_choices(agent, models);
+                if agent.model.is_none() {
+                    slot.picked_model = false;
+                }
+            }
+            if let Some(agent) = slot.preview.as_mut().and_then(|p| p.checked.as_deref_mut()) {
+                let models = self.settings.workflow.models(&agent.id);
+                refresh_choices(agent, models);
+            }
         }
     }
 
@@ -160,7 +168,6 @@ impl Workbench {
         {
             return;
         }
-        self.refresh_custom_draft_models();
         if !self.sessions[session]
             .live
             .picker_agent()

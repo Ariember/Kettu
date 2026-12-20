@@ -53,6 +53,21 @@ pub(super) fn agents() -> Value {
     })
 }
 
+pub(super) fn draft_agent(id: usize, token: u32) -> Value {
+    json!({"op":"agent","id":id,"token":token,"agent":{
+        "id":"antigravity", "name":"Google Antigravity","state":"available","modes":[],
+        "model":"neon","models":[
+            {"id":"carbon","name":"Gemini 4 Carbon"},
+            {"id":"neon","name":"Gemini 4 Neon"},
+            {"id":"hydrogen","name":"Gemini 4 Hydrogen"},
+            {"id":"orchestrator","name":"Orchestrator (Carbon)"},
+            {"id":"neon-orchestrator","name":"Orchestrator (Neon)"},
+            {"id":"opus","name":"Claude Opus"},
+            {"id":"sonnet","name":"Claude Sonnet"}
+        ]
+    }})
+}
+
 pub(super) fn draft_options(data: &Value) -> Value {
     let choices: Vec<_> = ["Low", "Medium", "High", "Extra High"]
         .iter()
@@ -153,18 +168,7 @@ impl Chat {
                     return;
                 }
                 assert_eq!(agent, "antigravity");
-                send(json!({"op":"agent","id":id,"token":token,"agent":{
-                    "id":agent, "name":"Google Antigravity","state":"available","modes":[],
-                    "model":"neon","models":[
-                        {"id":"carbon","name":"Gemini 4 Carbon"},
-                        {"id":"neon","name":"Gemini 4 Neon"},
-                        {"id":"hydrogen","name":"Gemini 4 Hydrogen"},
-                        {"id":"orchestrator","name":"Orchestrator (Carbon)"},
-                        {"id":"neon-orchestrator","name":"Orchestrator (Neon)"},
-                        {"id":"opus","name":"Claude Opus"},
-                        {"id":"sonnet","name":"Claude Sonnet"}
-                    ]
-                }}));
+                send(draft_agent(id, token));
             }
             Request::Open { session, epoch } if session == "build" => {
                 self.epoch = epoch;

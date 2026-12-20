@@ -1265,7 +1265,9 @@ impl Workbench {
             no_onboarding: self.onboarding.is_none(),
             not_split: !self.split.is_split(),
             on_initial_draft: self.active == 0 && active.is_draft(),
-            no_project: active.project.is_empty(),
+            no_project: active.project.is_empty()
+                && active.live.agent_id.is_empty()
+                && active.live.preview.is_none(),
             no_desired_project: self.live_settings.desired_project.is_none(),
             has_pending_input: self.composer.has_pending_input(cx),
         };
@@ -1627,6 +1629,9 @@ impl Workbench {
                     if let Some(wire) = ext_onboarding {
                         self.handle_external_onboarding_update(wire, window, cx);
                     }
+                    self.refresh_custom_draft_models();
+                    self.ensure_draft_options(cx);
+                    self.check_initial_agent(cx);
                 }
             }
             return;
@@ -1990,7 +1995,10 @@ impl Workbench {
                 );
             }
         }
+        self.refresh_custom_draft_models();
+        self.ensure_draft_options(cx);
         self.resolve_custom_draft_model(window, cx);
+        self.check_initial_agent(cx);
     }
 }
 

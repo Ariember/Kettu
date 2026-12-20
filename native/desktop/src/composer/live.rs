@@ -165,7 +165,10 @@ impl Workbench {
                     t.tr("Host default", "主机默认模型")
                 }
             })
-        } else if row.is_draft() && live.agents.is_none() && live.error.is_none() {
+        } else if row.is_draft()
+            && (live.agents.is_none() || self.live_reason(index) == Some("detecting"))
+            && live.error.is_none()
+        {
             t.tr("Detecting agents…", "正在检测智能体…")
         } else if row.is_draft() && !slot.agent_id.is_empty() {
             name
@@ -542,9 +545,11 @@ impl Workbench {
         match kind {
             ComposerMenu::Permission if checked.modes.iter().any(|c| c.id == key) => {
                 checked.mode = Some(key);
+                session.live.picked_mode = true;
             }
             ComposerMenu::Model if checked.models.iter().any(|c| c.id == key) => {
                 checked.model = Some(key);
+                session.live.picked_model = true;
                 self.load_options(cx);
             }
             _ => return,
@@ -674,6 +679,7 @@ impl Workbench {
             let next_id = checked.modes[next].id.clone();
             if let Some(checked) = self.sessions[id].live.checked.as_mut() {
                 checked.mode = Some(next_id);
+                self.sessions[id].live.picked_mode = true;
                 cx.notify();
                 return true;
             }

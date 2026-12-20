@@ -2408,25 +2408,8 @@ impl Workbench {
             if let (Some(before), Some(after)) =
                 (before.as_ref(), self.live_providers.snapshot.as_ref())
             {
-                for session in &mut self.sessions {
-                    if !session.is_draft() {
-                        continue;
-                    }
-                    let slot = &mut session.live;
-                    if slot
-                        .preview
-                        .as_ref()
-                        .is_some_and(|p| before.sources_changed(after, &p.id))
-                    {
-                        slot.preview = None;
-                    }
-                    if before.sources_changed(after, &slot.agent_id) {
-                        slot.clear_options();
-                        slot.checked = None;
-                        slot.checking = None;
-                        slot.error = None;
-                    }
-                }
+                // The host refreshes draft and preview choices on provider events.
+                // Clearing them here would discard the user's current selection.
                 if self.live_settings.agents_overview.is_some()
                     && after
                         .agents

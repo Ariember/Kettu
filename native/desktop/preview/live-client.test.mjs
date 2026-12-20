@@ -482,6 +482,22 @@ async function verifyProgressiveAndDraftSwitching(LiveClient, project) {
     ],
   )
 
+  // The default agent can load while unrelated CLIs are still being detected.
+  const claudeOptions = { ...codexOptions(), agentId: claude.id }
+  optionsList = [claudeOptions]
+  calls.length = 0
+  send({ op: 'checkagent', id: 0, token: 28, project, agent: claude.id })
+  await client.drain()
+  const [early] = frames.splice(0)
+  assert.equal(early.op, 'agent')
+  assert.equal(early.agent.id, claude.id)
+  assert.equal(early.agent.model, 'one')
+  assert.deepEqual(calls, [
+    ['agents.readOptions', { agentId: claude.id, projectPath: project }],
+    ['agents.options', undefined],
+  ])
+  optionsList = [codexOptions()]
+
   // Calibration always emits one final frame without discovering, even when content is identical.
   listGate.resolve()
   await loading
@@ -703,6 +719,137 @@ async function verifyProgressiveAndDraftSwitching(LiveClient, project) {
   await assert.rejects(client.loadAgents(), { code: 'request_failed' })
   assert.deepEqual(frames, [])
   await client.close()
+
+  // The first paint uses the saved choices even if the project probe has not
+  // returned. A push replaces them in-place, including an open preview.
+  const watches = new Map()
+  let bindings = []
+  const warm = new LiveClient(
+    {
+      async request(method, params) {
+        if (method === 'agentProviders.get') return { bindings }
+        if (method === 'providers.list') {
+          return [
+            {
+              id: 'relay',
+              name: 'Relay',
+              endpoints: { responses: 'https://example.invalid/api' },
+              models: [{ id: 'relay-model', enabled: true }],
+            },
+          ]
+        }
+        return port.request(method, params)
+      },
+    },
+    (frame) => frames.push(frame),
+    {
+      profile: project,
+      settings: {
+        locale: () => 'en',
+        cloud: () => false,
+        snapshot: () => ({ workflow: { customModels: {} } }),
+      },
+      watchAgentOptions(id, folder, changed) {
+        assert.equal(folder, project)
+        watches.set(id, changed)
+        return () => watches.delete(id)
+      },
+    },
+  )
+  const request = (data) => warm.processLine(JSON.stringify({ v: 1, id: 0, ...data }))
+  warm.receive({ type: 'agent.status', status: claude })
+  warm.receive({ type: 'agent.status', status: codex })
+  optionsList = [claudeOptions, codexOptions()]
+  await Promise.all([warm.start(), warm.loadAgentOptions()])
+  frames.length = 0
+  calls.length = 0
+  claudeReadGate = { entered: Promise.withResolvers(), release: Promise.withResolvers() }
+  request({ ...browse, token: 40 })
+  await claudeReadGate.entered.promise
+  const cached = frames.shift()
+  assert.equal(cached.agent.model, 'one')
+  // Edits while a slow probe is running need one more read after it finishes.
+  const changed = watches.get(claude.id)
+  changed()
+  changed()
+  assert.deepEqual(calls, [['agents.readOptions', { agentId: claude.id, projectPath: project }]])
+  claudeReadGate.release.resolve()
+  await warm.drain()
+  assert.deepEqual(
+    calls.map(([name]) => name),
+    ['agents.readOptions', 'agents.readOptions'],
+  )
+
+  const effort = {
+    op: 'service',
+    service: 'options',
+    token: 41,
+    data: { action: 'draft', model: 'one' },
+  }
+  request(effort)
+  await warm.drain()
+  const revision = frames.shift().data.revision
+  request({
+    ...effort,
+    data: { action: 'setDraft', model: 'one', revision, kind: 'effort', index: 1 },
+  })
+  await warm.drain()
+  assert.equal(frames.shift().data.groups[0].choices[1].selected, true)
+  request({ ...browse, agent: codex.id, token: 42, preview: true })
+  await warm.drain()
+  assert.equal(frames.shift().token, 42)
+  const added = structuredClone(claudeOptions)
+  added.config[0].choices.push({ value: 'two', name: 'Two' })
+  const replaced = codexOptions()
+  replaced.config[0].choices = [{ value: 'new', name: 'New' }]
+  replaced.config[0].value = 'new'
+  calls.length = 0
+  warm.receive({ type: 'agent.options', options: added })
+  warm.receive({ type: 'agent.options', options: replaced })
+  await warm.drain()
+  assert.deepEqual(
+    frames.splice(0).map((f) => [f.token, f.agent.models.map((m) => m.id)]),
+    [
+      [40, ['one', 'two']],
+      [42, ['new']],
+    ],
+  )
+  assert.deepEqual(calls, [])
+  request(effort)
+  await warm.drain()
+  const refreshed = frames.shift().data
+  assert.notEqual(refreshed.revision, revision)
+  assert.equal(refreshed.groups[0].choices[1].selected, true)
+  request({ ...effort, data: { action: 'draft', preview: 42, model: 'one' } })
+  await warm.drain()
+  assert.equal(frames.shift().error, 'invalid_request')
+  request({ ...browse, agent: codex.id, token: 43, accept: 42, model: 'new' })
+  await warm.drain()
+  assert.equal(frames.shift().agent.model, 'new')
+  warm.receive({ type: 'agent.options', options: claudeOptions })
+  changed()
+  await warm.drain()
+  assert.deepEqual(frames, [])
+  assert.deepEqual([...watches.keys()], [codex.id])
+  assert.deepEqual(calls, [])
+  bindings = [{ providerId: 'relay' }]
+  warm.receive({ type: 'agentProviders.changed', agentId: codex.id })
+  await warm.drain()
+  const bound = frames.shift()
+  assert.equal(bound.token, 43)
+  assert.deepEqual(
+    bound.agent.models.map((model) => model.name),
+    ['New', 'Relay · relay-model'],
+  )
+  bindings = []
+  warm.receive({ type: 'providers.changed' })
+  await warm.drain()
+  assert.deepEqual(
+    frames.shift().agent.models.map((model) => model.name),
+    ['New'],
+  )
+  await warm.close()
+  assert.equal(watches.size, 0)
 
   await verifyWorkspaceFolderBinding(LiveClient)
 }
