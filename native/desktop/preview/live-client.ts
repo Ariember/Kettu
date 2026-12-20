@@ -99,7 +99,11 @@ export class LiveClient {
       !this.closing && this.epochs.has(id) && this.bindings.get(id) === sessionId
         ? this.replicas.forkReplyEntry(id, sessionId, anchor)
         : undefined,
+    (session) => {
+      if (!this.closing) this.emit({ v: 1, op: 'summary', session })
+    },
   )
+  private readonly beforeCatalog = new Map<string, SessionSummary | null>()
   private readonly bindings = new Map<number, string>()
   private readonly epochs = new Map<number, number>()
   private readonly pending = new Map<number, Promise<void>>()
@@ -306,7 +310,12 @@ export class LiveClient {
       this.port.request('sessions.list', { excludeArchived: true }),
     ])
     if (this.closing) return
-    const visible = sessions.filter(listed)
+    // A push can arrive while the project and session lists are still in flight.
+    const visible = sessions.filter((s) => listed(s) && !this.beforeCatalog.has(s.id))
+    for (const summary of this.beforeCatalog.values()) {
+      if (summary && listed(summary)) visible.push(summary)
+    }
+    this.beforeCatalog.clear()
     this.emit({
       v: 1,
       op: 'catalog',
@@ -454,12 +463,14 @@ export class LiveClient {
       if (this.preview?.agent) refresh(this.preview)
     }
     if (event.type === 'session.patches') this.replicas.receivePatchBatch(event.batch)
-    if (event.type === 'session.summary' && this.sessions.matches(event.summary)) {
-      // A new session is indexed only by its create response. This avoids a
-      // duplicate row when the first summary beats the RPC response.
-      this.emit({ v: 1, op: 'summary', session: this.sessions.track(event.summary) })
-    } else if (event.type === 'session.removed' || event.type === 'session.summary') {
+    if (event.type === 'session.removed' || event.type === 'session.summary') {
+      const summary = event.type === 'session.summary' ? event.summary : null
       const key = event.type === 'session.removed' ? event.sessionId : event.summary.id
+      if (!this.catalogSent) {
+        this.beforeCatalog.set(key, summary)
+        return
+      }
+      if (summary && this.sessions.receiveSummary(summary)) return
       if (this.sessions.remove(key))
         this.emit({
           v: 1,
@@ -730,7 +741,8 @@ export class LiveClient {
         if (!draft) throw new PreviewError('agent_unavailable')
         const project = this.projectOrScratch(req.project)
         const options = draft.createParams(req.agent, project, req.model, req.mode)
-        const session = await sendLiveMessage(
+        let finishCreation: (() => void) | undefined
+        const creation = sendLiveMessage(
           this.port,
           req,
           () => this.project(req.project),
@@ -740,6 +752,7 @@ export class LiveClient {
             if (this.drafts.get(id)?.draft !== draft || this.activeDraftChecks.has(id))
               throw new PreviewError('agent_unavailable')
             this.agentCatalog.assertUsable(options.agentId)
+            finishCreation = this.sessions.beginCreation()
             return this.port.request('sessions.create', {
               ...options,
               prompt,
@@ -747,11 +760,17 @@ export class LiveClient {
             })
           },
         )
-        const summary = this.sessions.track(session)
-        if (this.preview?.req.id === id) this.releaseDraft(this.preview)
-        this.activeDraftChecks.delete(id)
-        this.releaseDraft(this.drafts.get(id))
-        this.emit({ v: 1, op: 'created', id, session: summary })
+        let session: SessionSummary
+        try {
+          session = await creation
+          const summary = this.sessions.track(session)
+          if (this.preview?.req.id === id) this.releaseDraft(this.preview)
+          this.activeDraftChecks.delete(id)
+          this.releaseDraft(this.drafts.get(id))
+          this.emit({ v: 1, op: 'created', id, session: summary })
+        } finally {
+          finishCreation?.()
+        }
         // Creation accepted the prompt. A failed subscription can only be
         // recovered by opening this session, never by repeating the prompt.
         try {

@@ -869,14 +869,24 @@ impl Workbench {
             .retain(|&i| i != id);
     }
 
-    pub(super) fn update_saved_session(
+    pub(super) fn upsert_session_summary(
         &mut self,
-        id: usize,
         summary: Summary,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        self.apply_saved_session_update(id, summary, true, window, cx)
+        if let Some(&id) = self.live.as_ref().unwrap().rows.get(&summary.id) {
+            return self.apply_saved_session_update(id, summary, true, window, cx);
+        }
+        // Another device can start a session without a local draft or create reply.
+        if !self.valid_catalog(std::slice::from_ref(&summary), false) {
+            return Err("invalid_session_id");
+        }
+        let id = self.catalog_row(summary);
+        if self.page == Page::Overview && self.sessions[id].waiting {
+            self.sync_live_sessions(cx);
+        }
+        Ok(())
     }
 
     fn apply_saved_session_update(

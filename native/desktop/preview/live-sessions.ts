@@ -110,6 +110,8 @@ export class SessionDirectory {
   private readonly handles = new Map<string, Entry>()
   private readonly rows = new Map<number, Entry>()
   private readonly removed = new Set<string>()
+  private readonly deferred = new Map<string, SessionSummary>()
+  private creating = 0
   private readonly byRawParent = new Map<string, Set<Entry>>()
   private childListener?: (sessions: Summary[]) => void
 
@@ -120,6 +122,7 @@ export class SessionDirectory {
       sessionId: string,
       anchor: string,
     ) => string | undefined,
+    private readonly publish?: (summary: Summary) => void,
   ) {}
 
   onChildrenChanged(listener: ((sessions: Summary[]) => void) | undefined): void {
@@ -251,7 +254,37 @@ export class SessionDirectory {
     return summary !== undefined && summary.archivedAt == null
   }
 
-  matches(s: SessionSummary): boolean {
+  // Create, fork and delegate can broadcast before returning their new id.
+  // Keep only the latest unseen summaries until the replies claim their rows.
+  beginCreation(): () => void {
+    this.creating++
+    return () => {
+      if (--this.creating !== 0) return
+      for (const summary of this.deferred.values()) this.receiveSummary(summary)
+      this.deferred.clear()
+    }
+  }
+
+  // False revokes a known row whose identity no longer matches.
+  receiveSummary(s: SessionSummary): boolean {
+    if (this.entries.has(s.id)) {
+      if (!this.matches(s)) return false
+    } else {
+      if (this.removed.has(s.id) || !userSession(s) || s.archivedAt != null) {
+        this.deferred.delete(s.id)
+        return true
+      }
+      if (this.creating) {
+        this.deferred.set(s.id, s)
+        return true
+      }
+    }
+    const summary = this.track(s)
+    this.publish?.(summary)
+    return true
+  }
+
+  private matches(s: SessionSummary): boolean {
     const known = this.entries.get(s.id)
     if (!known || !sameSessionIdentity(known, s)) return false
     // Archived sessions cannot hand off to another agent, and an archive event must not swap agent.
@@ -269,15 +302,11 @@ export class SessionDirectory {
   }
 
   track(s: SessionSummary): Summary {
+    this.deferred.delete(s.id)
     const rawParentId = validParentId(s.id, s.parentId)
     const known = this.entries.get(s.id)
     if (known) {
-      if (
-        !sameSessionIdentity(known, s) ||
-        (s.agentId !== known.summary.agentId &&
-          (known.summary.archivedAt != null || s.archivedAt != null))
-      )
-        throw new PreviewError('invalid_session_id')
+      if (!this.matches(s)) throw new PreviewError('invalid_session_id')
       this.indexRawParent(known, rawParentId)
       const parentId = this.resolveVisibleParent(
         {
@@ -317,6 +346,7 @@ export class SessionDirectory {
   }
 
   remove(key: string): boolean {
+    if (this.deferred.delete(key)) this.removed.add(key)
     const entry = this.entries.get(key)
     if (!entry) return false
     this.indexRawParent(entry, null)

@@ -2679,6 +2679,47 @@ async function verifyRecordReads() {
   await replicas.close()
 }
 
+// Drive both sides of the real host in a temporary profile with an in-process agent.
+async function verifyPhoneMessages(LiveClient, { AdapterPort, startTestHost }) {
+  const host = await startTestHost({ fakeAs: ['codex'] })
+  const frames = []
+  const port = new AdapterPort((event) => client.receive(event))
+  const client = new LiveClient(port, (frame) => frames.push(frame))
+  const messages = () =>
+    frames
+      .filter((f) => f.op === 'thread' && f.id === 4 && f.epoch === 7)
+      .flatMap((f) => f.messages.filter((m) => m.kind === 'user').map((m) => m.text))
+  try {
+    host.host.connect(port, null)
+    const phone = host.connect({ id: 'd'.repeat(32), name: 'Test phone' })
+    await port.request('projects.add', { path: host.project })
+    await client.start()
+    const { id } = await phone.request('sessions.create', {
+      agentId: 'codex',
+      projectPath: host.project,
+      prompt: [{ type: 'text', text: 'Sent on phone' }],
+    })
+    await phone.untilStatus(id, 'ready')
+    const added = frames.find((f) => f.op === 'summary' && f.session.id === id)
+    assert.ok(added?.session.handle, 'a phone chat must appear without reloading the catalog')
+    assert.ok(!frames.some((f) => f.op === 'thread'))
+    client.processLine(JSON.stringify({ v: 1, op: 'open', session: id, id: 4, epoch: 7 }))
+    await client.drain()
+    assert.deepEqual(messages(), ['Sent on phone'])
+    frames.length = 0
+    await phone.request('sessions.prompt', {
+      sessionId: id,
+      content: [{ type: 'text', text: 'Follow-up from phone' }],
+    })
+    await phone.untilStatus(id, 'ready')
+    assert.deepEqual(messages(), ['Follow-up from phone'])
+  } finally {
+    await client.close()
+    port.disconnect()
+    await host.stop()
+  }
+}
+
 try {
   await verifyDesktopDependencies()
   await verifyProcessEndToEnd()
@@ -2686,6 +2727,8 @@ try {
   await verifyLiveAgents(live.LiveAgents ?? live.default?.LiveAgents)
   await verifyLiveClient(live.LiveClient ?? live.default?.LiveClient)
   const services = { ...live.default, ...live }
+  const host = await import(pathToFileURL(path.join(outBundleDir, 'test-host.cjs')).href)
+  await verifyPhoneMessages(services.LiveClient, { ...host.default, ...host })
   await verifyLiveAttachments(services.LiveClient)
   await verifyLiveOptions(services.LiveClient)
   await verifyLivePanels(services.LiveClient)

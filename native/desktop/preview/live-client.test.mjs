@@ -297,6 +297,89 @@ export async function verifyLiveClient(LiveClient) {
   assert.deepEqual(frames, [])
 
   await verifyProgressiveAndDraftSwitching(LiveClient, project)
+  await verifyDeviceSessionSync(LiveClient, project)
+}
+
+async function verifyDeviceSessionSync(LiveClient, project) {
+  const base = {
+    id: 'source',
+    agentId: 'codex',
+    origin: 'user',
+    projectPath: project,
+    title: 'Source',
+    createdAt: 10,
+    updatedAt: 11,
+    archivedAt: null,
+    pinnedAt: null,
+    parentId: null,
+    permissionCount: 0,
+    status: 'ready',
+  }
+  const frames = []
+  const port = {
+    async request(method) {
+      switch (method) {
+        case 'projects.list':
+          return [{ path: project, name: 'Project', missing: false }]
+        case 'sessions.list':
+          return [{ ...base, id: 'removed' }]
+        case 'sessions.summary':
+          return { summary: base }
+        case 'sessions.fork': {
+          const forked = { ...base, id: 'local-fork' }
+          push(forked)
+          push({ id: 'phone', title: 'First title' })
+          push({ id: 'phone', title: 'Updated on phone', attention: 'unread' })
+          push({ id: 'gone' })
+          client.receive({ type: 'session.removed', sessionId: 'gone' })
+          push({ id: 'gone', title: 'Stale title' })
+          return forked
+        }
+        default:
+          throw new Error('Unexpected host method ' + method)
+      }
+    },
+  }
+  const client = new LiveClient(port, (frame) => frames.push(frame))
+  const push = (fields) =>
+    client.receive({ type: 'session.summary', summary: { ...base, ...fields } })
+  const start = client.start()
+  push(base)
+  client.receive({ type: 'session.removed', sessionId: 'removed' })
+  await start
+  const [catalog] = frames.splice(0)
+  assert.equal(catalog.op, 'catalog')
+  assert.deepEqual(
+    catalog.sessions.map((s) => s.id),
+    ['source'],
+  )
+
+  const data = { action: 'fork', handle: catalog.sessions[0].handle }
+  client.processLine(
+    JSON.stringify({ v: 1, op: 'service', service: 'sessions', id: 1, token: 1, data }),
+  )
+  await client.drain()
+  const reply = frames.find((f) => f.op === 'service')
+  assert.equal(reply.data.session.id, 'local-fork')
+  const added = frames.filter((f) => f.op === 'summary').map((f) => f.session)
+  assert.deepEqual(
+    added.map((s) => s.id),
+    ['phone'],
+  )
+  assert.equal(added[0].title, 'Updated on phone')
+  assert.equal(added[0].unread, true)
+  frames.length = 0
+  push({ id: 'phone', status: 'running' })
+  assert.equal(frames.shift().session.handle, added[0].handle)
+  client.receive({ type: 'session.removed', sessionId: 'phone' })
+  assert.deepEqual(frames.shift().data, { event: 'removed', key: 'phone' })
+  push({ id: 'phone' })
+  push({ id: 'draft', prepared: true })
+  push({ id: 'sub', origin: 'subagent' })
+  push({ id: 'fake', agentId: 'fake-agent' })
+  push({ id: 'archived', archivedAt: 15 })
+  assert.deepEqual(frames, [])
+  await client.close()
 }
 
 async function verifyProgressiveAndDraftSwitching(LiveClient, project) {

@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn catalog() -> Value {
+pub(super) fn load_catalog(app: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
     let row = |id: &str, title: &str, pending: bool| {
         json!({
             "id": id, "handle": id, "projectPath": PROJECT, "agentId": "codex", "title": title,
@@ -30,14 +30,29 @@ pub(super) fn catalog() -> Value {
             "status": if pending { "awaiting_permission" } else { "ready" }
         })
     };
-    json!({
-        "op": "catalog", "projects": [{"path":PROJECT,"name":"Orbit","missing":false,"git":true}],
-        "sessions":[
-            row("release","Prepare the release",false),
-            row("build","Build settings",true),
-            row("reachability","Rollout review",false)
-        ]
-    })
+    app.fixture_update(
+        json!({
+            "op": "catalog", "projects": [{"path":PROJECT,"name":"Orbit","missing":false,"git":true}],
+            "sessions":[row("release","Prepare the release",false),row("build","Build settings",true)]
+        }),
+        window,
+        cx,
+    );
+    // A phone starts a chat after the initial catalog. Later steps open it normally.
+    let draft = app.active;
+    let next = app.sessions.len();
+    for title in ["Sent from phone", "Rollout review"] {
+        app.fixture_update(
+            json!({"op":"summary","session":row("reachability",title,false)}),
+            window,
+            cx,
+        );
+        assert_eq!(app.sessions.len(), next + 1);
+        assert_eq!(app.sessions[next].live.session_key(), Some("reachability"));
+        assert_eq!(app.sessions[next].title, title);
+        assert_eq!(app.active, draft);
+        assert!(app.sessions[draft].is_draft());
+    }
 }
 
 pub(super) fn agents() -> Value {

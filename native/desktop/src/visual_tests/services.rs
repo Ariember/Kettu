@@ -58,7 +58,7 @@ pub(super) async fn exercise(
             app.open_live_project(PROJECT, cx);
             assert_eq!(app.live_reason(app.active), Some("connecting_project"));
             assert!(commands.is_empty());
-            app.fixture_update(session::catalog(), window, cx);
+            session::load_catalog(app, window, cx);
             assert!(app.live.as_ref().unwrap().agents.is_none());
             app.fixture_update(json!({"op":"agents","discovering":true,"agents":[
                 {"id":"antigravity","name":"Google Antigravity","state":"unchecked","models":[],"modes":[]}

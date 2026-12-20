@@ -22,7 +22,7 @@ import { requestsPage } from './requests'
 import { isSideOp, type SideRequest } from './side'
 import { createWorkingProject, disposeWorkingProject, type WorkingProject } from './working'
 
-export { createWorkingProject, disposeWorkingProject, ReplicaManager }
+export { AdapterPort, createWorkingProject, disposeWorkingProject, ReplicaManager, startTestHost }
 
 type QueuedRequest = Exclude<
   AdapterRequest,

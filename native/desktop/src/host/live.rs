@@ -880,10 +880,10 @@ impl Workbench {
                 self.clear_live_draft_after_submit(id, cx);
             }
             Update::Summary { session } => {
-                let Some(&id) = live.rows.get(&session.id) else {
-                    return Ok(());
-                };
-                self.update_saved_session(id, session, window, cx)?;
+                if !host.ready {
+                    return Err("unsupported_version");
+                }
+                self.upsert_session_summary(session, window, cx)?;
             }
             Update::Failure(failure) => self.live_failure(failure, window, cx)?,
             _ => return Err("unsupported_version"),

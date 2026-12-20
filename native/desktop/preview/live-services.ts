@@ -594,12 +594,18 @@ export class LiveServices {
           this.instances.set(service, instance)
         }
         const start = performance.now()
+        const finishCreation =
+          (service === 'sessions' && ownAction === 'fork') ||
+          (service === 'handoff' && ownAction === 'delegate')
+            ? this.bindings.sessionDirectory.beginCreation()
+            : undefined
         let ok = false
         try {
           const result = await instance.handle(id, token, data)
           ok = true
           if (!this.closing) this.emit({ ...header, data: result ?? null })
         } finally {
+          finishCreation?.()
           if (!this.remote)
             this.runtime?.diagnostics?.record(service, ownAction, ok, performance.now() - start)
         }
