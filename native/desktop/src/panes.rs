@@ -3,10 +3,11 @@ mod data;
 mod files;
 mod git;
 mod local_fs;
+mod markdown;
 mod terminal;
 mod widgets;
 
-pub(crate) use widgets::render_markdown_document as side_markdown;
+pub(crate) use markdown::render_embedded as side_markdown;
 
 use crate::{Page, Pane, Workbench};
 use gpui::{AnyElement, Context, FontWeight, Window, div, prelude::*, px};

@@ -18,6 +18,7 @@ gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["x11", "wayland", "font-kit"] }
 gpui-component = "=0.13.0"
 gpui-kit-assets = "=0.13.0"
+kettu-markdown = { path = "../markdown" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 psl = "2"
 pulldown-cmark = { version = "0.13", default-features = false }

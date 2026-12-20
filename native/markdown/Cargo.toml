@@ -1,0 +1,13 @@
+[package]
+name = "kettu-markdown"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Native GPUI Markdown, LaTeX, code syntax highlighting, and Mermaid renderer for Kettu"
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-component = "=0.13.0"
+pulldown-cmark = { version = "0.13", default-features = false }

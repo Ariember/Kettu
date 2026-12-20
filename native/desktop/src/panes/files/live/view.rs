@@ -1167,13 +1167,31 @@ pub(crate) fn stage(this: &Workbench, index: usize, t: Theme, cx: &mut Context<W
                 } else {
                     text.baseline.clone()
                 };
+                let image_root = local_actions
+                    .then(|| std::path::PathBuf::from(&this.panes.projects[index].key));
+                let image_dir = image_root
+                    .as_deref()
+                    .and_then(|root| root.join(path).parent().map(std::path::Path::to_path_buf));
+                let scope = preview_scope(index, path);
                 div()
                     .id(("live-markdown", index))
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .bg(t.c("bg-surface"))
                     .overflow_y_scrollbar()
-                    .child(render_markdown_document(&content, t))
+                    .child(render_file_preview(
+                        &content,
+                        FilePreviewOptions {
+                            scope,
+                            body_font: this.settings.prose_family(),
+                            mono_font: this.settings.code_family(),
+                            image_directory: image_dir.as_deref(),
+                            image_root: image_root.as_deref(),
+                        },
+                        t,
+                        cx,
+                    ))
                     .into_any_element()
             } else {
                 let gutter = GutterStyle::default()

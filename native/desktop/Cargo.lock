@@ -3686,6 +3686,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "image",
+ "kettu-markdown",
  "psl",
  "pulldown-cmark",
  "qrcode",
@@ -3705,6 +3706,15 @@ dependencies = [
  "windows 0.62.2",
  "windows-sys 0.61.2",
  "woff2-patched",
+]
+
+[[package]]
+name = "kettu-markdown"
+version = "0.1.0"
+dependencies = [
+ "gpui-component",
+ "gpui-pre",
+ "pulldown-cmark",
 ]
 
 [[package]]

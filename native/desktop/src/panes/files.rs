@@ -6,10 +6,11 @@ use super::{
     local_fs::{
         self, FsErrorKind, LocalFilePreview, LocalFolderSnapshot, LocalScanSnapshot, format_bytes,
     },
+    markdown::{FilePreviewOptions, preview_scope, render_file_preview},
     widgets::{
         DiffLayout, MONO_FONT, change_badge, file_kind_icon, file_name, icon_tool_btn,
         is_double_click, isolation_badge, line_counts, pane_btn, parent_folder, readonly_badge,
-        render_diff_hunks, render_markdown_document, segmented_pair, toggle_keyed_index,
+        render_diff_hunks, segmented_pair, toggle_keyed_index,
     },
 };
 use crate::{
@@ -1949,6 +1950,16 @@ fn render_local_file_stage(
                 format_bytes(size)
             );
             if matches!(tab.view_mode, DocViewMode::Preview) && is_markdown {
+                let image_root = this.panes.files.per_project[proj_idx]
+                    .local
+                    .as_ref()
+                    .and_then(|l| l.canonical_root.clone());
+                let image_dir = image_root.as_deref().and_then(|root| {
+                    root.join(&path_str)
+                        .parent()
+                        .map(std::path::Path::to_path_buf)
+                });
+                let scope = preview_scope(proj_idx, &path_str);
                 div()
                     .id(("local-md-preview-scroll", active_idx))
                     .flex_1()
@@ -1956,7 +1967,18 @@ fn render_local_file_stage(
                     .w_full()
                     .bg(t.c("bg-surface"))
                     .overflow_y_scrollbar()
-                    .child(render_markdown_document(&text, t))
+                    .child(render_file_preview(
+                        &text,
+                        FilePreviewOptions {
+                            scope,
+                            body_font: this.settings.prose_family(),
+                            mono_font: this.settings.code_family(),
+                            image_directory: image_dir.as_deref(),
+                            image_root: image_root.as_deref(),
+                        },
+                        t,
+                        cx,
+                    ))
                     .into_any_element()
             } else if let Some(editor) = this.panes.files.per_project[proj_idx]
                 .editors
@@ -2519,15 +2541,29 @@ fn render_synthetic_file_stage(
         );
 
     let main_content: AnyElement = match tab.view_mode {
-        DocViewMode::Preview => div()
-            .id(("md-preview-scroll", active_idx))
-            .flex_1()
-            .min_h(px(0.))
-            .w_full()
-            .bg(t.c("bg-surface"))
-            .overflow_y_scrollbar()
-            .child(render_markdown_document(&file_snapshot.current_content, t))
-            .into_any_element(),
+        DocViewMode::Preview => {
+            let scope = preview_scope(proj_idx, &path_str);
+            div()
+                .id(("md-preview-scroll", active_idx))
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .bg(t.c("bg-surface"))
+                .overflow_y_scrollbar()
+                .child(render_file_preview(
+                    &file_snapshot.current_content,
+                    FilePreviewOptions {
+                        scope,
+                        body_font: this.settings.prose_family(),
+                        mono_font: this.settings.code_family(),
+                        image_directory: None,
+                        image_root: None,
+                    },
+                    t,
+                    cx,
+                ))
+                .into_any_element()
+        }
         DocViewMode::Diff => {
             let folded = this.panes.files.per_project[proj_idx]
                 .folded_hunks

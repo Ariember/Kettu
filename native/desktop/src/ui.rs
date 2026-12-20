@@ -176,6 +176,7 @@ impl Theme {
             ThemeMode::Light
         };
         gpui_component::set_locale(self.tr("en", "zh-CN"));
+        kettu_markdown::i18n::set_language(self.zh);
         cx.set_reduce_motion(self.reduce_motion);
         Components::change(mode, None, cx);
         Components::update(cx, |theme| {
