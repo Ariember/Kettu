@@ -273,5 +273,5 @@ export function reportIssueUrl(report: { id: string; version: string; system: st
     os: report.system,
     logs: `Problem report ${report.id}`,
   })
-  return `https://github.com/KettuAI/Kettu/issues/new?${query}`
+  return `https://github.com/Ariember/Kettu/issues/new?${query}`
 }

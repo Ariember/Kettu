@@ -22,7 +22,7 @@
 set -eu
 
 downloads=https://download.kettu.sh
-github=https://github.com/KettuAI/Kettu/releases
+github=https://github.com/Ariember/Kettu/releases
 wanted=''
 channel='stable'
 service=1

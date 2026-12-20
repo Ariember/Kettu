@@ -14,7 +14,7 @@ import { signedRelease, type SignedRelease } from './signed-release'
 /** Names the one place to download releases from, laid out as GitHub's, as for install.sh. */
 export const RELEASES_ENV = 'KETTU_RELEASES_URL'
 export const DOWNLOADS = 'https://download.kettu.sh'
-export const RELEASES = 'https://github.com/KettuAI/Kettu/releases'
+export const RELEASES = 'https://github.com/Ariember/Kettu/releases'
 /** Holds the checksums `kettu update` verified, which the install script then takes as they are. */
 export const CHECKSUMS_ENV = 'KETTU_CHECKSUMS'
 /** 指向调用方预下载并校验通过的本地安装包路径，供 install.sh 本地解压安装。 */

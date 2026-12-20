@@ -98,7 +98,7 @@ function bridgeEntry(
     sha256: sha256Hex(bytes),
     urls: {
       mirror: `https://download.kettu.sh/download/v${APP_VERSION}/${asset}`,
-      github: `https://github.com/KettuAI/Kettu/releases/download/v${APP_VERSION}/${asset}`,
+      github: `https://github.com/Ariember/Kettu/releases/download/v${APP_VERSION}/${asset}`,
     },
     minProtocolVersion: 1,
     maxProtocolVersion: 1,
@@ -408,7 +408,7 @@ describe('release manifest with a build per target', () => {
       expect(entry.headless).toBe(true)
       expect(entry.sha256).toBe(sha256Hex(bytes))
       expect(entry.urls.github).toBe(
-        `https://github.com/KettuAI/Kettu/releases/download/v${APP_VERSION}/${protocolBridgeAssetName(PROTOCOL_BRIDGE_VERSION, platform!, arch!)}`,
+        `https://github.com/Ariember/Kettu/releases/download/v${APP_VERSION}/${protocolBridgeAssetName(PROTOCOL_BRIDGE_VERSION, platform!, arch!)}`,
       )
       expect(verifyEntryBinarySignature(entry.binaryName, bytes, entry.signature!, [raw])).toBe(
         true,

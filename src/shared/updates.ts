@@ -526,8 +526,8 @@ export function normalizeReleaseVersion(value: unknown): string | null {
   return RELEASE_VERSION_PATTERN.test(normalized) ? normalized : null
 }
 
-export const RELEASES_URL = 'https://github.com/KettuAI/Kettu/releases'
-export const GITHUB_RELEASES_LIST_API_URL = 'https://api.github.com/repos/KettuAI/Kettu/releases'
+export const RELEASES_URL = 'https://github.com/Ariember/Kettu/releases'
+export const GITHUB_RELEASES_LIST_API_URL = 'https://api.github.com/repos/Ariember/Kettu/releases'
 export const GITHUB_RELEASE_API_URL = `${GITHUB_RELEASES_LIST_API_URL}/tags`
 
 export function releaseUrl(version: string): string {
@@ -539,7 +539,7 @@ export function releaseUrl(version: string): string {
 export function releaseCompareUrl(fromVersion: string, toVersion: string): string {
   const from = normalizeReleaseVersion(fromVersion) ?? fromVersion.replace(/^v/i, '')
   const to = normalizeReleaseVersion(toVersion) ?? toVersion.replace(/^v/i, '')
-  return `https://github.com/KettuAI/Kettu/compare/v${encodeURIComponent(from)}...v${encodeURIComponent(to)}`
+  return `https://github.com/Ariember/Kettu/compare/v${encodeURIComponent(from)}...v${encodeURIComponent(to)}`
 }
 
 export function releaseApiUrl(version: string): string {
@@ -549,7 +549,7 @@ export function releaseApiUrl(version: string): string {
 }
 
 export function releaseIssueUrl(number: number | string): string {
-  return `https://github.com/KettuAI/Kettu/issues/${number}`
+  return `https://github.com/Ariember/Kettu/issues/${number}`
 }
 
 /** Where the in-app release notes modal was opened from, controlling header badges and footer CTAs. */

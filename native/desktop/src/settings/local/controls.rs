@@ -10,10 +10,10 @@ use crate::{
 
 pub(super) const KETTU_APP_VERSION: &str = env!("KETTU_APP_VERSION");
 pub(super) const CONTACT_EMAIL: &str = "hello@kettu.sh";
-pub(super) const SOURCE_URL: &str = "https://github.com/KettuAI/Kettu";
+pub(super) const SOURCE_URL: &str = "https://github.com/Ariember/Kettu";
 pub(super) const GITHUB_CLI_URL: &str = "https://cli.github.com";
-pub(super) const RELEASES_URL: &str = "https://github.com/KettuAI/Kettu/releases";
-pub(super) const NEW_ISSUE_URL: &str = "https://github.com/KettuAI/Kettu/issues/new/choose";
+pub(super) const RELEASES_URL: &str = "https://github.com/Ariember/Kettu/releases";
+pub(super) const NEW_ISSUE_URL: &str = "https://github.com/Ariember/Kettu/issues/new/choose";
 pub(super) const X_URL: &str = "https://x.com/KettuAI";
 pub(super) const WECHAT_URL: &str = "https://www.kettu.sh/community/";
 pub(super) const WECHAT_URL_ZH: &str = "https://www.kettu.sh/zh-CN/community/";
@@ -290,8 +290,8 @@ mod tests {
         assert_eq!(community_url(true), WECHAT_URL_ZH);
         assert_eq!(community_url(false), WECHAT_URL);
         for rejected in [
-            "http://github.com/KettuAI/Kettu",
-            "https://github.com/KettuAI/Kettu?token=secret",
+            "http://github.com/Ariember/Kettu",
+            "https://github.com/Ariember/Kettu?token=secret",
             "https://example.com/",
             "file:///etc/passwd",
             "javascript:alert(1)",

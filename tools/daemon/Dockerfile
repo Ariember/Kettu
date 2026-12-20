@@ -9,7 +9,7 @@
 FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS package
 ARG VERSION
 ARG TARGETARCH
-ARG RELEASES_URL=https://github.com/KettuAI/Kettu/releases
+ARG RELEASES_URL=https://github.com/Ariember/Kettu/releases
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl \
   && rm -rf /var/lib/apt/lists/*

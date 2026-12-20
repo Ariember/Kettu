@@ -964,7 +964,7 @@ if (import.meta.main) {
   const version = (process.env.RELEASE_VERSION || process.argv[2] || '').replace(/^v/, '')
   // 优先读取 SOURCE_GITHUB_REPO，避免 GitHub Actions 强行将只读内置变量 GITHUB_REPOSITORY 覆盖为当前仓库
   const githubRepo =
-    process.env.SOURCE_GITHUB_REPO || process.env.GITHUB_REPOSITORY || 'KettuAI/Kettu'
+    process.env.SOURCE_GITHUB_REPO || process.env.GITHUB_REPOSITORY || 'Ariember/Kettu'
   const githubToken = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || ''
   const cnbRepo = process.env.CNB_REPO || ''
   const cnbToken = process.env.CNB_TOKEN || ''

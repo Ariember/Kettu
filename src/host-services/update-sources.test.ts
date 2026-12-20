@@ -42,7 +42,7 @@ const LIST = {
   serial: 3,
   sources: [
     { id: 'kettu', url: 'https://download.kettu.sh' },
-    { id: 'github', url: 'https://github.com/KettuAI/Kettu/releases' },
+    { id: 'github', url: 'https://github.com/Ariember/Kettu/releases' },
   ],
   connectTimeoutSeconds: 10,
   stallSeconds: 15,
@@ -169,7 +169,7 @@ describe('the source list', () => {
     const first = read({
       ...LIST,
       sources: [
-        { id: 'gh', url: 'https://github.com/KettuAI/Kettu/releases' },
+        { id: 'gh', url: 'https://github.com/Ariember/Kettu/releases' },
         { id: 'kettu', url: 'https://download.kettu.sh' },
         { id: 'vps', url: 'https://mirror.example.com/kettu' },
       ],

@@ -50,7 +50,7 @@ export function safeReleaseHtmlUrl(value: unknown, version: string): string {
     parsed.hostname !== 'github.com' ||
     parsed.username ||
     parsed.password ||
-    !parsed.pathname.startsWith('/KettuAI/Kettu/releases/')
+    !parsed.pathname.startsWith('/Ariember/Kettu/releases/')
   ) {
     return releaseUrl(version)
   }

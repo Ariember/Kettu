@@ -158,8 +158,8 @@ impl Workbench {
         let prompt = window.prompt(
             PromptLevel::Info,
             t.tr(
-                "Star KettuAI/Kettu on GitHub?",
-                "在 GitHub 上给 KettuAI/Kettu 点 Star？",
+                "Star Ariember/Kettu on GitHub?",
+                "在 GitHub 上给 Ariember/Kettu 点 Star？",
             ),
             Some(t.tr(
                 "Use the signed-in GitHub CLI account on this computer.",
@@ -200,13 +200,13 @@ impl Workbench {
         let disabled = done || state.pending.is_some();
         let hint = if browser || state.snapshot.is_none_or(|s| s.gh != Some(true)) {
             t.tr(
-                "Opens KettuAI/Kettu on GitHub in your browser",
-                "在浏览器里打开 GitHub 上的 KettuAI/Kettu",
+                "Opens Ariember/Kettu on GitHub in your browser",
+                "在浏览器里打开 GitHub 上的 Ariember/Kettu",
             )
         } else {
             t.tr(
-                "Stars KettuAI/Kettu with your GitHub CLI, without opening the browser",
-                "用这台电脑上的 GitHub CLI 给 KettuAI/Kettu 点 Star，不会打开浏览器",
+                "Stars Ariember/Kettu with your GitHub CLI, without opening the browser",
+                "用这台电脑上的 GitHub CLI 给 Ariember/Kettu 点 Star，不会打开浏览器",
             )
         };
         let label = if busy {

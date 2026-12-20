@@ -3,7 +3,7 @@
 
 import { GH_TIMEOUT_MS, type Exec } from './exec'
 
-export const KETTU_REPOSITORY = 'KettuAI/Kettu'
+export const KETTU_REPOSITORY = 'Ariember/Kettu'
 
 export const STAR_CHECK_ARGS: readonly string[] = ['api', `user/starred/${KETTU_REPOSITORY}`]
 export const STAR_ARGS: readonly string[] = [

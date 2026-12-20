@@ -89,7 +89,7 @@ try {
   assert.equal(zh.highlight.title, '本地工作区')
   assert.equal(zh.items[0].area, '设置')
   assert.equal(zh.stale, false)
-  assert.deepEqual(calls, ['https://api.github.com/repos/KettuAI/Kettu/releases/tags/v1.0.1'])
+  assert.deepEqual(calls, ['https://api.github.com/repos/Ariember/Kettu/releases/tags/v1.0.1'])
   const offline = new InstalledReleaseNotes(profile, {}, '1.0.1', async () => {
     throw new Error('private-canary')
   })

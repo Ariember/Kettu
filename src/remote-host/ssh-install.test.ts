@@ -23,7 +23,7 @@ const release = keyPair()
 const stranger = keyPair()
 
 const DOWNLOADS = 'https://download.kettu.sh'
-const GITHUB = 'https://github.com/KettuAI/Kettu/releases'
+const GITHUB = 'https://github.com/Ariember/Kettu/releases'
 
 const SUMS = `${'c'.repeat(64)}  kettu-daemon-linux-x64.tar.gz\n`
 const signed = (key = release.privateKey) =>

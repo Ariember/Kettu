@@ -26,7 +26,7 @@ export const PROTOCOL_BRIDGE_TARGETS = /** @type {const} */ ([
   ['win32', 'x64'],
 ])
 export const DOWNLOADS_BASE_URL = 'https://download.kettu.sh'
-export const GITHUB_RELEASES_BASE_URL = 'https://github.com/KettuAI/Kettu/releases'
+export const GITHUB_RELEASES_BASE_URL = 'https://github.com/Ariember/Kettu/releases'
 const DEFAULT_SIGNING_IDENTITY = 'KettuAI · Team 5PY8L3B2PV'
 const SAFE_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/
 

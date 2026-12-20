@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const VERSION: &str = env!("KETTU_APP_VERSION");
-const REPO: &str = "https://github.com/KettuAI/Kettu";
+const REPO: &str = "https://github.com/Ariember/Kettu";
 
 #[derive(Deserialize)]
 struct Highlight {
@@ -572,12 +572,12 @@ mod tests {
         ] {
             assert_eq!(
                 release_link(invalid),
-                "https://github.com/KettuAI/Kettu/releases"
+                "https://github.com/Ariember/Kettu/releases"
             );
         }
         assert_eq!(
             release_link("v1.2.0-beta.1"),
-            "https://github.com/KettuAI/Kettu/releases/tag/v1.2.0-beta.1"
+            "https://github.com/Ariember/Kettu/releases/tag/v1.2.0-beta.1"
         );
     }
 

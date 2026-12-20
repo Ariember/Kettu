@@ -1396,8 +1396,8 @@ impl Workbench {
                     .active(|s| s.bg(t.c("bg-selected")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let msg = this.theme.tr(
-                            "Isolated preview mode: external browser and GitHub CLI actions are disabled (github.com/KettuAI/Kettu).",
-                            "隔离预览模式：不启动外部浏览器或 GitHub CLI 操作（github.com/KettuAI/Kettu）。",
+                            "Isolated preview mode: external browser and GitHub CLI actions are disabled (github.com/Ariember/Kettu).",
+                            "隔离预览模式：不启动外部浏览器或 GitHub CLI 操作（github.com/Ariember/Kettu）。",
                         );
                         this.notice(msg, cx);
                     }))
