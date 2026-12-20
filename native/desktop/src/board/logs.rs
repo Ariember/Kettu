@@ -386,7 +386,7 @@ impl Workbench {
         &mut self,
         width: f32,
         height: f32,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
@@ -486,13 +486,8 @@ impl Workbench {
                         )
                         .child(title(t.tr("Command Runs", "命令运行记录"), t))
                         .child(
-                            icon_button(
+                            trigger(
                                 "log-toggle-list",
-                                if list_open {
-                                    "ArrowUp01Icon"
-                                } else {
-                                    "ArrowDown01Icon"
-                                },
                                 if list_open {
                                     t.tr("Collapse list", "收起列表")
                                 } else {
@@ -500,6 +495,17 @@ impl Workbench {
                                 },
                                 t,
                             )
+                            .aria_expanded(list_open)
+                            .size(px(24.))
+                            .justify_center()
+                            .flex_none()
+                            .child(crate::ui::chevron_down_up(
+                                "log-toggle-list-chev",
+                                list_open,
+                                14.,
+                                t.c("text-tertiary"),
+                                t,
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(log) = &mut this.board.logs {
                                     log.list_open = !log.list_open;
@@ -508,89 +514,102 @@ impl Workbench {
                             })),
                         ),
                 );
-        if list_open {
-            let mut filters = row()
-                .w_full()
-                .flex_none()
-                .px(px(10.))
-                .pb(px(5.))
-                .gap(px(4.));
-            for (i, (choice, label)) in [
-                (Filter::All, t.tr("All", "全部")),
-                (Filter::Live, t.tr("Live", "运行中")),
-                (Filter::Failed, t.tr("Failed", "失败")),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                filters = filters.child(
-                    trigger(("log-filter", i), label, t)
-                        .px(px(9.))
-                        .py(px(4.))
-                        .when(filter == choice, |d| d.bg(t.c("bg-selected")))
-                        .child(hint(label, t).text_color(if filter == choice {
-                            t.c("text-primary")
-                        } else {
-                            t.c("text-tertiary")
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(log) = &mut this.board.logs {
-                                log.filter = choice;
-                                log.invalidate_runs();
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
-            root = root.child(filters);
-            if !runs.is_empty() {
-                let h = (runs.len() as f32 * (t.ui + 17.)).min(height * 0.22);
-                let weak = cx.weak_entity();
-                let run_list = uniform_list("board-log-runs", runs.len(), move |range, _, _| {
-                    range
-                        .map(|index| {
-                            let run = &runs[index];
-                            let target = run.target.clone();
-                            let weak = weak.clone();
-                            let label = title_for_command(&run.command);
-                            trigger(("board-run", index), label.clone(), t)
-                                .h(px(t.ui + 17.))
-                                .w_full()
-                                .px(px(9.))
-                                .gap(px(6.))
-                                .when(selected_target == target, |d| d.bg(t.c("bg-selected")))
-                                .child(icon(command_icon(run.kind), 13., t.c("text-tertiary")))
-                                .child(title(label, t))
-                                .child(state_pill(run.state, t))
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        if let Some(log) = &mut this.board.logs {
-                                            log.select(target.clone());
-                                        }
-                                        if let LogTarget::Background(task_id) = &target {
-                                            this.request_board_task_output(
-                                                active,
-                                                task_id.clone(),
-                                                None,
-                                                false,
-                                                cx,
-                                            );
-                                        }
-                                        cx.notify();
-                                    });
+        if let Some(list_body) =
+            crate::ui::disclosure_opt("board-log-list", list_open, t, window, cx, |_, cx| {
+                let mut block = col().w_full().flex_none();
+                let mut filters = row()
+                    .w_full()
+                    .flex_none()
+                    .px(px(10.))
+                    .pb(px(5.))
+                    .gap(px(4.));
+                for (i, (choice, label)) in [
+                    (Filter::All, t.tr("All", "全部")),
+                    (Filter::Live, t.tr("Live", "运行中")),
+                    (Filter::Failed, t.tr("Failed", "失败")),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    filters = filters.child(
+                        trigger(("log-filter", i), label, t)
+                            .px(px(9.))
+                            .py(px(4.))
+                            .when(filter == choice, |d| d.bg(t.c("bg-selected")))
+                            .child(hint(label, t).text_color(if filter == choice {
+                                t.c("text-primary")
+                            } else {
+                                t.c("text-tertiary")
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(log) = &mut this.board.logs {
+                                    log.filter = choice;
+                                    log.invalidate_runs();
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                block = block.child(filters);
+                if !runs.is_empty() {
+                    let h = (runs.len() as f32 * (t.ui + 17.)).min(height * 0.22);
+                    let weak = cx.weak_entity();
+                    let run_list =
+                        uniform_list("board-log-runs", runs.len(), move |range, _, _| {
+                            range
+                                .map(|index| {
+                                    let run = &runs[index];
+                                    let target = run.target.clone();
+                                    let weak = weak.clone();
+                                    let label = title_for_command(&run.command);
+                                    trigger(("board-run", index), label.clone(), t)
+                                        .h(px(t.ui + 17.))
+                                        .w_full()
+                                        .px(px(9.))
+                                        .gap(px(6.))
+                                        .when(selected_target == target, |d| {
+                                            d.bg(t.c("bg-selected"))
+                                        })
+                                        .child(icon(
+                                            command_icon(run.kind),
+                                            13.,
+                                            t.c("text-tertiary"),
+                                        ))
+                                        .child(title(label, t))
+                                        .child(state_pill(run.state, t))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                if let Some(log) = &mut this.board.logs {
+                                                    log.select(target.clone());
+                                                }
+                                                if let LogTarget::Background(task_id) = &target {
+                                                    this.request_board_task_output(
+                                                        active,
+                                                        task_id.clone(),
+                                                        None,
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
                                 })
-                        })
-                        .collect::<Vec<_>>()
-                });
-                root = root.child(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .px(px(6.))
-                        .pb(px(5.))
-                        .child(run_list.h(px(h)).w_full()),
-                );
-            }
+                                .collect::<Vec<_>>()
+                        });
+                    block = block.child(
+                        div()
+                            .w_full()
+                            .flex_none()
+                            .px(px(6.))
+                            .pb(px(5.))
+                            .child(run_list.h(px(h)).w_full()),
+                    );
+                }
+                block.into_any_element()
+            })
+        {
+            root = root.child(list_body);
         }
         let Some(run) = selected else {
             return root
@@ -665,14 +684,12 @@ impl Workbench {
                         .when(expanded, |d| d.max_h(px(92.)).overflow_y_scroll())
                         .child(run.command.clone()),
                 )
-                .child(icon(
-                    if expanded {
-                        "ArrowUp01Icon"
-                    } else {
-                        "ArrowDown01Icon"
-                    },
+                .child(crate::ui::chevron_down_up(
+                    "log-expand-command-chev",
+                    expanded,
                     12.,
                     t.c("text-tertiary"),
+                    t,
                 ))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(log) = &mut this.board.logs {

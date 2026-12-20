@@ -1311,14 +1311,12 @@ impl Workbench {
                             this.pages.artifacts.trash_open = !this.pages.artifacts.trash_open;
                             cx.notify();
                         }))
-                        .child(icon(
-                            if open {
-                                "ArrowDown01Icon"
-                            } else {
-                                "ArrowRight01Icon"
-                            },
+                        .child(crate::ui::chevron(
+                            "arts-trash-chev",
+                            open,
                             14.0,
                             t.c("text-tertiary"),
+                            t,
                         ))
                         .child(
                             div()

@@ -806,9 +806,9 @@ impl Workbench {
             .hover(move |s| s.bg(hover_bg))
             .tooltip(move |window, cx| Tooltip::new(toggle_tip.clone()).build(window, cx))
             .on_hover(cx.listener(|this, &over, _, cx| this.hover_sidebar_toggle(over, cx)))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                 this.sidebar.close_popups();
-                this.toggle_sidebar(cx);
+                this.toggle_sidebar_with_pointer(matches!(event, ClickEvent::Mouse(_)), cx);
             }))
             .child(icon("SidebarLeftIcon", 16., muted))
             .when_some(badge_color, |el, color| {
@@ -932,6 +932,16 @@ impl Workbench {
 
     pub(crate) fn render_sidebar(
         &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.render_sidebar_with_chrome(self.sidebar.peek.visible() && !IS_MAC, false, window, cx)
+    }
+
+    pub(crate) fn render_sidebar_with_chrome(
+        &self,
+        hide_top_bar: bool,
+        hide_corner: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1085,7 +1095,7 @@ impl Workbench {
         } else if self.sidebar.activity_view {
             self.append_activity_view(scroller, &sidebar_data, m, &mut child_ix, cx)
         } else {
-            self.append_projects_view(scroller, &sidebar_data, m, &mut child_ix, cx)
+            self.append_projects_view(scroller, &sidebar_data, m, &mut child_ix, window, cx)
         };
 
         let resolved_plan_ring = if remote_workspace {
@@ -1108,8 +1118,8 @@ impl Workbench {
             .children(self.settings.theme_background("sidebar", t, 0.))
             .text_size(px(t.ui))
             .text_color(t.c("shell-row"))
-            .when(!self.sidebar.peek.visible() || IS_MAC, |el| {
-                el.child(self.render_sidebar_top_bar(total_stats, m, cx))
+            .when(!hide_top_bar, |el| {
+                el.child(self.render_sidebar_top_bar(total_stats, hide_corner, m, cx))
             })
             .child(self.render_host_switcher(m, cx))
             .child(scroller)
@@ -1142,6 +1152,7 @@ impl Workbench {
     fn render_sidebar_top_bar(
         &self,
         stats: FolderStats,
+        hide_corner: bool,
         m: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1168,7 +1179,8 @@ impl Workbench {
             .contains(&crate::settings::ToolbarItem::Activity)
             .then_some(dot_color)
             .flatten();
-        let show_corner = !self.layout.drawer || crate::shell::narrow::drawer_shows_corner(IS_MAC);
+        let show_corner = !hide_corner
+            && (!self.layout.drawer || crate::shell::narrow::drawer_shows_corner(IS_MAC));
         row()
             .w_full()
             .h(m.snap(TOP_BAR_H))
@@ -1404,6 +1416,7 @@ impl Workbench {
         data: &SidebarData<'_>,
         m: Metrics,
         child_ix: &mut usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let real_indices = data.real_indices;
@@ -1417,7 +1430,7 @@ impl Workbench {
         }
 
         if self.live.is_some() && !self.is_remote_workspace() {
-            scroller = self.append_bot_group(scroller, m, child_ix, cx);
+            scroller = self.append_bot_group(scroller, m, child_ix, window, cx);
         }
         if self.live.is_none() {
             let bots_active = self.page == Page::Bots;
@@ -1598,12 +1611,13 @@ impl Workbench {
                                     .child(t.tr("Pinned", "已置顶")),
                             )
                             .when(!pinned_open || pinned_hovered, |el| {
-                                let arrow = if pinned_open {
-                                    "ArrowDown01Icon"
-                                } else {
-                                    "ArrowRight01Icon"
-                                };
-                                el.child(icon(arrow, 12., t.c("shell-faint")))
+                                el.child(crate::ui::chevron(
+                                    "section-pinned-chev",
+                                    pinned_open,
+                                    12.,
+                                    t.c("shell-faint"),
+                                    t,
+                                ))
                             }),
                     )
                     .when(
@@ -1677,52 +1691,66 @@ impl Workbench {
             );
             *child_ix += 1;
 
-            if pinned_open {
-                for proj_key in pinned_projects {
-                    scroller = self.append_project_folder(
-                        scroller,
-                        proj_key,
-                        self.live.is_none(),
-                        data,
-                        child_ix,
-                        cx,
-                    );
-                }
-                let hierarchy = self.sidebar.hierarchy.borrow();
-                for &idx in &pinned_sessions {
-                    let child_mode = self.session_sort_for_project(&self.sessions[idx].project);
-                    scroller = self.append_session_tree(
-                        scroller,
-                        idx,
-                        "pinned",
-                        false,
-                        0,
-                        None,
-                        child_mode,
-                        active_real_chat_idx,
-                        &hierarchy,
-                        m,
-                        child_ix,
-                        cx,
-                    );
-                }
-                let active_task_id = self.active_sidebar_task_id();
-                for task in pinned_tasks {
-                    let is_active = active_task_id == Some(task.id);
-                    self.record_row_scroll(is_active, *child_ix);
-                    *child_ix += 1;
-                    scroller = scroller.child(self.render_sidebar_task_row(
-                        tasks::TaskRowParams {
-                            task,
-                            scope: "pinned",
-                            indented: false,
-                            subtitle: None,
-                            is_active,
+            let pinned_target_ix = *child_ix;
+            if let Some(body) = crate::ui::disclosure_opt(
+                "section-pinned-body",
+                pinned_open,
+                t,
+                window,
+                cx,
+                |window, cx| {
+                    let mut inner = col().id("section-pinned-inner").w_full();
+                    for proj_key in pinned_projects {
+                        inner = self.append_project_folder(
+                            inner,
+                            proj_key,
+                            self.live.is_none(),
+                            data,
+                            &mut { pinned_target_ix },
+                            window,
+                            cx,
+                        );
+                    }
+                    let hierarchy = self.sidebar.hierarchy.borrow();
+                    for &idx in &pinned_sessions {
+                        let child_mode = self.session_sort_for_project(&self.sessions[idx].project);
+                        inner = self.append_session_tree(
+                            inner,
+                            idx,
+                            "pinned",
+                            false,
+                            0,
+                            None,
+                            child_mode,
+                            active_real_chat_idx,
+                            &hierarchy,
                             m,
-                        },
-                        cx,
-                    ));
-                }
+                            &mut { pinned_target_ix },
+                            window,
+                            cx,
+                        );
+                    }
+                    let active_task_id = self.active_sidebar_task_id();
+                    for task in pinned_tasks {
+                        let is_active = active_task_id == Some(task.id);
+                        self.record_row_scroll(is_active, pinned_target_ix);
+                        inner = inner.child(self.render_sidebar_task_row(
+                            tasks::TaskRowParams {
+                                task,
+                                scope: "pinned",
+                                indented: false,
+                                subtitle: None,
+                                is_active,
+                                m,
+                            },
+                            cx,
+                        ));
+                    }
+                    inner.into_any_element()
+                },
+            ) {
+                scroller = scroller.child(body);
+                *child_ix += 1;
             }
         }
 
@@ -1905,6 +1933,7 @@ impl Workbench {
                     &section.projects,
                     data,
                     child_ix,
+                    window,
                     cx,
                 );
             }
@@ -1920,8 +1949,9 @@ impl Workbench {
                 );
                 *child_ix += 1;
                 for proj_key in partitioned.ungrouped {
-                    scroller =
-                        self.append_project_folder(scroller, proj_key, false, data, child_ix, cx);
+                    scroller = self.append_project_folder(
+                        scroller, proj_key, false, data, child_ix, window, cx,
+                    );
                 }
             }
         } else if unpinned_projects.is_empty() {
@@ -1938,8 +1968,8 @@ impl Workbench {
             *child_ix += 1;
         } else {
             for proj_key in unpinned_projects {
-                scroller =
-                    self.append_project_folder(scroller, proj_key, false, data, child_ix, cx);
+                scroller = self
+                    .append_project_folder(scroller, proj_key, false, data, child_ix, window, cx);
             }
         }
         scroller = self.append_archived_projects_link(scroller, m, child_ix, cx);
@@ -1974,6 +2004,7 @@ impl Workbench {
         hierarchy: &children::SessionHierarchy,
         m: Metrics,
         child_ix: &mut usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let mut kids = hierarchy.children_of(idx).to_vec();
@@ -2008,33 +2039,52 @@ impl Workbench {
         scroller = scroller
             .child(self.render_session_row(idx, scope, indent, None, is_active, tree, m, cx));
 
-        if expanded {
-            let last = kids.len().saturating_sub(1);
-            for (pos, child_id) in kids.into_iter().enumerate() {
-                let child_branch = if pos == last {
-                    TreeBranch::Last
-                } else {
-                    TreeBranch::Middle
-                };
-                scroller = self.append_session_tree(
-                    scroller,
-                    child_id,
-                    scope,
-                    indent,
-                    depth + 1,
-                    Some(child_branch),
-                    child_sort_mode,
-                    active_real_chat_idx,
-                    hierarchy,
-                    m,
-                    child_ix,
-                    cx,
-                );
+        if has_children {
+            let kids_target_ix = *child_ix;
+            if let Some(body) = crate::ui::disclosure_opt(
+                SharedString::from(format!("sess-kids:{scope}:{idx}")),
+                expanded,
+                self.theme,
+                window,
+                cx,
+                |window, cx| {
+                    let mut inner = col()
+                        .id(SharedString::from(format!("sess-kids-inner:{scope}:{idx}")))
+                        .w_full();
+                    let last = kids.len().saturating_sub(1);
+                    for (pos, child_id) in kids.into_iter().enumerate() {
+                        let child_branch = if pos == last {
+                            TreeBranch::Last
+                        } else {
+                            TreeBranch::Middle
+                        };
+                        inner = self.append_session_tree(
+                            inner,
+                            child_id,
+                            scope,
+                            indent,
+                            depth + 1,
+                            Some(child_branch),
+                            child_sort_mode,
+                            active_real_chat_idx,
+                            hierarchy,
+                            m,
+                            &mut { kids_target_ix },
+                            window,
+                            cx,
+                        );
+                    }
+                    inner.into_any_element()
+                },
+            ) {
+                scroller = scroller.child(body);
+                *child_ix += 1;
             }
         }
         scroller
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append_project_folder(
         &self,
         mut scroller: Stateful<Div>,
@@ -2042,6 +2092,7 @@ impl Workbench {
         include_pinned: bool,
         data: &SidebarData<'_>,
         child_ix: &mut usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let real_indices = data.real_indices;
@@ -2151,8 +2202,13 @@ impl Workbench {
                                 .child(t.tr("Saving…", "保存中…")))
                         })
                         .when(!open || show_tools, |el| {
-                            let arrow = if open { "ArrowDown01Icon" } else { "ArrowRight01Icon" };
-                            el.child(div().ml(px(-4.)).flex_shrink_0().child(icon(arrow, 12.5, t.c("shell-faint"))))
+                            el.child(div().ml(px(-4.)).flex_shrink_0().child(crate::ui::chevron(
+                                SharedString::from(format!("folder-chev:{project_key}")),
+                                open,
+                                12.5,
+                                t.c("shell-faint"),
+                                t,
+                            )))
                         }),
                 )
                 .when(show_tools, |el| {
@@ -2224,103 +2280,125 @@ impl Workbench {
         scroller =
             self.append_project_archive_confirm_if_active(scroller, project_key, child_ix, cx);
 
-        if open && self.is_authorized_live_project(project_key) {
-            let active_task_id = self.active_sidebar_task_id();
-            let folder_tasks = rows::project_tasks(data.live_tasks, project_key, true, mode);
-            for task in folder_tasks {
-                let is_active = active_task_id == Some(task.id);
-                self.record_row_scroll(is_active, *child_ix);
-                *child_ix += 1;
-                scroller = scroller.child(self.render_sidebar_task_row(
-                    tasks::TaskRowParams {
-                        task,
-                        scope: "project",
-                        indented: true,
-                        subtitle: None,
-                        is_active,
-                        m,
-                    },
-                    cx,
-                ));
-            }
-        }
+        let folder_target_ix = *child_ix;
+        let has_folder_tasks = self.is_authorized_live_project(project_key);
+        if (has_folder_tasks || !folder_sessions.is_empty())
+            && let Some(body) = crate::ui::disclosure_opt(
+                SharedString::from(format!("folder-body:{project_key}")),
+                open,
+                t,
+                window,
+                cx,
+                |window, cx| {
+                    let mut inner = col()
+                        .id(SharedString::from(format!("folder-inner:{project_key}")))
+                        .w_full();
+                    if has_folder_tasks {
+                        let active_task_id = self.active_sidebar_task_id();
+                        let folder_tasks =
+                            rows::project_tasks(data.live_tasks, project_key, true, mode);
+                        for task in folder_tasks {
+                            let is_active = active_task_id == Some(task.id);
+                            self.record_row_scroll(is_active, folder_target_ix);
+                            inner = inner.child(self.render_sidebar_task_row(
+                                tasks::TaskRowParams {
+                                    task,
+                                    scope: "project",
+                                    indented: true,
+                                    subtitle: None,
+                                    is_active,
+                                    m,
+                                },
+                                cx,
+                            ));
+                        }
+                    }
 
-        if open && !folder_sessions.is_empty() {
-            let all_shown = self.sidebar.expanded_all_rows.contains(project_key);
-            let total = folder_sessions.len();
-            if !all_shown && total > rows::ROWS_SHOWN {
-                rows::limit_rows_keeping(
-                    &mut folder_sessions,
-                    &self.sessions,
-                    active_real_chat_idx,
-                    |id| {
-                        active_real_chat_idx
-                            .is_some_and(|active| hierarchy.contains_descendant(id, active))
-                            || {
-                                let ds = hierarchy.stats_of(id);
-                                ds.has_active() || ds.has_draft
-                            }
-                    },
-                );
-            }
-            let hidden = total - folder_sessions.len();
+                    if !folder_sessions.is_empty() {
+                        let all_shown = self.sidebar.expanded_all_rows.contains(project_key);
+                        let total = folder_sessions.len();
+                        if !all_shown && total > rows::ROWS_SHOWN {
+                            rows::limit_rows_keeping(
+                                &mut folder_sessions,
+                                &self.sessions,
+                                active_real_chat_idx,
+                                |id| {
+                                    active_real_chat_idx.is_some_and(|active| {
+                                        hierarchy.contains_descendant(id, active)
+                                    }) || {
+                                        let ds = hierarchy.stats_of(id);
+                                        ds.has_active() || ds.has_draft
+                                    }
+                                },
+                            );
+                        }
+                        let hidden = total - folder_sessions.len();
 
-            for idx in folder_sessions {
-                scroller = self.append_session_tree(
-                    scroller,
-                    idx,
-                    "project",
-                    true,
-                    0,
-                    None,
-                    mode,
-                    active_real_chat_idx,
-                    &hierarchy,
-                    m,
-                    child_ix,
-                    cx,
-                );
-            }
+                        for idx in folder_sessions {
+                            inner = self.append_session_tree(
+                                inner,
+                                idx,
+                                "project",
+                                true,
+                                0,
+                                None,
+                                mode,
+                                active_real_chat_idx,
+                                &hierarchy,
+                                m,
+                                &mut { folder_target_ix },
+                                window,
+                                cx,
+                            );
+                        }
 
-            if hidden > 0 || (all_shown && total > rows::ROWS_SHOWN) {
-                let more_label = if all_shown {
-                    t.tr("Show less", "收起").to_string()
-                } else if t.zh {
-                    format!("再显示 {hidden} 个")
-                } else {
-                    format!("Show {hidden} more")
-                };
-                *child_ix += 1;
-                scroller = scroller.child(
-                    row()
-                        .id(SharedString::from(format!(
-                            "folder-show-more:{project_key}"
-                        )))
-                        .w_full()
-                        .h(m.row_h)
-                        .mt(m.nav_gap)
-                        .pl(m.indent_pad)
-                        .pr(m.row_pad)
-                        .rounded(px(crate::settings::themes::radius(
-                            "sidebar-item-radius",
-                            ROW_RADIUS,
-                        )))
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                        .text_color(t.c("shell-muted"))
-                        .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.sidebar.expanded_all_rows.remove(&proj) {
-                                this.sidebar.expanded_all_rows.insert(proj.clone());
-                            }
-                            cx.notify();
-                        }))
-                        .child(div().min_w_0().truncate().child(more_label)),
-                );
-            }
+                        if hidden > 0 || (all_shown && total > rows::ROWS_SHOWN) {
+                            let more_label = if all_shown {
+                                t.tr("Show less", "收起").to_string()
+                            } else if t.zh {
+                                format!("再显示 {hidden} 个")
+                            } else {
+                                format!("Show {hidden} more")
+                            };
+                            inner = inner.child(
+                                row()
+                                    .id(SharedString::from(format!(
+                                        "folder-show-more:{project_key}"
+                                    )))
+                                    .w_full()
+                                    .h(m.row_h)
+                                    .mt(m.nav_gap)
+                                    .pl(m.indent_pad)
+                                    .pr(m.row_pad)
+                                    .rounded(px(crate::settings::themes::radius(
+                                        "sidebar-item-radius",
+                                        ROW_RADIUS,
+                                    )))
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                    .text_color(t.c("shell-muted"))
+                                    .hover(|s| {
+                                        s.bg(t.c("shell-hover")).text_color(t.c("shell-ink"))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.sidebar.expanded_all_rows.remove(&proj) {
+                                            this.sidebar.expanded_all_rows.insert(proj.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(div().min_w_0().truncate().child(more_label)),
+                            );
+                        }
+                    }
+                    inner.into_any_element()
+                },
+            )
+        {
+            scroller = scroller.child(body);
+            *child_ix += 1;
         }
         scroller
     }
@@ -2425,11 +2503,6 @@ impl Workbench {
             t.tr("Collapse child sessions", "收起子会话")
         } else {
             t.tr("Expand child sessions", "展开子会话")
-        };
-        let toggle_arrow = if tree.expanded {
-            "ArrowDown01Icon"
-        } else {
-            "ArrowRight01Icon"
         };
 
         let base_pl = if indent { INDENT_PAD } else { ROW_PAD };
@@ -2540,7 +2613,13 @@ impl Workbench {
                                 cx.notify();
                             }
                         }))
-                        .child(icon(toggle_arrow, 12., t.c("shell-faint"))),
+                        .child(crate::ui::chevron(
+                            SharedString::from(format!("sess-chev:{scope}:{index}")),
+                            tree.expanded,
+                            12.,
+                            t.c("shell-faint"),
+                            t,
+                        )),
                 )
             })
             .child(
@@ -2700,7 +2779,13 @@ impl Workbench {
                             }
                         }))
                         .child(tree.child_count.to_string())
-                        .child(icon(toggle_arrow, 11., t.c("shell-faint"))),
+                        .child(crate::ui::chevron(
+                            SharedString::from(format!("sess-inline-chev:{scope}:{index}")),
+                            tree.expanded,
+                            11.,
+                            t.c("shell-faint"),
+                            t,
+                        )),
                 )
             })
             .when_some(abnormal_wt.filter(|_| !renaming), |el, badge| {

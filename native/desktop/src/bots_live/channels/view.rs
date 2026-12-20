@@ -1,5 +1,4 @@
 use super::*;
-use crate::ui::icon;
 
 fn form(this: &Workbench, channel: &Channel, editor: &Editor, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
@@ -457,19 +456,20 @@ impl Workbench {
                     }))
                     .child(div().flex_1().truncate().child(channel.title.clone()))
                     .child(note(t, channel_state_label(&channel.state, t)))
-                    .child(icon(
-                        if expanded {
-                            "ArrowDown01Icon"
-                        } else {
-                            "ArrowRight01Icon"
-                        },
+                    .child(crate::ui::chevron(
+                        ("bot-channel-chev", index),
+                        expanded,
                         14.,
                         t.c("shell-muted"),
+                        t,
                     )),
             );
-            if expanded {
-                body = body.child(connections(self, view, index, cx));
-            }
+            body = body.child(crate::ui::disclosure_enter(
+                ("bot-channel-body", index),
+                expanded,
+                t,
+                expanded.then(|| connections(self, view, index, cx).into_any_element()),
+            ));
         }
         body
     }

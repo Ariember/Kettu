@@ -1,3 +1,7 @@
+mod disclosure;
+
+pub(crate) use disclosure::{chevron, chevron_down_up, disclosure_enter, disclosure_opt};
+
 use gpui::{
     App, AssetSource, Div, Hsla, SharedString, Svg, WindowAppearance, div, prelude::*, px, rgba,
     svg,

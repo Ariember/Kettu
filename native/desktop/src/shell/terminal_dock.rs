@@ -168,6 +168,7 @@ impl Workbench {
         &mut self,
         width: f32,
         height: f32,
+        dock_surface: crate::shell::glide::RevealSurface,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -175,10 +176,36 @@ impl Workbench {
             DRAG_GRAB.set(None);
             return self.session_area(width, height, window, cx);
         };
-        let top = self.session_area(width, split.top_height, window, cx);
-        let divider = self.bottom_terminal_divider(split, cx);
+        let progress = dock_surface.progress.clamp(0., 1.);
+        let visible_dock_h = (split.dock_height * progress).round();
+        let visible_gap_h = (DOCK_GAP * progress).round();
+        let visible_top_h = (height - visible_dock_h - visible_gap_h).max(0.);
+        let top = self.session_area(width, visible_top_h, window, cx);
         let dock = self.render_bottom_terminal_sheet(width, split.dock_height, window, cx);
 
+        if !dock_surface.moving {
+            let divider = self.bottom_terminal_divider(split, cx);
+            return col()
+                .id("main-bottom-terminal-split")
+                .w(px(width))
+                .h(px(height))
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(width))
+                        .h(px(split.top_height))
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(top),
+                )
+                .child(divider)
+                .child(dock)
+                .into_any_element();
+        }
+
+        let slide_y = 12. * (1. - progress);
         col()
             .id("main-bottom-terminal-split")
             .w(px(width))
@@ -189,13 +216,33 @@ impl Workbench {
             .child(
                 div()
                     .w(px(width))
-                    .h(px(split.top_height))
+                    .h(px(visible_top_h))
                     .min_h_0()
                     .overflow_hidden()
                     .child(top),
             )
-            .child(divider)
-            .child(dock)
+            .when(visible_gap_h > 0., |el| {
+                el.child(div().w(px(width)).h(px(visible_gap_h)).flex_shrink_0())
+            })
+            .child(
+                div()
+                    .relative()
+                    .w(px(width))
+                    .h(px(visible_dock_h))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .opacity(dock_surface.opacity)
+                    .child(
+                        div()
+                            .w(px(width))
+                            .h(px(split.dock_height))
+                            .mt(px(slide_y))
+                            .child(dock),
+                    )
+                    .when(dock_surface.closing, |d| {
+                        d.child(div().absolute().inset_0().occlude())
+                    }),
+            )
             .into_any_element()
     }
 

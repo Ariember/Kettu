@@ -131,14 +131,12 @@ impl Workbench {
                     })
                     .child(label),
             )
-            .child(icon(
-                if open {
-                    "ArrowDown01Icon"
-                } else {
-                    "ArrowRight01Icon"
-                },
+            .child(crate::ui::chevron(
+                ("board-section-chev", id.index()),
+                open,
                 12.,
                 t.c("text-tertiary"),
+                t,
             ))
             .when(!open, |d| {
                 d.child(
@@ -284,14 +282,12 @@ impl Workbench {
                         d.child(div().size(px(5.)).rounded_full().bg(t.c("danger")))
                     })
                     .child(hint(label, t).flex_1().truncate())
-                    .child(icon(
-                        if open {
-                            "ArrowUp01Icon"
-                        } else {
-                            "ArrowDown01Icon"
-                        },
+                    .child(crate::ui::chevron_down_up(
+                        ("board-history-chev", id.index()),
+                        open,
                         11.,
                         t.c("text-tertiary"),
+                        t,
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.board.toggle(id, true);
@@ -316,14 +312,12 @@ impl Workbench {
             .child(title(label, t))
             .child(hint(progress.clone(), t))
             .when(!plan.steps.is_empty(), |d| {
-                d.child(icon(
-                    if open {
-                        "ArrowUp01Icon"
-                    } else {
-                        "ArrowDown01Icon"
-                    },
+                d.child(crate::ui::chevron_down_up(
+                    "board-plan-chev",
+                    open,
                     12.,
                     t.c("text-tertiary"),
+                    t,
                 ))
             });
         let bar = div()

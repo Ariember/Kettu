@@ -893,14 +893,12 @@ impl Workbench {
                     row()
                         .min_w_0()
                         .gap(px(6.))
-                        .child(icon(
-                            if lanes_open {
-                                "ArrowDown01Icon"
-                            } else {
-                                "ArrowRight01Icon"
-                            },
+                        .child(crate::ui::chevron(
+                            ("swarm-lanes-chev", session_idx),
+                            lanes_open,
                             12.,
                             t.c("text-tertiary"),
+                            t,
                         ))
                         .child(
                             div()
@@ -1117,14 +1115,12 @@ impl Workbench {
                     row()
                         .min_w_0()
                         .gap(px(6.))
-                        .child(icon(
-                            if board_open {
-                                "ArrowDown01Icon"
-                            } else {
-                                "ArrowRight01Icon"
-                            },
+                        .child(crate::ui::chevron(
+                            ("swarm-board-chev", session_idx),
+                            board_open,
                             12.,
                             t.c("text-tertiary"),
+                            t,
                         ))
                         .child(
                             div()

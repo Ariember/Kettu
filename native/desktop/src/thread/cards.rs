@@ -1667,14 +1667,12 @@ fn tool_group_header(
                 cx.stop_propagation();
                 this.toggle_tool_group(run_start, run_end, window, cx);
             }))
-            .child(icon(
-                if open {
-                    "ArrowDown01Icon"
-                } else {
-                    "ArrowRight01Icon"
-                },
+            .child(crate::ui::chevron(
+                ("tool-group-chev", run_start as u64),
+                open,
                 16.,
                 t.c("thread-faint"),
+                t,
             ))
             .when(width >= 205., |d| d.child(stack))
             .child(
@@ -1842,10 +1840,12 @@ pub(super) fn render_tool_message(
                         }))
                 })
                 .when(!opts.on_rail, |d| {
-                    d.child(div().flex_none().mr(px(2.)).child(icon(
-                        "ArrowRight01Icon",
+                    d.child(div().flex_none().mr(px(2.)).child(crate::ui::chevron(
+                        ("tool-row-chev", msg_ix as u64),
+                        false,
                         16.,
                         t.c("thread-faint"),
+                        t,
                     )))
                 })
                 .child(tool_tile(meta.glyph, false, t))
@@ -1944,7 +1944,13 @@ pub(super) fn render_tool_message(
                                 cx.stop_propagation();
                                 this.toggle_tool_expanded(msg_ix, window, cx);
                             }))
-                            .child(icon("ArrowDown01Icon", 13.0, t.c("thread-muted")))
+                            .child(crate::ui::chevron(
+                                ("thought-head-chev", msg_ix as u64),
+                                true,
+                                13.0,
+                                t.c("thread-muted"),
+                                t,
+                            ))
                             .child(tool_tile(meta.glyph, false, t))
                             .child(
                                 div()
@@ -2048,14 +2054,12 @@ pub(super) fn render_tool_message(
                                     cx.stop_propagation();
                                     this.toggle_tool_show_all(session_ix, msg_ix, cx);
                                 }))
-                                .child(icon(
-                                    if is_capped {
-                                        "ArrowDown01Icon"
-                                    } else {
-                                        "ArrowUp02Icon"
-                                    },
+                                .child(crate::ui::chevron_down_up(
+                                    ("thought-cap-chev", msg_ix as u64),
+                                    !is_capped,
                                     12.0,
                                     t.c("thread-muted"),
+                                    t,
                                 ))
                                 .child(toggle_text),
                         )
@@ -2130,10 +2134,12 @@ pub(super) fn render_tool_message(
                             this.toggle_tool_expanded(msg_ix, window, cx);
                         }))
                         .when(!opts.on_rail, |d| {
-                            d.child(div().flex_none().mr(px(2.)).child(icon(
-                                "ArrowDown01Icon",
+                            d.child(div().flex_none().mr(px(2.)).child(crate::ui::chevron(
+                                ("tool-row-chev", msg_ix as u64),
+                                true,
                                 16.,
                                 t.c("thread-muted"),
+                                t,
                             )))
                         })
                         .child(tool_tile(meta.glyph, false, t))
@@ -2260,14 +2266,12 @@ pub(super) fn render_tool_message(
                         cx.stop_propagation();
                         this.toggle_tool_show_all(session_ix, msg_ix, cx);
                     }))
-                    .child(icon(
-                        if is_capped {
-                            "ArrowDown01Icon"
-                        } else {
-                            "ArrowUp02Icon"
-                        },
+                    .child(crate::ui::chevron_down_up(
+                        ("tool-cap-chev", msg_ix as u64),
+                        !is_capped,
                         13.0,
                         t.c("text-secondary"),
+                        t,
                     ))
                     .child(toggle_text),
             )

@@ -36,7 +36,7 @@ pub(crate) struct Glide {
 }
 
 // CSS cubic-bezier maps time on x to progress on y.
-fn bezier(time: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
+pub(crate) fn bezier(time: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
     if time <= 0. || time >= 1. {
         return time.clamp(0., 1.);
     }
@@ -144,6 +144,241 @@ impl Glide {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RevealTween {
+    start: Instant,
+    open: bool,
+    from: f32,
+    opacity: f32,
+    open_ms: f32,
+    close_ms: f32,
+}
+
+impl RevealTween {
+    fn sample(self, now: Instant) -> (f32, f32, bool) {
+        let ms = now.saturating_duration_since(self.start).as_secs_f32() * 1000.;
+        let duration = if self.open {
+            self.open_ms
+        } else {
+            self.close_ms
+        };
+        let fade = if self.open {
+            (duration * 0.78).max(120.)
+        } else {
+            (duration * 0.85).max(110.)
+        };
+        let progress_ease = bezier(ms / duration, [0.22, 1., 0.36, 1.]);
+        let alpha_ease = bezier(ms / fade, [0.25, 0.1, 0.25, 1.]);
+        let end = if self.open { 1. } else { 0. };
+        (
+            self.from + (end - self.from) * progress_ease,
+            self.opacity + (end - self.opacity) * alpha_ease,
+            ms >= duration,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RevealSurface {
+    pub visible: bool,
+    pub progress: f32,
+    pub opacity: f32,
+    pub closing: bool,
+    pub moving: bool,
+}
+
+impl RevealSurface {
+    fn settled(open: bool) -> Self {
+        if open {
+            Self {
+                visible: true,
+                progress: 1.,
+                opacity: 1.,
+                closing: false,
+                moving: false,
+            }
+        } else {
+            Self::default()
+        }
+    }
+}
+
+/// Animates desktop left-sidebar collapse/expand without reflowing inner views.
+#[derive(Default)]
+pub(crate) struct SidebarGlide {
+    initialized: bool,
+    open: bool,
+    narrow: bool,
+    tween: Option<RevealTween>,
+}
+
+impl SidebarGlide {
+    pub(crate) fn snap(&mut self, open: bool, narrow: bool) {
+        self.initialized = true;
+        self.open = open;
+        self.narrow = narrow;
+        self.tween = None;
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        open: bool,
+        narrow: bool,
+        reduced: bool,
+        now: Instant,
+    ) -> RevealSurface {
+        if !self.initialized || reduced || narrow || self.narrow != narrow {
+            self.snap(open, narrow);
+            return RevealSurface::settled(open && !narrow);
+        }
+        if open != self.open {
+            let (from, opacity, _) = self.tween.map(|anim| anim.sample(now)).unwrap_or(if open {
+                (0., 0., false)
+            } else {
+                (1., 1., false)
+            });
+            self.tween = Some(RevealTween {
+                start: now,
+                open,
+                from,
+                opacity,
+                open_ms: 240.,
+                close_ms: 200.,
+            });
+            self.open = open;
+        }
+        if let Some(anim) = self.tween {
+            let (progress, opacity, done) = anim.sample(now);
+            if !done {
+                return RevealSurface {
+                    visible: true,
+                    progress: progress.clamp(0., 1.),
+                    opacity: opacity.clamp(0., 1.),
+                    closing: !open,
+                    moving: true,
+                };
+            }
+            self.tween = None;
+        }
+        RevealSurface::settled(open)
+    }
+}
+
+/// Animates narrow-window sidebar drawer open/close (slide + backdrop scrim).
+#[derive(Default)]
+pub(crate) struct DrawerGlide {
+    initialized: bool,
+    open: bool,
+    tween: Option<RevealTween>,
+}
+
+impl DrawerGlide {
+    pub(crate) fn update(
+        &mut self,
+        open: bool,
+        narrow: bool,
+        reduced: bool,
+        now: Instant,
+    ) -> RevealSurface {
+        let target = open && narrow;
+        if !self.initialized || reduced || !narrow {
+            self.initialized = true;
+            self.open = target;
+            self.tween = None;
+            return RevealSurface::settled(target);
+        }
+        if target != self.open {
+            let (from, opacity, _) = self
+                .tween
+                .map(|anim| anim.sample(now))
+                .unwrap_or(if target {
+                    (0., 0., false)
+                } else {
+                    (1., 1., false)
+                });
+            self.tween = Some(RevealTween {
+                start: now,
+                open: target,
+                from,
+                opacity,
+                open_ms: 220.,
+                close_ms: 180.,
+            });
+            self.open = target;
+        }
+        if let Some(anim) = self.tween {
+            let (progress, opacity, done) = anim.sample(now);
+            if !done {
+                return RevealSurface {
+                    visible: true,
+                    progress: progress.clamp(0., 1.),
+                    opacity: opacity.clamp(0., 1.),
+                    closing: !target,
+                    moving: true,
+                };
+            }
+            self.tween = None;
+        }
+        RevealSurface::settled(target)
+    }
+}
+
+/// Animates session-scoped panels (bottom terminal dock, floating board) on
+/// open/close while snapping cleanly on session switches and reduced motion.
+#[derive(Default)]
+pub(crate) struct SessionRevealGlide {
+    session: Option<usize>,
+    open: bool,
+    tween: Option<RevealTween>,
+}
+
+impl SessionRevealGlide {
+    pub(crate) fn update(
+        &mut self,
+        session: Option<usize>,
+        open: bool,
+        reduced: bool,
+        now: Instant,
+    ) -> RevealSurface {
+        if reduced || session.is_none() || self.session != session {
+            self.session = session;
+            self.open = open;
+            self.tween = None;
+            return RevealSurface::settled(open);
+        }
+        if open != self.open {
+            let (from, opacity, _) = self.tween.map(|anim| anim.sample(now)).unwrap_or(if open {
+                (0., 0., false)
+            } else {
+                (1., 1., false)
+            });
+            self.tween = Some(RevealTween {
+                start: now,
+                open,
+                from,
+                opacity,
+                open_ms: 220.,
+                close_ms: 180.,
+            });
+            self.open = open;
+        }
+        if let Some(anim) = self.tween {
+            let (progress, opacity, done) = anim.sample(now);
+            if !done {
+                return RevealSurface {
+                    visible: true,
+                    progress: progress.clamp(0., 1.),
+                    opacity: opacity.clamp(0., 1.),
+                    closing: !open,
+                    moving: true,
+                };
+            }
+            self.tween = None;
+        }
+        RevealSurface::settled(open)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +429,52 @@ mod tests {
         );
         assert!(!g.update(Some(1), None, 600., true, true, now).moving);
         assert!(g.held().is_none());
+    }
+
+    #[test]
+    fn sidebar_glide_snaps_on_mount_and_reverses_without_jump() {
+        let mut g = SidebarGlide::default();
+        let mut now = Instant::now();
+        let init = g.update(true, false, false, now);
+        assert!(init.visible && !init.moving && init.progress == 1.);
+
+        let closing = g.update(false, false, false, now);
+        assert!(closing.visible && closing.moving && closing.closing);
+        now += Duration::from_millis(70);
+        let mid = g.update(false, false, false, now);
+        assert!(mid.progress > 0. && mid.progress < 1.);
+
+        let reopen = g.update(true, false, false, now);
+        assert!(!reopen.closing && reopen.moving);
+        assert!((reopen.progress - mid.progress).abs() < 1e-4);
+
+        now += Duration::from_millis(260);
+        let done = g.update(true, false, false, now);
+        assert!(done.visible && !done.moving && done.progress == 1.);
+    }
+
+    #[test]
+    fn drawer_and_session_glides_respect_reduced_motion_and_session_switch() {
+        let mut drawer = DrawerGlide::default();
+        let mut now = Instant::now();
+        assert!(!drawer.update(false, true, false, now).visible);
+        let open = drawer.update(true, true, false, now);
+        assert!(open.visible && open.moving);
+        now += Duration::from_millis(50);
+        let close = drawer.update(false, true, false, now);
+        assert!(close.visible && close.closing && close.moving);
+        // Narrow -> wide snaps immediately.
+        let wide = drawer.update(false, false, false, now);
+        assert!(!wide.visible && !wide.moving);
+
+        let mut dock = SessionRevealGlide::default();
+        assert!(!dock.update(Some(0), false, false, now).moving);
+        assert!(dock.update(Some(0), true, false, now).moving);
+        // Switching sessions snaps instead of animating stale content.
+        let switched = dock.update(Some(1), false, false, now);
+        assert!(!switched.visible && !switched.moving);
+        // Reduced motion snaps.
+        let reduced = dock.update(Some(1), true, true, now);
+        assert!(reduced.visible && !reduced.moving && reduced.progress == 1.);
     }
 }

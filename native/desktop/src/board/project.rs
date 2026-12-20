@@ -12,7 +12,7 @@ use crate::{
     pages::kit::mix,
     ui::{Theme, col, icon, row},
 };
-use gpui::{Context, Div, FontWeight, div, prelude::*, px, relative};
+use gpui::{Context, Div, FontWeight, Window, div, prelude::*, px, relative};
 use gpui_component::tooltip::Tooltip;
 
 impl ProjectInfo {
@@ -139,9 +139,14 @@ fn live_git_fact(view: &LiveProjectView, t: Theme) -> Option<String> {
 }
 
 impl Workbench {
-    pub(super) fn board_project_card(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn board_project_card(
+        &self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         if let Some(live_view) = &self.board.live_project {
-            return self.board_live_project_card(live_view, width, cx);
+            return self.board_live_project_card(live_view, width, window, cx);
         }
         let t = self.theme;
         let s = &self.sessions[self.active];
@@ -230,14 +235,12 @@ impl Workbench {
             .flex_none()
             .gap(px(6.))
             .when_some(context, |d, percent| d.child(context_meter(percent, t)))
-            .child(icon(
-                if open {
-                    "ArrowUp01Icon"
-                } else {
-                    "ArrowDown01Icon"
-                },
+            .child(crate::ui::chevron_down_up(
+                "board-project-chev",
+                open,
                 12.,
                 t.c("text-tertiary"),
+                t,
             ));
         let mut tip = vec![name.to_owned()];
         if let Some(path) = path {
@@ -286,69 +289,79 @@ impl Workbench {
             .border_color(t.c("border-subtle"))
             .bg(mix(t.c("bg-app"), t.c("bg-surface"), 0.38))
             .child(trigger)
-            .when(open, |d| {
-                let mut facts = col()
-                    .w_full()
-                    .border_t_1()
-                    .border_color(t.c("border-subtle"))
-                    .px(px(14.))
-                    .pt(px(8.))
-                    .pb(px(11.))
-                    .gap(px(4.))
-                    .when_some(path, |d, p| {
-                        d.child(fact_row(t.tr("Path", "完整路径"), p.clone(), t))
-                    })
-                    .child(fact_row(t.tr("Workspace", "工作区"), scope.into(), t))
-                    .when_some(branch, |d, b| {
-                        d.child(fact_row(
-                            t.tr("Git", "Git 状态"),
-                            format!("{b} · {}", info.changes(t)),
-                            t,
-                        ))
-                    })
-                    .when_some(context, |d, c| {
-                        d.child(fact_row(t.tr("Context", "上下文"), format!("{c}%"), t))
-                    });
-                if path.is_some() && branch.is_none() {
-                    facts = facts.child(hint(
-                        t.tr(
-                            "Read-only folder · Git status unavailable",
-                            "只读目录 · 暂无 Git 状态",
-                        ),
-                        t,
-                    ));
-                }
-                let actions = detail_actions()
-                    .mt(px(4.))
-                    .when(branch.is_some(), |d| {
-                        d.child(
-                            action("board-git", None, t.tr("Open Git", "打开 Git"), t).on_click(
-                                cx.listener(|this, _, _, cx| this.show_pane(Some(Pane::Git), cx)),
+            .children(crate::ui::disclosure_opt(
+                "board-project-body",
+                open,
+                t,
+                window,
+                cx,
+                |_, cx| {
+                    let mut facts = col()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                        .px(px(14.))
+                        .pt(px(8.))
+                        .pb(px(11.))
+                        .gap(px(4.))
+                        .when_some(path, |d, p| {
+                            d.child(fact_row(t.tr("Path", "完整路径"), p.clone(), t))
+                        })
+                        .child(fact_row(t.tr("Workspace", "工作区"), scope.into(), t))
+                        .when_some(branch, |d, b| {
+                            d.child(fact_row(
+                                t.tr("Git", "Git 状态"),
+                                format!("{b} · {}", info.changes(t)),
+                                t,
+                            ))
+                        })
+                        .when_some(context, |d, c| {
+                            d.child(fact_row(t.tr("Context", "上下文"), format!("{c}%"), t))
+                        });
+                    if path.is_some() && branch.is_none() {
+                        facts = facts.child(hint(
+                            t.tr(
+                                "Read-only folder · Git status unavailable",
+                                "只读目录 · 暂无 Git 状态",
                             ),
-                        )
-                    })
-                    .child(
-                        action("board-terminal", None, t.tr("Terminal", "打开终端"), t).on_click(
-                            cx.listener(|this, _, _, cx| this.show_pane(Some(Pane::Terminal), cx)),
-                        ),
-                    )
-                    .when_some(path, |d, p| {
-                        d.child(copy_button(
-                            "board-copy-path",
-                            t.tr("Copy path", "复制路径"),
-                            p.clone(),
                             t,
-                            cx,
-                        ))
-                    });
-                d.child(facts.child(actions))
-            })
+                        ));
+                    }
+                    let actions = detail_actions()
+                        .mt(px(4.))
+                        .when(branch.is_some(), |d| {
+                            d.child(
+                                action("board-git", None, t.tr("Open Git", "打开 Git"), t)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_pane(Some(Pane::Git), cx)
+                                    })),
+                            )
+                        })
+                        .child(
+                            action("board-terminal", None, t.tr("Terminal", "打开终端"), t)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_pane(Some(Pane::Terminal), cx)
+                                })),
+                        )
+                        .when_some(path, |d, p| {
+                            d.child(copy_button(
+                                "board-copy-path",
+                                t.tr("Copy path", "复制路径"),
+                                p.clone(),
+                                t,
+                                cx,
+                            ))
+                        });
+                    facts.child(actions).into_any_element()
+                },
+            ))
     }
 
     fn board_live_project_card(
         &self,
         view: &LiveProjectView,
         width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -469,14 +482,12 @@ impl Workbench {
             .flex_none()
             .gap(px(6.))
             .when_some(context, |d, percent| d.child(context_meter(percent, t)))
-            .child(icon(
-                if open {
-                    "ArrowUp01Icon"
-                } else {
-                    "ArrowDown01Icon"
-                },
+            .child(crate::ui::chevron_down_up(
+                "board-live-project-chev",
+                open,
                 12.,
                 t.c("text-tertiary"),
+                t,
             ));
         let mut tip = vec![name.to_owned()];
         if let Some(p) = path {
@@ -547,74 +558,82 @@ impl Workbench {
             .border_color(t.c("border-subtle"))
             .bg(mix(t.c("bg-app"), t.c("bg-surface"), 0.38))
             .child(trigger)
-            .when(open, |d| {
-                let mut facts = col()
-                    .w_full()
-                    .border_t_1()
-                    .border_color(t.c("border-subtle"))
-                    .px(px(14.))
-                    .pt(px(8.))
-                    .pb(px(11.))
-                    .gap(px(4.))
-                    .when_some(path, |d, p| {
-                        d.child(fact_row(t.tr("Path", "完整路径"), p.to_owned(), t))
-                    })
-                    .child(fact_row(t.tr("Workspace", "工作区"), workspace_detail, t))
-                    .when_some(git_fact, |d, g| {
-                        d.child(fact_row(t.tr("Git", "Git 状态"), g, t))
-                    })
-                    .when_some(context, |d, c| {
-                        d.child(fact_row(t.tr("Context", "上下文"), format!("{c}%"), t))
-                    });
-                if let LiveWorkspace::WorktreeUnavailable { issue, .. } = &view.workspace {
-                    facts = facts.child(
-                        hint(issue.detail(t), t)
-                            .when(issue.is_error(), |h| h.text_color(t.c("danger"))),
-                    );
-                }
-                let actions = detail_actions()
-                    .mt(px(4.))
-                    .when(can_open_git, |d| {
-                        d.child(
-                            action("board-git", None, t.tr("Open Git", "打开 Git"), t).on_click(
-                                cx.listener(|this, _, _, cx| this.show_pane(Some(Pane::Git), cx)),
-                            ),
-                        )
-                    })
-                    .when(inspectable_worktree, |d| {
-                        d.child(
-                            action(
-                                "board-worktree-info",
-                                Some("GitForkIcon"),
-                                t.tr("Worktree info", "工作树信息"),
-                                t,
+            .children(crate::ui::disclosure_opt(
+                "board-live-project-body",
+                open,
+                t,
+                window,
+                cx,
+                |_, cx| {
+                    let mut facts = col()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(t.c("border-subtle"))
+                        .px(px(14.))
+                        .pt(px(8.))
+                        .pb(px(11.))
+                        .gap(px(4.))
+                        .when_some(path, |d, p| {
+                            d.child(fact_row(t.tr("Path", "完整路径"), p.to_owned(), t))
+                        })
+                        .child(fact_row(t.tr("Workspace", "工作区"), workspace_detail, t))
+                        .when_some(git_fact, |d, g| {
+                            d.child(fact_row(t.tr("Git", "Git 状态"), g, t))
+                        })
+                        .when_some(context, |d, c| {
+                            d.child(fact_row(t.tr("Context", "上下文"), format!("{c}%"), t))
+                        });
+                    if let LiveWorkspace::WorktreeUnavailable { issue, .. } = &view.workspace {
+                        facts = facts.child(
+                            hint(issue.detail(t), t)
+                                .when(issue.is_error(), |h| h.text_color(t.c("danger"))),
+                        );
+                    }
+                    let actions = detail_actions()
+                        .mt(px(4.))
+                        .when(can_open_git, |d| {
+                            d.child(
+                                action("board-git", None, t.tr("Open Git", "打开 Git"), t)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_pane(Some(Pane::Git), cx)
+                                    })),
                             )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.open_live_worktree_info(window, cx);
-                                },
-                            )),
-                        )
-                    })
-                    .when(can_open_terminal, |d| {
-                        d.child(
-                            action("board-terminal", None, t.tr("Terminal", "打开终端"), t)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_pane(Some(Pane::Terminal), cx)
-                                })),
-                        )
-                    })
-                    .when_some(ready_folder, |d, p| {
-                        d.child(copy_button(
-                            "board-copy-path",
-                            t.tr("Copy path", "复制路径"),
-                            p.to_owned(),
-                            t,
-                            cx,
-                        ))
-                    });
-                d.child(facts.child(actions))
-            })
+                        })
+                        .when(inspectable_worktree, |d| {
+                            d.child(
+                                action(
+                                    "board-worktree-info",
+                                    Some("GitForkIcon"),
+                                    t.tr("Worktree info", "工作树信息"),
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.open_live_worktree_info(window, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .when(can_open_terminal, |d| {
+                            d.child(
+                                action("board-terminal", None, t.tr("Terminal", "打开终端"), t)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_pane(Some(Pane::Terminal), cx)
+                                    })),
+                            )
+                        })
+                        .when_some(ready_folder, |d, p| {
+                            d.child(copy_button(
+                                "board-copy-path",
+                                t.tr("Copy path", "复制路径"),
+                                p.to_owned(),
+                                t,
+                                cx,
+                            ))
+                        });
+                    facts.child(actions).into_any_element()
+                },
+            ))
     }
 
     pub(super) fn board_git(&self, cx: &mut Context<Self>) -> Div {

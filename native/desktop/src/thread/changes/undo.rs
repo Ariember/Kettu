@@ -327,14 +327,12 @@ fn render_file_card(
             cx.stop_propagation();
             this.toggle_live_turn_undo_file(toggle_key.clone(), cx);
         }))
-        .child(icon(
-            if open {
-                "ArrowDown01Icon"
-            } else {
-                "ArrowRight01Icon"
-            },
+        .child(crate::ui::chevron(
+            ("turn-undo-chev", index),
+            open,
             13.,
             t.c("text-tertiary"),
+            t,
         ))
         .child(file_icon(&file.path, t))
         .child(div().flex_1().min_w_0().truncate().child(name))
@@ -387,7 +385,7 @@ fn render_file_card(
         .overflow_hidden()
         .child(head);
 
-    if open {
+    let details = open.then(|| {
         let mut details = col()
             .w_full()
             .min_w_0()
@@ -448,8 +446,14 @@ fn render_file_card(
             };
             details = details.child(diff::preview(&change, diff::Surface::Panel, t, cx));
         }
-        card = card.child(details);
-    }
+        details.into_any_element()
+    });
+    card = card.child(crate::ui::disclosure_enter(
+        ("turn-undo-details", index),
+        open,
+        t,
+        details,
+    ));
     card
 }
 

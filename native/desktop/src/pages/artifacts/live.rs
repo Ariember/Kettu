@@ -1730,14 +1730,12 @@ impl Workbench {
                             this.live_artifacts.trash_open = !this.live_artifacts.trash_open;
                             cx.notify();
                         }))
-                        .child(icon(
-                            if open {
-                                "ArrowDown01Icon"
-                            } else {
-                                "ArrowRight01Icon"
-                            },
+                        .child(crate::ui::chevron(
+                            "live-arts-trash-chev",
+                            open,
                             14.0,
                             t.c("text-tertiary"),
+                            t,
                         ))
                         .child(
                             div()
@@ -2452,14 +2450,12 @@ impl Workbench {
                                     .child(
                                         row()
                                             .gap(px(6.0))
-                                            .child(icon(
-                                                if outline_open {
-                                                    "ArrowDown01Icon"
-                                                } else {
-                                                    "ArrowRight01Icon"
-                                                },
+                                            .child(crate::ui::chevron(
+                                                "live-doc-outline-chev",
+                                                outline_open,
                                                 12.5,
                                                 t.c("text-tertiary"),
+                                                t,
                                             ))
                                             .child(
                                                 div()

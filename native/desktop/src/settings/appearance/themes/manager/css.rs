@@ -352,42 +352,88 @@ pub(super) fn render(
             &format!("{title}   {badge}"),
             t.setting("marketplace:themes.home.css.desc"),
         ))
-        .child(icon(
-            if expanded {
-                "ArrowUp01Icon"
-            } else {
-                "ArrowDown01Icon"
-            },
+        .child(crate::ui::chevron_down_up(
+            "theme-css-toggle-chev",
+            expanded,
             15.,
             t.c("shell-muted"),
+            t,
         ));
     let body = col().child(trigger);
-    let Some(draft) = draft.filter(|d| d.expanded) else {
-        return body;
-    };
-    let dirty = draft.changed(cx);
-    let locked = state.locked() || draft.input.read(cx).is_composing() || draft.error.is_some();
-    let status = if let Some(error) = draft.error.as_ref() {
-        note(t, error.clone()).text_color(t.c("danger"))
-    } else if dirty || draft.sent.is_some() {
-        note(t, t.setting("marketplace:themes.tweaks.saving"))
-    } else if !draft.saved.trim().is_empty() {
-        note(t, t.setting("marketplace:themes.tweaks.css.valid")).text_color(t.c("success"))
-    } else {
-        note(t, t.setting("marketplace:themes.home.css.hint"))
-    };
-    let details=col().w_full().min_w_0().px(px(14.)).pb(px(14.)).gap(px(8.))
-        .child(div().w_full().rounded(px(8.)).border_1().border_color(if draft.error.is_some(){t.c("danger")}else{t.c("border-default")})
-            .bg(t.c("bg-code-block")).p(px(10.)).font_family("JetBrains Mono").line_height(px(18.))
-            .child(Textarea::new(&draft.input).appearance(false).bordered(false).h(px(144.)).text_size(px(12.)).text_color(t.c("shell-ink"))))
-        .child(note(t,t.tr(
-            "Kettu applies supported theme colors, font sizes and corner radii here. Other valid CSS rules are saved for export.",
-            "本机可应用支持的主题颜色、字号和圆角。其他通过校验的 CSS 规则会保留在导出的主题包中。"
-        )))
-        .child(row().flex_wrap().justify_between().gap(px(8.)).child(status)
-            .child(secondary(t,action(t,"theme-css-apply",t.setting("marketplace:themes.tweaks.css.apply"),locked,cx,
-                |this,cx|this.commit_theme_css(true,cx)))));
-    body.child(details)
+    let details = draft.filter(|d| d.expanded).map(|draft| {
+        let dirty = draft.changed(cx);
+        let locked = state.locked() || draft.input.read(cx).is_composing() || draft.error.is_some();
+        let status = if let Some(error) = draft.error.as_ref() {
+            note(t, error.clone()).text_color(t.c("danger"))
+        } else if dirty || draft.sent.is_some() {
+            note(t, t.setting("marketplace:themes.tweaks.saving"))
+        } else if !draft.saved.trim().is_empty() {
+            note(t, t.setting("marketplace:themes.tweaks.css.valid")).text_color(t.c("success"))
+        } else {
+            note(t, t.setting("marketplace:themes.home.css.hint"))
+        };
+        col()
+            .w_full()
+            .min_w_0()
+            .px(px(14.))
+            .pb(px(14.))
+            .gap(px(8.))
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if draft.error.is_some() {
+                        t.c("danger")
+                    } else {
+                        t.c("border-default")
+                    })
+                    .bg(t.c("bg-code-block"))
+                    .p(px(10.))
+                    .font_family("JetBrains Mono")
+                    .line_height(px(18.))
+                    .child(
+                        Textarea::new(&draft.input)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(px(144.))
+                            .text_size(px(12.))
+                            .text_color(t.c("shell-ink")),
+                    ),
+            )
+            .child(note(
+                t,
+                t.tr(
+                    "Kettu applies supported theme colors, font sizes and corner radii here. Other valid CSS rules are saved for export.",
+                    "本机可应用支持的主题颜色、字号和圆角。其他通过校验的 CSS 规则会保留在导出的主题包中。",
+                ),
+            ))
+            .child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(status)
+                    .child(secondary(
+                        t,
+                        action(
+                            t,
+                            "theme-css-apply",
+                            t.setting("marketplace:themes.tweaks.css.apply"),
+                            locked,
+                            cx,
+                            |this, cx| this.commit_theme_css(true, cx),
+                        ),
+                    )),
+            )
+            .into_any_element()
+    });
+    body.child(crate::ui::disclosure_enter(
+        "theme-css-body",
+        expanded,
+        t,
+        details,
+    ))
 }
 
 impl Settings {

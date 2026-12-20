@@ -3326,14 +3326,12 @@ fn render_local_file_tree(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon(
-                                    if is_open_folder {
-                                        "ArrowDown01Icon"
-                                    } else {
-                                        "ArrowRight01Icon"
-                                    },
+                                .child(crate::ui::chevron(
+                                    SharedString::from(format!("local-folder-chev:{}", item.path)),
+                                    is_open_folder,
                                     11.,
                                     t.c("text-disabled"),
+                                    t,
                                 )),
                         )
                         .child(icon(
@@ -3502,14 +3500,12 @@ fn render_local_file_tree(
                             cx.notify();
                         }
                     }))
-                    .child(icon(
-                        if external_notice_open {
-                            "ArrowDown01Icon"
-                        } else {
-                            "ArrowRight01Icon"
-                        },
+                    .child(crate::ui::chevron(
+                        "files-external-notice-chev",
+                        external_notice_open,
                         11.,
                         t.c("text-tertiary"),
+                        t,
                     ))
                     .child(icon("Link01Icon", 12., t.c("text-tertiary")))
                     .child(
@@ -4165,14 +4161,12 @@ fn render_file_tree(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(
-                        if is_open_folder {
-                            "ArrowDown01Icon"
-                        } else {
-                            "ArrowRight01Icon"
-                        },
+                    .child(crate::ui::chevron(
+                        SharedString::from(format!("demo-folder-chev:{}", item.path)),
+                        is_open_folder,
                         11.,
                         t.c("text-disabled"),
+                        t,
                     ))
             } else {
                 div().flex_none().w(px(12.))

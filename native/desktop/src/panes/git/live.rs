@@ -499,14 +499,12 @@ fn workspace(
                         .text_size(px(12.5))
                         .child(label),
                 )
-                .child(icon(
-                    if branches {
-                        "ArrowUp01Icon"
-                    } else {
-                        "ArrowDown01Icon"
-                    },
+                .child(crate::ui::chevron_down_up(
+                    "live-git-branches-chev",
+                    branches,
                     12.,
                     t.c("text-placeholder"),
+                    t,
                 )),
         )
         .child(div().flex_1())
@@ -1002,14 +1000,12 @@ fn file_row(
             this.live_git.toggle_diff(index);
             cx.notify();
         }))
-        .child(icon(
-            if open {
-                "ArrowDown01Icon"
-            } else {
-                "ArrowRight01Icon"
-            },
+        .child(crate::ui::chevron(
+            ("live-git-diff-chev", index),
+            open,
             11.,
             t.c("text-placeholder"),
+            t,
         ))
         .child(badge(file.status, t))
         .child(

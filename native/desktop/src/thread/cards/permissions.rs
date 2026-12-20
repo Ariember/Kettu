@@ -100,14 +100,12 @@ pub(super) fn options(
                     this.change_choice(session, index, &target, None, window, cx);
                 }
             }))
-            .child(icon(
-                if card.expanded {
-                    "ArrowDown01Icon"
-                } else {
-                    "ArrowRight01Icon"
-                },
+            .child(crate::ui::chevron(
+                ("review-options-chev", index),
+                card.expanded,
                 13.,
                 t.c("thread-muted"),
+                t,
             ))
             .child(
                 div()

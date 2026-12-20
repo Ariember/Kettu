@@ -261,14 +261,12 @@ pub(super) fn switcher_bar(
         .when_some(count_badge.filter(|_| width >= 300.), |d, badge_text| {
             d.child(hint(badge_text, t).text_size(px(11.)))
         })
-        .child(icon(
-            if state.repo_menu_open {
-                "ArrowUp01Icon"
-            } else {
-                "ArrowDown01Icon"
-            },
+        .child(crate::ui::chevron_down_up(
+            "live-git-repo-menu-chev",
+            state.repo_menu_open,
             12.,
             t.c("text-placeholder"),
+            t,
         ));
 
     let bar =
@@ -1056,14 +1054,12 @@ fn subrepo_file_row(
             this.live_git.subrepo_toggle_diff(index);
             cx.notify();
         }))
-        .child(icon(
-            if open {
-                "ArrowDown01Icon"
-            } else {
-                "ArrowRight01Icon"
-            },
+        .child(crate::ui::chevron(
+            ("live-git-subrepo-diff-chev", index),
+            open,
             11.,
             t.c("text-placeholder"),
+            t,
         ))
         .child(badge(file.status, t))
         .child(

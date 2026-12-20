@@ -531,14 +531,12 @@ pub(super) fn stash_section(
                     this.live_git.toggle_stash_open();
                     cx.notify();
                 }))
-                .child(icon(
-                    if open {
-                        "ArrowDown01Icon"
-                    } else {
-                        "ArrowRight01Icon"
-                    },
+                .child(crate::ui::chevron(
+                    "live-git-stash-chev",
+                    open,
                     11.,
                     t.c("text-placeholder"),
+                    t,
                 ))
                 .child(icon("Archive02Icon", 13., t.c("text-tertiary")))
                 .child(

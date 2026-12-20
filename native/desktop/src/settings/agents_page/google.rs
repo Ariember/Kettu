@@ -34,14 +34,12 @@ fn fallback(t: Theme, dialog: &GoogleDialog, cx: &mut Context<Workbench>) -> Div
                     cx.notify();
                 }
             })
-            .child(icon(
-                if dialog.expanded {
-                    "ArrowUp01Icon"
-                } else {
-                    "ArrowDown01Icon"
-                },
+            .child(crate::ui::chevron_down_up(
+                "google-terminal-chev",
+                dialog.expanded,
                 14.,
                 t.c("shell-muted"),
+                t,
             )),
         ),
     );

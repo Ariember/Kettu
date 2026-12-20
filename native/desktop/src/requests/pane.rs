@@ -16,7 +16,7 @@ use gpui::{
     IntoElement, RenderOnce, Role, ScrollHandle, SharedString, Transformation, Window, div,
     percentage, prelude::*, px, relative,
 };
-use std::{cell::Cell, time::Duration};
+use std::time::Duration;
 use time::{OffsetDateTime, UtcOffset};
 
 const MIN_TABLE: f32 = 436.;
@@ -558,7 +558,7 @@ fn table(app: &Workbench, width: f32, gutter: f32, cx: &mut Context<Workbench>) 
 
 fn marker(ix: usize, live: bool, open: bool, t: Theme) -> AnyElement {
     if !live {
-        return Chevron { open, t }.into_any_element();
+        return crate::ui::chevron(("request-chevron", ix), open, 12., t.c("text-tertiary"), t);
     }
     let spin = icon("Loading03Icon", 12., t.c("text-secondary"));
     if t.reduce_motion {
@@ -572,47 +572,6 @@ fn marker(ix: usize, live: bool, open: bool, t: Theme) -> AnyElement {
         |svg, phase| svg.with_transformation(Transformation::rotate(percentage(phase))),
     )
     .into_any_element()
-}
-
-#[derive(IntoElement)]
-struct Chevron {
-    open: bool,
-    t: Theme,
-}
-
-impl RenderOnce for Chevron {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let open = self.open;
-        let arrow = icon("ArrowRight01Icon", 12., self.t.c("text-tertiary"));
-        // Never animate the initial mount or a freshly loaded page of turns.
-        let state = window.use_keyed_state("request-chevron", cx, |_, _| Cell::new((open, false)));
-        let (previous, changed) = state.read(cx).get();
-        let animate = !self.t.reduce_motion && (changed || previous != open);
-        state.read(cx).set((open, animate));
-        if !animate {
-            return arrow
-                .with_transformation(Transformation::rotate(percentage(if open {
-                    0.25
-                } else {
-                    0.
-                })))
-                .into_any_element();
-        }
-        arrow
-            .with_animation(
-                if open {
-                    "request-open"
-                } else {
-                    "request-close"
-                },
-                Animation::new(Duration::from_millis(150)).with_easing(gpui::ease_out_quint()),
-                move |svg, phase| {
-                    let turn = if open { phase } else { 1. - phase };
-                    svg.with_transformation(Transformation::rotate(percentage(turn * 0.25)))
-                },
-            )
-            .into_any_element()
-    }
 }
 
 // Resolve the zone once per mounted timestamp, not for every frame of a stream.

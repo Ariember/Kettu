@@ -462,14 +462,12 @@ pub(super) fn render_diff_hunks(
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 toggle_ctx(this, h_idx, cx);
                             }))
-                            .child(icon(
-                                if ctx_open {
-                                    "ArrowUp01Icon"
-                                } else {
-                                    "ArrowDown01Icon"
-                                },
+                            .child(crate::ui::chevron_down_up(
+                                SharedString::from(format!("{id_prefix}-ctx-chev-{h_idx}")),
+                                ctx_open,
                                 11.,
                                 t.c("text-tertiary"),
+                                t,
                             ))
                             .child(if ctx_open {
                                 if t.zh {
@@ -485,11 +483,19 @@ pub(super) fn render_diff_hunks(
                     ),
             );
 
-            if ctx_open {
+            let ctx_body = ctx_open.then(|| {
+                let mut block = col().w_full();
                 for &(line_no, text) in hunk.hidden_context {
-                    out = out.child(render_context_line(line_no, text, layout, t));
+                    block = block.child(render_context_line(line_no, text, layout, t));
                 }
-            }
+                block.into_any_element()
+            });
+            out = out.child(crate::ui::disclosure_enter(
+                SharedString::from(format!("{id_prefix}-ctx-body-{h_idx}")),
+                ctx_open,
+                t,
+                ctx_body,
+            ));
         }
 
         let is_folded = folded_hunks.contains(&h_idx);
@@ -514,14 +520,12 @@ pub(super) fn render_diff_hunks(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     toggle_hunk(this, h_idx, cx);
                 }))
-                .child(icon(
-                    if is_folded {
-                        "ArrowRight01Icon"
-                    } else {
-                        "ArrowDown01Icon"
-                    },
+                .child(crate::ui::chevron(
+                    SharedString::from(format!("{id_prefix}-hunk-chev-{h_idx}")),
+                    !is_folded,
                     12.,
                     t.c("text-tertiary"),
+                    t,
                 ))
                 .child(
                     div()
@@ -548,11 +552,12 @@ pub(super) fn render_diff_hunks(
                 ),
         );
 
-        if !is_folded {
+        let hunk_body = (!is_folded).then(|| {
+            let mut block = col().w_full();
             match layout {
                 DiffLayout::Unified => {
                     for line in hunk.lines {
-                        out = out.child(render_unified_diff_line(
+                        block = block.child(render_unified_diff_line(
                             line.kind,
                             line.old_line,
                             line.new_line,
@@ -563,10 +568,17 @@ pub(super) fn render_diff_hunks(
                     }
                 }
                 DiffLayout::Split => {
-                    out = out.child(render_split_hunk_lines(hunk, t));
+                    block = block.child(render_split_hunk_lines(hunk, t));
                 }
             }
-        }
+            block.into_any_element()
+        });
+        out = out.child(crate::ui::disclosure_enter(
+            SharedString::from(format!("{id_prefix}-hunk-body-{h_idx}")),
+            !is_folded,
+            t,
+            hunk_body,
+        ));
     }
 
     out

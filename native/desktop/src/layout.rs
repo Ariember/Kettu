@@ -362,11 +362,15 @@ impl Layout {
             .round()
     }
 
+    pub(crate) fn expanded_sidebar_width(&self, w: f32) -> f32 {
+        self.sidebar.min(w - GAP - MIN_SHEET).max(GAP)
+    }
+
     fn left(&self, w: f32) -> f32 {
         if w < NARROW || self.collapsed {
             GAP
         } else {
-            self.sidebar.min(w - GAP - MIN_SHEET)
+            self.expanded_sidebar_width(w)
         }
     }
 
@@ -511,11 +515,25 @@ impl Workbench {
     }
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar.peek.clear();
+        self.toggle_sidebar_with_pointer(false, cx);
+    }
+
+    pub(crate) fn toggle_sidebar_with_pointer(
+        &mut self,
+        from_pointer: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.layout.narrow {
+            self.sidebar.peek.clear();
             self.layout.drawer = !self.layout.drawer;
         } else {
-            self.layout.collapsed = !self.layout.collapsed;
+            let collapsing = !self.layout.collapsed;
+            self.layout.collapsed = collapsing;
+            if collapsing {
+                self.sidebar.peek.on_collapse(from_pointer);
+            } else {
+                self.sidebar.peek.on_expand();
+            }
             if self.layout.panel_covers_chat_cached_width(self.pane) {
                 self.layout.bottom_terminal_used = false;
             }

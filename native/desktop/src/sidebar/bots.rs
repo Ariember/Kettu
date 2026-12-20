@@ -4,9 +4,9 @@ use super::{HoveredItem, Metrics, icon_btn};
 use crate::{
     Page, Workbench,
     pages::kit::bot_avatar_box,
-    ui::{col, icon, row},
+    ui::{col, row},
 };
-use gpui::{Context, Div, FontWeight, Stateful, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Stateful, Window, div, prelude::*, px};
 
 pub(super) fn show_group(live: bool, remote: bool, loaded: bool, failed: bool) -> bool {
     live && !remote && (loaded || failed)
@@ -18,6 +18,7 @@ impl Workbench {
         mut scroller: Stateful<Div>,
         m: Metrics,
         child_ix: &mut usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         if self.services_ready() && !self.sessions.is_empty() && self.live_bots.needs_sidebar_load()
@@ -94,14 +95,12 @@ impl Workbench {
                         )
                     })
                     .when(hovered || !open, |el| {
-                        el.child(icon(
-                            if open {
-                                "ArrowDown01Icon"
-                            } else {
-                                "ArrowRight01Icon"
-                            },
+                        el.child(crate::ui::chevron(
+                            "live-bot-chevron",
+                            open,
                             12.,
                             t.c("shell-faint"),
+                            t,
                         ))
                     }),
             )
@@ -161,114 +160,120 @@ impl Workbench {
             );
         scroller = scroller.child(head);
         *child_ix += 1;
-        if !open {
-            return scroller;
-        }
-        for (index, bot) in bots.into_iter().enumerate() {
-            let selected = active && self.live_bots.selected_bot_id.as_ref() == Some(&bot.id);
-            let id = bot.id.clone();
-            let new_id = bot.id.clone();
-            let badge = bot_avatar_box(
-                bot.avatar.palette(),
-                bot.avatar.badge_name(&bot.name),
-                if dense { 20. } else { 28. },
-                t,
-            );
-            let subtitle = if bot.paused {
-                t.tr("Paused", "已暂停").to_owned()
-            } else if bot.needs_you_count > 0 {
-                if t.zh {
-                    format!("{} 项需要你处理", bot.needs_you_count)
-                } else {
-                    format!("{} need your attention", bot.needs_you_count)
-                }
-            } else if bot.active_count > 0 {
-                if t.zh {
-                    format!("{} 项进行中", bot.active_count)
-                } else {
-                    format!("{} running", bot.active_count)
-                }
-            } else {
-                format!("@{}", bot.handle)
-            };
-            let item = row()
-                .id(("live-sidebar-bot", index))
-                .h(px(if dense { 30. } else { 46. }))
-                .px(m.row_pad)
-                .w_full()
-                .gap(px(6.))
-                .flex_shrink_0()
-                .rounded(px(7.))
-                .when(selected, |el| el.bg(t.c("shell-select")))
-                .when(!selected, |el| el.hover(|s| s.bg(t.c("shell-hover"))))
-                .child(
-                    row()
-                        .id(("live-sidebar-bot-detail", index))
-                        .aria_label(bot.name.clone())
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .gap(px(8.))
-                        .cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.sidebar.close_popups();
-                            this.navigate(Page::Bots, window, cx);
-                            this.select_live_bot(id.clone(), window, cx);
-                        }))
-                        .child(badge)
+        if let Some(body) =
+            crate::ui::disclosure_opt("live-bot-group-body", open, t, window, cx, |_, cx| {
+                let mut list = col().w_full();
+                for (index, bot) in bots.into_iter().enumerate() {
+                    let selected =
+                        active && self.live_bots.selected_bot_id.as_ref() == Some(&bot.id);
+                    let id = bot.id.clone();
+                    let new_id = bot.id.clone();
+                    let badge = bot_avatar_box(
+                        bot.avatar.palette(),
+                        bot.avatar.badge_name(&bot.name),
+                        if dense { 20. } else { 28. },
+                        t,
+                    );
+                    let subtitle = if bot.paused {
+                        t.tr("Paused", "已暂停").to_owned()
+                    } else if bot.needs_you_count > 0 {
+                        if t.zh {
+                            format!("{} 项需要你处理", bot.needs_you_count)
+                        } else {
+                            format!("{} need your attention", bot.needs_you_count)
+                        }
+                    } else if bot.active_count > 0 {
+                        if t.zh {
+                            format!("{} 项进行中", bot.active_count)
+                        } else {
+                            format!("{} running", bot.active_count)
+                        }
+                    } else {
+                        format!("@{}", bot.handle)
+                    };
+                    let item = row()
+                        .id(("live-sidebar-bot", index))
+                        .h(px(if dense { 30. } else { 46. }))
+                        .px(m.row_pad)
+                        .w_full()
+                        .gap(px(6.))
+                        .flex_shrink_0()
+                        .rounded(px(7.))
+                        .when(selected, |el| el.bg(t.c("shell-select")))
+                        .when(!selected, |el| el.hover(|s| s.bg(t.c("shell-hover"))))
                         .child(
-                            col()
+                            row()
+                                .id(("live-sidebar-bot-detail", index))
+                                .aria_label(bot.name.clone())
                                 .flex_1()
                                 .min_w_0()
+                                .h_full()
+                                .gap(px(8.))
+                                .cursor_pointer()
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.sidebar.close_popups();
+                                    this.navigate(Page::Bots, window, cx);
+                                    this.select_live_bot(id.clone(), window, cx);
+                                }))
+                                .child(badge)
                                 .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(t.ui))
-                                        .line_height(px(18.))
-                                        .child(bot.name.clone()),
-                                )
-                                .when(!dense, |el| {
-                                    el.child(
-                                        div()
-                                            .truncate()
-                                            .text_color(t.c("shell-muted"))
-                                            .line_height(px(15.))
-                                            .text_size(px(t.ui - 2.))
-                                            .child(subtitle),
-                                    )
-                                }),
-                        ),
-                )
-                .when(bot.unread, |el| {
-                    el.child(div().size(px(6.)).rounded_full().bg(t.c("control-on")))
-                })
-                .when(!bot.paused, |el| {
-                    el.child(
-                        icon_btn(
-                            ("live-sidebar-bot-chat", index),
-                            (24., 24.),
-                            6.,
-                            "Add01Icon",
-                            14.,
-                            t.tr("New chat", "新建对话"),
-                            t.c("shell-muted"),
-                            t.c("shell-chip"),
-                            t,
+                                    col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(t.ui))
+                                                .line_height(px(18.))
+                                                .child(bot.name.clone()),
+                                        )
+                                        .when(!dense, |el| {
+                                            el.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_color(t.c("shell-muted"))
+                                                    .line_height(px(15.))
+                                                    .text_size(px(t.ui - 2.))
+                                                    .child(subtitle),
+                                            )
+                                        }),
+                                ),
                         )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.sidebar.close_popups();
-                                this.navigate(Page::Bots, window, cx);
-                                this.select_live_bot(new_id.clone(), window, cx);
-                                this.start_live_bot_new_chat(new_id.clone(), cx);
-                            },
-                        )),
-                    )
-                });
-            scroller = scroller.child(item);
+                        .when(bot.unread, |el| {
+                            el.child(div().size(px(6.)).rounded_full().bg(t.c("control-on")))
+                        })
+                        .when(!bot.paused, |el| {
+                            el.child(
+                                icon_btn(
+                                    ("live-sidebar-bot-chat", index),
+                                    (24., 24.),
+                                    6.,
+                                    "Add01Icon",
+                                    14.,
+                                    t.tr("New chat", "新建对话"),
+                                    t.c("shell-muted"),
+                                    t.c("shell-chip"),
+                                    t,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.sidebar.close_popups();
+                                        this.navigate(Page::Bots, window, cx);
+                                        this.select_live_bot(new_id.clone(), window, cx);
+                                        this.start_live_bot_new_chat(new_id.clone(), cx);
+                                    },
+                                )),
+                            )
+                        });
+                    list = list.child(item);
+                }
+                list.into_any_element()
+            })
+        {
+            scroller = scroller.child(body);
             *child_ix += 1;
         }
         scroller

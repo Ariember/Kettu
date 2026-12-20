@@ -1040,6 +1040,7 @@ impl Workbench {
         scroller
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn append_project_group_section(
         &self,
         mut scroller: Stateful<Div>,
@@ -1047,6 +1048,7 @@ impl Workbench {
         member_projects: &[&str],
         data: &SidebarData<'_>,
         child_ix: &mut usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let m = data.m;
@@ -1096,11 +1098,6 @@ impl Workbench {
                 group_id.clone(),
                 group_id.clone(),
             );
-            let arrow = if open {
-                "ArrowDown01Icon"
-            } else {
-                "ArrowRight01Icon"
-            };
             scroller = scroller.child(
                 row()
                     .id(SharedString::from(format!("group-row:{}", group.id)))
@@ -1144,7 +1141,13 @@ impl Workbench {
                                 this.sidebar.projects.toggle_group_collapsed(&g_toggle);
                                 cx.notify();
                             }))
-                            .child(icon(arrow, 12., t.c("shell-faint")))
+                            .child(crate::ui::chevron(
+                                SharedString::from(format!("group-chev:{}", group.id)),
+                                open,
+                                12.,
+                                t.c("shell-faint"),
+                                t,
+                            ))
                             .child(
                                 div()
                                     .min_w_0()
@@ -1219,26 +1222,47 @@ impl Workbench {
             *child_ix += 1;
         }
 
-        if open {
-            if member_projects.is_empty() {
-                scroller = scroller.child(
-                    row()
-                        .w_full()
-                        .h(m.snap(24.0))
-                        .pl(m.snap(20.0))
-                        .pr(m.row_pad)
-                        .flex_shrink_0()
-                        .text_size(px(11.5))
-                        .text_color(t.c("shell-faint"))
-                        .child(t.tr("No projects in this group.", "此分组暂无项目。")),
-                );
-                *child_ix += 1;
-            } else {
-                for &proj_key in member_projects {
-                    scroller =
-                        self.append_project_folder(scroller, proj_key, false, data, child_ix, cx);
+        let target_ix = *child_ix;
+        if let Some(body) = crate::ui::disclosure_opt(
+            SharedString::from(format!("group-body:{}", group.id)),
+            open,
+            t,
+            window,
+            cx,
+            |window, cx| {
+                let mut inner = col()
+                    .id(SharedString::from(format!("group-inner:{}", group.id)))
+                    .w_full();
+                if member_projects.is_empty() {
+                    inner = inner.child(
+                        row()
+                            .w_full()
+                            .h(m.snap(24.0))
+                            .pl(m.snap(20.0))
+                            .pr(m.row_pad)
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .text_color(t.c("shell-faint"))
+                            .child(t.tr("No projects in this group.", "此分组暂无项目。")),
+                    );
+                } else {
+                    for &proj_key in member_projects {
+                        inner = self.append_project_folder(
+                            inner,
+                            proj_key,
+                            false,
+                            data,
+                            &mut { target_ix },
+                            window,
+                            cx,
+                        );
+                    }
                 }
-            }
+                inner.into_any_element()
+            },
+        ) {
+            scroller = scroller.child(body);
+            *child_ix += 1;
         }
         scroller
     }

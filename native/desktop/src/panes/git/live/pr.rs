@@ -474,14 +474,12 @@ fn render_none(
                             .child(base_label),
                     )
                     .when(has_choices, |d| {
-                        d.child(icon(
-                            if base_menu_open {
-                                "ArrowUp01Icon"
-                            } else {
-                                "ArrowDown01Icon"
-                            },
+                        d.child(crate::ui::chevron_down_up(
+                            "live-git-pr-base-chev",
+                            base_menu_open,
                             11.,
                             t.c("text-placeholder"),
+                            t,
                         ))
                     }),
             )

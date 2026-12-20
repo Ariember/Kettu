@@ -612,37 +612,42 @@ fn detail(this: &Workbench, h: &Harness, cx: &mut Context<Workbench>) -> Div {
                         this.settings.harness.advanced = !this.settings.harness.advanced;
                         cx.notify();
                     }))
-                    .child(icon(
-                        if open {
-                            "ArrowDown01Icon"
-                        } else {
-                            "ArrowRight01Icon"
-                        },
+                    .child(crate::ui::chevron(
+                        "harness-advanced-chev",
+                        open,
                         14.,
                         t.c("shell-muted"),
+                        t,
                     ))
                     .child(t.setting("agents.advanced")),
             )
-            .when(open, |el| {
-                el.child(card(t, false).child(setting_row(
-                    t,
-                    "harness-reinstall",
-                    state,
-                    true,
-                    h.package_name.as_deref().unwrap_or(&h.name),
-                    Some(t.setting("harnesses.reinstallBody")),
-                    secondary_btn(
-                        t,
-                        "harness-reinstall-btn",
-                        t.setting("agents.reinstall"),
-                        None,
-                        cx,
-                        move |this, _, cx| {
-                            request(this, &target, Operation::Reinstall, cx);
-                        },
-                    ),
-                )))
-            });
+            .child(crate::ui::disclosure_enter(
+                "harness-advanced-body",
+                open,
+                t,
+                open.then(|| {
+                    card(t, false)
+                        .child(setting_row(
+                            t,
+                            "harness-reinstall",
+                            state,
+                            true,
+                            h.package_name.as_deref().unwrap_or(&h.name),
+                            Some(t.setting("harnesses.reinstallBody")),
+                            secondary_btn(
+                                t,
+                                "harness-reinstall-btn",
+                                t.setting("agents.reinstall"),
+                                None,
+                                cx,
+                                move |this, _, cx| {
+                                    request(this, &target, Operation::Reinstall, cx);
+                                },
+                            ),
+                        ))
+                        .into_any_element()
+                }),
+            ));
     }
     if h.installed {
         let title = h.title(t, "harnesses.uninstall.name");

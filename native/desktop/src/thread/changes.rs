@@ -165,7 +165,8 @@ impl Changes {
             // drag or a selection on the thread's canvas behind the card.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(turn.header(files, open, width, live, t, cx));
-        if open {
+        let body = if open {
+            let mut list = col().w_full().min_w_0().gap(px(2.));
             let hidden = files.len().saturating_sub(SHOWN);
             let view = RowView {
                 width,
@@ -174,12 +175,12 @@ impl Changes {
             };
             for (index, file) in visible_files(files, state.show_all).into_iter().enumerate() {
                 let expanded = state.file_open(&file.path);
-                panel = panel.child(turn.file(index, file, expanded, view, cx));
+                list = list.child(turn.file(index, file, expanded, view, cx));
             }
             if hidden > 0 {
                 let all = state.show_all;
                 let label = more_label(hidden, all, t.zh);
-                panel = panel.child(
+                list = list.child(
                     button("changes-more", label.clone().into(), t)
                         .aria_expanded(all)
                         .w_full()
@@ -191,19 +192,26 @@ impl Changes {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             turn.toggle(Toggle::More, this, cx);
                         }))
-                        .child(icon(
-                            if all {
-                                "ArrowUp01Icon"
-                            } else {
-                                "ArrowDown01Icon"
-                            },
+                        .child(crate::ui::chevron_down_up(
+                            ("changes-more-chev", turn.1),
+                            all,
                             16.,
                             t.c("thread-muted"),
+                            t,
                         ))
                         .child(div().min_w_0().truncate().child(label)),
                 );
             }
-        }
+            Some(list.into_any_element())
+        } else {
+            None
+        };
+        panel = panel.child(crate::ui::disclosure_enter(
+            ("changes-card-body", turn.1),
+            open,
+            t,
+            body,
+        ));
         panel.into_any_element()
     }
 }
@@ -345,14 +353,12 @@ impl Turn {
             .on_click(cx.listener(move |this, _, _, cx| {
                 self.toggle(Toggle::Card, this, cx);
             }))
-            .child(icon(
-                if open {
-                    "ArrowDown01Icon"
-                } else {
-                    "ArrowRight01Icon"
-                },
+            .child(crate::ui::chevron(
+                ("changes-toggle-chev", self.1),
+                open,
                 14.,
                 t.c("thread-muted"),
+                t,
             ))
             .child(
                 div()
@@ -528,9 +534,12 @@ impl Turn {
             .w_full()
             .min_w_0()
             .child(row_bar)
-            .when(open, |d| {
-                d.child(preview(file, diff::Surface::Inline, t, cx))
-            })
+            .child(crate::ui::disclosure_enter(
+                ("changes-file-preview", self.1 * 1024 + index),
+                open,
+                t,
+                open.then(|| preview(file, diff::Surface::Inline, t, cx).into_any_element()),
+            ))
     }
 }
 

@@ -211,16 +211,14 @@ impl Workbench {
                 .replace("{{count}}", &layers.len().to_string());
             toggle = toggle.child(status_pill(t, PillTone::Neutral, &label));
         }
-        toggle = toggle.child(icon(
-            if expanded {
-                "ArrowUp01Icon"
-            } else {
-                "ArrowDown01Icon"
-            },
+        toggle = toggle.child(crate::ui::chevron_down_up(
+            "memory-override-chev",
+            expanded,
             14.,
             t.c("shell-muted"),
+            t,
         ));
-        let mut card = card
+        let card = card
             .child(setting_row(
                 t,
                 "memory-provider",
@@ -239,9 +237,10 @@ impl Workbench {
                 Some(t.setting("memory.providers.perLayer.hint")),
                 toggle,
             ));
-        if expanded {
+        let layer_rows = expanded.then(|| {
+            let mut list = col().w_full();
             for (layer, id, menu, name, hint) in LAYERS {
-                card = card.child(setting_row(
+                list = list.child(setting_row(
                     t,
                     id,
                     state,
@@ -251,8 +250,14 @@ impl Workbench {
                     self.memory_provider_menu(routing, layer, menu, cx),
                 ));
             }
-        }
-        card
+            list.into_any_element()
+        });
+        card.child(crate::ui::disclosure_enter(
+            "memory-provider-layers-body",
+            expanded,
+            t,
+            layer_rows,
+        ))
     }
 
     fn memory_provider_menu(

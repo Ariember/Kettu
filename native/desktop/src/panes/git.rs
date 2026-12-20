@@ -998,14 +998,12 @@ fn render_changes_page(
                         }
                         cx.notify();
                     }))
-                    .child(icon(
-                        if expanded {
-                            "ArrowDown01Icon"
-                        } else {
-                            "ArrowRight01Icon"
-                        },
+                    .child(crate::ui::chevron(
+                        SharedString::from(format!("git-change-chev:{proj_idx}:{path}")),
+                        expanded,
                         12.,
                         t.c("text-placeholder"),
+                        t,
                     ))
                     .child(change_badge(*status, t))
                     .child(
@@ -1140,14 +1138,12 @@ fn render_stash_section(
                     ui.stash_open = !ui.stash_open;
                     cx.notify();
                 }))
-                .child(icon(
-                    if stash_open {
-                        "ArrowDown01Icon"
-                    } else {
-                        "ArrowRight01Icon"
-                    },
+                .child(crate::ui::chevron(
+                    ("git-stash-chev", proj_idx),
+                    stash_open,
                     12.,
                     t.c("text-placeholder"),
+                    t,
                 ))
                 .child(icon("Archive02Icon", 13.5, t.c("text-tertiary")))
                 .child(
@@ -1767,14 +1763,12 @@ fn render_commit_card(
                         };
                         cx.notify();
                     }))
-                    .child(icon(
-                        if file_open {
-                            "ArrowDown01Icon"
-                        } else {
-                            "ArrowRight01Icon"
-                        },
+                    .child(crate::ui::chevron(
+                        SharedString::from(format!("git-commit-file-chev:{c_idx}:{f_idx}")),
+                        file_open,
                         11.,
                         t.c("text-placeholder"),
+                        t,
                     ))
                     .child(change_badge(cf.status, t))
                     .child(
@@ -1790,7 +1784,7 @@ fn render_commit_card(
                     .child(line_counts(cf.insertions, cf.deletions, t)),
             );
 
-            if file_open {
+            let diff_el = file_open.then(|| {
                 let diff = ui.render_diff(
                     proj_idx,
                     &format!("commit-diff-{c_idx}-{f_idx}"),
@@ -1799,16 +1793,21 @@ fn render_commit_card(
                     t,
                     cx,
                 );
-                detail = detail.child(
-                    div()
-                        .w_full()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(t.c("border-subtle"))
-                        .overflow_hidden()
-                        .child(diff),
-                );
-            }
+                div()
+                    .w_full()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.c("border-subtle"))
+                    .overflow_hidden()
+                    .child(diff)
+                    .into_any_element()
+            });
+            detail = detail.child(crate::ui::disclosure_enter(
+                SharedString::from(format!("git-commit-diff-body:{c_idx}:{f_idx}")),
+                file_open,
+                t,
+                diff_el,
+            ));
         }
 
         card = card.child(detail);

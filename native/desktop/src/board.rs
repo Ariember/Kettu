@@ -95,7 +95,7 @@ impl Workbench {
             || !session.messages.is_empty()
             || session.context_percent.is_some()
         {
-            board = board.child(self.board_project_card(width, cx));
+            board = board.child(self.board_project_card(width, window, cx));
         }
         if let Some(err) = bg_error {
             board = board.child(
@@ -132,7 +132,7 @@ impl Workbench {
         let list_state = self.board.list.clone();
         let items = list(
             list_state.clone(),
-            cx.processor(|this, ix: usize, _, cx| this.board_row(ix, cx)),
+            cx.processor(|this, ix: usize, window, cx| this.board_row(ix, window, cx)),
         )
         .size_full();
         board
@@ -156,15 +156,15 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn board_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn board_row(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(&row) = self.board.rows.get(ix) else {
             return div().into_any_element();
         };
         let inner = match row {
             Row::Header(id) => self.board_header(id, cx),
             Row::Git => self.board_git(cx),
-            Row::BgTask(index) => self.board_bg_task(index, cx),
-            Row::Item(index) => self.board_item(index, cx),
+            Row::BgTask(index) => self.board_bg_task(index, window, cx),
+            Row::Item(index) => self.board_item(index, window, cx),
             Row::Demo(index) => self.board_demo_row(index, cx),
             Row::Drawer(id) => self.board_drawer(id, cx),
             Row::Plan => self.board_plan(cx),

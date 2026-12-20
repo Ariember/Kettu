@@ -5,11 +5,10 @@ use crate::{
     ui::{self, Theme, col, icon, row},
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Div, FontWeight, MouseButton, Render, Stateful,
-    Window, WindowControlArea, div, prelude::*, px,
+    AnyElement, Context, Div, FontWeight, MouseButton, MouseMoveEvent, Render, Stateful, Window,
+    WindowControlArea, div, prelude::*, px,
 };
 use gpui_component::{Icon, IconName, Sizable, tooltip::Tooltip};
-use std::time::Duration;
 
 mod dialogs;
 pub(crate) mod floating_board;
@@ -101,6 +100,13 @@ impl Render for Workbench {
             .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
                 this.finish_bottom_terminal_mouse_up(cx);
             }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+                if this.sidebar.peek.suppresses_toggle()
+                    && (event.position.x > px(160.) || event.position.y > px(60.))
+                {
+                    this.sidebar.peek.clear_toggle_suppression();
+                }
+            }))
             .capture_key_down(cx.listener(|this, event, window, cx| {
                 if this.recover_theme_shortcut(event, window, cx)
                     || this.theme_package_key(event, window, cx)
@@ -147,64 +153,135 @@ impl Render for Workbench {
             } else {
                 f
             };
+            let now = std::time::Instant::now();
             let surface = self.glide.update(
                 (self.page == Page::Chat).then_some(self.active),
                 pane,
                 held.panel,
                 held.content == 0.,
                 t.reduce_motion,
-                std::time::Instant::now(),
+                now,
             );
-            if surface.moving {
-                window.request_animation_frame();
-            }
             if !self.can_peek() {
                 self.sidebar.peek.clear();
             }
-            let sidebar_shown = f.left > GAP;
-            if sidebar_shown {
-                root = root.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .w(px(f.left))
-                        .child(self.render_sidebar(window, cx)),
-                );
+            if self.sidebar.peek.visible() {
+                self.sidebar_glide.snap(false, narrow);
+            }
+            let sidebar_surface =
+                self.sidebar_glide
+                    .update(!self.layout.collapsed, narrow, t.reduce_motion, now);
+            let drawer_surface =
+                self.drawer_glide
+                    .update(self.layout.drawer, narrow, t.reduce_motion, now);
+            let allow_bottom_terminal =
+                self.pane != Some(Pane::Terminal) && surface.pane != Some(Pane::Terminal);
+            let dock_open =
+                self.page == Page::Chat && allow_bottom_terminal && self.terminal_bottom_open();
+            let dock_surface = self.bottom_dock_glide.update(
+                (self.page == Page::Chat).then_some(self.active),
+                dock_open,
+                t.reduce_motion,
+                now,
+            );
+            if surface.moving
+                || sidebar_surface.moving
+                || drawer_surface.moving
+                || dock_surface.moving
+            {
+                window.request_animation_frame();
+            }
+            let sidebar_w = self.layout.expanded_sidebar_width(w);
+            let visible_left = if sidebar_surface.visible {
+                (GAP + sidebar_surface.progress * (sidebar_w - GAP)).round()
+            } else {
+                GAP
+            };
+            let sidebar_settled_open = sidebar_surface.visible && !sidebar_surface.moving;
+            if sidebar_surface.visible {
+                let slide_x = -16. * (1. - sidebar_surface.progress);
+                if BAND > 0. && sidebar_surface.moving {
+                    root =
+                        root.child(
+                            div()
+                                .absolute()
+                                .top(px(BAND))
+                                .bottom_0()
+                                .left_0()
+                                .w(px(visible_left))
+                                .overflow_hidden()
+                                .opacity(sidebar_surface.opacity)
+                                .child(div().ml(px(slide_x)).w(px(sidebar_w)).h_full().child(
+                                    self.render_sidebar_with_chrome(true, false, window, cx),
+                                ))
+                                .when(sidebar_surface.closing, |d| {
+                                    d.child(div().absolute().inset_0().occlude())
+                                }),
+                        );
+                } else {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(px(visible_left))
+                            .when(sidebar_surface.moving, |d| {
+                                d.overflow_hidden().opacity(sidebar_surface.opacity)
+                            })
+                            .child(
+                                div()
+                                    .when(sidebar_surface.moving, |d| d.ml(px(slide_x)))
+                                    .w(px(sidebar_w))
+                                    .h_full()
+                                    .child(self.render_sidebar_with_chrome(
+                                        false,
+                                        sidebar_surface.moving,
+                                        window,
+                                        cx,
+                                    )),
+                            )
+                            .when(sidebar_surface.closing, |d| {
+                                d.child(div().absolute().inset_0().occlude())
+                            }),
+                    );
+                }
             }
             if BAND > 0. {
                 root = root.child(self.title_bar(
-                    if sidebar_shown { f.left } else { 0. },
+                    if sidebar_settled_open { f.left } else { 0. },
                     false,
                     window,
                     cx,
                 ));
             }
             if f.content > 0. {
-                if surface.wing > 0. {
+                let sidebar_delta = visible_left - f.left;
+                let extra_right_wing = (-sidebar_delta).max(0.);
+                let right_wing = surface.wing + extra_right_wing;
+                if right_wing > 0. {
+                    let wing_left = visible_left + f.content - 18.;
                     root = root.child(
                         div()
                             .absolute()
                             .top(px(BAND + GAP))
-                            .left(px(f.left + f.content - 18.))
+                            .left(px(wing_left))
                             .h(px(f.height))
-                            .w(px(surface.wing + 18.))
+                            .w(px(right_wing + 18.))
                             .bg(t.c("bg-app"))
                             .border_1()
                             .border_color(t.c("border-subtle"))
                             .rounded(px(12.)),
                     );
                 }
-                let allow_bottom_terminal =
-                    self.pane != Some(Pane::Terminal) && surface.pane != Some(Pane::Terminal);
-                let main = self.main_sheet(f.content, f.height, allow_bottom_terminal, window, cx);
+                let main = self.main_sheet(f.content, f.height, dock_surface, window, cx);
+                let main_clip_w = (f.content - sidebar_delta.max(0.) - surface.clip).max(0.);
                 root = root.child(
                     div()
                         .absolute()
-                        .left(px(f.left))
+                        .left(px(visible_left))
                         .top(px(BAND + GAP))
-                        .w(px((f.content - surface.clip).max(0.)))
+                        .w(px(main_clip_w))
                         .h(px(f.height))
                         .overflow_hidden()
                         .rounded(px(12.))
@@ -213,27 +290,37 @@ impl Render for Workbench {
             }
             if let Some(pane) = surface.pane {
                 let panel = self.side_sheet(pane, held.panel, f.height, window, cx);
+                let panel_w = if f.content == 0. && sidebar_surface.moving {
+                    (w - visible_left - GAP).max(0.)
+                } else {
+                    held.panel
+                };
                 root = root.child(
                     div()
                         .absolute()
                         .top(px(BAND + GAP))
                         .right(px(GAP - surface.offset))
-                        .w(px(held.panel))
+                        .w(px(panel_w))
                         .h(px(f.height))
+                        .overflow_hidden()
                         .opacity(surface.opacity)
-                        .child(panel)
+                        .child(div().w(px(held.panel)).h_full().child(panel))
                         .when(surface.closing, |d| {
                             d.child(div().absolute().inset_0().occlude())
                         }),
                 );
-                if f.content > 0. && !surface.moving {
+                if f.content > 0. && !surface.moving && !sidebar_surface.moving {
                     root = root.child(self.divider(Divider::Panel, w - f.panel - GAP * 1.5, cx));
                 }
             }
-            if sidebar_shown {
+            if sidebar_settled_open {
                 root = root.child(self.divider(Divider::Sidebar, f.left, cx));
             }
-            if BAND == 0. && !sidebar_shown && !self.sidebar.peek.visible() && !self.layout.drawer {
+            if BAND == 0.
+                && !sidebar_settled_open
+                && !self.sidebar.peek.visible()
+                && !drawer_surface.visible
+            {
                 root = root.child(
                     row()
                         .absolute()
@@ -247,7 +334,7 @@ impl Render for Workbench {
             if self.sidebar.peek.visible() {
                 root = root.child(self.floating_sidebar(window, cx));
             }
-            if self.layout.drawer {
+            if drawer_surface.visible {
                 let drawer_w = narrow::drawer_width(w, self.layout.sidebar);
                 let top = narrow::drawer_top(BAND);
                 let drawer_focus = self
@@ -255,6 +342,7 @@ impl Render for Workbench {
                     .drawer_focus
                     .get_or_insert_with(|| cx.focus_handle())
                     .clone();
+                let drawer_x = -28. * (1. - drawer_surface.progress);
                 root = root
                     .child(
                         div()
@@ -266,24 +354,28 @@ impl Render for Workbench {
                             .id("drawer-shade")
                             .occlude()
                             .bg(t.c("shell-scrim"))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.dismiss(window, cx);
-                                }),
-                            ),
+                            .opacity(drawer_surface.opacity)
+                            .when(!drawer_surface.closing, |d| {
+                                d.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss(window, cx);
+                                    }),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .id("sidebar-drawer")
                             .absolute()
-                            .left_0()
+                            .left(px(drawer_x))
                             .top(px(top))
                             .bottom_0()
                             .w(px(drawer_w))
                             .occlude()
-                            .track_focus(&drawer_focus)
+                            .opacity(drawer_surface.opacity)
+                            .when(!drawer_surface.closing, |d| d.track_focus(&drawer_focus))
                             .bg(t.c("bg-sidebar"))
                             .when(top > 0., |el| {
                                 el.border_t_1()
@@ -294,14 +386,9 @@ impl Render for Workbench {
                             .overflow_hidden()
                             .shadow_lg()
                             .child(self.render_sidebar(window, cx))
-                            .with_animation(
-                                "sidebar-enter",
-                                Animation::new(Duration::from_millis(200))
-                                    .with_easing(gpui::ease_out_quint()),
-                                move |el, delta| {
-                                    el.opacity(if t.reduce_motion { 1. } else { delta })
-                                },
-                            ),
+                            .when(drawer_surface.closing, |d| {
+                                d.child(div().absolute().inset_0().occlude())
+                            }),
                     );
             }
             // Interactive notices stay behind dialogs and confirmation surfaces.
@@ -568,13 +655,19 @@ impl Workbench {
         &mut self,
         width: f32,
         height: f32,
-        allow_bottom_terminal: bool,
+        dock_surface: glide::RevealSurface,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.page == Page::Chat {
-            if allow_bottom_terminal && self.terminal_bottom_open() {
-                return self.render_chat_with_bottom_terminal(width, height, window, cx);
+            if dock_surface.visible {
+                return self.render_chat_with_bottom_terminal(
+                    width,
+                    height,
+                    dock_surface,
+                    window,
+                    cx,
+                );
             }
             return self.session_area(width, height, window, cx);
         }
@@ -810,10 +903,31 @@ impl Workbench {
             && self.board_uses_floating(index)
             && self.sessions[index].panel.floating_board_open
             && self.pane != Some(Pane::Board);
-        let float_layout = show_floating_board
+        let float_surface = if focused {
+            let s = self.floating_board_glide.update(
+                (!empty).then_some(index),
+                show_floating_board,
+                t.reduce_motion,
+                std::time::Instant::now(),
+            );
+            if s.moving {
+                window.request_animation_frame();
+            }
+            s
+        } else {
+            glide::RevealSurface::default()
+        };
+        let float_layout = float_surface
+            .visible
             .then(|| floating_board::compute_layout(width))
             .flatten();
-        let stage_width = float_layout.map_or(width, |fl| fl.thread_width);
+        let stage_width = float_layout.map_or(width, |fl| {
+            if fl.overlay {
+                width
+            } else {
+                width - ((width - fl.thread_width) * float_surface.progress).round()
+            }
+        });
         // The start screen has 24px side insets. Active turns reserve 32px for width grips.
         let insets = if empty { 48. } else { 64. };
         let available = (stage_width - insets - crate::thread::SCROLLBAR_GUTTER).max(1.);
@@ -961,9 +1075,24 @@ impl Workbench {
             }
             if let Some(fl) = float_layout.filter(|fl| fl.overlay) {
                 let card_h = floating_board::overlay_card_height(height);
-                thread = thread.child(div().absolute().top(px(8.)).right(px(12.)).child(
-                    self.render_floating_board_card(fl.rail_width, card_h, true, window, cx),
-                ));
+                let slide_x = 18. * (1. - float_surface.progress);
+                thread = thread.child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(12. - slide_x))
+                        .opacity(float_surface.opacity)
+                        .child(self.render_floating_board_card(
+                            fl.rail_width,
+                            card_h,
+                            true,
+                            window,
+                            cx,
+                        ))
+                        .when(float_surface.closing, |d| {
+                            d.child(div().absolute().inset_0().occlude())
+                        }),
+                );
             }
             stage = stage.child(thread);
         }
@@ -977,6 +1106,8 @@ impl Workbench {
             .when_some(start_list_el, |el, list| el.child(list));
         if let Some(fl) = float_layout.filter(|fl| !fl.overlay) {
             let card_h = (height - 24.).max(120.);
+            let rail_outer_w = ((fl.rail_width + 12.) * float_surface.progress).round();
+            let slide_x = 16. * (1. - float_surface.progress);
             return row()
                 .size_full()
                 .min_h_0()
@@ -984,17 +1115,30 @@ impl Workbench {
                 .child(div().flex_1().min_w_0().h_full().min_h_0().child(stage))
                 .child(
                     div()
+                        .relative()
                         .flex_shrink_0()
+                        .w(px(rail_outer_w))
                         .h_full()
-                        .py(px(12.))
-                        .pr(px(12.))
-                        .child(self.render_floating_board_card(
-                            fl.rail_width,
-                            card_h,
-                            false,
-                            window,
-                            cx,
-                        )),
+                        .overflow_hidden()
+                        .opacity(float_surface.opacity)
+                        .child(
+                            div()
+                                .ml(px(slide_x))
+                                .w(px(fl.rail_width + 12.))
+                                .h_full()
+                                .py(px(12.))
+                                .pr(px(12.))
+                                .child(self.render_floating_board_card(
+                                    fl.rail_width,
+                                    card_h,
+                                    false,
+                                    window,
+                                    cx,
+                                )),
+                        )
+                        .when(float_surface.closing, |d| {
+                            d.child(div().absolute().inset_0().occlude())
+                        }),
                 )
                 .into_any_element();
         }

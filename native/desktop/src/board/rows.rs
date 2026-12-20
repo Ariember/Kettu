@@ -107,7 +107,7 @@ impl Workbench {
         )
     }
 
-    pub(super) fn board_item(&self, ix: usize, cx: &mut Context<Self>) -> Div {
+    pub(super) fn board_item(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let entry = &self.board.items[ix];
         let msg = entry.msg_ix;
@@ -226,19 +226,27 @@ impl Workbench {
                         t.c("text-tertiary"),
                     ))
                     .child(info)
-                    .child(icon(
-                        if open {
-                            "ArrowUp01Icon"
-                        } else {
-                            "ArrowDown01Icon"
-                        },
+                    .child(crate::ui::chevron_down_up(
+                        ("board-cmd-chev", ix),
+                        open,
                         12.,
                         t.c("text-tertiary"),
+                        t,
                     ))
                     .on_click(toggle);
-                body = body.child(detail_toggle).when(open, |d| {
-                    d.child(self.board_command_detail(ix, msg, cmd, cx))
-                });
+                body = body
+                    .child(detail_toggle)
+                    .children(crate::ui::disclosure_opt(
+                        ("board-cmd-detail", ix),
+                        open,
+                        t,
+                        window,
+                        cx,
+                        |_, cx| {
+                            self.board_command_detail(ix, msg, cmd, cx)
+                                .into_any_element()
+                        },
+                    ));
             }
             Entry::Reference(reference) => {
                 let (glyph, kind) = match reference.kind {
@@ -451,7 +459,12 @@ impl Workbench {
             )
     }
 
-    pub(super) fn board_bg_task(&self, ix: usize, cx: &mut Context<Self>) -> Div {
+    pub(super) fn board_bg_task(
+        &self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some(item) = self.board.bg_tasks.get(ix) else {
             return div();
         };
@@ -515,14 +528,12 @@ impl Workbench {
                 t.c("text-tertiary"),
             ))
             .child(info)
-            .child(icon(
-                if open {
-                    "ArrowUp01Icon"
-                } else {
-                    "ArrowDown01Icon"
-                },
+            .child(crate::ui::chevron_down_up(
+                ("board-bg-chev", ix),
+                open,
                 12.,
                 t.c("text-tertiary"),
+                t,
             ))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.active != active {
@@ -543,7 +554,14 @@ impl Workbench {
             .min_w_0()
             .gap(px(3.))
             .child(detail_toggle)
-            .when(open, |d| d.child(self.board_bg_task_detail(ix, item, cx)))
+            .children(crate::ui::disclosure_opt(
+                ("board-bg-detail", ix),
+                open,
+                t,
+                window,
+                cx,
+                |_, cx| self.board_bg_task_detail(ix, item, cx).into_any_element(),
+            ))
     }
 
     fn board_bg_task_detail(&self, ix: usize, item: &LiveBgTask, cx: &mut Context<Self>) -> Div {

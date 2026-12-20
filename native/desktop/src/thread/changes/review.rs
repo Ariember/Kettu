@@ -390,11 +390,6 @@ impl Turn {
             format!("Compare {name} in Git")
         }
         .into();
-        let arrow = if expanded {
-            "ArrowDown01Icon"
-        } else {
-            "ArrowRight01Icon"
-        };
         let entry = button(row_id, shown.clone(), t)
             .aria_expanded(expanded)
             .h(px(32.))
@@ -429,7 +424,13 @@ impl Turn {
                     self.copy_path(&key_path, this, cx);
                 }
             }))
-            .child(icon(arrow, 12., t.c("text-tertiary")))
+            .child(crate::ui::chevron(
+                ("turn-review-chev", index),
+                expanded,
+                12.,
+                t.c("text-tertiary"),
+                t,
+            ))
             .child(file_icon(&file.path, t))
             .child(div().min_w_0().truncate().child(name.to_owned()))
             .when(width >= 360. && !folder.is_empty(), |d| {
@@ -527,9 +528,13 @@ impl Turn {
                     })
                     .child(copy),
             )
-            .when(expanded, |d| {
-                d.child(preview(file, super::diff::Surface::Panel, t, cx))
-            })
+            .child(crate::ui::disclosure_enter(
+                ("turn-review-preview", index),
+                expanded,
+                t,
+                expanded
+                    .then(|| preview(file, super::diff::Surface::Panel, t, cx).into_any_element()),
+            ))
     }
 }
 

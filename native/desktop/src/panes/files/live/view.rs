@@ -2511,14 +2511,12 @@ pub(crate) fn rail(
                     .when(!active, |d| d.hover(|s| s.bg(t.c("bg-hover"))))
                     .when(node != Kind::External, |d| d.cursor_pointer())
                     .when(node == Kind::Folder, |d| {
-                        d.child(icon(
-                            if item.expanded {
-                                "ArrowDown01Icon"
-                            } else {
-                                "ArrowRight01Icon"
-                            },
+                        d.child(crate::ui::chevron(
+                            SharedString::from(format!("live-folder-chev:{path}")),
+                            item.expanded,
                             12.,
                             t.c("text-tertiary"),
+                            t,
                         ))
                         .child(
                             icon(

@@ -24,6 +24,10 @@ pub(crate) struct Peek {
     phase: Phase,
     over_panel: bool,
     over_corner: bool,
+    over_toggle: bool,
+    /// Suppresses hover-to-peek right after collapsing the sidebar while the
+    /// pointer is still over the toggle button, until the pointer leaves it.
+    suppress_toggle_peek: bool,
     timer: Option<Task<()>>,
 }
 
@@ -32,8 +36,57 @@ impl Peek {
         matches!(self.phase, Phase::Visible | Phase::Closing)
     }
 
+    pub(crate) fn suppresses_toggle(&self) -> bool {
+        self.suppress_toggle_peek
+    }
+
+    /// Dismisses any active or pending peek without discarding toggle pointer
+    /// tracking (which survives across unmounted/remounted corner toggles).
     pub(crate) fn clear(&mut self) {
-        *self = Self::default();
+        self.phase = Phase::Hidden;
+        self.over_panel = false;
+        self.over_corner = false;
+        self.timer = None;
+    }
+
+    /// Called when collapsing the desktop sidebar. If the pointer triggered
+    /// the collapse or is resting on the toggle, suppress hover-to-peek until
+    /// the pointer moves off the toggle button.
+    pub(crate) fn on_collapse(&mut self, pointer_on_toggle: bool) {
+        let suppress = self.over_toggle || pointer_on_toggle;
+        self.clear();
+        self.over_toggle = suppress;
+        self.suppress_toggle_peek = suppress;
+    }
+
+    /// Called when expanding the desktop sidebar.
+    pub(crate) fn on_expand(&mut self) {
+        self.clear();
+        self.suppress_toggle_peek = false;
+    }
+
+    pub(crate) fn clear_toggle_suppression(&mut self) {
+        self.over_toggle = false;
+        self.suppress_toggle_peek = false;
+    }
+
+    /// Pure state transition for toggle hover events, returning true when a
+    /// new open-delay timer should be armed.
+    fn handle_toggle_hover(&mut self, over: bool, can_peek: bool) -> bool {
+        self.over_toggle = over;
+        if !over {
+            self.suppress_toggle_peek = false;
+            if self.phase == Phase::Opening {
+                self.timer = None;
+                self.phase = Phase::Hidden;
+            }
+            return false;
+        }
+        if self.suppress_toggle_peek || !can_peek || self.phase != Phase::Hidden {
+            return false;
+        }
+        self.phase = Phase::Opening;
+        true
     }
 }
 
@@ -55,22 +108,11 @@ impl Workbench {
     }
 
     pub(super) fn hover_sidebar_toggle(&mut self, over: bool, cx: &mut Context<Self>) {
-        if !self.can_peek() {
+        let can_peek = self.can_peek();
+        if !self.sidebar.peek.handle_toggle_hover(over, can_peek) {
             return;
         }
-        let peek = &mut self.sidebar.peek;
-        if !over {
-            if peek.phase == Phase::Opening {
-                peek.timer = None;
-                peek.phase = Phase::Hidden;
-            }
-            return;
-        }
-        if peek.phase != Phase::Hidden {
-            return;
-        }
-        peek.phase = Phase::Opening;
-        peek.timer = Some(cx.spawn(async move |this, cx| {
+        self.sidebar.peek.timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(OPEN).await;
             let _ = this.update(cx, |this, cx| {
                 if this.can_peek() && this.sidebar.peek.phase == Phase::Opening {
@@ -87,6 +129,10 @@ impl Workbench {
         over: bool,
         cx: &mut Context<Self>,
     ) {
+        if corner && !over {
+            self.sidebar.peek.over_toggle = false;
+            self.sidebar.peek.suppress_toggle_peek = false;
+        }
         if !self.can_peek() {
             return;
         }
@@ -199,5 +245,52 @@ impl Workbench {
                 },
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapsing_by_click_suppresses_remount_hover_until_pointer_leaves() {
+        let mut peek = Peek::default();
+        // Pointer moves onto toggle while sidebar is expanded.
+        assert!(!peek.handle_toggle_hover(true, false));
+        // User clicks toggle to collapse sidebar.
+        peek.on_collapse(true);
+        assert!(peek.suppresses_toggle());
+        // Clear during animation or state sync must preserve suppression.
+        peek.clear();
+        assert!(peek.suppresses_toggle());
+        // Remounted toggle button immediately reports hover(true) under cursor.
+        assert!(!peek.handle_toggle_hover(true, true));
+        assert!(!peek.visible());
+        assert!(peek.phase == Phase::Hidden);
+        // Moving pointer off toggle clears suppression.
+        assert!(!peek.handle_toggle_hover(false, true));
+        assert!(!peek.suppresses_toggle());
+        // Re-entering toggle later arms hover-to-peek normally.
+        assert!(peek.handle_toggle_hover(true, true));
+        assert!(peek.phase == Phase::Opening);
+    }
+
+    #[test]
+    fn keyboard_collapse_without_hover_allows_immediate_hover_peek() {
+        let mut peek = Peek::default();
+        peek.on_collapse(false);
+        assert!(!peek.suppresses_toggle());
+        assert!(peek.handle_toggle_hover(true, true));
+        assert!(peek.phase == Phase::Opening);
+    }
+
+    #[test]
+    fn pointer_leaving_corner_clears_suppression_even_without_toggle_hover_cycle() {
+        let mut peek = Peek::default();
+        peek.on_collapse(true);
+        assert!(peek.suppresses_toggle());
+        peek.clear_toggle_suppression();
+        assert!(!peek.suppresses_toggle());
+        assert!(peek.handle_toggle_hover(true, true));
     }
 }
