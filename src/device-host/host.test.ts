@@ -1580,7 +1580,7 @@ describe('DeviceManager per-provider failure backoff and log deduplication (#652
     const logs: string[] = []
     const devices = new DeviceManager({
       platform: 'darwin',
-      dataDir,
+      dataDir: null,
       env: async () => ({}),
       resourcesPath: null,
       emit: (port, event) => events.push({ port, event }),
@@ -1647,7 +1647,7 @@ describe('DeviceManager per-provider failure backoff and log deduplication (#652
     const logs: string[] = []
     const devices = new DeviceManager({
       platform: 'darwin',
-      dataDir,
+      dataDir: null,
       env: async () => ({}),
       resourcesPath: null,
       emit: (port, event) => events.push({ port, event }),

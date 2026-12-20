@@ -32,6 +32,7 @@ import { verifySettingsSuites } from './verify-settings.mjs'
 
 const previewDir = fileURLToPath(new URL('.', import.meta.url))
 const repoRoot = path.resolve(previewDir, '../../..')
+process.chdir(repoRoot)
 const PREVIEW_OUT_SUBDIR_RE = /^desktop-preview(?:-[a-z0-9][a-z0-9-]{0,24})?$/
 const verifyOutSubdir = 'desktop-preview-verify'
 assert.match(verifyOutSubdir, PREVIEW_OUT_SUBDIR_RE)
