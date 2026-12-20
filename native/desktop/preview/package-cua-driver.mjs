@@ -1,7 +1,8 @@
 // Verified, offline hand-off from tools/install/cua-driver.mjs to the desktop package.
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { NOTICES, PROGRAMS, VERSION } from '../../../tools/install/cua-driver-release.mjs'
 
@@ -83,11 +84,21 @@ export async function verifiedDistribution(folder, release) {
     process.platform === 'win32'
       ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
       : '/usr/bin/tar'
-  const program = spawnSync(tar, ['-xOf', '-', release.name], {
-    input: source,
-    windowsHide: true,
-    maxBuffer: 256 * 1024 * 1024,
-  })
+  // Write the verified bytes to a private temporary file: Windows bsdtar needs a
+  // seekable file for .zip archives and GNU tar needs it to auto-detect .tar.gz.
+  const stage = await mkdtemp(join(tmpdir(), 'kettu-cua-verify-'))
+  let program
+  try {
+    const archivePath = join(stage, 'source-archive')
+    await writeFile(archivePath, source, { flag: 'wx', mode: 0o600 })
+    const gzipped = source.length >= 2 && source[0] === 0x1f && source[1] === 0x8b
+    program = spawnSync(tar, [gzipped ? '-xzOf' : '-xOf', archivePath, release.name], {
+      windowsHide: true,
+      maxBuffer: 256 * 1024 * 1024,
+    })
+  } finally {
+    await rm(stage, { recursive: true, force: true, maxRetries: 3 })
+  }
   if (program.error || program.status !== 0 || !program.stdout?.length)
     throw new Error('Could not read the verified Cua Driver archive')
   // The installed macOS executable may have been thinned and locally re-signed.

@@ -2025,7 +2025,7 @@ mod tests {
         let enter = Keystroke {
             modifiers: Modifiers::default(),
             key: "enter".to_owned(),
-            key_char: None,
+            key_char: (!cfg!(windows)).then(|| "\r".to_owned()),
         };
         assert_eq!(
             plan_key_forward(&enter, false),

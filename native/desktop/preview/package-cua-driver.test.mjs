@@ -45,6 +45,30 @@ export async function verifyCuaPackaging() {
     )
     assert.equal(files.get(name).toString(), bytes)
     assert.equal(files.has('source-archive'), false)
+    // Verify gzipped tar streams as shipped for Linux and macOS.
+    const gz = spawnSync('tar', ['-czf', file('source-archive'), '-C', folder, name], {
+      windowsHide: true,
+    })
+    assert.equal(gz.status, 0)
+    const gzRelease = { ...release, archive: hash(await readFile(file('source-archive'))) }
+    const gzFiles = await verifiedDistribution(folder, gzRelease)
+    assert.equal(gzFiles.get(name).toString(), bytes)
+    if (process.platform === 'win32') {
+      // Verify .zip archives as shipped for Windows (bsdtar requires a seekable file).
+      const zipPath = file('source-archive.zip')
+      const zip = spawnSync('tar', ['-acf', zipPath, '-C', folder, name], { windowsHide: true })
+      assert.equal(zip.status, 0)
+      const zipBytes = await readFile(zipPath)
+      await writeFile(file('source-archive'), zipBytes)
+      await rm(zipPath, { force: true })
+      const zipRelease = { ...release, archive: hash(zipBytes) }
+      const zipFiles = await verifiedDistribution(folder, zipRelease)
+      assert.equal(zipFiles.get(name).toString(), bytes)
+    }
+    const restore = spawnSync('tar', ['-cf', file('source-archive'), '-C', folder, name], {
+      windowsHide: true,
+    })
+    assert.equal(restore.status, 0)
     await assert.rejects(() => copyCuaDriver(runtime, { root }), /version/)
     await assert.rejects(
       () => verifiedDistribution(folder, { ...release, archive: hash('tampered') }),
