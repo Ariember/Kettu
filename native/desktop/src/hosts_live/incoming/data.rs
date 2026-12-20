@@ -262,53 +262,6 @@ impl Workbench {
         Some(prompt.into_any_element())
     }
 
-    pub(super) fn hosting_data_permissions(&self, s: &Snapshot, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let mut toggles = col().gap(px(6.));
-        for (id, label, key, value) in [
-            (
-                "hosting-start-forwards",
-                t.setting("remote.tunnels.toggle.name"),
-                "allowUserForwards",
-                s.allow_user_forwards,
-            ),
-            (
-                "hosting-start-lan",
-                t.setting("remote.tunnels.lan.name"),
-                "allowLanForwards",
-                s.allow_lan_forwards,
-            ),
-            (
-                "hosting-start-inbox",
-                t.setting("remote.inbox.confirm.name"),
-                "inboxConfirm",
-                s.inbox_confirm,
-            ),
-        ] {
-            if key == "allowLanForwards" && !s.allow_user_forwards {
-                continue;
-            }
-            toggles = toggles.child(
-                row()
-                    .justify_between()
-                    .gap(px(10.))
-                    .child(div().min_w_0().flex_1().child(label))
-                    .child(
-                        switch_btn(
-                            t,
-                            id,
-                            value,
-                            self.live_hosts.incoming.is_busy(),
-                            cx,
-                            move |app, _, cx| app.configure_hosting(key, json!(!value), None, cx),
-                        )
-                        .aria_label(label),
-                    ),
-            );
-        }
-        toggles
-    }
-
     pub(super) fn render_hosted_data(&self, s: &Snapshot, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let rows = self.settings.row_state();

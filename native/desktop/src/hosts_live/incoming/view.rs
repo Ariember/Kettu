@@ -116,64 +116,6 @@ pub(super) fn render_error_banner(
     )
 }
 
-fn render_start_confirm(app: &Workbench, cx: &mut Context<Workbench>) -> Div {
-    let t = app.theme;
-    let state = &app.live_hosts.incoming;
-    let mut actions = row().gap(px(6.)).flex_wrap();
-    if state.is_busy() {
-        actions = actions.child(status_pill(
-            t,
-            PillTone::Neutral,
-            t.tr("Starting…", "正在开启…"),
-        ));
-    } else {
-        actions = actions
-            .child(ghost_btn(
-                t,
-                "live-hosting-cancel-start",
-                t.tr("Cancel", "取消"),
-                cx,
-                |app, _, cx| app.cancel_start_live_hosting(cx),
-            ))
-            .child(primary_btn(
-                t,
-                "live-hosting-confirm-start",
-                if state.invite_after_start {
-                    t.tr("Enable and pair", "开启并配对")
-                } else {
-                    t.tr("Enable", "确认开启")
-                },
-                None,
-                cx,
-                |app, _, cx| app.confirm_start_live_hosting(cx),
-            ));
-    }
-    let detail = t.tr(
-        "Paired devices can use sessions on this computer through the connections enabled below. New devices need your approval. Desktop sharing is separate.",
-        "已配对设备可以通过下方启用的直连或中继访问本机会话。新设备需要你确认，远程桌面需另行授权。",
-    );
-    render_banner(
-        t,
-        app.settings.narrow_page,
-        BannerTone {
-            bg: t.c("settings-warn-bg"),
-            border: t.c("border-subtle"),
-            fg: t.c("shell-ink"),
-            glyph: "Shield01Icon",
-        },
-        t.tr(
-            "Enable remote access until you quit Kettu?",
-            "开启远程访问，直到退出 Kettu？",
-        ),
-        Some(detail),
-        state
-            .snapshot
-            .as_ref()
-            .map(|s| app.hosting_data_permissions(s, cx).into_any_element()),
-        actions,
-    )
-}
-
 fn hosting_status(t: Theme, s: &Snapshot) -> String {
     if !s.enabled {
         return t.setting("remote.status.offLine").into();
@@ -225,13 +167,17 @@ fn render_identity(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) -
                 cx,
             );
         }
-        let state = &app.live_hosts.incoming;
-        if state.snapshot.as_ref().is_some_and(|s| s.enabled) {
+        if app
+            .live_hosts
+            .incoming
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.enabled)
+        {
             app.stop_live_hosting(cx)
-        } else if state.confirm_start {
-            app.cancel_start_live_hosting(cx)
         } else {
-            app.open_start_live_hosting_confirm(cx)
+            app.live_hosts.incoming.invite_after_start = false;
+            app.start_live_hosting(cx)
         }
     })
     .aria_label(t.setting("remote.switch"));
@@ -273,7 +219,7 @@ fn render_identity(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) -
             row_label(t, title, None)
                 .when(rows.narrow, |d| d.w_full())
                 .child(status)
-                .when(s.direct_enabled, |el| {
+                .when(s.direct_enabled && !s.enabled, |el| {
                     el.child(
                         description(t, t.setting("remote.status.firewall"))
                             .text_size(px(t.ui - 1.))
@@ -283,9 +229,6 @@ fn render_identity(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) -
         )
         .child(div().flex_shrink_0().child(toggle));
     let mut fields = card(t, true).child(rows.apply(access, "remote-access", t, true, title));
-    if state.confirm_start && !state.invite_after_start {
-        fields = fields.child(render_start_confirm(app, cx));
-    }
     if s.enabled {
         if let Some(input) = &state.name_input
             && !state.renaming_self
@@ -836,11 +779,6 @@ impl Workbench {
                 .row_state()
                 .apply(line, "remote-this-computer", t, true, label),
         )
-    }
-
-    pub(crate) fn phone_start_confirmation(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let state = &self.live_hosts.incoming;
-        (state.invite_after_start && state.confirm_start).then(|| render_start_confirm(self, cx))
     }
 
     pub(crate) fn render_live_hosting_section(

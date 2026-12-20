@@ -122,6 +122,7 @@ export type HostingLogCode =
   | 'hosting_native_unbind_failed'
   | 'hosting_server_warn'
   | 'hosting_server_error'
+  | 'hosting_resume_failed'
 
 export type HostingLogWriter = (level: LogLevel, source: 'hosting', code: HostingLogCode) => void
 
@@ -899,6 +900,28 @@ export class HostingService {
         }).catch(() => this.logWriter('error', 'hosting', 'hosting_server_error'))
       }
       this.emitIfChanged()
+    })
+  }
+
+  // Remote access stays on across launches, as in the desktop app: the switch
+  // writes `remote.enabled` and the next launch resumes hosting from it.
+  private async persistEnabled(on: boolean): Promise<void> {
+    const settings = this.options.settings
+    if (!settings || settings.snapshot().remote.enabled === on) return
+    await settings.mutate((current) => ({ ...current, remote: { ...current.remote, enabled: on } }))
+  }
+
+  /** Starts hosting at launch when remote access was left on. */
+  resume(): Promise<void> {
+    return this.enqueue(async () => {
+      if (this.closed || this.active || !this.options.settings) return
+      await this.options.prepareSettings?.()
+      if (this.closed || this.active || !this.remote.enabled) return
+      try {
+        await this.handleStart()
+      } catch {
+        this.logWriter('error', 'hosting', 'hosting_resume_failed')
+      }
     })
   }
 
@@ -2121,10 +2144,16 @@ export class HostingService {
             if (request.action === 'retryRelay') await this.active.relays.apply(this.remote, true)
             else this.active.relays.measure()
             return this.commitSnapshot(this.buildBody(), true)!
-          case 'start':
-            return await this.handleStart(request.port)
-          case 'stop':
-            return await this.handleStop()
+          case 'start': {
+            const started = await this.handleStart(request.port)
+            await this.persistEnabled(true)
+            return started
+          }
+          case 'stop': {
+            const stopped = await this.handleStop()
+            await this.persistEnabled(false)
+            return stopped
+          }
           case 'invite':
             return await this.handleInvite()
           case 'cancel':

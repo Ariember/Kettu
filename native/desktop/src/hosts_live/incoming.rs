@@ -326,7 +326,6 @@ pub(crate) struct State {
     pub(crate) failed: bool,
     pub(crate) last_error: Option<String>,
     pub(crate) last_notice: Option<ActionNotice>,
-    pub(crate) confirm_start: bool,
     invite_after_start: bool,
     pub(crate) port_error: bool,
     ports_requested: bool,
@@ -488,9 +487,6 @@ impl State {
             }
         }
         self.pair.sync(&snapshot);
-        if snapshot.enabled || snapshot.state == HostState::Listening {
-            self.confirm_start = false;
-        }
         self.snapshot = Some(snapshot);
         self.failed = false;
         if notice.is_some() {
@@ -858,35 +854,16 @@ impl Workbench {
         if state.snapshot.as_ref().is_some_and(|s| s.enabled) {
             self.create_live_hosting_invite(cx);
         } else {
-            self.open_start_live_hosting_confirm(cx);
             self.live_hosts.incoming.invite_after_start = true;
+            self.start_live_hosting(cx);
         }
     }
 
-    pub(crate) fn open_start_live_hosting_confirm(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_live_hosting(&mut self, cx: &mut Context<Self>) {
         if self.live_hosts.incoming.is_busy() {
             return;
         }
-        self.live_hosts.incoming.confirm_start = true;
-        self.live_hosts.incoming.invite_after_start = false;
-        self.live_hosts.incoming.port_error = false;
         self.live_hosts.incoming.last_error = None;
-        cx.notify();
-    }
-
-    pub(crate) fn cancel_start_live_hosting(&mut self, cx: &mut Context<Self>) {
-        if self.live_hosts.incoming.confirm_start {
-            self.live_hosts.incoming.confirm_start = false;
-            self.live_hosts.incoming.invite_after_start = false;
-            self.live_hosts.incoming.port_error = false;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn confirm_start_live_hosting(&mut self, cx: &mut Context<Self>) {
-        if self.live_hosts.incoming.is_busy() || !self.live_hosts.incoming.confirm_start {
-            return;
-        }
         if self
             .live_hosts
             .incoming
@@ -904,6 +881,7 @@ impl Workbench {
             .map_or_else(String::new, |ent| ent.read(cx).value().to_string());
         let Ok(port) = parse_optional_port(&raw_port) else {
             self.live_hosts.incoming.port_error = true;
+            self.live_hosts.incoming.invite_after_start = false;
             cx.notify();
             return;
         };
@@ -915,7 +893,6 @@ impl Workbench {
         if self.live_hosts.incoming.is_busy() {
             return;
         }
-        self.live_hosts.incoming.confirm_start = false;
         self.live_hosts.incoming.invite_after_start = false;
         self.request_hosting(json!({ "action": "stop" }), PendingKind::Mutation(None), cx);
     }
@@ -1045,7 +1022,6 @@ impl Workbench {
             cx,
             move |this, _, cx| this.confirm_revoke_hosting_device(confirm, cx),
         );
-        self.live_hosts.incoming.confirm_start = false;
         self.live_hosts.incoming.last_error = None;
         self.live_hosts.incoming.last_notice = None;
         cx.notify();

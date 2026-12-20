@@ -312,6 +312,7 @@ export class LiveClient {
     this.catalogSent = true
     this.emitAgents()
     this.services.resumeSync()
+    this.services.resumeHosting()
   }
 
   async loadAgents(): Promise<void> {

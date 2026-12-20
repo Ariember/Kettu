@@ -1548,10 +1548,10 @@ async function verifyInboundRelay(deps, root, cleanups) {
   const updated = new LiveSettings(profile, 'en')
   await updated.load()
   assert.equal(updated.snapshot().remote.autoUpdateSshDaemons, true)
-  assert.equal(updated.snapshot().remote.enabled, false)
+  assert.equal(updated.snapshot().remote.enabled, true, 'remote access stays on across launches')
   assert.equal(restored.snapshot().remote.direct.enabled, false)
   assert.equal(restored.snapshot().remote.direct.port, 52488)
-  assert.equal(restored.snapshot().remote.enabled, false)
+  assert.equal(restored.snapshot().remote.enabled, true)
   assert.deepEqual(restored.snapshot().remote.relayOrder, settings.snapshot().remote.relayOrder)
   await configure('removeRelay', ownSlot.slice(4))
   await waitFor(() => own.hosts.size === 0, { label: 'remove self-hosted relay' })
@@ -1616,6 +1616,7 @@ async function verifyInboundRelay(deps, root, cleanups) {
   assert.equal((await status()).pairing.state, 'void')
   await send('stop')
   assert.equal(listeners.size, 0)
+  assert.equal(settings.snapshot().remote.enabled, false, 'turning remote access off persists')
   // A 4401 during the initial sign-in must retire the refused credential and
   // get a new one without requiring the user to switch the pool off and on.
   accountId = 'family'

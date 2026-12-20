@@ -160,6 +160,7 @@ export class LiveServices {
   private boundRelayHub?: RemoteHub
   private ownedRemoteHub?: RemoteHub
   private draftsNeedsPurge = false
+  private hostingResumed = false
   private closing = false
   private closedPromise?: Promise<void>
 
@@ -213,6 +214,29 @@ export class LiveServices {
     if (!this.closing && !this.remote && this.syncRelay && this.runtime) {
       void this.ensureAccount().resumeSync()
     }
+  }
+
+  resumeHosting(): void {
+    const runtime = this.runtime
+    if (this.hostingResumed || this.closing || this.remote || !runtime?.hostingHost) return
+    this.hostingResumed = true
+    const key = 'hosting'
+    const task: Promise<void> = (this.pending.get(key) ?? Promise.resolve())
+      .then(async () => {
+        await runtime.agentsReady()
+        if (this.closing || !runtime.settings.snapshot().remote.enabled) return
+        let instance = this.instances.get(key)
+        if (!instance) {
+          instance = this.create(key)
+          this.instances.set(key, instance)
+        }
+        if (instance instanceof HostingService) await instance.resume()
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.pending.get(key) === task) this.pending.delete(key)
+      })
+    this.pending.set(key, task)
   }
 
   private syncStore<T extends 'settings' | 'hosting'>(

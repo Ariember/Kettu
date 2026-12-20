@@ -109,7 +109,6 @@ impl Workbench {
             ("enabled", Value::Bool(on)) => {
                 host.enabled = *on;
                 self.settings.remote_access = *on;
-                state.confirm_start = false;
                 state.invite_after_start = false;
             }
             ("direct", Value::Bool(on)) => host.direct_enabled = *on,

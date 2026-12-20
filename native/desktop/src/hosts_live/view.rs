@@ -1731,9 +1731,7 @@ impl Workbench {
                 None,
             )
         };
-        let mut section = col()
-            .child(heading)
-            .children(self.phone_start_confirmation(cx));
+        let mut section = col().child(heading);
         let Some(snapshot) = snapshot else {
             if failed {
                 let reason = last_error.as_deref().map_or_else(

@@ -436,10 +436,12 @@ function checked(patch: unknown) {
   }
 }
 
-// Local hosting has a separate, confirmation-gated service. Never accept these fields
-// from a general settings patch or persist the running listener or discovery requests.
+// Local hosting has a separate service. Never accept these fields from a general
+// settings patch or persist the running listener or discovery requests. Only the
+// hosting service writes `enabled`, so remote access resumes on the next launch.
 function hostingPreferences({ remote }: SettingsFile) {
   const {
+    enabled,
     autoUpdateSshDaemons,
     relayPreference,
     name,
@@ -458,6 +460,7 @@ function hostingPreferences({ remote }: SettingsFile) {
     inbox,
   } = remote
   return {
+    enabled,
     autoUpdateSshDaemons,
     relayPreference,
     name,

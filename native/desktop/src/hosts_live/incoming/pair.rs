@@ -310,7 +310,7 @@ impl Workbench {
         }
         let in_page =
             self.overlay == Some(Overlay::Settings) && self.settings.section == SectionId::Remote;
-        if state.invite_after_start && !state.confirm_start {
+        if state.invite_after_start {
             state.invite_after_start = false;
             if in_page && state.snapshot.as_ref().is_some_and(|s| s.enabled) {
                 self.create_live_hosting_invite(cx);
