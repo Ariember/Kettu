@@ -1546,6 +1546,9 @@ impl Workbench {
         if self.receive_browser_connection(token, &result, cx) {
             return;
         }
+        if token == 0 && self.receive_desktop_update(token, &result, window, cx) {
+            return;
+        }
         if self.receive_site_visits(token, &result, cx) {
             return;
         }

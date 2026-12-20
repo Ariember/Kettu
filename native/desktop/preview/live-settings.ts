@@ -77,6 +77,7 @@ import { LiveThemes, isThemeAction } from './live-themes'
 import { ExtensionUpdates } from './live-extension-updates'
 import { PluginUpdates } from './live-plugin-updates'
 import { InstalledReleaseNotes } from './live-release-notes'
+import { DesktopUpdates } from './live-desktop-updates'
 import { managedSkillsForDisk, restoreManagedSkills } from './live-kept-skills'
 import { LiveAgentFolders } from './live-agent-folders'
 import { workflowModels, workflowSettings } from './live-workflow-settings'
@@ -1648,6 +1649,7 @@ export class SettingsService {
   private readonly extensionUpdates: ExtensionUpdates
   private readonly pluginUpdates: PluginUpdates
   private readonly releaseNotes: InstalledReleaseNotes
+  private readonly desktopUpdates: DesktopUpdates
   private readonly unsubscribeDiagnostics?: () => void
   private readonly unsubscribeComputer?: () => void
   private readonly desktop: DesktopPreferences
@@ -1683,6 +1685,12 @@ export class SettingsService {
     this.extensionUpdates = new ExtensionUpdates(ctx, settings)
     this.pluginUpdates = new PluginUpdates(ctx)
     this.releaseNotes = new InstalledReleaseNotes(ctx.profile, settings)
+    this.desktopUpdates = new DesktopUpdates({
+      profile: ctx.profile,
+      settings,
+      onChanged: () => ctx.emit(0, { event: 'desktopUpdate' }),
+    })
+    this.desktopUpdates.start()
     this.agentSignIn = new AgentSignIn(ctx.port)
     this.googleLogin = new GoogleAgentLogin(ctx.port)
     this.agentFolders = new LiveAgentFolders(ctx.port, settings)
@@ -1719,6 +1727,7 @@ export class SettingsService {
     this.pluginUpdates.close()
     this.extensionUpdates.installed.close()
     this.releaseNotes.close()
+    this.desktopUpdates.close()
     await this.browserConnections?.close()
     await this.stopAgentSignIn()
     await this.publishing?.close()
@@ -2465,6 +2474,7 @@ export class SettingsService {
       return setNetworkProxy(this.settings, data)
     }
     if (action === 'releaseNotes') return this.releaseNotes.handle(data, this.ctx.locale())
+    if (action === 'desktopUpdate') return this.desktopUpdates.handle(data)
     if (action === 'repositoryStar') {
       await this.agentsReady()
       return this.star.handle(data)

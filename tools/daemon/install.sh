@@ -21,8 +21,8 @@
 # install locally without re-downloading; if missing or invalid, it falls back to remote download.
 set -eu
 
-downloads=https://download.kettu.sh
 github=https://github.com/Ariember/Kettu/releases
+github_api=https://api.github.com/repos/Ariember/Kettu/releases?per_page=10
 wanted=''
 channel='stable'
 service=1
@@ -286,9 +286,13 @@ if ! use_local_package; then
   if [ -n "${KETTU_RELEASES_URL:-}" ]; then
     fetch "$KETTU_RELEASES_URL" 0 || fail "$why; nothing was installed"
   elif [ "$channel" = beta ] && [ -z "$wanted" ]; then
-    fetch "$downloads" 0 || fail "$why; nothing was installed"
-  elif ! fetch "$downloads" 1; then
-    say "$why; trying GitHub" >&2
+    if ! download "$github_api" "$work/releases.json" 0; then
+      fail "Could not reach $github_api; nothing was installed"
+    fi
+    wanted=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' "$work/releases.json" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+    [ -n "$wanted" ] || fail "No release found at $github_api; nothing was installed"
+    fetch "$github" 0 || fail "$why; nothing was installed"
+  else
     fetch "$github" 0 || fail "$why; nothing was installed"
   fi
 fi

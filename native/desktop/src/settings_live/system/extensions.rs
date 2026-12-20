@@ -232,17 +232,21 @@ impl Workbench {
     }
 
     pub(crate) fn check_installed_updates(&mut self, cx: &mut Context<Self>) {
-        if !self.has_fleet_updates_page()
-            || !self.services_ready()
-            || self.live_settings.agents_action_token.is_some()
-            || self.live_settings.system.extensions.checking()
-            || self.live_settings.system.fleet.checking()
-        {
+        if self.live.is_none() || self.is_remote_workspace() || !self.services_ready() {
             return;
         }
-        self.check_fleet_updates(cx);
-        self.run_live_agent_action("checkUpdates", json!({"action":"agentCheckUpdates"}), cx);
-        self.request_extension_summary(true, cx);
+        if !self.live_settings.system.desktop_update.checking() {
+            self.check_desktop_update(cx);
+        }
+        if self.has_fleet_updates_page() && !self.live_settings.system.fleet.checking() {
+            self.check_fleet_updates(cx);
+        }
+        if self.live_settings.agents_action_token.is_none() {
+            self.run_live_agent_action("checkUpdates", json!({"action":"agentCheckUpdates"}), cx);
+        }
+        if !self.live_settings.system.extensions.checking() {
+            self.request_extension_summary(true, cx);
+        }
         self.check_browser_update(cx);
     }
 

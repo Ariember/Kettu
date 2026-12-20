@@ -141,6 +141,8 @@ fn channel(this: &Workbench, cx: &mut Context<Workbench>) -> gpui::Stateful<Div>
         |this, selected, _, cx| {
             this.settings.release.channel = selected;
             this.sync_live_settings(cx);
+            this.live_settings.system.desktop_update.invalidate();
+            this.ensure_desktop_update(cx);
             cx.notify();
         },
     );
@@ -179,22 +181,30 @@ fn release_settings(this: &Workbench, group: Div, cx: &mut Context<Workbench>) -
         (Source::Auto, t.setting("about.source.auto"), None),
         (Source::Github, t.setting("about.source.github"), None),
     ];
-    let source = if cloud {
+    let live = this.live.is_some();
+    let source = if live {
+        Source::Github
+    } else if cloud {
         release.source
     } else {
         Source::Github
     };
-    let detail = if !cloud {
-        "about.source.local"
+    let detail = if live {
+        t.tr(
+            "Updates are fetched directly from Ariember/Kettu on GitHub Releases and verified with sha256sums.txt.",
+            "更新直接来自 GitHub 仓库 Ariember/Kettu 的 Releases，并通过 sha256sums.txt 进行校验。",
+        )
+    } else if !cloud {
+        t.setting("about.source.local")
     } else if source == Source::Github {
-        "about.source.githubDetail"
+        t.setting("about.source.githubDetail")
     } else {
-        "about.source.autoDetail"
+        t.setting("about.source.autoDetail")
     };
     let menu = this.settings.open_menu;
     let auto_id = "updates-automatic-select";
     let source_id = "updates-source-select";
-    let button = if cloud {
+    let button = if !live && cloud {
         select_trigger(t, source_id, menu, None, options[source as usize].1, cx)
             .w(px(240.))
             .into_any_element()
@@ -202,7 +212,11 @@ fn release_settings(this: &Workbench, group: Div, cx: &mut Context<Workbench>) -
         div()
             .text_size(px(t.ui))
             .text_color(t.c("shell-muted"))
-            .child(options[source as usize].1)
+            .child(if live {
+                "GitHub · Ariember/Kettu"
+            } else {
+                options[source as usize].1
+            })
             .into_any_element()
     };
     group
@@ -244,10 +258,10 @@ fn release_settings(this: &Workbench, group: Div, cx: &mut Context<Workbench>) -
             state,
             false,
             t.setting("about.source.name"),
-            Some(t.setting(detail)),
+            Some(detail),
             button,
         ))
-        .when(cloud && menu == Some(source_id), |el| {
+        .when(!live && cloud && menu == Some(source_id), |el| {
             el.child(inline_select_menu(
                 t,
                 source_id,
@@ -265,9 +279,7 @@ fn release_settings(this: &Workbench, group: Div, cx: &mut Context<Workbench>) -
 
 pub(super) fn render(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
-    // The reference shows release controls before the first status arrives.
-    // The standalone local client explicitly has no compatible app installer.
-    let show_release = this.live.is_none();
+    let show_release = !this.is_remote_workspace();
     let group = card(t, false);
     let group = if show_release {
         release_settings(this, group, cx)

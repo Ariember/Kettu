@@ -40,21 +40,21 @@ const REQUEST_TIMEOUT_MS = 20_000
 const MAX_GITHUB_RELEASES_BODY = 1024 * 1024
 const GITHUB_BETA_RELEASES_URL = `${GITHUB_RELEASES_LIST_API_URL}?per_page=10`
 
-/** Kettu's download service and then GitHub, or only the place `pinned` names. */
+/** Ariember/Kettu GitHub releases by default, or only the place `pinned` names. */
 export function releaseSources(pinned: string | undefined): string[] {
   const one = pinned?.trim()
-  return one ? [one] : [DOWNLOADS, RELEASES]
+  return one ? [one] : [RELEASES]
 }
 
-/** 结合环境变量 `KETTU_RELEASES_URL` 与用户设置解析最终允许的下载源顺序。 */
+/** Resolve release download sources for this fork (GitHub Releases unless `KETTU_RELEASES_URL` is pinned). */
 export function resolveReleaseSources(
   pinned: string | undefined,
   options?: ReleaseSourceOptions,
 ): string[] {
+  void options
   const one = pinned?.trim()
   if (one) return [one]
-  if (options && (!options.cloudEnabled || options.source === 'github')) return [RELEASES]
-  return [DOWNLOADS, RELEASES]
+  return [RELEASES]
 }
 
 /** 返回当前平台与架构对应的守护进程安装包文件名，不支持的平台抛出 UpdateError。 */

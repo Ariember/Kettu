@@ -60,13 +60,14 @@ fn whats_new(t: Theme, id: &'static str, cx: &mut Context<Workbench>) -> Statefu
 }
 
 pub(in crate::settings) fn updates(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
+    this.ensure_desktop_update(cx);
     this.ensure_fleet_updates(cx);
     this.ensure_extension_status(cx);
     this.ensure_browser_connection(cx);
-    let fleet = this.has_fleet_updates_page();
     let t = this.theme;
     let state = this.settings.row_state();
-    let busy = this.live_settings.active_agent_action() == Some("checkUpdates")
+    let busy = this.live_settings.system.desktop_update.checking()
+        || this.live_settings.active_agent_action() == Some("checkUpdates")
         || this.live_settings.system.extensions.checking()
         || this.live_settings.system.fleet.checking();
     let live = this.live.is_some() && !this.is_remote_workspace();
@@ -78,7 +79,7 @@ pub(in crate::settings) fn updates(this: &mut Workbench, cx: &mut Context<Workbe
                 .gap(px(16.))
                 .justify_between()
                 .child(page_header(t, title, ""))
-                .when(fleet, |r| {
+                .when(live, |r| {
                     r.child(
                         secondary_btn(
                             t,
@@ -104,15 +105,7 @@ pub(in crate::settings) fn updates(this: &mut Workbench, cx: &mut Context<Workbe
                 .child(t.setting("pages.updates")),
         );
     let overview = if live {
-        setting_row(
-            t,
-            "updates-overview",
-            state,
-            true,
-            build_status(t),
-            None,
-            whats_new(t, "updates-whats-new", cx),
-        )
+        this.render_desktop_update_overview(state, whats_new(t, "updates-whats-new", cx), cx)
     } else {
         setting_row(
             t,
@@ -135,7 +128,7 @@ pub(in crate::settings) fn updates(this: &mut Workbench, cx: &mut Context<Workbe
     body = body.children(this.browser_update_group(cx));
     let agents = pending_harnesses(this);
     let note = this.live_settings.agents_extra.last_updates_note.as_deref();
-    if fleet && (!agents.is_empty() || busy || note.is_some()) {
+    if live && (!agents.is_empty() || busy || note.is_some()) {
         let mut harnesses = card(t, false);
         if agents.is_empty() {
             let message = if busy {
@@ -270,7 +263,12 @@ fn about_counts(this: &Workbench) -> (usize, usize) {
                     && !a.update_skipped
             }),
     );
-    (available + ready, review + failed)
+    let desktop_available = usize::from(this.live_settings.system.desktop_update.available());
+    let desktop_attention = usize::from(this.live_settings.system.desktop_update.attention());
+    (
+        available + ready + desktop_available,
+        review + failed + desktop_attention,
+    )
 }
 
 fn about_summary(this: &Workbench, available: usize, review: usize) -> String {
@@ -296,10 +294,13 @@ fn about_summary(this: &Workbench, available: usize, review: usize) -> String {
     };
     if n > 0 {
         t.setting(key).replace("{{count}}", &n.to_string())
-    } else if this.live_settings.active_agent_action() == Some("checkUpdates")
+    } else if this.live_settings.system.desktop_update.checking()
+        || this.live_settings.active_agent_action() == Some("checkUpdates")
         || this.live_settings.system.fleet.checking()
     {
         t.setting("about.updates.checking").to_owned()
+    } else if let Some(label) = this.desktop_update_about_label() {
+        label
     } else if this.live.is_none() {
         t.setting("about.updates.notChecked").to_owned()
     } else {
@@ -315,6 +316,7 @@ impl Workbench {
 
 pub(in crate::settings) fn about(this: &mut Workbench, cx: &mut Context<Workbench>) -> Div {
     this.ensure_system_name(cx);
+    this.ensure_desktop_update(cx);
     this.ensure_fleet_updates(cx);
     let (available, review) = about_counts(this);
     let highlight = available + review > 0;

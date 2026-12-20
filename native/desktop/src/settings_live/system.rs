@@ -1,4 +1,5 @@
 //! Local-only requests which must not travel through the public settings catalog.
+pub(crate) mod desktop_update;
 pub(crate) mod diagnostics;
 mod extensions;
 pub(crate) mod fleet;
@@ -17,6 +18,7 @@ pub(crate) struct State {
     notes: Option<release_notes::Dialog>,
     pub(crate) network: [network::Network; 2],
     pub(crate) fleet: fleet::State,
+    pub(crate) desktop_update: desktop_update::State,
     pub(crate) diagnostics: diagnostics::State,
     pub(crate) system: Option<String>,
     system_token: Option<u32>,
@@ -57,6 +59,9 @@ impl Workbench {
             return true;
         }
         if self.receive_release_notes(token, result, cx) {
+            return true;
+        }
+        if self.receive_desktop_update(token, result, window, cx) {
             return true;
         }
         if self.receive_installed_edit(token, result, cx) {

@@ -149,7 +149,6 @@ describe('kettu update', () => {
 
   it('按 KETTU_RELEASES_URL 与 cloud/source 设置解析下载源顺序并校验包名与摘要提取', () => {
     expect(resolveReleaseSources(undefined, { cloudEnabled: true, source: 'auto' })).toEqual([
-      DOWNLOADS,
       RELEASES,
     ])
     expect(resolveReleaseSources(undefined, { cloudEnabled: true, source: 'github' })).toEqual([

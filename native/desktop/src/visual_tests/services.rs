@@ -132,6 +132,30 @@ pub(super) async fn exercise(
                     }
                     ("settings","browserConnection") =>
                         app.receive_settings(id,token,Ok(connector.respond(&data)),window,cx),
+                    ("settings","desktopUpdate") => app.receive_settings(
+                        id,
+                        token,
+                        Ok(json!({
+                            "action": "desktopUpdate",
+                            "revision": 1,
+                            "current": env!("KETTU_APP_VERSION"),
+                            "development": env!("KETTU_APP_VERSION") == "0.0.0",
+                            "channel": "stable",
+                            "phase": "idle",
+                            "mode": "link",
+                            "checked": false,
+                            "target": null,
+                            "progress": null,
+                            "canCheck": true,
+                            "canDownload": false,
+                            "canInstall": false,
+                            "canCancel": false,
+                            "canReveal": false,
+                            "errorCode": null
+                        })),
+                        window,
+                        cx,
+                    ),
                     ("settings","get"|"patch") => {
                         response_developer.observe(&data);
                         let saved = crate::settings_live::capture(&app.settings);

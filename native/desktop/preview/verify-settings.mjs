@@ -8,6 +8,7 @@ import process from 'node:process'
 const suites = [
   'live-account-sync',
   'live-browser',
+  'live-desktop-updates',
   'live-release-notes',
   'live-config-sync',
   'live-sync-hosts',

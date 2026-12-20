@@ -165,7 +165,7 @@ jobs:
             echo "version=$version"
             echo "minor=${version%.*}"
             echo "latest=$latest"
-            echo "src_image=ghcr.io/kettuai/kettu"
+            echo "src_image=ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
             echo "dest_image=docker.cnb.cool/$repo_lower"
           } >> "$GITHUB_OUTPUT"
 
