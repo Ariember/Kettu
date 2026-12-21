@@ -3,6 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Platform } from '@shared/platform'
+import type { NativeWatchKernel } from './native-watch'
+import { createFakeNativeKernel } from './testing/native-watch'
 import { settingsTargets, watchSettings } from './prepared'
 
 const tempDirs: string[] = []
@@ -233,5 +235,256 @@ describe('watchSettings', () => {
     await writeFile(path.join(piDir, 'settings.json'), '{"provider":"openai"}\n')
     await wait(250)
     expect(changes).toBe(0)
+  })
+})
+
+describe('watchSettings native integration', () => {
+  it('uses one session for all targets, filters names with win32 casing, dedupes identical writes, and attaches child dirs', async () => {
+    const root = await makeTempDir('kettu-prepared-native-')
+    const home = path.join(root, 'home')
+    const project = path.join(root, 'project')
+    const piDir = path.join(project, '.pi')
+    const settingsFile = path.join(piDir, 'settings.json')
+    await mkdir(path.join(home, '.pi', 'agent'), { recursive: true })
+    await mkdir(project, { recursive: true })
+
+    const targets = [
+      { dir: path.join(home, '.pi', 'agent'), names: ['settings.json', 'models.json'] },
+      { dir: project, names: ['.pi'] },
+      { dir: piDir, names: ['settings.json'] },
+    ]
+    const fake = createFakeNativeKernel()
+    let changes = 0
+    const logs: string[] = []
+    const unwatch = watchSettings(
+      targets,
+      () => {
+        changes += 1
+      },
+      20,
+      (message) => logs.push(message),
+      { nativeWatch: fake.kernel, platform: 'win32' },
+    )
+
+    try {
+      await vi.waitFor(() => expect(fake.handles).toHaveLength(1))
+      expect(fake.handles[0]!.options.targets).toEqual([
+        { id: '0', path: targets[0]!.dir, recursive: false, required: false, watchMissing: true },
+        { id: '1', path: targets[1]!.dir, recursive: false, required: false, watchMissing: true },
+        { id: '2', path: targets[2]!.dir, recursive: false, required: false, watchMissing: true },
+      ])
+
+      // Unrelated lockfile event is ignored without reading or firing.
+      fake.handles[0]!.emit({
+        kind: 'change',
+        entries: [{ targetId: '2', path: 'settings.json.lock' }],
+        truncated: false,
+        rescan: false,
+        fatal: false,
+      })
+      await wait(60)
+      expect(changes).toBe(0)
+      expect(fake.handles[0]!.targetUpdates).toHaveLength(0)
+
+      // Parent dir seeing `.PI` on win32 refreshes targets on the same session without firing on an empty dir.
+      await mkdir(piDir, { recursive: true })
+      fake.handles[0]!.emit({
+        kind: 'change',
+        entries: [{ targetId: '1', path: '.PI' }],
+        truncated: false,
+        rescan: false,
+        fatal: false,
+      })
+      await vi.waitFor(() => expect(fake.handles[0]!.targetUpdates).toHaveLength(1))
+      expect(fake.handles).toHaveLength(1)
+      await wait(60)
+      expect(changes).toBe(0)
+
+      // Case-insensitive match on win32 fires on real content change and ignores identical rewrites.
+      await writeFile(settingsFile, '{"model":"a"}\n')
+      fake.handles[0]!.emit({
+        kind: 'change',
+        entries: [{ targetId: '2', path: 'SETTINGS.JSON' }],
+        truncated: false,
+        rescan: false,
+        fatal: false,
+      })
+      await vi.waitFor(() => expect(changes).toBe(1), { timeout: 2000 })
+      expect(fake.handles[0]!.targetUpdates).toHaveLength(1)
+
+      await writeFile(settingsFile, '{"model":"a"}\n')
+      fake.handles[0]!.emit({
+        kind: 'change',
+        entries: [{ targetId: '2', path: 'settings.json' }],
+        truncated: false,
+        rescan: false,
+        fatal: false,
+      })
+      await wait(80)
+      expect(changes).toBe(1)
+      expect(logs).toHaveLength(0)
+    } finally {
+      unwatch()
+    }
+    expect(fake.handles[0]!.closed).toBe(true)
+  })
+
+  it('verifies edits made during async open and cancels cleanly when closed before open resolves', async () => {
+    const root = await makeTempDir('kettu-prepared-native-async-')
+    const project = path.join(root, 'project')
+    const settingsFile = path.join(project, '.fake-agent.json')
+    await mkdir(project, { recursive: true })
+    await writeFile(settingsFile, '{"v":1}\n')
+    const targets = [{ dir: project, names: ['.fake-agent.json'] }]
+
+    let releaseFirst: (() => void) | null = null
+    const firstFake = createFakeNativeKernel(async () => {
+      await new Promise<void>((resolve) => {
+        releaseFirst = resolve
+      })
+    })
+    let firstChanges = 0
+    const unwatchFirst = watchSettings(
+      targets,
+      () => {
+        firstChanges += 1
+      },
+      20,
+      () => {},
+      { nativeWatch: firstFake.kernel, platform: 'linux' },
+    )
+
+    try {
+      await vi.waitFor(() => expect(releaseFirst).not.toBeNull())
+      // Edit lands before native open finishes; post-ready verification must catch it.
+      await writeFile(settingsFile, '{"v":2}\n')
+      releaseFirst!()
+      await vi.waitFor(() => expect(firstChanges).toBe(1), { timeout: 2000 })
+
+      // Non-win32 platforms keep case-sensitive name matching.
+      await writeFile(settingsFile, '{"v":3}\n')
+      firstFake.handles[0]!.emit({
+        kind: 'change',
+        entries: [{ targetId: '0', path: '.FAKE-AGENT.JSON' }],
+        truncated: false,
+        rescan: false,
+        fatal: false,
+      })
+      await wait(80)
+      expect(firstChanges).toBe(1)
+    } finally {
+      unwatchFirst()
+    }
+
+    let releaseSecond: (() => void) | null = null
+    const secondFake = createFakeNativeKernel(async () => {
+      await new Promise<void>((resolve) => {
+        releaseSecond = resolve
+      })
+    })
+    let secondChanges = 0
+    const unwatchSecond = watchSettings(
+      targets,
+      () => {
+        secondChanges += 1
+      },
+      20,
+      () => {},
+      { nativeWatch: secondFake.kernel, platform: 'linux' },
+    )
+
+    await vi.waitFor(() => expect(releaseSecond).not.toBeNull())
+    await writeFile(settingsFile, '{"v":4}\n')
+    unwatchSecond()
+    releaseSecond!()
+    await vi.waitFor(() => expect(secondFake.handles).toHaveLength(1))
+    await vi.waitFor(() => expect(secondFake.handles[0]!.closed).toBe(true))
+    await wait(80)
+    expect(secondChanges).toBe(0)
+  })
+
+  it('reports native errors and open failures without looping target updates', async () => {
+    const root = await makeTempDir('kettu-prepared-native-err-')
+    const project = path.join(root, 'project')
+    const piDir = path.join(project, '.pi')
+    await mkdir(project, { recursive: true })
+    const targets = [
+      { dir: project, names: ['.pi'] },
+      { dir: piDir, names: ['settings.json'] },
+    ]
+
+    const fake = createFakeNativeKernel()
+    let changes = 0
+    const logs: string[] = []
+    const unwatch = watchSettings(
+      targets,
+      () => {
+        changes += 1
+      },
+      20,
+      (message) => logs.push(message),
+      { nativeWatch: fake.kernel },
+    )
+
+    try {
+      await vi.waitFor(() => expect(fake.handles).toHaveLength(1))
+
+      // Non-fatal error with rescan logs once and must not call updateTargets (prevents warning loops).
+      fake.handles[0]!.emit({
+        kind: 'error',
+        entries: [],
+        truncated: false,
+        rescan: true,
+        fatal: false,
+        message: 'PermissionDenied',
+      })
+      await wait(60)
+      expect(logs).toHaveLength(1)
+      expect(logs[0]).toContain('PermissionDenied')
+      expect(fake.handles[0]!.targetUpdates).toHaveLength(0)
+      expect(changes).toBe(0)
+
+      // Fatal error logs, closes the handle, and ignores later events.
+      fake.handles[0]!.emit({
+        kind: 'error',
+        entries: [],
+        truncated: false,
+        rescan: false,
+        fatal: true,
+        message: 'System file watch limit reached',
+      })
+      expect(fake.handles[0]!.closed).toBe(true)
+      expect(logs).toHaveLength(2)
+      expect(logs[1]).toContain('System file watch limit reached')
+
+      fake.handles[0]!.emit({
+        kind: 'change',
+        entries: [{ targetId: '0', path: '.pi' }],
+        truncated: false,
+        rescan: false,
+        fatal: false,
+      })
+      await wait(60)
+      expect(fake.handles[0]!.targetUpdates).toHaveLength(0)
+    } finally {
+      unwatch()
+    }
+
+    const openErrors: string[] = []
+    const failingKernel: NativeWatchKernel = {
+      async openWatch() {
+        throw new Error('No watchable target directories found')
+      },
+    }
+    const unwatchFailed = watchSettings(
+      targets,
+      () => {},
+      20,
+      (message) => openErrors.push(message),
+      { nativeWatch: failingKernel },
+    )
+    await vi.waitFor(() => expect(openErrors).toHaveLength(1))
+    expect(openErrors[0]).toContain('No watchable target directories found')
+    unwatchFailed()
   })
 })

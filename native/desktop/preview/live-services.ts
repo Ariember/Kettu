@@ -118,6 +118,7 @@ export interface ServiceContext extends Bindings {
   locale(): Locale
   cloud(): boolean
   emit(id: number, data: unknown): void
+  emitBinary?(id: 0, data: unknown, payload: Uint8Array): void
 }
 
 interface Service {
@@ -338,6 +339,15 @@ export class LiveServices {
       emit: (id, data) => {
         if (!this.closing) this.emit({ v: 1, op: 'service', service, id, token: 0, data })
       },
+      ...(!this.remote && service === 'rd'
+        ? {
+            emitBinary: (id: 0, data: unknown, payload: Uint8Array) => {
+              if (!this.closing) {
+                this.emit({ v: 1, op: 'binary', service, id, token: 0, data, payload })
+              }
+            },
+          }
+        : {}),
     }
     switch (service) {
       case 'files':

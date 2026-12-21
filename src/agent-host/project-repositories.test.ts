@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
 import { mkdir, realpath, symlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { Platform } from '@shared/platform'
 import { createExec } from './git/exec'
+import { createFakeNativeKernel } from './testing/native-watch'
 import {
   DEEP_DISCOVERY_MAX_DEPTH,
   DEEP_DISCOVERY_MAX_DIRS,
@@ -12,6 +13,7 @@ import {
   discoverRepositories,
   MAX_DISCOVERED_REPOSITORIES,
   normalizeRepositoryPath,
+  ProjectRepositoryIndex,
   type DeepDiscoverProgress,
   type WatchFolder,
 } from './project-repositories'
@@ -860,5 +862,216 @@ describe('Projects deep scan, manual repository selection, persistence and bound
     expect(store.current().projects[0]?.rememberedRepositories).toBeUndefined()
 
     projects.dispose()
+  })
+})
+
+describe('ProjectRepositoryIndex native watch', () => {
+  it('watches root and plainFolders with one native session, updates targets, and avoids rescan loops', async () => {
+    const base = await realpath(await tempFolder('kettu-native-repo-watch-'))
+    const projectDir = path.join(base, 'workspace')
+    const packagesDir = path.join(projectDir, 'packages')
+    await mkdir(packagesDir, { recursive: true })
+
+    const fake = createFakeNativeKernel()
+    const changes: string[] = []
+    const warnings: string[] = []
+    const index = new ProjectRepositoryIndex({
+      platform: PLATFORM,
+      debounceMs: 15,
+      nativeWatch: fake.kernel,
+      log: (_level, message) => warnings.push(message),
+      onChange: (projectPath) => changes.push(projectPath),
+    })
+
+    await index.get(projectDir, {})
+    await vi.waitFor(() => expect(fake.handles).toHaveLength(1))
+    expect(fake.handles[0]!.options.filter).toEqual({ entriesOnly: true })
+    expect(fake.handles[0]!.options.targets).toEqual([
+      { id: '', path: projectDir, recursive: false, required: true },
+      {
+        id: packagesDir,
+        path: packagesDir,
+        boundary: projectDir,
+        recursive: false,
+        required: false,
+      },
+    ])
+
+    // Opening must not trigger a periodic rescan loop when no events arrive.
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(fake.handles).toHaveLength(1)
+    expect(fake.handles[0]!.targetUpdates).toHaveLength(0)
+    expect(changes).toHaveLength(0)
+
+    // A newly created plain folder is picked up via updateTargets on the same native handle.
+    const servicesDir = path.join(projectDir, 'services')
+    await mkdir(servicesDir, { recursive: true })
+    fake.handles[0]!.emit({
+      kind: 'change',
+      entries: [{ targetId: '', path: 'services' }],
+      truncated: false,
+      rescan: false,
+      fatal: false,
+    })
+    await vi.waitFor(() => expect(fake.handles[0]!.targetUpdates).toHaveLength(1))
+    expect(fake.handles).toHaveLength(1)
+    expect(fake.handles[0]!.targetUpdates[0]!.map((target) => target.path)).toEqual([
+      projectDir,
+      packagesDir,
+      servicesDir,
+    ])
+    expect(changes).toHaveLength(0)
+
+    // Overflow logs a warning and rescans so new repositories inside watched folders are discovered.
+    await makeRepo(path.join(servicesDir, 'billing'))
+    fake.handles[0]!.emit({
+      kind: 'overflow',
+      entries: [],
+      truncated: false,
+      rescan: true,
+      fatal: false,
+      message: 'Filesystem watch event queue overflowed',
+    })
+    await vi.waitFor(() => expect(changes).toEqual([projectDir]))
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('overflowed')
+    expect(index.peek(projectDir, {})?.discovery.repositories).toEqual(['services/billing'])
+
+    // Non-fatal error logs without closing or scheduling a rescan loop.
+    const updatesBefore = fake.handles[0]!.targetUpdates.length
+    fake.handles[0]!.emit({
+      kind: 'error',
+      entries: [],
+      truncated: false,
+      rescan: true,
+      fatal: false,
+      message: 'System file watch limit reached',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(warnings).toHaveLength(2)
+    expect(fake.handles[0]!.closed).toBe(false)
+    expect(fake.handles[0]!.targetUpdates).toHaveLength(updatesBefore)
+
+    // Closing suppresses any further notifications.
+    index.dispose()
+    expect(fake.handles[0]!.closed).toBe(true)
+    await makeRepo(path.join(packagesDir, 'late'))
+    fake.handles[0]!.emit({
+      kind: 'change',
+      entries: [{ targetId: packagesDir, path: 'late' }],
+      truncated: false,
+      rescan: false,
+      fatal: false,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(changes).toEqual([projectDir])
+  })
+
+  it('discovers a repository created while the native watch was opening', async () => {
+    const root = await realpath(await tempFolder('kettu-native-repo-opening-'))
+    const ready = Promise.withResolvers<void>()
+    const fake = createFakeNativeKernel(() => ready.promise)
+    const changes: string[] = []
+    const index = new ProjectRepositoryIndex({
+      platform: PLATFORM,
+      debounceMs: 10,
+      nativeWatch: fake.kernel,
+      onChange: (folder) => changes.push(folder),
+    })
+    try {
+      await index.get(root, {})
+      await makeRepo(path.join(root, 'created'))
+      ready.resolve()
+      await vi.waitFor(() => expect(changes).toEqual([root]))
+      expect(index.peek(root, {})?.discovery.repositories).toEqual(['created'])
+    } finally {
+      ready.resolve()
+      index.dispose()
+    }
+  })
+
+  it('closes pending native handles on forget, handles open/fatal errors without looping, and prefers deps.watch', async () => {
+    const base = await realpath(await tempFolder('kettu-native-repo-errors-'))
+    const projectDir = path.join(base, 'workspace')
+    await mkdir(projectDir, { recursive: true })
+
+    // 1) Forgetting before async open resolves closes the handle once opened without notifying.
+    let releaseOpen: (() => void) | null = null
+    const pendingFake = createFakeNativeKernel(async () => {
+      await new Promise<void>((resolve) => {
+        releaseOpen = resolve
+      })
+    })
+    const pendingChanges: string[] = []
+    const pendingIndex = new ProjectRepositoryIndex({
+      platform: PLATFORM,
+      debounceMs: 10,
+      nativeWatch: pendingFake.kernel,
+      log: () => {},
+      onChange: (projectPath) => pendingChanges.push(projectPath),
+    })
+    await pendingIndex.get(projectDir, {})
+    await vi.waitFor(() => expect(releaseOpen).not.toBeNull())
+    pendingIndex.forget(projectDir)
+    releaseOpen!()
+    await vi.waitFor(() => expect(pendingFake.handles).toHaveLength(1))
+    await vi.waitFor(() => expect(pendingFake.handles[0]!.closed).toBe(true))
+    expect(pendingChanges).toHaveLength(0)
+    pendingIndex.dispose()
+
+    // 2) Failed open logs once without retrying automatically; explicit rescan opens a fresh session.
+    let failFirst = true
+    const warnings: string[] = []
+    const errorFake = createFakeNativeKernel(() => {
+      if (failFirst) {
+        failFirst = false
+        throw new Error('open failed')
+      }
+    })
+    const errorIndex = new ProjectRepositoryIndex({
+      platform: PLATFORM,
+      debounceMs: 10,
+      nativeWatch: errorFake.kernel,
+      log: (_level, message) => warnings.push(message),
+      onChange: () => {},
+    })
+    await errorIndex.get(projectDir, {})
+    await vi.waitFor(() => expect(warnings).toHaveLength(1))
+    expect(warnings[0]).toContain('open failed')
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(errorFake.handles).toHaveLength(0)
+
+    await errorIndex.rescan(projectDir, {})
+    await vi.waitFor(() => expect(errorFake.handles).toHaveLength(1))
+    errorFake.handles[0]!.emit({
+      kind: 'error',
+      entries: [],
+      truncated: false,
+      rescan: true,
+      fatal: true,
+      message: 'fatal watch failure',
+    })
+    expect(errorFake.handles[0]!.closed).toBe(true)
+    expect(warnings).toHaveLength(2)
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(errorFake.handles).toHaveLength(1)
+    errorIndex.dispose()
+
+    // 3) Injected deps.watch bypasses nativeWatch.
+    const unusedNative = createFakeNativeKernel()
+    const watched: string[] = []
+    const fallbackIndex = new ProjectRepositoryIndex({
+      platform: PLATFORM,
+      watch: (folder) => {
+        watched.push(folder)
+        return { close() {} }
+      },
+      nativeWatch: unusedNative.kernel,
+      onChange: () => {},
+    })
+    await fallbackIndex.get(projectDir, {})
+    expect(watched).toEqual([projectDir])
+    expect(unusedNative.handles).toHaveLength(0)
+    fallbackIndex.dispose()
   })
 })

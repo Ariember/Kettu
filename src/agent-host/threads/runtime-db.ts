@@ -1,7 +1,7 @@
 // The page runtime's tables in the thread database: each version's declaration, each artifact's
 // data and the user's consents. Runs in the thread worker, inside ThreadDb's error handling.
 
-import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from 'node:sqlite'
+import type { SQLInputValue, SQLOutputValue } from 'node:sqlite'
 import { RUNTIME_VERSION } from '@shared/artifact-capabilities'
 import type { ArtifactState } from '@shared/artifacts'
 import type {
@@ -12,6 +12,7 @@ import type {
   RuntimeCall,
   RuntimeCalls,
 } from '../artifacts/runtime/calls'
+import type { SqliteDatabase, SqliteStatement } from '../native-sqlite'
 import type { ThreadErrorCode } from './protocol'
 
 // Every version written since has a declaration; one without declares nothing and was written
@@ -54,8 +55,8 @@ type Row = Record<string, SQLOutputValue>
 /** How a call fails: the same errors ThreadDb throws, with the state a conflict found. */
 export type RuntimeFail = (message: string, code: ThreadErrorCode, data?: ArtifactState) => Error
 
-export function prepareRuntime(db: DatabaseSync) {
-  const sql = (text: string): StatementSync => db.prepare(text)
+export function prepareRuntime(db: SqliteDatabase) {
+  const sql = (text: string): SqliteStatement => db.prepare(text)
   return {
     artifact: sql(
       'SELECT id, project, title, head, deleted_at, owner_account_id FROM artifacts WHERE id = ?',
@@ -152,7 +153,7 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 export interface RuntimeContext {
-  db: DatabaseSync
+  db: SqliteDatabase
   sql: RuntimeStatements
   transaction<T>(run: () => T): T
   fail: RuntimeFail

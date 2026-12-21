@@ -3,10 +3,17 @@
 
 import { createHash } from 'node:crypto'
 import { readFileSync, statSync, watch, type FSWatcher, type Stats } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import { harnessOf, isAgentId, type AgentId, type HarnessId } from '@shared/thread'
 import { configLocations } from './agent-details'
+import {
+  NativeWatchSession,
+  resolveNativeWatchKernel,
+  type NativeWatchKernel,
+  type NativeWatchTarget,
+} from './native-watch'
 import { openCodeUserWatchTargets } from './opencode/config-fingerprint'
 import { pathKey } from './paths'
 import { JsonFile, type LogFn } from './storage'
@@ -212,30 +219,181 @@ function collectTrackedFiles(targets: readonly WatchTarget[], platform: Platform
   return [...files.values()]
 }
 
+function snapshotError(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException).code
+  return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : `err:${code ?? 'unknown'}`
+}
+
+function snapshotStat(info: Stats): string {
+  if (info.isFile()) return `stat:${info.size}:${info.mtimeMs}:${info.ctimeMs}`
+  if (info.isDirectory()) return `dir:${info.dev}:${info.ino}:${info.mtimeMs}`
+  return `other:${info.size}:${info.mtimeMs}`
+}
+
 function snapshotPath(file: string): string {
   let info: Stats
   try {
     info = statSync(file)
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : `err:${code ?? 'unknown'}`
+    return snapshotError(error)
   }
-  if (info.isFile()) {
-    if (info.size <= MAX_SNAPSHOT_BYTES) {
-      try {
-        const hash = createHash('sha256').update(readFileSync(file)).digest('hex')
-        return `file:${hash}`
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code
-        if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing'
-      }
+  if (info.isFile() && info.size <= MAX_SNAPSHOT_BYTES) {
+    try {
+      return `file:${createHash('sha256').update(readFileSync(file)).digest('hex')}`
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing'
     }
-    return `stat:${info.size}:${info.mtimeMs}:${info.ctimeMs}`
   }
-  if (info.isDirectory()) {
-    return `dir:${info.dev}:${info.ino}:${info.mtimeMs}`
+  return snapshotStat(info)
+}
+
+async function snapshotPathAsync(file: string): Promise<string> {
+  let info: Stats
+  try {
+    info = await stat(file)
+  } catch (error) {
+    return snapshotError(error)
   }
-  return `other:${info.size}:${info.mtimeMs}`
+  if (info.isFile() && info.size <= MAX_SNAPSHOT_BYTES) {
+    try {
+      return `file:${createHash('sha256')
+        .update(await readFile(file))
+        .digest('hex')}`
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing'
+    }
+  }
+  return snapshotStat(info)
+}
+
+function watchSettingsNative(
+  targets: readonly WatchTarget[],
+  trackedFiles: readonly string[],
+  initialSnapshot: string[],
+  platform: Platform,
+  changed: () => void,
+  delayMs: number,
+  log: (message: string) => void,
+  kernel: NativeWatchKernel,
+): () => void {
+  if (targets.length === 0) return () => {}
+
+  const targetDirs = new Set(targets.map((target) => pathKey(path.resolve(target.dir), platform)))
+  const nativeTargets: NativeWatchTarget[] = targets.map((target, index) => ({
+    id: String(index),
+    path: target.dir,
+    recursive: false,
+    required: false,
+    watchMissing: true,
+  }))
+
+  let lastSnapshot = initialSnapshot
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let closed = false
+  let checking = false
+  let recheck = false
+
+  const runCheck = async (): Promise<void> => {
+    if (closed) return
+    if (checking) {
+      recheck = true
+      return
+    }
+    checking = true
+    try {
+      do {
+        recheck = false
+        const next = await Promise.all(trackedFiles.map((file) => snapshotPathAsync(file)))
+        if (closed) return
+        if (next.some((value, index) => value !== lastSnapshot[index])) {
+          lastSnapshot = next
+          changed()
+        }
+      } while (recheck && !closed)
+    } finally {
+      checking = false
+    }
+  }
+
+  const scheduleCheck = (): void => {
+    if (closed) return
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = null
+      void runCheck()
+    }, delayMs)
+    timer.unref?.()
+  }
+
+  const reportError = (prefix: string, error: unknown): void => {
+    const message = error instanceof Error ? error.message : String(error)
+    log(`${prefix}: ${message}`)
+  }
+
+  const session = new NativeWatchSession({
+    kernel,
+    watch: { targets: nativeTargets },
+    onTargetsUpdated: scheduleCheck,
+    onEvent(event) {
+      if (event.kind === 'error') {
+        const message = event.message || 'Native filesystem watch failed'
+        log(
+          event.fatal
+            ? `Stopped watching settings: ${message}`
+            : `Could not watch settings: ${message}`,
+        )
+        if (event.fatal) session.close()
+        if (event.rescan) scheduleCheck()
+        return
+      }
+      if (event.rescan) log(event.message || 'Settings watch event queue overflowed')
+      let refresh = event.rescan || event.truncated
+      let matched = refresh
+      for (const entry of event.entries) {
+        // An empty path can mean a previously missing settings directory was created.
+        if (!entry.path || !entry.targetId) {
+          refresh = matched = true
+          break
+        }
+        const target = targets[Number(entry.targetId)]
+        if (!target || !matchesWatchName(target.names, entry.path, platform)) continue
+        matched = true
+        if (targetDirs.has(pathKey(path.resolve(target.dir, entry.path), platform))) {
+          refresh = true
+          break
+        }
+      }
+      if (refresh) session.updateTargets(nativeTargets)
+      if (matched) scheduleCheck()
+    },
+    onError: (error) => {
+      reportError('Could not watch settings', error)
+    },
+  })
+
+  void session.ready.then(
+    () => {
+      // Verify tracked files once after async open so edits made while starting are not missed.
+      scheduleCheck()
+    },
+    (error: unknown) => {
+      if (closed) return
+      session.close()
+      reportError('Could not watch settings', error)
+    },
+  )
+
+  return () => {
+    if (closed) return
+    closed = true
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    session.close()
+  }
 }
 
 /**
@@ -248,11 +406,26 @@ export function watchSettings(
   changed: () => void,
   delayMs: number,
   log: (message: string) => void,
+  options?: { nativeWatch?: NativeWatchKernel; platform?: Platform },
 ): () => void {
-  const platform = runtimePlatform()
+  const platform = options?.platform ?? runtimePlatform()
   const trackedFiles = collectTrackedFiles(targets, platform)
   const snapshotAll = (): string[] => trackedFiles.map((file) => snapshotPath(file))
   let lastSnapshot = snapshotAll()
+
+  const native = resolveNativeWatchKernel(options?.nativeWatch)
+  if (native) {
+    return watchSettingsNative(
+      targets,
+      trackedFiles,
+      lastSnapshot,
+      platform,
+      changed,
+      delayMs,
+      log,
+      native,
+    )
+  }
 
   const active = new Map<number, AttachedWatcher>()
   const loggedErrors = new Set<number>()

@@ -1625,6 +1625,11 @@ export class RdService {
 
   private emitJpegFrame(session: ActiveSession, frame: PendingJpegFrame, now: number): void {
     if (session.closed) return
+    if (typeof this.ctx.emitBinary !== 'function') {
+      // Never silently downgrade live RD JPEG frames to Base64 JSON.
+      this.finishError(session, { code: 'binary_unsupported' })
+      return
+    }
     session.hasFrame = true
     session.lastFrameEmitAt = now
     session.lastEmittedSeq = frame.seq
@@ -1633,22 +1638,20 @@ export class RdService {
     if (session.frameTimes.length > MAX_SAMPLE_HISTORY) {
       session.frameTimes.splice(0, session.frameTimes.length - MAX_SAMPLE_HISTORY)
     }
-    const jpegBase64 = Buffer.from(
-      frame.payload.buffer,
-      frame.payload.byteOffset,
-      frame.payload.byteLength,
-    ).toString('base64')
 
-    this.emitEvent({
-      event: 'frame',
-      sessionSeq: session.sessionSeq,
-      hostId: session.hostId,
-      seq: frame.seq,
-      displayIndex: frame.displayIndex,
-      width: frame.width,
-      height: frame.height,
-      cursorIncluded: frame.cursorIncluded,
-      jpegBase64,
-    })
+    this.ctx.emitBinary(
+      0,
+      {
+        event: 'frame',
+        sessionSeq: session.sessionSeq,
+        hostId: session.hostId,
+        seq: frame.seq,
+        displayIndex: frame.displayIndex,
+        width: frame.width,
+        height: frame.height,
+        cursorIncluded: frame.cursorIncluded,
+      },
+      frame.payload,
+    )
   }
 }

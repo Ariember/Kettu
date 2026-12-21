@@ -6,12 +6,13 @@
 // socket path limit) and torn down immediately on session stop, lease revoke, server removal,
 // or master toggle off. On Windows, each command opens its own connection.
 
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, rmdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { Duplex } from 'node:stream'
+import { writeLog } from '@shared/log/process-log'
 import {
   classifySshProbeError,
   DEFAULT_SSH_EXEC_TIMEOUT_SEC,
@@ -51,7 +52,15 @@ import {
   SYSTEM_SSH,
   type SshProgram,
 } from '../../remote-host/ssh'
+import { NativeSshDuplex, normalizeNativeSshSpawnError } from '../../remote-host/native-ssh'
+import { hostKernel, nativeHost, normalizeProcessEnv } from '../native-kernel'
 import { quotePosix } from '../quote'
+import {
+  runNativeBufferedCommand,
+  skippedCommand,
+  type ActiveCommandHandle,
+  type NativeBufferedCommandResult as RawRunResult,
+} from './native-command'
 import {
   appendBounded,
   classifyAuthFailureReason,
@@ -88,7 +97,7 @@ interface SystemControlEntry {
   serverId: string
   alias: string
   controlPath: string | null
-  activeChildren: Set<ChildProcess>
+  activeChildren: Set<ActiveCommandHandle>
   inFlight: number
   forwardHolds: number
   execHolds: number
@@ -124,19 +133,6 @@ export interface SystemSshTransportOptions {
   home?: string
   platform?: NodeJS.Platform
   controlPersistSec?: number
-}
-
-interface RawRunResult {
-  code: number | null
-  signal: NodeJS.Signals | null
-  stdout: Buffer
-  stderr: string
-  truncated: boolean
-  timedOut: boolean
-  spawned: boolean
-  aborted: boolean
-  killedByTeardown: boolean
-  spawnError?: NodeJS.ErrnoException
 }
 
 const POST_LAUNCH_DISCONNECT_RE =
@@ -187,7 +183,7 @@ export class SystemSshTransport implements SshTransport {
   private readonly entries = new Map<string, SystemControlEntry>()
   private readonly creatingEntries = new Map<string, PendingControlEntry>()
   private readonly pendingExits = new Set<Promise<void>>()
-  private readonly teardownKilled = new WeakSet<ChildProcess>()
+  private readonly teardownKilled = new WeakSet<ActiveCommandHandle>()
   private controlDirPromise: Promise<string> | null = null
 
   constructor(options: SystemSshTransportOptions = {}) {
@@ -877,30 +873,56 @@ export class SystemSshTransport implements SshTransport {
             return
           }
           const target = formatForwardTarget(remoteHost, remotePort)
-          const child = spawn(
-            this.program.command,
-            [
-              ...this.program.args,
-              ...this.configArgs(),
-              ...SSH_BASE_OPTIONS,
-              ...this.controlArgsFor(entry),
-              '-o',
-              'StrictHostKeyChecking=yes',
-              '-o',
-              'UpdateHostKeys=no',
-              '-o',
-              `UserKnownHostsFile=${khOption}`,
-              '-W',
-              target,
-              '--',
-              options.server.alias,
-            ],
-            {
-              env: this.program.env ?? process.env,
-              stdio: ['pipe', 'pipe', 'pipe'],
-              windowsHide: true,
-            },
-          )
+          const args = [
+            ...this.program.args,
+            ...this.configArgs(),
+            ...SSH_BASE_OPTIONS,
+            ...this.controlArgsFor(entry),
+            '-o',
+            'StrictHostKeyChecking=yes',
+            '-o',
+            'UpdateHostKeys=no',
+            '-o',
+            `UserKnownHostsFile=${khOption}`,
+            '-W',
+            target,
+            '--',
+            options.server.alias,
+          ]
+          if (nativeHost) {
+            void hostKernel()
+              .spawnSsh(
+                this.program.command,
+                args,
+                normalizeProcessEnv(this.program.env),
+                'managed',
+                4096,
+                MASTER_FD_GRACE_MS,
+              )
+              .then(
+                (handle) => {
+                  if (released || !this.isEntryActive(entry)) {
+                    handle.kill()
+                    callback(new Error('SSH connection closed while opening a forward.'))
+                    return
+                  }
+                  entry.activeChildren.add(handle)
+                  const stream: SshForwardStream = new NativeSshDuplex(handle)
+                  stream.once('close', () => entry.activeChildren.delete(handle))
+                  stream.close = () => {
+                    stream.destroy()
+                  }
+                  callback(undefined, stream)
+                },
+                (error) => callback(normalizeNativeSshSpawnError(error).error),
+              )
+            return
+          }
+          const child = spawn(this.program.command, args, {
+            env: this.program.env ?? process.env,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+          })
           entry.activeChildren.add(child)
           let settled = false
           let stderr = ''
@@ -1566,56 +1588,44 @@ export class SystemSshTransport implements SshTransport {
     entry.activeChildren.clear()
 
     if (entry.controlPath && this.supportsControlMaster) {
-      const task = this.exitControlMaster(entry.controlPath, entry.alias).finally(() => {
-        this.pendingExits.delete(task)
-      })
+      const task = this.exitControlMaster(entry.controlPath, entry.alias)
+        .catch(() => {
+          writeLog('warn', 'host', 'Could not finish SSH control socket cleanup.')
+        })
+        .finally(() => {
+          this.pendingExits.delete(task)
+        })
       this.pendingExits.add(task)
     }
   }
 
-  private exitControlMaster(controlPath: string, alias: string): Promise<void> {
-    return new Promise((resolve) => {
-      const args = [
-        ...this.program.args,
-        ...this.configArgs(),
-        '-S',
-        controlPath,
-        '-O',
-        'exit',
-        '-o',
-        'BatchMode=yes',
-        '-o',
-        'ControlMaster=no',
-        '--',
-        alias,
-      ]
-      const child = spawn(this.program.command, args, {
-        env: this.program.env ?? process.env,
-        stdio: 'ignore',
-        windowsHide: true,
+  private async exitControlMaster(controlPath: string, alias: string): Promise<void> {
+    const args = [
+      ...this.program.args,
+      ...this.configArgs(),
+      '-S',
+      controlPath,
+      '-O',
+      'exit',
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'ControlMaster=no',
+      '--',
+      alias,
+    ]
+    try {
+      // The master may already have exited. Always release its private socket.
+      await this.spawnBuffered(args, {
+        entry: null,
+        timeoutMs: CONTROL_EXIT_TIMEOUT_MS,
+        maxStdoutBytes: 0,
+        maxStderrBytes: 0,
       })
-      let settled = false
-      const done = (): void => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        void rm(controlPath, { force: true })
-          .catch(() => {})
-          .then(() => this.cleanupFallbackDir(controlPath))
-          .finally(resolve)
-      }
-      const timer = setTimeout(() => {
-        try {
-          child.kill()
-        } catch {
-          // Ignore kill errors.
-        }
-        done()
-      }, CONTROL_EXIT_TIMEOUT_MS)
-      timer.unref()
-      child.once('error', done)
-      child.once('close', done)
-    })
+    } finally {
+      await rm(controlPath, { force: true }).catch(() => {})
+      await this.cleanupFallbackDir(controlPath)
+    }
   }
 
   private spawnBuffered(
@@ -1628,36 +1638,39 @@ export class SystemSshTransport implements SshTransport {
       signal?: AbortSignal
     },
   ): Promise<RawRunResult> {
-    return new Promise((resolve) => {
-      if (options.signal?.aborted) {
-        resolve({
-          code: null,
-          signal: null,
-          stdout: Buffer.alloc(0),
-          stderr: '',
-          truncated: false,
-          timedOut: false,
-          spawned: false,
-          aborted: true,
-          killedByTeardown: false,
-        })
-        return
-      }
-      if (options.entry && !this.isEntryActive(options.entry)) {
-        resolve({
-          code: null,
-          signal: null,
-          stdout: Buffer.alloc(0),
-          stderr: '',
-          truncated: false,
-          timedOut: false,
-          spawned: false,
-          aborted: false,
-          killedByTeardown: true,
-        })
-        return
-      }
+    if (options.signal?.aborted) return Promise.resolve(skippedCommand('aborted'))
+    if (options.entry && !this.isEntryActive(options.entry)) {
+      return Promise.resolve(skippedCommand('teardown'))
+    }
 
+    if (nativeHost) {
+      const { entry } = options
+      return runNativeBufferedCommand({
+        command: this.program.command,
+        args,
+        env: this.program.env,
+        timeoutMs: options.timeoutMs,
+        maxStdoutBytes: options.maxStdoutBytes,
+        maxStderrBytes: options.maxStderrBytes,
+        masterFdGraceMs: MASTER_FD_GRACE_MS,
+        signal: options.signal,
+        ...(entry
+          ? {
+              registerActive: (handle) => {
+                if (!this.isEntryActive(entry)) return false
+                entry.activeChildren.add(handle)
+                return true
+              },
+              unregisterActive: (handle) => {
+                entry.activeChildren.delete(handle)
+                return this.teardownKilled.has(handle)
+              },
+            }
+          : {}),
+      })
+    }
+
+    return new Promise((resolve) => {
       const child = spawn(this.program.command, args, {
         env: this.program.env ?? process.env,
         stdio: ['pipe', 'pipe', 'pipe'],

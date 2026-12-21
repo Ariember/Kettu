@@ -4,15 +4,28 @@ mod diff;
 mod edits;
 mod files;
 mod git;
+mod profile;
 mod pty;
+mod remote;
 mod screen;
+mod search;
+mod sqlite;
+mod ssh;
+mod ssh_command;
 mod terminal;
 mod undo;
 mod viewport;
+mod watch;
 
 pub use edits::{compact_edit, compact_edit_sync};
 pub use git::parse_status;
+pub use profile::lock_profile;
+pub use remote::{NativeStreamFramer, encode_stream_frame};
+pub use sqlite::NativeSqliteDatabase;
+pub use ssh::spawn_ssh;
+pub use ssh_command::create_ssh_command_cancel;
 pub use terminal::spawn_pty;
+pub use watch::open_watch;
 
 use napi::bindgen_prelude::{AsyncTask, Env, Error, Result, Task};
 use napi_derive::napi;

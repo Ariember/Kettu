@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, watch, type FSWatcher } from 'node:fs'
+import { constants } from 'node:fs'
 import { lstat, open, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { MARKET_NAME, type MarketServer } from '@shared/marketplace'
 import { mcpFingerprint } from '@shared/mcp-fingerprint'
 import { endpointOf, type OwnServer } from './servers'
+import { watchDirectory, type DirectoryWatch } from '../native-watch'
 import { JsonFile, type LogFn } from '../storage'
 import { isBridgeSpec } from './mcp-terminal-files'
 import type {
@@ -135,6 +136,16 @@ function safeName(name: string): string {
   return name.trim().toLowerCase()
 }
 
+function hasWatchedName(files: ReadonlySet<string>, name: string): boolean {
+  if (files.has(name)) return true
+  if (process.platform !== 'win32') return false
+  const lower = name.toLowerCase()
+  for (const file of files) {
+    if (file.toLowerCase() === lower) return true
+  }
+  return false
+}
+
 export function collectMcpServers(configured: readonly ConfiguredMcp[]): Discovered[] {
   const groups = new Map<string, ConfiguredMcp[]>()
   for (const server of configured) {
@@ -217,11 +228,13 @@ export class McpDiscoveryService {
   private loaded = false
   private fresh = new Set<string>()
   private notice: string | null = null
-  private watches = new Map<string, { files: Set<string>; watch: FSWatcher }>()
+  private watches = new Map<string, { files: Set<string>; watch: DirectoryWatch }>()
   private timer: ReturnType<typeof setTimeout> | undefined
+  private watchEpoch = 0
 
   constructor(
     private readonly deps: {
+      log?: LogFn
       files(): McpConfigFile[]
       seen?: JsonFile<SeenMcpFile>
       library(): readonly MarketServer[]
@@ -293,7 +306,9 @@ export class McpDiscoveryService {
   }
 
   stop(): void {
+    this.watchEpoch++
     clearTimeout(this.timer)
+    this.timer = undefined
     for (const { watch } of this.watches.values()) watch.close()
     this.watches.clear()
   }
@@ -303,6 +318,7 @@ export class McpDiscoveryService {
   }
 
   private async read(): Promise<McpDiscovery> {
+    const generation = this.watchEpoch
     if (!this.loaded) {
       const seen = await this.deps.seen?.load().catch(() => undefined)
       this.known = new Set(seen?.fingerprints ?? [])
@@ -310,7 +326,27 @@ export class McpDiscoveryService {
     }
     let learned = false
     const files = this.deps.files()
-    await this.watchFiles(files)
+    const wanted = await this.resolveWantedWatches(files)
+    if (generation === this.watchEpoch) {
+      const pending = this.syncWatches(wanted)
+      if (pending.length) {
+        // Install listeners before reading so edits during native startup are included.
+        await Promise.allSettled(pending)
+        if (
+          generation === this.watchEpoch &&
+          files.some((file) => !wanted.has(path.dirname(file.path)))
+        ) {
+          // A missing config directory may have appeared while its ancestor was opening.
+          const latest = await this.resolveWantedWatches(files)
+          if (
+            generation === this.watchEpoch &&
+            [...latest.keys()].some((folder) => !wanted.has(folder))
+          ) {
+            await Promise.allSettled(this.syncWatches(latest))
+          }
+        }
+      }
+    }
     const read = await readMcpConfigs(files)
     // Kettu's own entries, written for an agent's terminal, are the library's already.
     const configured = read.configured.filter(({ spec }) => !isBridgeSpec(spec))
@@ -359,7 +395,9 @@ export class McpDiscoveryService {
     return { servers, errors, notice: servers.some(({ isNew }) => isNew) ? this.notice : null }
   }
 
-  private async watchFiles(files: readonly McpConfigFile[]): Promise<void> {
+  private async resolveWantedWatches(
+    files: readonly McpConfigFile[],
+  ): Promise<Map<string, Set<string>>> {
     const wanted = new Map<string, Set<string>>()
     const found = new Map<string, boolean>()
     for (const file of files) {
@@ -382,10 +420,29 @@ export class McpDiscoveryService {
       names.add(path.basename(entry))
       wanted.set(folder, names)
     }
+    return wanted
+  }
+
+  private scheduleChanged(): void {
+    const generation = this.watchEpoch
+    clearTimeout(this.timer)
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      if (generation !== this.watchEpoch) return
+      this.deps.changed()
+    }, 150)
+    this.timer.unref()
+  }
+
+  private syncWatches(wanted: ReadonlyMap<string, Set<string>>): Promise<void>[] {
+    const pending: Promise<void>[] = []
     for (const [folder, entry] of this.watches) {
       if (wanted.has(folder)) continue
       entry.watch.close()
       this.watches.delete(folder)
+    }
+    const warn = (): void => {
+      this.deps.log?.('warn', 'MCP configuration watch failed. The next scan will retry.')
     }
     for (const [folder, names] of wanted) {
       const existing = this.watches.get(folder)
@@ -394,21 +451,26 @@ export class McpDiscoveryService {
         continue
       }
       try {
-        const watcher = watch(folder, { persistent: false }, (_event, name) => {
-          const current = this.watches.get(folder)
-          if (name !== null && !current?.files.has(name.toString())) return
-          clearTimeout(this.timer)
-          this.timer = setTimeout(() => this.deps.changed(), 150)
-          this.timer.unref()
-        })
+        const watcher = watchDirectory(
+          folder,
+          (name) => {
+            const current = this.watches.get(folder)
+            if (current?.watch !== watcher || (name && !hasWatchedName(current.files, name))) return
+            this.scheduleChanged()
+          },
+          () => {
+            if (this.watches.get(folder)?.watch !== watcher) return
+            this.watches.delete(folder)
+            watcher.close()
+            warn()
+          },
+        )
         this.watches.set(folder, { files: names, watch: watcher })
-        watcher.on('error', () => {
-          watcher.close()
-          if (this.watches.get(folder)?.watch === watcher) this.watches.delete(folder)
-        })
+        if (watcher.ready) pending.push(watcher.ready)
       } catch {
-        // Read failures are reported by the scan even when the folder cannot be watched.
+        warn()
       }
     }
+    return pending
   }
 }

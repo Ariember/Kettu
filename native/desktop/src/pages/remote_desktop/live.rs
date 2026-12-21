@@ -16,12 +16,9 @@ use gpui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{
-    Page, Workbench, base64::decode_base64, keys::is_ime_preedit, pages::kit::px_val, ui::Theme,
-};
+use crate::{Page, Workbench, keys::is_ime_preedit, pages::kit::px_val, ui::Theme};
 
 pub(super) const MAX_JPEG_BYTES: usize = 4 * 1024 * 1024;
-const MAX_JPEG_BASE64_LEN: usize = MAX_JPEG_BYTES.div_ceil(3) * 4;
 pub(super) const MAX_FRAME_DIM: u32 = 8_192;
 pub(super) const MAX_FRAME_PIXELS: u64 = 16_777_216;
 const MAX_INITIAL_DECODE_FAILURES: u8 = 5;
@@ -197,12 +194,48 @@ pub(super) struct DecodedFrame {
     pub cursor_included: bool,
 }
 
-#[derive(Clone)]
 struct PendingFrameDecode {
     session_seq: u32,
     seq: u32,
     cursor_included: bool,
-    jpeg_base64: String,
+    jpeg_bytes: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RdBinaryFrameMeta {
+    session_seq: u32,
+    host_id: String,
+    seq: u32,
+    cursor_included: bool,
+}
+
+fn parse_rd_binary_frame_meta(value: &Value) -> Option<RdBinaryFrameMeta> {
+    if value.get("event").and_then(Value::as_str) != Some("frame") {
+        return None;
+    }
+    let session_seq = value
+        .get("sessionSeq")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)?;
+    let host_id = value
+        .get("hostId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))?;
+    let seq = value
+        .get("seq")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())?;
+    let cursor_included = value
+        .get("cursorIncluded")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    Some(RdBinaryFrameMeta {
+        session_seq,
+        host_id: host_id.to_owned(),
+        seq,
+        cursor_included,
+    })
 }
 
 /// Hidden IME and paste input sink attached to the viewer stage focus handle.
@@ -413,6 +446,10 @@ impl RdViewerState {
     fn cancel_decode(&mut self) {
         self.decode_task = None;
         self.pending_decode = None;
+    }
+
+    fn matches_frame(&self, session_seq: u32, host_id: &str) -> bool {
+        self.session_seq != 0 && self.session_seq == session_seq && self.host_id == host_id
     }
 }
 
@@ -1428,9 +1465,8 @@ impl Workbench {
             let decoded = cx
                 .background_executor()
                 .spawn(async move {
-                    let bytes = decode_base64(&frame.jpeg_base64, MAX_JPEG_BYTES)?;
-                    let (w, h) = validate_jpeg_bytes(&bytes)?;
-                    let image = Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes));
+                    let (w, h) = validate_jpeg_bytes(&frame.jpeg_bytes)?;
+                    let image = Arc::new(Image::from_bytes(ImageFormat::Jpeg, frame.jpeg_bytes));
                     Some(DecodedFrame {
                         seq: frame.seq,
                         image,
@@ -1445,9 +1481,11 @@ impl Workbench {
                 let mut next_frame = None;
                 let mut ack_seq = None;
                 let mut fail_session = false;
-                if let Some(viewer) = this.pages.remote_desktop.live.viewer.as_mut() {
+                if let Some(viewer) = this.pages.remote_desktop.live.viewer.as_mut()
+                    && viewer.session_seq == frame.session_seq
+                {
                     viewer.decode_task = None;
-                    if viewer.session_seq == frame.session_seq && viewer.phase == RdPhase::Live {
+                    if viewer.phase == RdPhase::Live {
                         if let Some(img) = decoded {
                             viewer.consecutive_decode_failures = 0;
                             viewer.width = Some(img.width);
@@ -1511,6 +1549,39 @@ impl Workbench {
         if let Some(viewer) = self.pages.remote_desktop.live.viewer.as_mut() {
             viewer.decode_task = Some(task);
         }
+    }
+
+    pub(crate) fn receive_rd_binary(
+        &mut self,
+        value: Value,
+        payload: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(meta) = parse_rd_binary_frame_meta(&value) else {
+            return;
+        };
+        let Some(viewer) = self.pages.remote_desktop.live.viewer.as_ref() else {
+            return;
+        };
+        if !viewer.matches_frame(meta.session_seq, &meta.host_id) {
+            return;
+        }
+        if payload.is_empty() || payload.len() > MAX_JPEG_BYTES {
+            let _ = self.send_service(
+                "rd",
+                0,
+                json!({ "action": "ack", "sessionSeq": meta.session_seq, "seq": meta.seq }),
+                cx,
+            );
+            return;
+        }
+        let frame = PendingFrameDecode {
+            session_seq: meta.session_seq,
+            seq: meta.seq,
+            cursor_included: meta.cursor_included,
+            jpeg_bytes: payload,
+        };
+        self.rd_schedule_frame_decode(frame, cx);
     }
 
     pub(crate) fn receive_rd(
@@ -1644,6 +1715,10 @@ impl Workbench {
         let Some(event) = value.get("event").and_then(Value::as_str) else {
             return;
         };
+        // A video frame never establishes a session, even on a same-host reconnect.
+        if event == "frame" {
+            return;
+        }
         if event == "hosts" {
             if let Some(hosts_val) = value.get("hosts")
                 && let Ok(hosts) = serde_json::from_value::<Vec<RdHost>>(hosts_val.clone())
@@ -1669,6 +1744,7 @@ impl Workbench {
             .get("sessionSeq")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
         else {
             return;
         };
@@ -1820,44 +1896,6 @@ impl Workbench {
                 };
                 cx.notify();
             }
-            "frame" => {
-                let Some(seq) = value
-                    .get("seq")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok())
-                else {
-                    return;
-                };
-                let Some(b64) = value.get("jpegBase64").and_then(Value::as_str) else {
-                    let _ = self.send_service(
-                        "rd",
-                        0,
-                        json!({ "action": "ack", "sessionSeq": session_seq, "seq": seq }),
-                        cx,
-                    );
-                    return;
-                };
-                if b64.is_empty() || b64.len() > MAX_JPEG_BASE64_LEN {
-                    let _ = self.send_service(
-                        "rd",
-                        0,
-                        json!({ "action": "ack", "sessionSeq": session_seq, "seq": seq }),
-                        cx,
-                    );
-                    return;
-                }
-                let cursor_included = value
-                    .get("cursorIncluded")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let frame = PendingFrameDecode {
-                    session_seq,
-                    seq,
-                    cursor_included,
-                    jpeg_base64: b64.to_owned(),
-                };
-                self.rd_schedule_frame_decode(frame, cx);
-            }
             "error" => {
                 viewer.cancel_decode();
                 viewer.phase = RdPhase::Error;
@@ -1985,6 +2023,63 @@ mod tests {
             0xFF, 0xD9,
         ];
         assert_eq!(validate_jpeg_bytes(&over_pixels), None);
+
+        // Oversized byte length (>4 MiB) rejected.
+        let mut oversized = valid.to_vec();
+        oversized.resize(MAX_JPEG_BYTES + 1, 0);
+        assert_eq!(validate_jpeg_bytes(&oversized), None);
+    }
+
+    #[test]
+    fn binary_frame_metadata_enforces_session_host_and_seq_bounds() {
+        let ok = parse_rd_binary_frame_meta(&json!({
+            "event": "frame",
+            "sessionSeq": 2,
+            "hostId": "host_mac_1",
+            "seq": 42,
+            "cursorIncluded": false,
+        }));
+        assert_eq!(
+            ok,
+            Some(RdBinaryFrameMeta {
+                session_seq: 2,
+                host_id: "host_mac_1".to_owned(),
+                seq: 42,
+                cursor_included: false,
+            })
+        );
+
+        for invalid in [
+            json!({"event": "stats", "sessionSeq": 1, "hostId": "h", "seq": 0}),
+            json!({"event": "frame", "sessionSeq": 0, "hostId": "h", "seq": 0}),
+            json!({
+                "event": "frame",
+                "sessionSeq": u64::from(u32::MAX) + 1,
+                "hostId": "h",
+                "seq": 0,
+            }),
+            json!({"event": "frame", "sessionSeq": 1, "hostId": "", "seq": 0}),
+            json!({"event": "frame", "sessionSeq": 1, "hostId": "bad\nid", "seq": 0}),
+            json!({
+                "event": "frame",
+                "sessionSeq": 1,
+                "hostId": "h",
+                "seq": u64::from(u32::MAX) + 1,
+            }),
+        ] {
+            assert_eq!(parse_rd_binary_frame_meta(&invalid), None);
+        }
+
+        let mut viewer =
+            RdViewerState::new(0, "host_a".to_owned(), "A".to_owned(), RdQuality::Auto);
+        assert!(!viewer.matches_frame(3, "host_b"));
+        assert_eq!(viewer.session_seq, 0);
+        assert!(!viewer.matches_frame(3, "host_a"));
+        assert_eq!(viewer.session_seq, 0);
+        viewer.session_seq = 3;
+        assert!(!viewer.matches_frame(4, "host_a"));
+        assert!(!viewer.matches_frame(3, "host_b"));
+        assert!(viewer.matches_frame(3, "host_a"));
     }
 
     #[test]

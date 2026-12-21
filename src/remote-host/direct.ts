@@ -251,25 +251,29 @@ export class DirectListener {
       socket.off('close', read)
     }
     const first = (chunk: Buffer): void => {
+      if (chunk.length === 0) return
       read()
       // A Noise handshake starts with a short big-endian length. HTTP methods
       // can be dispatched before allocating a handshake slot.
       const http = chunk[0]! >= 0x41 && chunk[0]! <= 0x5a
-      if (http && !this.options.web) {
-        socket.destroy()
+      if (http) {
+        if (!this.options.web) {
+          socket.destroy()
+          return
+        }
+        socket.pause()
+        socket.unshift(chunk)
+        this.options.web.take(socket, this.limits)
+        socket.resume()
         return
       }
-      socket.pause()
-      socket.unshift(chunk)
-      if (http) this.options.web?.take(socket, this.limits)
-      else this.channel(socket)
-      socket.resume()
+      this.channel(socket, chunk)
     }
     socket.on('data', first)
     socket.once('close', read)
   }
 
-  private channel(socket: Socket): void {
+  private channel(socket: Socket, initialChunk: Buffer): void {
     const address = socket.remoteAddress
     const settle = address ? this.limits.admit(address) : null
     if (!settle) {
@@ -279,7 +283,7 @@ export class DirectListener {
     }
     socket.once('close', settle)
     this.options.server.accept(
-      directTransport(socket, settle),
+      directTransport(socket, settle, initialChunk),
       address && isLanRemoteAddress(address) ? 'lan-direct' : 'direct',
     )
   }
@@ -333,8 +337,8 @@ function isLanRemoteAddress(raw: string): boolean {
 }
 
 /** A socket's transport, whose close gives up on an end that does not close in turn. */
-function socketTransport(socket: Socket): Transport {
-  const transport = streamTransport(socket)
+function socketTransport(socket: Socket, initialChunk?: Uint8Array): Transport {
+  const transport = streamTransport(socket, initialChunk ? { initialChunk } : undefined)
   return {
     ...transport,
     close: () => {
@@ -345,8 +349,8 @@ function socketTransport(socket: Socket): Transport {
 }
 
 /** A direct connection's transport; the handshake settles at the host's first message or the end. */
-function directTransport(socket: Socket, settle: () => void): Transport {
-  const transport = socketTransport(socket)
+function directTransport(socket: Socket, settle: () => void, initialChunk?: Uint8Array): Transport {
+  const transport = socketTransport(socket, initialChunk)
   return {
     ...transport,
     send: (message) => {

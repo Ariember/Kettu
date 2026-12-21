@@ -1,4 +1,5 @@
 // Only these operations cross the local desktop pipe. No generic host RPC.
+import { Buffer } from 'node:buffer'
 import { platform } from 'node:process'
 import {
   hasActiveBackgroundWork,
@@ -255,8 +256,24 @@ type LiveSummary = Pick<
   cache?: LiveSummaryCache
 }
 
+export const LIVE_BINARY_MAGIC = new Uint8Array([0x00, 0x4b, 0x42, 0x01])
+export const LIVE_BINARY_HEADER_BYTES = 12
+export const MAX_LIVE_BINARY_META_BYTES = 16 * 1024
+export const MAX_LIVE_BINARY_PAYLOAD_BYTES = 4 * 1024 * 1024
+
+export type LiveBinaryFrame = {
+  v: 1
+  op: 'binary'
+  id: 0
+  service: 'rd'
+  token: 0
+  data: unknown
+  payload: Uint8Array
+}
+
 export type LiveResponse =
   | (Omit<ServiceRequest, 'data'> & { v: 1 } & ({ data: unknown } | { error: SafeErrorCode }))
+  | LiveBinaryFrame
   | { v: 1; op: 'accepted'; id: number }
   | { v: 1; op: 'catalog'; projects: LiveProject[]; sessions: LiveSummary[] }
   | { v: 1; op: 'agents'; agents: LiveAgent[]; discovering?: true; defaultAgent?: string }
@@ -279,6 +296,62 @@ export type LiveResponse =
     })
   | (Extract<AdapterResponse, { op: 'queued' }> & { entry?: string })
   | Extract<AdapterResponse, { op: 'error' | 'removed' }>
+
+export function encodeLiveJsonFrame(
+  frame: Exclude<LiveResponse, LiveBinaryFrame>,
+  redact: (value: string) => string = (value) => value,
+): Buffer {
+  const line =
+    JSON.stringify(frame, (_key, value: unknown) =>
+      typeof value === 'string' ? redact(value) : value,
+    ) + '\n'
+  return Buffer.from(line, 'utf8')
+}
+
+export function encodeLiveBinaryFrame(
+  frame: LiveBinaryFrame,
+  redact: (value: string) => string = (value) => value,
+): { prefix: Buffer; payload: Uint8Array } | null {
+  if (
+    frame.v !== 1 ||
+    frame.op !== 'binary' ||
+    frame.token !== 0 ||
+    frame.service !== 'rd' ||
+    frame.id !== 0 ||
+    !(frame.payload instanceof Uint8Array) ||
+    frame.payload.byteLength === 0 ||
+    frame.payload.byteLength > MAX_LIVE_BINARY_PAYLOAD_BYTES
+  ) {
+    return null
+  }
+  let metaJson: string
+  try {
+    metaJson = JSON.stringify(
+      {
+        v: frame.v,
+        op: frame.op,
+        id: frame.id,
+        service: frame.service,
+        token: frame.token,
+        data: frame.data,
+      },
+      (_key, value: unknown) => (typeof value === 'string' ? redact(value) : value),
+    )
+  } catch {
+    return null
+  }
+  if (typeof metaJson !== 'string') return null
+  const metaBytes = Buffer.from(metaJson, 'utf8')
+  if (metaBytes.byteLength < 2 || metaBytes.byteLength > MAX_LIVE_BINARY_META_BYTES) {
+    return null
+  }
+  const prefix = Buffer.allocUnsafe(LIVE_BINARY_HEADER_BYTES + metaBytes.byteLength)
+  prefix.set(LIVE_BINARY_MAGIC, 0)
+  prefix.writeUInt32BE(metaBytes.byteLength, 4)
+  prefix.writeUInt32BE(frame.payload.byteLength, 8)
+  metaBytes.copy(prefix, LIVE_BINARY_HEADER_BYTES)
+  return { prefix, payload: frame.payload }
+}
 
 export function liveProject(
   project: Pick<Project, 'path' | 'name' | 'missing' | 'pinnedAt' | 'repositories'> & {

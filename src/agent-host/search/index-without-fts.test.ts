@@ -10,8 +10,8 @@ import type { IndexedMessage } from './messages'
 // that names the trigram table or the module fails the way it does there.
 const sqlite = vi.hoisted(() => ({ fts5: true }))
 
-vi.mock('node:sqlite', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:sqlite')>()
+vi.mock('../native-sqlite', async () => {
+  const actual = await import('node:sqlite')
   const check = (sql: string): void => {
     if (!sqlite.fts5 && /fts5|message_fts/i.test(sql)) {
       throw Object.assign(new Error('no such module: fts5'), { errcode: 1 })
@@ -27,7 +27,9 @@ vi.mock('node:sqlite', async (importOriginal) => {
       return super.prepare(sql)
     }
   }
-  return { ...actual, DatabaseSync: Database }
+  return {
+    openSqlite: (...args: ConstructorParameters<typeof Database>) => new Database(...args),
+  }
 })
 
 const dirs: string[] = []

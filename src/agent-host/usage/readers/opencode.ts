@@ -6,9 +6,10 @@
 import type { BigIntStats } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
-import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite'
+import type { SQLOutputValue } from 'node:sqlite'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
+import { openSqlite, type SqliteDatabase, type SqliteStatement } from '../../native-sqlite'
 import { unchanged } from '../lines'
 import {
   normalizeModel,
@@ -135,7 +136,7 @@ function isBusy(error: unknown): boolean {
   return code === SQLITE_BUSY || code === SQLITE_LOCKED
 }
 
-function layoutOf(db: DatabaseSync): Layout | null {
+function layoutOf(db: SqliteDatabase): Layout | null {
   const tables = new Set(
     db
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
@@ -154,7 +155,7 @@ const integer = (value: SQLOutputValue | undefined): number | null =>
   typeof value === 'number' && Number.isInteger(value) ? value : null
 const count = (value: SQLOutputValue | undefined): number => Math.max(0, integer(value) ?? 0)
 
-function sessionsOf(db: DatabaseSync, layout: Layout): Session[] {
+function sessionsOf(db: SqliteDatabase, layout: Layout): Session[] {
   // A message can be written after its session's own time_updated.
   const rows = db
     .prepare(
@@ -237,7 +238,7 @@ function rowOf(session: Session, message: Row, agentId: AgentId): UsageRow | nul
 }
 
 function readSession(
-  statement: StatementSync,
+  statement: SqliteStatement,
   layout: Layout,
   session: Session,
   agentId: AgentId,
@@ -283,7 +284,7 @@ const cursorOf = (agentId: AgentId, id: string, state: string | null): FileCurso
 
 /** Reads the sessions that changed; resolves false when one of them could not be read. */
 function readDatabase(file: string, agentId: AgentId, context: ScanContext): boolean {
-  const db = new DatabaseSync(file, { readOnly: true, timeout: BUSY_TIMEOUT_MS })
+  const db = openSqlite(file, { readOnly: true, timeout: BUSY_TIMEOUT_MS })
   try {
     const layout = layoutOf(db)
     if (!layout) return true

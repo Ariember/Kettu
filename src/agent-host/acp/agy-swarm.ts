@@ -4,7 +4,6 @@
 // 优先通过 fs.watch + 防抖 + 轮询兜底读取 `<geminiDir>/<appDataDir>/brain/<coordinatorId>/.system_generated/swarm/`；
 // 当磁盘目录不存在（远端执行、历史回放或测试场景）时，根据观测到的 ACP 工具调用合成 `source: 'acp_fallback'` 快照。
 
-import { watch, type FSWatcher } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -29,6 +28,7 @@ import {
   type SwarmSnapshot,
   type SwarmWorkspaceMode,
 } from '@shared/swarm'
+import { watchDirectory, type DirectoryWatch } from '../native-watch'
 import {
   agyGeminiDir,
   DEFAULT_AGY_APP_DATA_DIR,
@@ -117,7 +117,7 @@ interface SessionSwarmTracker {
   /** 一旦从磁盘成功读出过快照，就始终以磁盘为权威源，避免回退为降级快照。 */
   hasDiskSnapshot: boolean
   watchedDir: string | null
-  watcher: FSWatcher | null
+  watcher: DirectoryWatch | null
   debounceTimer: ReturnType<typeof setTimeout> | null
   pollTimer: ReturnType<typeof setTimeout> | null
   reading: boolean
@@ -868,7 +868,7 @@ export class AgySwarm {
   }
 
   private scheduleRead(tracker: SessionSwarmTracker, delayMs: number): void {
-    if (this.stopped) return
+    if (this.stopped || this.trackers.get(tracker.coordinatorId) !== tracker) return
     if (tracker.reading) {
       tracker.rereadRequested = true
       return
@@ -905,7 +905,9 @@ export class AgySwarm {
   }
 
   private shouldKeepPolling(tracker: SessionSwarmTracker): boolean {
-    if (this.stopped || !tracker.active) return false
+    if (this.stopped || !tracker.active || this.trackers.get(tracker.coordinatorId) !== tracker) {
+      return false
+    }
     if (tracker.prompting) return true
     if (tracker.watcher === null && tracker.hasDiskSnapshot) return true
     if (tracker.lastSnapshot?.members.some((m) => m.state === 'working')) return true
@@ -925,35 +927,44 @@ export class AgySwarm {
       return
     }
     if (this.stopped || this.trackers.get(tracker.coordinatorId) !== tracker) return
+    if (tracker.watcher && tracker.watchedDir === dir) return
     if (tracker.watcher) {
       try {
         tracker.watcher.close()
       } catch {
-        // 忽略旧句柄关闭异常。
+        // Ignore errors closing the previous handle.
       }
       tracker.watcher = null
       tracker.watchedDir = null
     }
+    const failed = (): void => {
+      if (this.stopped || this.trackers.get(tracker.coordinatorId) !== tracker) return
+      this.host.log?.('warn', 'Swarm directory watch failed. Polling will continue while active.')
+      if (this.shouldKeepPolling(tracker)) this.ensurePolling(tracker)
+    }
     try {
-      const watcher = watch(dir, { persistent: false }, () => {
-        this.scheduleRead(tracker, this.debounceMs)
-      })
-      watcher.on('error', () => {
-        if (tracker.watcher === watcher) {
-          try {
-            watcher.close()
-          } catch {
-            // 忽略错误后关闭异常。
-          }
+      const watcher = watchDirectory(
+        dir,
+        () => {
+          if (tracker.watcher === watcher) this.scheduleRead(tracker, this.debounceMs)
+        },
+        () => {
+          if (tracker.watcher !== watcher) return
           tracker.watcher = null
           tracker.watchedDir = null
-          if (this.shouldKeepPolling(tracker)) this.ensurePolling(tracker)
-        }
-      })
+          watcher.close()
+          failed()
+        },
+        {
+          onReady: () => {
+            if (tracker.watcher === watcher && !tracker.debounceTimer) this.scheduleRead(tracker, 0)
+          },
+        },
+      )
       tracker.watcher = watcher
       tracker.watchedDir = dir
-    } catch (error) {
-      this.host.log?.('warn', `无法监听 agy swarm 目录 ${dir}: ${(error as Error).message}`)
+    } catch {
+      failed()
     }
   }
 

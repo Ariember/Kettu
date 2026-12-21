@@ -15,6 +15,7 @@ import type { DirectAddress } from '@shared/remote/protocol'
 import type { Transport } from '@shared/remote/transport'
 import installScript from '../../tools/daemon/install.sh?raw'
 import uninstallScript from '../../tools/daemon/uninstall.sh?raw'
+import { nativeHost } from '../agent-host/native-kernel'
 import { quotePosix } from '../agent-host/quote'
 import { downloadVerifiedPackage } from '../daemon/package-download'
 import { signedChecksums, type SignedRequests } from '../daemon/signed-release'
@@ -26,6 +27,7 @@ import {
   releaseSources,
 } from '../daemon/update'
 import { CLOSE_GRACE_MS } from './limits'
+import { connectNativeSshForward, formatLoopbackForward, runNativeSshCommand } from './native-ssh'
 import { streamTransport } from './stream-transport'
 
 /** The program run as ssh, and arguments before Kettu's own; tests run a fake one with node. */
@@ -188,9 +190,22 @@ function spawnSshCommand(
   options: { timeoutMs: number; signal: AbortSignal },
   feedStdin: (stdin: Writable, fail: (message: string) => void) => void,
 ): Promise<SshRun | null> {
+  const args = [...program.args, ...OPTIONS, ...addressArgs(address), remoteCommand]
+  if (nativeHost) {
+    return runNativeSshCommand({
+      program,
+      args,
+      timeoutMs: options.timeoutMs,
+      timeoutMessage: t('remote.sshTooSlow'),
+      signal: options.signal,
+      maxOutput: MAX_OUTPUT,
+      outputWaitMs: OUTPUT_WAIT_MS,
+      classifyProblem: sshProblem,
+      feedStdin,
+    })
+  }
   return new Promise((resolve) => {
     if (options.signal.aborted) return resolve(null)
-    const args = [...program.args, ...OPTIONS, ...addressArgs(address), remoteCommand]
     const child = spawn(program.command, args, {
       env: program.env ?? process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -830,6 +845,7 @@ export function parseUninstallReport(stdout: string): UninstallReport {
 export class SshForward {
   private stderr = ''
   private exitCode: number | null = null
+  private liveStderr: (() => string) | null = null
 
   constructor(
     private readonly program: SshProgram,
@@ -844,25 +860,51 @@ export class SshForward {
 
   /** The end of what the last ssh said. */
   detail(): string {
-    return lastLines(this.stderr)
+    return lastLines(this.liveStderr ? this.liveStderr() : this.stderr)
   }
 
   /** Starts ssh; the transport is its standard input and output, closed once ssh exits. */
-  readonly connect = (address: DirectAddress, signal: AbortSignal): Promise<Transport> =>
-    new Promise((resolve, reject) => {
+  readonly connect = (address: DirectAddress, signal: AbortSignal): Promise<Transport> => {
+    let forward: string
+    try {
+      forward = formatLoopbackForward(address)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+    const args = [...this.program.args, ...OPTIONS, '-W', forward, ...addressArgs(this.address)]
+    if (nativeHost) {
+      if (signal.aborted) return Promise.reject(signal.reason)
+      this.stderr = ''
+      this.exitCode = null
+      this.liveStderr = null
+      return connectNativeSshForward({
+        program: this.program,
+        args,
+        signal,
+        maxStderrBytes: MAX_FAILURE_DETAIL * 4,
+        outputWaitMs: OUTPUT_WAIT_MS,
+        onLiveStderr: (reader) => {
+          this.liveStderr = reader
+        },
+        onExit: (status) => {
+          this.stderr = status.stderr.slice(-MAX_FAILURE_DETAIL * 4)
+          this.exitCode = status.code
+        },
+        onMissing: () => {
+          this.exitCode = -1
+        },
+      })
+    }
+    return new Promise((resolve, reject) => {
       if (signal.aborted) return reject(signal.reason)
       this.stderr = ''
       this.exitCode = null
-      const forward = `${address.host}:${address.port}`
-      const child = spawn(
-        this.program.command,
-        [...this.program.args, ...OPTIONS, '-W', forward, ...addressArgs(this.address)],
-        {
-          env: this.program.env ?? process.env,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: true,
-        },
-      )
+      this.liveStderr = null
+      const child = spawn(this.program.command, args, {
+        env: this.program.env ?? process.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
       const abort = (): void => {
         child.kill()
         reject(signal.reason)
@@ -893,4 +935,5 @@ export class SshForward {
         })
       })
     })
+  }
 }

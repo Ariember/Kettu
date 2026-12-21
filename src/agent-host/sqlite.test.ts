@@ -25,6 +25,11 @@ vi.mock('node:sqlite', async (original) => {
   return { ...sqlite, DatabaseSync: OldDatabaseSync }
 })
 
+// ThreadDb must use the same old constructor as the direct transaction checks.
+vi.mock('./native-sqlite', () => ({
+  openSqlite: (...args: ConstructorParameters<typeof DatabaseSync>) => new DatabaseSync(...args),
+}))
+
 const dirs: string[] = []
 
 function tempDir(): string {

@@ -15,6 +15,11 @@ import {
   type SshConfigHost,
   type SshConfigHosts,
 } from '@shared/remote/hosts'
+import { hostKernel, nativeHost } from '../agent-host/native-kernel'
+import {
+  runNativeBufferedCommand,
+  type NativeCommandKernel,
+} from '../agent-host/ssh/native-command'
 
 /** How deep `Include` may nest, as in OpenSSH. */
 const MAX_DEPTH = 16
@@ -412,14 +417,32 @@ export type Resolve = (alias: string) => Promise<{ stdout: string } | 'missing' 
 export function createSystemResolve(
   home?: string,
   platform: NodeJS.Platform = process.platform,
+  kernel: NativeCommandKernel | undefined = nativeHost ? hostKernel() : undefined,
 ): Resolve {
   const extra = customSshConfigArgs(home, platform)
+  const maxBuffer = 1024 * 1024
+  const args = (alias: string): string[] => [...extra, '-G', '--', alias]
+  if (kernel) {
+    return async (alias) => {
+      const result = await runNativeBufferedCommand({
+        kernel,
+        command: 'ssh',
+        args: args(alias),
+        timeoutMs: RESOLVE_TIMEOUT_MS,
+        maxStdoutBytes: maxBuffer,
+        maxStderrBytes: maxBuffer,
+      })
+      if (result.spawnError?.code === 'ENOENT') return 'missing'
+      if (result.code !== 0 || result.truncated) return 'failed'
+      return { stdout: result.stdout.toString('utf8') }
+    }
+  }
   return (alias) =>
     new Promise((resolve) => {
       execFile(
         'ssh',
-        [...extra, '-G', '--', alias],
-        { timeout: RESOLVE_TIMEOUT_MS, windowsHide: true, maxBuffer: 1024 * 1024 },
+        args(alias),
+        { timeout: RESOLVE_TIMEOUT_MS, windowsHide: true, maxBuffer },
         (error, stdout) => {
           if (errorCode(error) === 'ENOENT') resolve('missing')
           else resolve(error ? 'failed' : { stdout })

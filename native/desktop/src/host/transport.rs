@@ -1,6 +1,7 @@
 //! Only opt-in clients start a child process. Project paths, agent choices and
 //! prompts travel on the private pipe, never on the command line.
 use async_channel::{Receiver, Sender, WeakReceiver, WeakSender, bounded};
+use serde::Deserialize;
 use std::{
     cell::RefCell,
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
@@ -11,12 +12,27 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{CommandLine, Response, VERSION};
+use super::{CommandLine, Response, Update, VERSION, services};
 
 pub(super) type Event = Result<Response, &'static str>;
 const MAX_FRAME: u64 = 16 * 1024 * 1024;
+const BINARY_MAGIC: [u8; 3] = [0x00, b'K', b'B'];
+const BINARY_HEADER_LEN: usize = 12;
+const MAX_BINARY_META: usize = 16 * 1024;
+const MAX_BINARY_PAYLOAD: usize = 4 * 1024 * 1024;
 const LIVE_SHUTDOWN: Duration = Duration::from_secs(10);
 const REAP_INTERVAL: Duration = Duration::from_millis(20);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BinaryEnvelope {
+    v: u8,
+    op: String,
+    id: usize,
+    service: services::BinaryService,
+    token: u32,
+    data: serde_json::Value,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Target {
@@ -88,6 +104,10 @@ impl Target {
             Self::Test => Duration::from_secs(3),
             Self::Live { .. } | Self::LiveWithLanguage { .. } => LIVE_SHUTDOWN,
         }
+    }
+
+    fn allows_binary(self) -> bool {
+        !matches!(self, Self::Test)
     }
 }
 
@@ -220,7 +240,78 @@ fn fail(requests: &Receiver<CommandLine>, responses: &Sender<Event>, reason: &'s
     }
 }
 
-fn read_frame(input: &mut impl BufRead, line: &mut Vec<u8>) -> Event {
+fn peek_first_byte(input: &mut impl BufRead) -> Result<Option<u8>, &'static str> {
+    loop {
+        match input.fill_buf() {
+            Ok([]) => return Ok(None),
+            Ok(buf) => return Ok(Some(buf[0])),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("Agent host read failed"),
+        }
+    }
+}
+
+fn read_exact_checked(input: &mut impl BufRead, buf: &mut [u8]) -> Result<(), &'static str> {
+    input.read_exact(buf).map_err(|err| {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            "Incomplete or oversized agent host frame"
+        } else {
+            "Agent host read failed"
+        }
+    })
+}
+
+fn read_binary_frame(input: &mut impl BufRead, meta_buf: &mut Vec<u8>) -> Event {
+    let mut header = [0u8; BINARY_HEADER_LEN];
+    read_exact_checked(input, &mut header)?;
+    if header[..3] != BINARY_MAGIC {
+        return Err("Invalid agent host frame");
+    }
+    if header[3] != VERSION {
+        return Err("Incompatible agent host version");
+    }
+    let meta_len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    let payload_len = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if !(2..=MAX_BINARY_META).contains(&meta_len)
+        || payload_len == 0
+        || payload_len > MAX_BINARY_PAYLOAD
+    {
+        return Err("Incomplete or oversized agent host frame");
+    }
+    meta_buf.clear();
+    meta_buf.resize(meta_len, 0);
+    read_exact_checked(input, meta_buf)?;
+    let envelope: BinaryEnvelope =
+        serde_json::from_slice(meta_buf).map_err(|_| "Invalid agent host frame")?;
+    if envelope.v != VERSION {
+        return Err("Incompatible agent host version");
+    }
+    if envelope.op != "binary" || envelope.id != 0 || envelope.token != 0 {
+        return Err("Invalid agent host frame");
+    }
+    let mut payload = vec![0u8; payload_len];
+    read_exact_checked(input, &mut payload)?;
+    Ok(Response {
+        v: VERSION,
+        update: Update::ServiceBinary(services::BinaryFrame {
+            id: envelope.id,
+            service: envelope.service,
+            data: envelope.data,
+            payload,
+        }),
+    })
+}
+
+fn read_frame(input: &mut impl BufRead, line: &mut Vec<u8>, allow_binary: bool) -> Event {
+    let Some(first) = peek_first_byte(input)? else {
+        return Err("Agent host disconnected");
+    };
+    if first == BINARY_MAGIC[0] {
+        if !allow_binary {
+            return Err("Invalid agent host frame");
+        }
+        return read_binary_frame(input, line);
+    }
     line.clear();
     let n = input
         .take(MAX_FRAME)
@@ -249,10 +340,11 @@ fn read_responses(
     input: &mut impl BufRead,
     pending: &Receiver<CommandLine>,
     tx: &Sender<Event>,
+    allow_binary: bool,
 ) -> Result<(), &'static str> {
     let mut line = Vec::new();
     while !pending.is_closed() {
-        match read_frame(input, &mut line) {
+        match read_frame(input, &mut line, allow_binary) {
             Ok(frame) => {
                 if tx.send_blocking(Ok(frame)).is_err() {
                     pending.close();
@@ -302,7 +394,8 @@ fn serve(
     let mut output = BufWriter::new(child.stdin.take().expect("piped stdin"));
     let pending = requests.clone();
     let tx = responses.clone();
-    let reader = thread::spawn(move || read_responses(&mut input, &pending, &tx));
+    let allow_binary = target.allows_binary();
+    let reader = thread::spawn(move || read_responses(&mut input, &pending, &tx, allow_binary));
     while let Ok(request) = requests.recv_blocking() {
         // Closing a channel leaves queued commands readable. Never send these
         // into a session after closing or on a partially failed connection.
@@ -358,7 +451,7 @@ mod tests {
                 commands.close();
             }
             let mut input = &b"{\"v\":1,\"op\":\"ready\"}\nremaining output"[..];
-            read_responses(&mut input, &pending, &tx).unwrap();
+            read_responses(&mut input, &pending, &tx, true).unwrap();
             assert!(input.is_empty());
             assert!(commands.is_closed() && events.is_empty());
         }
@@ -448,11 +541,162 @@ mod tests {
                 [..];
         let mut buf = Vec::new();
         assert!(matches!(
-            read_frame(&mut input, &mut buf).unwrap().update,
+            read_frame(&mut input, &mut buf, true).unwrap().update,
             Update::Ready
         ));
-        assert!(read_frame(&mut input, &mut buf).is_err());
-        assert!(read_frame(&mut input, &mut buf).is_err());
+        assert!(read_frame(&mut input, &mut buf, true).is_err());
+        assert!(read_frame(&mut input, &mut buf, true).is_err());
+    }
+
+    struct ChunkedReader<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        chunk: usize,
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            let n = out.len().min(self.chunk).min(self.bytes.len() - self.pos);
+            out[..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    fn encode_binary_frame(version: u8, meta: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(BINARY_HEADER_LEN + meta.len() + payload.len());
+        out.extend_from_slice(&BINARY_MAGIC);
+        out.push(version);
+        out.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(meta);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn binary_frames_interleave_cleanly_with_json_across_fragmented_reads() {
+        let meta1 = br#"{"v":1,"op":"binary","id":0,"service":"rd","token":0,"data":{"event":"frame","sessionSeq":1,"hostId":"h1","seq":10}}"#;
+        let payload1 = b"\xff\xd8\xff\n{\"v\":1}\0KB\x01\xff\xd9";
+        let meta2 = br#"{"v":1,"op":"binary","id":0,"service":"rd","token":0,"data":{"event":"frame","sessionSeq":1,"hostId":"h1","seq":11}}"#;
+        let payload2 = b"\xff\xd8\xff\x00\x0a\x7b\x7d\xff\xd9";
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"{\"v\":1,\"op\":\"ready\"}\n");
+        wire.extend_from_slice(&encode_binary_frame(VERSION, meta1, payload1));
+        wire.extend_from_slice(&encode_binary_frame(VERSION, meta2, payload2));
+        wire.extend_from_slice(b"{\"v\":1,\"op\":\"accepted\",\"id\":0}\n");
+
+        for chunk in [1usize, 3, 7, wire.len()] {
+            let mut reader = BufReader::with_capacity(
+                chunk.max(1),
+                ChunkedReader {
+                    bytes: &wire,
+                    pos: 0,
+                    chunk,
+                },
+            );
+            let mut buf = Vec::new();
+
+            assert!(matches!(
+                read_frame(&mut reader, &mut buf, true).unwrap().update,
+                Update::Ready
+            ));
+            match read_frame(&mut reader, &mut buf, true).unwrap().update {
+                Update::ServiceBinary(frame) => {
+                    assert_eq!(frame.id, 0);
+                    assert_eq!(frame.service, services::BinaryService::Rd);
+                    assert_eq!(frame.data["seq"], 10);
+                    assert_eq!(frame.payload, payload1);
+                }
+                _ => panic!("expected first binary frame"),
+            }
+            match read_frame(&mut reader, &mut buf, true).unwrap().update {
+                Update::ServiceBinary(frame) => {
+                    assert_eq!(frame.data["seq"], 11);
+                    assert_eq!(frame.payload, payload2);
+                }
+                _ => panic!("expected second binary frame"),
+            }
+            assert!(matches!(
+                read_frame(&mut reader, &mut buf, true).unwrap().update,
+                Update::Accepted { id: 0 }
+            ));
+            assert_eq!(
+                read_frame(&mut reader, &mut buf, true).err(),
+                Some("Agent host disconnected")
+            );
+        }
+    }
+
+    #[test]
+    fn binary_frame_reader_enforces_mode_version_bounds_and_truncation() {
+        let valid_meta =
+            br#"{"v":1,"op":"binary","id":0,"service":"rd","token":0,"data":{"event":"frame"}}"#;
+        let valid_wire = encode_binary_frame(VERSION, valid_meta, b"\xff\xd8\xff\xd9");
+
+        let mut buf = Vec::new();
+        // Test host mode must reject binary frames.
+        assert_eq!(
+            read_frame(&mut &valid_wire[..], &mut buf, false).err(),
+            Some("Invalid agent host frame")
+        );
+        // Wrong magic bytes after leading NUL.
+        let mut bad_magic = valid_wire.clone();
+        bad_magic[1] = b'X';
+        assert_eq!(
+            read_frame(&mut &bad_magic[..], &mut buf, true).err(),
+            Some("Invalid agent host frame")
+        );
+        // Wrong protocol version in binary header.
+        let bad_ver = encode_binary_frame(2, valid_meta, b"\xff\xd8\xff\xd9");
+        assert_eq!(
+            read_frame(&mut &bad_ver[..], &mut buf, true).err(),
+            Some("Incompatible agent host version")
+        );
+        // Zero and oversized payload/meta lengths are rejected before reading body.
+        let mut oversized_payload = Vec::from([0x00, b'K', b'B', VERSION]);
+        oversized_payload.extend_from_slice(&2u32.to_be_bytes());
+        oversized_payload.extend_from_slice(&((MAX_BINARY_PAYLOAD as u32) + 1).to_be_bytes());
+        assert_eq!(
+            read_frame(&mut &oversized_payload[..], &mut buf, true).err(),
+            Some("Incomplete or oversized agent host frame")
+        );
+        let mut zero_payload = Vec::from([0x00, b'K', b'B', VERSION]);
+        zero_payload.extend_from_slice(&(valid_meta.len() as u32).to_be_bytes());
+        zero_payload.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            read_frame(&mut &zero_payload[..], &mut buf, true).err(),
+            Some("Incomplete or oversized agent host frame")
+        );
+        let mut oversized_meta = Vec::from([0x00, b'K', b'B', VERSION]);
+        oversized_meta.extend_from_slice(&((MAX_BINARY_META as u32) + 1).to_be_bytes());
+        oversized_meta.extend_from_slice(&4u32.to_be_bytes());
+        assert_eq!(
+            read_frame(&mut &oversized_meta[..], &mut buf, true).err(),
+            Some("Incomplete or oversized agent host frame")
+        );
+        // Truncated payload reports incomplete frame.
+        assert_eq!(
+            read_frame(&mut &valid_wire[..valid_wire.len() - 1], &mut buf, true).err(),
+            Some("Incomplete or oversized agent host frame")
+        );
+        // Non-zero token, unknown service, or unexpected envelope field rejected.
+        for bad_meta in [
+            &br#"{"v":1,"op":"binary","id":1,"service":"rd","token":0,"data":{}}"#[..],
+            &br#"{"v":1,"op":"binary","id":0,"service":"rd","token":1,"data":{}}"#[..],
+            &br#"{"v":1,"op":"binary","id":0,"service":"files","token":0,"data":{}}"#[..],
+            &br#"{"v":1,"op":"binary","id":0,"service":"rd","token":0,"data":{},"extra":1}"#[..],
+        ] {
+            let wire = encode_binary_frame(VERSION, bad_meta, b"\xff\xd8\xff\xd9");
+            assert_eq!(
+                read_frame(&mut &wire[..], &mut buf, true).err(),
+                Some("Invalid agent host frame")
+            );
+        }
     }
 
     #[test]

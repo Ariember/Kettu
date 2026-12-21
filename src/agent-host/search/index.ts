@@ -1,11 +1,13 @@
 // The search index: the text of finished user messages and agent replies, kept in a file of its
 // own beside the thread database. It is derived data: the file can be deleted and built again.
-// node:sqlite is synchronous, so this runs in the thread workers, never on the host's event loop.
+// SQLite access is synchronous, so this runs in the thread workers, never on the host's event loop.
 
 import { mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
-import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite'
-import { countMatchSpans, foldBulk } from '@shared/search-fold'
+import type { SQLOutputValue } from 'node:sqlite'
+import { countMatchSpans, foldBulk, MAX_MATCH_SPANS } from '@shared/search-fold'
+import { nativeHost } from '../native-kernel'
+import { openSqlite, type SqliteDatabase, type SqliteStatement } from '../native-sqlite'
 import { transaction } from '../sqlite'
 import type { IndexedMessage } from './messages'
 import { snippetOf } from './snippet'
@@ -122,7 +124,7 @@ class WrongIndexError extends Error {}
  * with FTS5 can be opened by one without (22.13 to 22.15): reads of the messages still work, but
  * every write fires a trigger into a module that is not there.
  */
-function runsTrigram(db: DatabaseSync): boolean {
+function runsTrigram(db: SqliteDatabase): boolean {
   try {
     db.prepare('SELECT 1 FROM message_fts LIMIT 0')
     return true
@@ -136,10 +138,10 @@ function runsTrigram(db: DatabaseSync): boolean {
 const phrase = (word: string): string => `"${word.replace(/"/g, '""')}"`
 
 export class SearchIndex {
-  private readonly statements = new Map<string, StatementSync>()
+  private readonly statements = new Map<string, SqliteStatement>()
 
   private constructor(
-    private readonly db: DatabaseSync,
+    private readonly db: SqliteDatabase,
     /** Whether the trigram index exists; without it every word is matched by `instr`. */
     readonly hasFts: boolean,
     private readonly readOnly: boolean,
@@ -167,9 +169,9 @@ export class SearchIndex {
    * be making it, or it is damaged and the writer will make it again.
    */
   static openReader(file: string, log: IndexLog): SearchIndex | null {
-    let db: DatabaseSync | null = null
+    let db: SqliteDatabase | null = null
     try {
-      db = new DatabaseSync(file, { readOnly: true })
+      db = openSqlite(file, { readOnly: true })
       db.exec(`PRAGMA busy_timeout = 5000; ${SEARCH_DB_CACHE_PRAGMAS}`)
       const { fts } = SearchIndex.readMeta(db)
       return new SearchIndex(db, fts && runsTrigram(db), true)
@@ -196,7 +198,7 @@ export class SearchIndex {
     }
   }
 
-  private static readMeta(db: DatabaseSync): { fts: boolean } {
+  private static readMeta(db: SqliteDatabase): { fts: boolean } {
     let rows: Row[]
     try {
       rows = db.prepare('SELECT key, value FROM meta').all()
@@ -212,7 +214,7 @@ export class SearchIndex {
   }
 
   private static connect(file: string, log: IndexLog, withFts: boolean): SearchIndex {
-    const db = new DatabaseSync(file)
+    const db = openSqlite(file)
     try {
       db.exec('PRAGMA busy_timeout = 5000')
       const empty = db.prepare('SELECT count(*) AS n FROM sqlite_master').get()?.n === 0
@@ -266,7 +268,7 @@ export class SearchIndex {
     this.db.close()
   }
 
-  private sql(text: string): StatementSync {
+  private sql(text: string): SqliteStatement {
     let statement = this.statements.get(text)
     if (!statement) this.statements.set(text, (statement = this.db.prepare(text)))
     return statement
@@ -505,10 +507,12 @@ export class SearchIndex {
   ): { matches: SessionMatch[]; capped: boolean } {
     if (words.length === 0) return { matches: [], capped: false }
     const conditions = words.map(() => 'instr(folded, ?) > 0').join(' AND ')
+    const projection = nativeHost ? 'kettu_match_count(folded, ?, ?) AS occurrences' : 'folded'
+    const args = nativeHost ? [JSON.stringify(words), MAX_MATCH_SPANS] : []
     const rows = this.sql(
-      `SELECT pos, entry_id, role, folded FROM message
+      `SELECT pos, entry_id, role, ${projection} FROM message
        WHERE session_id = ? AND ${conditions} ORDER BY pos DESC LIMIT ?`,
-    ).all(sessionId, ...words, limit + 1)
+    ).all(...args, sessionId, ...words, limit + 1)
     const capped = rows.length > limit
     const matches = rows
       .slice(0, limit)
@@ -516,7 +520,10 @@ export class SearchIndex {
         pos: Number(row.pos),
         entryId: String(row.entry_id),
         role: row.role === 'user' ? 'user' : 'agent',
-        occurrences: Math.max(1, countMatchSpans(String(row.folded), words)),
+        occurrences: Math.max(
+          1,
+          nativeHost ? Number(row.occurrences) : countMatchSpans(String(row.folded), words),
+        ),
       }))
       .reverse()
     return { matches, capped }

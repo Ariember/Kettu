@@ -3,6 +3,14 @@
 import { watch as fsWatch, type FSWatcher } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import {
+  resolveNativeWatchKernel,
+  type NativeWatchEvent,
+  type NativeWatchFilter,
+  type NativeWatchHandle,
+  type NativeWatchKernel,
+  type NativeWatchTarget,
+} from '../native-watch'
 
 export type WatchFn = (
   path: string,
@@ -32,6 +40,8 @@ export interface GitDirWatchOptions {
   onChange(change?: GitDirChange): void
   onError(error: Error): void
   watch?: WatchFn
+  /** Optional native watch kernel override for tests; defaults to hostKernel() when bundled. */
+  nativeWatch?: NativeWatchKernel
 }
 
 export interface GitDirWatch {
@@ -43,6 +53,8 @@ export interface GitDirWatch {
 
 const DEBOUNCE_MS = 300
 const MAX_WAIT_MS = 2000
+// Flush git events without an extra quiet window so onDirty advances cache epochs immediately.
+const NATIVE_GIT_COALESCE_MS = 0
 
 /** 属于引用/操作状态变更的顶级文件或目录名。 */
 const REFS_ENTRIES: ReadonlySet<string> = new Set([
@@ -97,13 +109,15 @@ export function classifyGitDirChange(filename: string | null, isRefsDir: boolean
   return { refs: false, worktree: true }
 }
 
-export async function watchGitDir(options: GitDirWatchOptions): Promise<GitDirWatch> {
-  const watch = options.watch ?? (fsWatch as unknown as WatchFn)
+interface DebouncedTrigger {
+  trigger(change: GitDirChange): void
+  stop(): void
+}
+
+function createDebouncedTrigger(options: GitDirWatchOptions): DebouncedTrigger {
   const debounceMs = options.debounceMs ?? DEBOUNCE_MS
   const maxWaitMs = options.maxWaitMs ?? MAX_WAIT_MS
-  const watchers: FSWatcher[] = []
   let closed = false
-  let alive = true
   let timer: ReturnType<typeof setTimeout> | null = null
   let burstStart = 0
   let pendingRefs = false
@@ -116,28 +130,284 @@ export async function watchGitDir(options: GitDirWatchOptions): Promise<GitDirWa
     pendingWorktree = false
     if (!closed) options.onChange(change)
   }
-  const trigger = (change: GitDirChange): void => {
-    if (closed) return
-    pendingRefs = pendingRefs || change.refs
-    pendingWorktree = pendingWorktree || change.worktree
-    options.onDirty?.(change)
-    const now = Date.now()
-    if (timer === null) burstStart = now
-    else clearTimeout(timer)
-    timer = setTimeout(fire, Math.max(0, Math.min(debounceMs, burstStart + maxWaitMs - now)))
-    timer.unref()
+
+  return {
+    trigger(change: GitDirChange): void {
+      if (closed) return
+      pendingRefs = pendingRefs || change.refs
+      pendingWorktree = pendingWorktree || change.worktree
+      options.onDirty?.(change)
+      const now = Date.now()
+      if (timer === null) burstStart = now
+      else clearTimeout(timer)
+      timer = setTimeout(fire, Math.max(0, Math.min(debounceMs, burstStart + maxWaitMs - now)))
+      timer.unref()
+    },
+    stop(): void {
+      closed = true
+      if (timer !== null) clearTimeout(timer)
+      timer = null
+    },
   }
+}
+
+const NATIVE_GIT_FILTER: NativeWatchFilter = {
+  ignoreTopLevel: [...IGNORED_TOP_LEVEL],
+  ignoreBasenames: ['.DS_Store'],
+  ignoreSuffixes: ['.lock'],
+}
+
+function nativePrimaryTargets(options: GitDirWatchOptions): NativeWatchTarget[] {
+  if (process.platform === 'linux') {
+    // Avoid watching `.git/objects/??` (256+ ignored directories) on Linux inotify.
+    const targets: NativeWatchTarget[] = [
+      { id: 'dir:git', path: options.gitDir, recursive: false, required: true },
+      {
+        id: 'prefix:rebase-merge',
+        path: join(options.gitDir, 'rebase-merge'),
+        boundary: options.gitDir,
+        recursive: false,
+        required: false,
+      },
+      {
+        id: 'prefix:rebase-apply',
+        path: join(options.gitDir, 'rebase-apply'),
+        boundary: options.gitDir,
+        recursive: false,
+        required: false,
+      },
+    ]
+    if (options.commonDir === options.gitDir) {
+      targets.push({
+        id: 'refs:git',
+        path: join(options.gitDir, 'refs'),
+        boundary: options.gitDir,
+        recursive: true,
+        required: false,
+      })
+    } else {
+      targets.push(
+        {
+          id: 'refs:common',
+          path: join(options.commonDir, 'refs'),
+          boundary: options.commonDir,
+          recursive: true,
+          required: true,
+        },
+        { id: 'dir:common', path: options.commonDir, recursive: false, required: true },
+      )
+    }
+    return targets
+  }
+
+  const targets: NativeWatchTarget[] = [
+    { id: 'dir:git', path: options.gitDir, recursive: true, required: true },
+  ]
+  if (options.commonDir !== options.gitDir) {
+    targets.push(
+      {
+        id: 'refs:common',
+        path: join(options.commonDir, 'refs'),
+        boundary: options.commonDir,
+        recursive: true,
+        required: true,
+      },
+      { id: 'dir:common', path: options.commonDir, recursive: false, required: true },
+    )
+  }
+  return targets
+}
+
+async function nativeFallbackTargets(dirs: string[]): Promise<NativeWatchTarget[]> {
+  const targets: NativeWatchTarget[] = []
+  let index = 0
+  for (const dir of dirs) {
+    for (const target of await fallbackTargets(dir)) {
+      const isRoot = target.path === dir
+      targets.push({
+        id: `${target.isRefsDir ? 'refs' : 'dir'}:${index++}`,
+        path: target.path,
+        boundary: isRoot ? undefined : dir,
+        recursive: false,
+        required: isRoot,
+        watchMissing: !isRoot,
+      })
+    }
+  }
+  return targets
+}
+
+function classifyNativeEntry(targetId: string, relPath: string): GitDirChange | null {
+  if (targetId.startsWith('prefix:')) {
+    const prefix = targetId.slice('prefix:'.length)
+    const name = relPath === '' ? prefix : `${prefix}/${relPath}`
+    if (shouldIgnore(name)) return null
+    return classifyGitDirChange(name, false)
+  }
+  const isRefsDir = targetId.startsWith('refs:')
+  const name = relPath === '' ? null : relPath
+  if (shouldIgnore(name)) return null
+  return classifyGitDirChange(name, isRefsDir)
+}
+
+const DYNAMIC_SUBDIRS: ReadonlySet<string> = new Set(['refs', 'rebase-merge', 'rebase-apply'])
+
+async function watchGitDirNative(
+  options: GitDirWatchOptions,
+  kernel: NativeWatchKernel,
+): Promise<GitDirWatch> {
+  const debounced = createDebouncedTrigger(options)
+  const dirs = [...new Set([options.gitDir, options.commonDir])]
+  let mode: GitDirWatch['mode'] = 'recursive'
+  let handle: NativeWatchHandle
+  try {
+    handle = await kernel.openWatch({
+      targets: nativePrimaryTargets(options),
+      coalesceMs: NATIVE_GIT_COALESCE_MS,
+      filter: NATIVE_GIT_FILTER,
+    })
+  } catch (primaryError) {
+    options.onError(primaryError instanceof Error ? primaryError : new Error(String(primaryError)))
+    mode = 'fallback'
+    handle = await kernel.openWatch({
+      targets: await nativeFallbackTargets(dirs),
+      coalesceMs: NATIVE_GIT_COALESCE_MS,
+      filter: NATIVE_GIT_FILTER,
+    })
+  }
+
+  let closed = false
+  let alive = true
+  let closing = false
+  let refreshingTargets = false
+  let refreshTargetsQueued = false
+
+  const closeHandle = (): void => {
+    if (closing) return
+    closing = true
+    void handle.close().catch((error: unknown) => {
+      options.onError(error instanceof Error ? error : new Error(String(error)))
+    })
+  }
+
+  const needsTargetRefresh = (event: NativeWatchEvent): boolean => {
+    const shallow = mode === 'fallback' || process.platform === 'linux'
+    if (!shallow && dirs.length === 1) return false
+    if (event.rescan || event.truncated) return true
+    return event.entries.some(({ targetId, path }) => {
+      // notify reports a replaced watch root relative to itself, including
+      // refs in a linked worktree and rebase directories watched on Linux.
+      if (!path) return true
+      if (targetId === 'dir:common' && path === 'refs') return true
+      if (mode === 'fallback' && targetId.startsWith('refs:')) return true
+      return shallow && targetId.startsWith('dir:') && DYNAMIC_SUBDIRS.has(path)
+    })
+  }
+
+  const refreshTargets = (): void => {
+    if (closed || !alive) return
+    if (refreshingTargets) {
+      refreshTargetsQueued = true
+      return
+    }
+    refreshingTargets = true
+    void (async () => {
+      try {
+        do {
+          refreshTargetsQueued = false
+          try {
+            const next =
+              mode === 'fallback'
+                ? await nativeFallbackTargets(dirs)
+                : nativePrimaryTargets(options)
+            if (closed || !alive) return
+            await handle.updateTargets(next)
+            if (!closed && alive) debounced.trigger({ refs: true, worktree: false })
+          } catch (error) {
+            if (!closed && alive)
+              options.onError(error instanceof Error ? error : new Error(String(error)))
+          }
+        } while (refreshTargetsQueued && !closed && alive)
+      } finally {
+        refreshingTargets = false
+      }
+    })()
+  }
+
+  const onEvent = (event: NativeWatchEvent): void => {
+    if (closed || !alive) return
+    if (event.kind === 'error') {
+      const error = new Error(event.message || 'Native git directory watch failed')
+      if (event.fatal) {
+        alive = false
+        closeHandle()
+      }
+      options.onError(error)
+      debounced.trigger({ refs: true, worktree: true })
+      return
+    }
+    if (event.rescan || event.truncated) {
+      options.onError(new Error(event.message || 'Git directory watch event queue overflowed'))
+      debounced.trigger({ refs: true, worktree: true })
+      if (needsTargetRefresh(event)) refreshTargets()
+      return
+    }
+    let refs = false
+    let worktree = false
+    let matched = false
+    for (const entry of event.entries) {
+      const classified = classifyNativeEntry(entry.targetId, entry.path)
+      if (!classified) continue
+      refs = refs || classified.refs
+      worktree = worktree || classified.worktree
+      matched = true
+    }
+    if (matched) debounced.trigger({ refs, worktree })
+    if (needsTargetRefresh(event)) refreshTargets()
+  }
+
+  try {
+    handle.listen(onEvent)
+  } catch (error) {
+    closeHandle()
+    throw error
+  }
+
+  return {
+    mode,
+    get alive() {
+      return alive
+    },
+    close() {
+      if (closed) return
+      closed = true
+      debounced.stop()
+      closeHandle()
+    },
+  }
+}
+
+export async function watchGitDir(options: GitDirWatchOptions): Promise<GitDirWatch> {
+  if (options.watch === undefined) {
+    const native = resolveNativeWatchKernel(options.nativeWatch)
+    if (native !== undefined) return watchGitDirNative(options, native)
+  }
+
+  const watch = options.watch ?? (fsWatch as unknown as WatchFn)
+  const debounced = createDebouncedTrigger(options)
+  const watchers: FSWatcher[] = []
+  let alive = true
 
   const add = (path: string, recursive: boolean, isRefsDir: boolean): void => {
     const watcher = watch(path, { recursive, persistent: false }, (_event, filename) => {
       const name = filename === null ? null : filename.toString()
-      if (!shouldIgnore(name)) trigger(classifyGitDirChange(name, isRefsDir))
+      if (!shouldIgnore(name)) debounced.trigger(classifyGitDirChange(name, isRefsDir))
     })
     watcher.on('error', (error) => {
       alive = false
       watcher.close()
       options.onError(error)
-      trigger({ refs: true, worktree: true })
+      debounced.trigger({ refs: true, worktree: true })
     })
     watchers.push(watcher)
   }
@@ -155,7 +425,7 @@ export async function watchGitDir(options: GitDirWatchOptions): Promise<GitDirWa
       add(options.commonDir, false, false)
     }
   } catch {
-    // 当前平台不支持递归监听时回退到逐目录监听。
+    // Fall back to non-recursive per-directory watchers when recursive mode is unsupported.
     closeAll()
     mode = 'fallback'
     for (const dir of dirs) {
@@ -175,9 +445,7 @@ export async function watchGitDir(options: GitDirWatchOptions): Promise<GitDirWa
       return alive
     },
     close() {
-      closed = true
-      if (timer !== null) clearTimeout(timer)
-      timer = null
+      debounced.stop()
       closeAll()
     },
   }

@@ -1,10 +1,10 @@
-import type { DatabaseSync } from 'node:sqlite'
+import type { SqliteDatabase } from './native-sqlite'
 
 /**
  * Runs `run` in one transaction, rolled back when it throws. It never reads `db.isTransaction`,
  * which Node has only from 22.16.
  */
-export function transaction<T>(db: DatabaseSync, run: () => T): T {
+export function transaction<T>(db: Pick<SqliteDatabase, 'exec'>, run: () => T): T {
   db.exec('BEGIN')
   try {
     const result = run()

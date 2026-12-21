@@ -32,7 +32,7 @@ pub(crate) const INPUT_SLOTS: usize = 256;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-mod windows_job;
+pub(crate) mod windows_job;
 #[cfg(windows)]
 pub use windows::PtySession;
 

@@ -1,9 +1,9 @@
 // The usage database: Kettu's record and the imported log rows, summed per quarter hour.
-// node:sqlite is synchronous, so this runs in the usage worker, never on the host's event loop.
+// SQLite access is synchronous, so this runs in the usage worker, never on the host's event loop.
 
 import { existsSync, mkdirSync, renameSync } from 'node:fs'
 import path from 'node:path'
-import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite'
+import type { SQLOutputValue } from 'node:sqlite'
 import type { AgentId, TurnUsage } from '@shared/thread'
 import type {
   ClockRequest,
@@ -14,6 +14,7 @@ import type {
   UsageSummary,
 } from '@shared/usage'
 import { isAgyPlaceholderModel, resolveAgyModelName } from '../acp/agy-proto'
+import { openSqlite, type SqliteDatabase, type SqliteStatement } from '../native-sqlite'
 import { transaction } from '../sqlite'
 import { normalizeModel, priceFor, PRICES, type FileCursor, type UsageRow } from './model'
 import { buildTurnUsage, parseTurnEntryId } from './record'
@@ -159,7 +160,7 @@ const UPGRADE_3 = `
  * affected log buckets, and resets Antigravity cursors so local conversation DBs re-scan once
  * with validated step/gen_metadata matching.
  */
-function upgradeToV5(db: DatabaseSync): void {
+function upgradeToV5(db: SqliteDatabase): void {
   const placeholderRows = db
     .prepare(
       `SELECT key, agent_id, session_id, model, at
@@ -281,7 +282,7 @@ function upgradeToV5(db: DatabaseSync): void {
  * 升级时先根据同 `session_id` 的 `kettu` 记录原地纠正已入库历史 `log` 行的 `agent_id` 并重建受影响的
  * `log` buckets，再重置 Antigravity 游标使仍在磁盘上的附加账号日志按准确归属重扫。
  */
-function upgradeToV6(db: DatabaseSync): void {
+function upgradeToV6(db: SqliteDatabase): void {
   const misattributed = db
     .prepare(
       `SELECT LOWER(k.session_id) AS session_id, MIN(k.agent_id) AS target_agent
@@ -364,7 +365,7 @@ function upgradeToV6(db: DatabaseSync): void {
  * Version 8 drops gateway tables/rows and restores the clean schema while preserving all
  * kettu/log rows and rebuilding buckets (including rows previously deduped against gateway).
  */
-function upgradeToV8(db: DatabaseSync): void {
+function upgradeToV8(db: SqliteDatabase): void {
   const hasTable = (name: string): boolean =>
     db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
     undefined
@@ -464,7 +465,7 @@ function upgradeToV8(db: DatabaseSync): void {
 }
 
 /** The price list the queries join, in a temporary table of this connection. */
-function fillPrices(db: DatabaseSync): Set<string> {
+function fillPrices(db: SqliteDatabase): Set<string> {
   db.exec(`CREATE TEMP TABLE IF NOT EXISTS prices (
     model TEXT PRIMARY KEY,
     input REAL NOT NULL,
@@ -508,7 +509,7 @@ function fillPrices(db: DatabaseSync): Set<string> {
   return known
 }
 
-// SQLite's primary result codes, the low byte of node:sqlite's `errcode`.
+// SQLite's primary result codes, the low byte of `errcode`.
 const SQLITE_CORRUPT = 11
 const SQLITE_NOTADB = 26
 // SQLite PRAGMA auto_vacuum value for INCREMENTAL mode.
@@ -625,8 +626,8 @@ const FILTER_WHERE = `
     AND (? IS NULL OR b.model = ?)
     AND (? IS NULL OR b.project IN (SELECT value FROM json_each(?)))`
 
-function prepareAll(db: DatabaseSync) {
-  const sql = (text: string): StatementSync => db.prepare(text)
+function prepareAll(db: SqliteDatabase) {
+  const sql = (text: string): SqliteStatement => db.prepare(text)
   const cursor = sql('SELECT * FROM cursors WHERE id = ?')
   // mtime_ns is past 2^53.
   cursor.setReadBigInts(true)
@@ -747,7 +748,7 @@ function prepareAll(db: DatabaseSync) {
 type Statements = ReturnType<typeof prepareAll>
 
 export class UsageDb {
-  private db: DatabaseSync | null = null
+  private db: SqliteDatabase | null = null
   private sql: Statements | null = null
   private knownModels = new Set<string>()
   private writesSinceReclaim = 0
@@ -777,7 +778,7 @@ export class UsageDb {
   }
 
   private connect(): void {
-    const db = new DatabaseSync(this.file)
+    const db = openSqlite(this.file)
     try {
       const version = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
       if (version > SCHEMA_VERSION) {
@@ -814,7 +815,7 @@ export class UsageDb {
   }
 
   /** Brings an older file to `SCHEMA_VERSION` in one transaction. */
-  private upgrade(db: DatabaseSync, from: number): void {
+  private upgrade(db: SqliteDatabase, from: number): void {
     const hasColumn = (table: string, column: string): boolean =>
       db
         .prepare(`PRAGMA table_info(${table})`)
@@ -852,7 +853,7 @@ export class UsageDb {
   }
 
   /** Runs `run`, turning damage into a fresh database; null while the database is not open. */
-  private guard<T>(run: (sql: Statements, db: DatabaseSync) => T, fallback: T): T {
+  private guard<T>(run: (sql: Statements, db: SqliteDatabase) => T, fallback: T): T {
     const { sql, db } = this
     if (!sql || !db) return fallback
     try {
@@ -863,7 +864,7 @@ export class UsageDb {
     }
   }
 
-  private transaction(db: DatabaseSync, run: () => void): void {
+  private transaction(db: SqliteDatabase, run: () => void): void {
     transaction(db, run)
   }
 
@@ -1321,7 +1322,7 @@ export class UsageDb {
     )
   }
 
-  private reclaimDb(db: DatabaseSync, pages = INCREMENTAL_VACUUM_PAGES): UsageReclaimResult {
+  private reclaimDb(db: SqliteDatabase, pages = INCREMENTAL_VACUUM_PAGES): UsageReclaimResult {
     const autoVacuum = Number(db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum ?? 0)
     const before = Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0)
     if (autoVacuum !== AUTO_VACUUM_INCREMENTAL || before <= 0) {

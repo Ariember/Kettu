@@ -175,6 +175,8 @@ struct Response {
 enum Update {
     Ready,
     Service(services::Frame),
+    #[serde(skip)]
+    ServiceBinary(services::BinaryFrame),
     Catalog {
         projects: Vec<live::Project>,
         sessions: Vec<live::Summary>,
@@ -1035,6 +1037,7 @@ impl Workbench {
             Update::Ready if self.live.is_none() => host.ready = true,
             Update::Ready => return Err("unsupported_version"),
             Update::Service(frame) => self.receive_service(frame, window, cx)?,
+            Update::ServiceBinary(frame) => self.receive_service_binary(frame, cx)?,
             Update::Catalog { .. }
             | Update::Agents { .. }
             | Update::Project { .. }

@@ -1,8 +1,8 @@
 // Pure SQLite + protobuf read queries for Antigravity (agy) conversation databases.
 // Shared between the dedicated agy worker thread and direct in-process fallbacks in tests.
 
-import type { DatabaseSync } from 'node:sqlite'
 import type { ContextBreakdown, ContextList } from '@shared/context'
+import type { SqliteDatabase } from '../native-sqlite'
 import {
   decodeAgyGenMetadata,
   decodeAgyStepMetadata,
@@ -275,7 +275,7 @@ function maxOptionalInt(a: number | null, b: number | null): number | null {
   return Math.max(a, b)
 }
 
-function readMaxGenMetadataIdx(db: DatabaseSync): number | null {
+function readMaxGenMetadataIdx(db: SqliteDatabase): number | null {
   try {
     const row = db.prepare('SELECT MAX(idx) AS maxIdx FROM gen_metadata').get() as
       { maxIdx?: unknown } | undefined
@@ -291,7 +291,7 @@ interface AgyStepsGuard {
   laggingGenIdx: number | null
 }
 
-function inspectAgyStepsGuard(db: DatabaseSync): AgyStepsGuard {
+function inspectAgyStepsGuard(db: SqliteDatabase): AgyStepsGuard {
   const empty: AgyStepsGuard = {
     compactedWithoutReply: false,
     floorGenIdx: null,
@@ -470,7 +470,7 @@ function mergeGenIntoPlaceholderMap(
 
 /** Incrementally reads and caches placeholder model mappings from `gen_metadata` per `dbFile`. */
 export function readAgyGenPlaceholderMap(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   dbFile: string,
   statSig: string | null,
 ): Map<string, string> {

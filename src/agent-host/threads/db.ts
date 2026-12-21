@@ -1,10 +1,10 @@
 // The thread database: every session's entries in one SQLite file, read a page at a time.
-// node:sqlite is synchronous, so this runs in the thread worker, never on the host's event loop.
+// SQLite access is synchronous, so this runs in the thread worker, never on the host's event loop.
 
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, renameSync, statfsSync } from 'node:fs'
 import path from 'node:path'
-import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite'
+import type { SQLOutputValue } from 'node:sqlite'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import { AUTOFIX_PHASES, type AutoFixPhase, type AutoFixWatch } from '@shared/autofix'
 import { RUNTIME_VERSION } from '@shared/artifact-capabilities'
@@ -58,6 +58,7 @@ import type { RuntimeCall } from '../artifacts/runtime/calls'
 import type { RoutineCall, RoutineCalls, RoutineRunStats } from '../routines/calls'
 import { indexedMessage, type IndexedMessage } from '../search/messages'
 import { isDiskFullError } from '../disk-full'
+import { openSqlite, type SqliteDatabase, type SqliteStatement } from '../native-sqlite'
 import { transaction } from '../sqlite'
 import { taskRecordOf, type TaskCall, type TaskCalls } from '../workflow/model'
 import type { AutoFixCall, AutoFixCalls } from '../autofix/calls'
@@ -589,7 +590,7 @@ export function schemaAt(version: number): string {
   return schema
 }
 
-// SQLite's primary result codes, the low byte of node:sqlite's `errcode`.
+// SQLite's primary result codes, the low byte of `errcode`.
 const SQLITE_IOERR = 10
 const SQLITE_CORRUPT = 11
 const SQLITE_FULL = 13
@@ -841,9 +842,9 @@ const stateOf = (artifact: ArtifactRecord): ArtifactState => ({
   deleted: artifact.deletedAt !== null,
 })
 
-function prepareAll(db: DatabaseSync) {
+function prepareAll(db: SqliteDatabase) {
   // Plain `?` marks only: Node 22 binds no positional arguments to numbered ones such as `?1`.
-  const sql = (text: string): StatementSync => db.prepare(text)
+  const sql = (text: string): SqliteStatement => db.prepare(text)
   return {
     thread: sql(
       'SELECT agent_id, acp_session_id, session_json, next_pos, updated_at FROM threads WHERE session_id = ?',
@@ -1309,9 +1310,9 @@ function isJsonLiteralSafe(text: string): boolean {
 }
 
 export class ThreadDb {
-  private db: DatabaseSync | null = null
+  private db: SqliteDatabase | null = null
   private sql: Statements | null = null
-  private runtimeSql: { db: DatabaseSync; sql: RuntimeStatements } | null = null
+  private runtimeSql: { db: SqliteDatabase; sql: RuntimeStatements } | null = null
   /** 按会话缓存 `linkingReplies` 提取结果，仅当 `threads.updated_at` 未变化时命中。 */
   private readonly outputsRefCache = new Map<string, { updatedAt: number; references: string[] }>()
   status: ThreadDbStatus = 'ok'
@@ -1357,7 +1358,7 @@ export class ThreadDb {
   static openReader(file: string, log: ThreadDbLog): ThreadDb {
     const store = new ThreadDb(file, log, Date.now, null)
     store.reader = true
-    const db = new DatabaseSync(file)
+    const db = openSqlite(file, { readOnly: true })
     try {
       const version = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
       if (version !== SCHEMA_VERSION) {
@@ -1391,7 +1392,7 @@ export class ThreadDb {
   }
 
   private connect(): void {
-    const db = new DatabaseSync(this.file)
+    const db = openSqlite(this.file)
     try {
       const version = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
       if (version > SCHEMA_VERSION) {
@@ -1477,14 +1478,14 @@ export class ThreadDb {
    * Runs `run`, turning damage into a fresh database and SQLite's errors into ours; `fallback` is
    * the answer while the database is not open.
    */
-  private guard<T>(run: (sql: Statements, db: DatabaseSync) => T, fallback: T): T {
+  private guard<T>(run: (sql: Statements, db: SqliteDatabase) => T, fallback: T): T {
     const { sql, db } = this
     if (!sql || !db) return fallback
     return this.attempt(sql, db, run)
   }
 
   /** As `guard`, for what has no answer without the database: it fails with `unavailable`. */
-  private must<T>(run: (sql: Statements, db: DatabaseSync) => T): T {
+  private must<T>(run: (sql: Statements, db: SqliteDatabase) => T): T {
     const { sql, db } = this
     if (!sql || !db)
       throw new ThreadDbError('The thread database is not open', 'unavailable', undefined, {
@@ -1495,8 +1496,8 @@ export class ThreadDb {
 
   private attempt<T>(
     sql: Statements,
-    db: DatabaseSync,
-    run: (sql: Statements, db: DatabaseSync) => T,
+    db: SqliteDatabase,
+    run: (sql: Statements, db: SqliteDatabase) => T,
   ): T {
     try {
       return run(sql, db)
@@ -1523,7 +1524,7 @@ export class ThreadDb {
     }
   }
 
-  private transaction<T>(db: DatabaseSync, run: () => T): T {
+  private transaction<T>(db: SqliteDatabase, run: () => T): T {
     return transaction(db, run)
   }
 
@@ -2670,7 +2671,7 @@ export class ThreadDb {
    */
   private fromBase(
     sql: Statements,
-    db: DatabaseSync,
+    db: SqliteDatabase,
     artifact: ArtifactRecord,
     baseVersion: number,
     paths: Iterable<string>,
@@ -3310,7 +3311,7 @@ export class ThreadDb {
   // The page runtime's declarations, data and consents.
 
   /** The runtime's statements for `db`, prepared again after a recovery opened a new one. */
-  private runtimeStatements(db: DatabaseSync): RuntimeStatements {
+  private runtimeStatements(db: SqliteDatabase): RuntimeStatements {
     if (this.runtimeSql?.db !== db) this.runtimeSql = { db, sql: prepareRuntime(db) }
     return this.runtimeSql.sql
   }

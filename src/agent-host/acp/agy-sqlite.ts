@@ -6,7 +6,7 @@
 
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
-import type { DatabaseSync } from 'node:sqlite'
+import { openSqlite, type SqliteDatabase } from '../native-sqlite'
 
 const SQLITE_MAGIC = 'SQLite format 3\0'
 const SQLITE_HEADER_BYTES = 100
@@ -29,13 +29,6 @@ export interface AgySqliteReadOptions {
   busyTimeoutMs?: number
   /** 遇到 SQLITE_BUSY / SQLITE_LOCKED 时的额外重试次数，默认 0。 */
   retries?: number
-}
-
-let sqliteCtorPromise: Promise<typeof DatabaseSync> | null = null
-
-function loadSqliteCtor(): Promise<typeof DatabaseSync> {
-  sqliteCtorPromise ??= import('node:sqlite').then((mod) => mod.DatabaseSync)
-  return sqliteCtorPromise
 }
 
 /** 校验目标 SQLite 文件是否已完成初始化，避免在建表或回滚日志事务途中加锁冲突。 */
@@ -112,7 +105,7 @@ function isBusyError(error: unknown): boolean {
  */
 export async function withAgySqliteReadOnly<T>(
   dbPath: string,
-  query: (db: DatabaseSync) => T,
+  query: (db: SqliteDatabase) => T,
   options: AgySqliteReadOptions = {},
 ): Promise<T | null> {
   if (!isSqliteReadyForRead(dbPath)) return null
@@ -124,11 +117,10 @@ export async function withAgySqliteReadOnly<T>(
     typeof options.retries === 'number' && Number.isFinite(options.retries)
       ? Math.max(0, Math.trunc(options.retries))
       : DEFAULT_AGY_SQLITE_RETRIES
-  const Ctor = await loadSqliteCtor()
   for (let attempt = 0; attempt <= retries; attempt++) {
-    let db: DatabaseSync | null = null
+    let db: SqliteDatabase | null = null
     try {
-      db = new Ctor(dbPath, { readOnly: true, timeout: busyTimeoutMs })
+      db = openSqlite(dbPath, { readOnly: true, timeout: busyTimeoutMs })
       try {
         db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`)
       } catch {

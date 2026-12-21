@@ -64,6 +64,19 @@ pub(super) struct Frame {
     error: Option<String>,
 }
 
+#[derive(Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum BinaryService {
+    Rd,
+}
+
+pub(super) struct BinaryFrame {
+    pub(super) id: usize,
+    pub(super) service: BinaryService,
+    pub(super) data: Value,
+    pub(super) payload: Vec<u8>,
+}
+
 impl Workbench {
     pub(crate) fn services_ready(&self) -> bool {
         self.live.as_ref().is_some_and(|live| live.error.is_none())
@@ -155,6 +168,29 @@ impl Workbench {
             Service::Usage => self.receive_usage(id, token, result, window, cx),
             Service::Workflows => self.receive_workflows(id, token, result, window, cx),
             Service::Worktrees => self.receive_worktrees(id, token, result, window, cx),
+        }
+        Ok(())
+    }
+
+    pub(super) fn receive_service_binary(
+        &mut self,
+        frame: BinaryFrame,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.live.is_none() || !self.host.as_ref().is_some_and(|h| h.ready) {
+            return Err("unsupported_version");
+        }
+        let BinaryFrame {
+            id,
+            service,
+            data,
+            payload,
+        } = frame;
+        if id >= self.sessions.len() {
+            return Err("invalid_session_id");
+        }
+        match service {
+            BinaryService::Rd => self.receive_rd_binary(data, payload, cx),
         }
         Ok(())
     }
@@ -342,6 +378,26 @@ mod tests {
                 }))
                 .is_err()
             );
+        }
+        for forged in [
+            json!({
+                "v": 1,
+                "op": "servicebinary",
+                "service": "rd",
+                "id": 0,
+                "token": 0,
+                "data": {}
+            }),
+            json!({
+                "v": 1,
+                "op": "binary",
+                "service": "rd",
+                "id": 0,
+                "token": 0,
+                "data": {}
+            }),
+        ] {
+            assert!(serde_json::from_value::<Response>(forged).is_err());
         }
     }
 }

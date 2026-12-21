@@ -11,6 +11,7 @@ import { build } from 'vite'
 import { verifyLiveRemoteTerminal } from '../desktop/preview/live-remote-terminal.test.mjs'
 import { verifyLiveTerminal } from '../desktop/preview/live-terminal.test.mjs'
 import { buildHostKernel } from './build.mjs'
+import { verifyRuntime } from './verify-runtime.mjs'
 
 const root = resolve(import.meta.dirname, '../..')
 const preview = join(root, 'native/desktop/preview')
@@ -45,6 +46,20 @@ async function bundle(outDir) {
             git: join(host, 'git/native-status.ts'),
             parse: join(host, 'git/parse.ts'),
             kernel: join(host, 'native-kernel.ts'),
+            sqlite: join(host, 'native-sqlite.ts'),
+            mirror: join(host, 'providers/sqlite-mirror.ts'),
+            managed: join(host, 'ssh/native-command.ts'),
+            sshConfig: join(root, 'src/host-services/ssh-config.ts'),
+            threads: join(host, 'threads/store.ts'),
+            'thread-worker': join(host, 'threads/worker.ts'),
+            search: join(host, 'search/index.ts'),
+            usage: join(host, 'usage/db.ts'),
+            directory: join(host, 'native-watch.ts'),
+            watches: join(host, 'files-watch.ts'),
+            settings: join(host, 'prepared.ts'),
+            gitWatch: join(host, 'git/watch.ts'),
+            ssh: join(root, 'src/remote-host/ssh.ts'),
+            stream: join(root, 'src/remote-host/stream-transport.ts'),
           },
           external: [/^node:/],
           output: {
@@ -63,6 +78,7 @@ async function verify(dir) {
   const load = (name) => require(join(dir, name + '.cjs'))
   const { nativeHost, nativeTask } = load('kernel')
   assert.equal(nativeHost, true)
+  await verifyRuntime(dir, load)
   const { compactHostDiff, prepareIncomingEdits } = load('edits')
   const { compactDiffItem, hunksOfDiff } = load('reference')
   const oldText = Array.from({ length: 1500 }, (_, i) => 'line number ' + i).join('\n')

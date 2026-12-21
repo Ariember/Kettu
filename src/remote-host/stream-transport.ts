@@ -6,81 +6,155 @@ import { createServer, type Server } from 'node:net'
 import type { Duplex } from 'node:stream'
 import { MAX_NOISE_MESSAGE } from '@shared/remote/noise'
 import type { Transport } from '@shared/remote/transport'
+import {
+  createStreamFramer,
+  DEFAULT_MAX_BUFFERED_BYTES,
+  encodeStreamFrame,
+  HEADER_BYTES,
+  isStreamBufferLimitError,
+  type NativeStreamKernel,
+} from './native-stream'
 
-const HEADER_BYTES = 2
+export interface StreamTransportOptions {
+  /** Bytes already read from the stream (such as direct protocol sniffing) to decode first. */
+  initialChunk?: Uint8Array
+  /** Upper bound for buffered undecoded or undelivered bytes before closing the stream. */
+  maxBufferedBytes?: number
+  /** Optional observer notified before the socket is destroyed on a buffer-limit violation. */
+  onError?: (error: Error) => void
+  /** Explicit native stream kernel override for targeted unit tests. */
+  kernel?: NativeStreamKernel
+}
 
 /** The transport on one end of a connected socket or stream. */
-export function streamTransport(socket: Duplex): Transport {
-  let pending: Buffer = Buffer.alloc(0)
-  let open = true
-  let closed = false
+export function streamTransport(socket: Duplex, options?: StreamTransportOptions): Transport {
+  const maxBufferedBytes = options?.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES
+  const framer = createStreamFramer(maxBufferedBytes, options?.kernel)
+  let open = !socket.destroyed && !socket.closed
+  let closed = socket.destroyed || socket.closed
   let paused = false
+  let socketPaused = false
+  let delivering = false
   let listener: ((message: Uint8Array) => void) | null = null
-  const waiting: Uint8Array[] = []
+  let batch: Uint8Array[] = []
+  let offset = 0
   const closeListeners: (() => void)[] = []
 
-  /** Hands over each whole message received, until the transport pauses or ends. */
+  const clearQueued = (): void => {
+    batch = []
+    offset = 0
+    framer.reset()
+  }
+
+  const failOverflow = (): void => {
+    if (!open) return
+    open = false
+    clearQueued()
+    const error = new Error('Stream transport buffer limit exceeded')
+    socket.destroy(error)
+    options?.onError?.(error)
+  }
+
+  // Only one decoded batch can be in JS. Leave any further frames in the
+  // bounded byte buffer, including data received during a listener callback.
   const deliver = (): void => {
-    while (open && !paused && pending.length >= HEADER_BYTES) {
-      const end = HEADER_BYTES + pending.readUInt16BE(0)
-      if (pending.length < end) return
-      // A copy, so a message keeps no larger chunk alive.
-      const message = new Uint8Array(pending.subarray(HEADER_BYTES, end))
-      pending = pending.subarray(end)
-      if (listener) listener(message)
-      else waiting.push(message)
+    if (delivering) return
+    delivering = true
+    try {
+      while (open && !paused && listener) {
+        if (offset === batch.length) {
+          batch = []
+          offset = 0
+          if (framer.bufferedBytes < HEADER_BYTES) break
+          batch = framer.drain()
+          if (!batch.length) break
+        }
+        listener(batch[offset++]!)
+      }
+      if (open && (paused || offset < batch.length)) {
+        let pending = framer.bufferedBytes
+        for (let i = offset; i < batch.length; i++) pending += HEADER_BYTES + batch[i]!.byteLength
+        if (pending > maxBufferedBytes) failOverflow()
+      }
+    } finally {
+      delivering = false
+    }
+    if (open && !paused && socketPaused) {
+      socketPaused = false
+      socket.resume()
     }
   }
 
-  socket.on('data', (chunk: Buffer) => {
-    if (!open) return
-    pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk])
+  const onData = (chunk: Uint8Array): void => {
+    if (!open || !chunk.byteLength) return
+    try {
+      if (paused || !listener || delivering) {
+        framer.buffer(chunk)
+      } else {
+        batch = framer.push(chunk)
+        offset = 0
+      }
+    } catch (error) {
+      if (!isStreamBufferLimitError(error)) throw error
+      failOverflow()
+      return
+    }
     deliver()
-  })
+  }
+
   // A reset or a broken pipe; 'close' follows it.
   socket.on('error', () => {})
   socket.on('close', () => {
     open = false
     closed = true
+    clearQueued()
     for (const notify of closeListeners.splice(0)) notify()
   })
 
+  if (options?.initialChunk && options.initialChunk.byteLength > 0) {
+    onData(options.initialChunk)
+  }
+  if (open) {
+    socket.on('data', onData)
+  }
+
   return {
     send: (message) => {
-      if (message.length > MAX_NOISE_MESSAGE) throw new RangeError('Noise message is too long')
+      if (message.byteLength > MAX_NOISE_MESSAGE) throw new RangeError('Noise message is too long')
       if (!open || !socket.writable) return
-      const header = Buffer.allocUnsafe(HEADER_BYTES)
-      header.writeUInt16BE(message.length, 0)
-      socket.write(Buffer.concat([header, message]))
+      socket.write(encodeStreamFrame(message, options?.kernel))
     },
     onMessage: (next) => {
       listener = next
-      for (const message of waiting.splice(0)) next(message)
+      deliver()
     },
     onClose: (next) => {
       if (closed) queueMicrotask(next)
       else closeListeners.push(next)
     },
     close: () => {
+      if (!open) return
       open = false
+      clearQueued()
       socket.end()
     },
     pause: () => {
       paused = true
-      socket.pause()
+      if (!socketPaused) {
+        socketPaused = true
+        socket.pause()
+      }
     },
     resume: () => {
       if (!paused) return
       paused = false
       deliver()
-      // A message handed over may have paused it again.
-      if (!paused) socket.resume()
     },
     buffered: () => socket.writableLength,
     drained: () =>
       new Promise((resolve) => {
         // Only a write the socket had no room for brings a drain.
-        if (closed || !socket.writableNeedDrain) return resolve()
+        if (closed || socket.destroyed || !socket.writableNeedDrain) return resolve()
         const done = (): void => {
           socket.off('drain', done)
           socket.off('close', done)

@@ -3,7 +3,7 @@
 // Copyright (c) Ariember <zzzfraternity@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Modified for Kettu: extracted WindowsJobGroup for ConPTY process-tree cleanup.
+// Modified for Kettu: extracted WindowsJobGroup for ConPTY and SSH process-tree cleanup.
 
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -20,12 +20,12 @@ use windows_sys::Win32::System::JobObjects::{
 ///
 /// Any child process assigned while suspended will place all of its own children
 /// into the same Job Object, preventing grandchild escape on terminate or host exit.
-pub(super) struct WindowsJobGroup {
+pub(crate) struct WindowsJobGroup {
     handle: OwnedHandle,
 }
 
 impl WindowsJobGroup {
-    pub(super) fn create() -> io::Result<Self> {
+    pub(crate) fn create() -> io::Result<Self> {
         let handle = unsafe { CreateJobObjectW(null(), null()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
@@ -50,7 +50,7 @@ impl WindowsJobGroup {
         Ok(Self { handle })
     }
 
-    pub(super) fn assign_process(&self, process_handle: RawHandle) -> io::Result<()> {
+    pub(crate) fn assign_process(&self, process_handle: RawHandle) -> io::Result<()> {
         let ok = unsafe { AssignProcessToJobObject(self.handle.as_raw_handle(), process_handle) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -58,7 +58,7 @@ impl WindowsJobGroup {
         Ok(())
     }
 
-    pub(super) fn terminate(&self) -> io::Result<()> {
+    pub(crate) fn terminate(&self) -> io::Result<()> {
         let ok = unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1) };
         if ok == 0 {
             return Err(io::Error::last_os_error());

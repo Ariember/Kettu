@@ -1,6 +1,8 @@
 // Run alone with `node native/desktop/preview/live-rd.test.mjs` or pass RdService directly.
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import console from 'node:console'
+import { EventEmitter } from 'node:events'
 import path from 'node:path'
 
 const SECRET = 'rd-secret-canary-9981-bearer-token'
@@ -39,6 +41,7 @@ export async function verifyLiveRd(RdService) {
   let failListError = null
   const hubListeners = new Set()
   const emitted = []
+  const binaryEmitted = []
   const bridgeCalls = []
 
   const hostRows = [
@@ -152,6 +155,17 @@ export async function verifyLiveRd(RdService) {
       const serialized = JSON.stringify(data)
       assert.ok(!serialized.includes(SECRET), 'Emitted rd event leaked secret text')
       emitted.push({ id, data })
+    },
+    emitBinary(id, data, payload) {
+      assert.ok(payload instanceof Uint8Array, 'Binary rd frame payload must be a Uint8Array')
+      const serialized = JSON.stringify(data)
+      assert.ok(!serialized.includes(SECRET), 'Emitted rd binary metadata leaked secret text')
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(data, 'jpegBase64'),
+        false,
+        'Binary rd frame metadata must not carry jpegBase64',
+      )
+      binaryEmitted.push({ id, data, payload })
     },
   }
 
@@ -586,8 +600,9 @@ export async function verifyLiveRd(RdService) {
     },
   })
   assert.equal(emitted.filter((e) => e.data.event === 'frame').length, 0)
+  assert.equal(binaryEmitted.length, 0)
 
-  // Valid first frame emits immediately.
+  // Valid first frame emits immediately via binary channel (never JSON/Base64).
   const validJpeg = makeMinimalJpeg(800, 600)
   nowMs = 2_000
   call1.port.send({
@@ -604,10 +619,13 @@ export async function verifyLiveRd(RdService) {
       payload: validJpeg,
     },
   })
-  assert.equal(emitted.filter((e) => e.data.event === 'frame').length, 1)
-  assert.equal(emitted.at(-1).data.seq, 10)
-  assert.equal(emitted.at(-1).data.width, 800)
-  assert.equal(emitted.at(-1).data.height, 600)
+  assert.equal(emitted.filter((e) => e.data.event === 'frame').length, 0)
+  assert.equal(binaryEmitted.length, 1)
+  assert.equal(binaryEmitted[0].data.event, 'frame')
+  assert.equal(binaryEmitted[0].data.seq, 10)
+  assert.equal(binaryEmitted[0].data.width, 800)
+  assert.equal(binaryEmitted[0].data.height, 600)
+  assert.deepEqual(binaryEmitted[0].payload, validJpeg)
 
   // Burst frames within 50ms window coalesce strictly to single latest slot.
   nowMs = 2_010
@@ -640,13 +658,14 @@ export async function verifyLiveRd(RdService) {
       payload: validJpeg,
     },
   })
-  assert.equal(emitted.filter((e) => e.data.event === 'frame').length, 1)
+  assert.equal(binaryEmitted.length, 1)
 
   nowMs = 2_060
   await service.handle(0, 16, { action: 'ack', sessionSeq: seq1, seq: 10, decodeMs: 4 })
-  const framesAfterAck = emitted.filter((e) => e.data.event === 'frame')
-  assert.equal(framesAfterAck.length, 2)
-  assert.equal(framesAfterAck[1].data.seq, 12)
+  assert.equal(emitted.filter((e) => e.data.event === 'frame').length, 0)
+  assert.equal(binaryEmitted.length, 2)
+  assert.equal(binaryEmitted[1].data.seq, 12)
+  assert.deepEqual(binaryEmitted[1].payload, validJpeg)
 
   // 10. Stale sessionSeq isolation after switching hosts: late commands for seq1 MUST NOT affect seq2.
   emitted.length = 0
@@ -771,14 +790,227 @@ export async function verifyLiveRd(RdService) {
     name: 'PreviewError',
     code: 'request_failed',
   })
+
+  // 13. Missing emitBinary fails closed with binary_unsupported (no silent Base64 fallback).
+  const noBinaryEvents = []
+  const noBinaryCalls = []
+  const noBinaryService = new RdService(
+    {
+      port: ctx.port,
+      emit(id, data) {
+        noBinaryEvents.push({ id, data })
+      },
+    },
+    hub,
+    {
+      attachViewerPort: (client, hostId, params, port) => {
+        let closed = false
+        port.onMessage(() => {})
+        port.onClose(() => {
+          closed = true
+        })
+        noBinaryCalls.push({ port, isClosed: () => closed })
+      },
+      monotonicMs: () => nowMs,
+      pingIntervalMs: 0,
+      statsIntervalMs: 0,
+    },
+  )
+  await noBinaryService.handle(0, 22, { action: 'open', hostId: 'host_mac_1' })
+  const noBinCall = noBinaryCalls[0]
+  noBinCall.port.send({ type: 'phase', phase: 'live', routeKind: 'direct' })
+  noBinCall.port.send({
+    type: 'video',
+    packet: {
+      kind: 'jpeg',
+      displayIndex: 0,
+      cursorIncluded: true,
+      hardwareEncoded: false,
+      seq: 1,
+      timestampUs: 1_000,
+      width: 800,
+      height: 600,
+      payload: validJpeg,
+    },
+  })
+  assert.equal(noBinCall.isClosed(), true)
+  assert.equal(
+    noBinaryEvents.some((e) => e.data.event === 'frame'),
+    false,
+  )
+  assert.deepEqual(noBinaryEvents.find((e) => e.data.event === 'error')?.data.error, {
+    code: 'binary_unsupported',
+  })
+  await noBinaryService.close()
+}
+
+function parseWireStream(raw) {
+  const frames = []
+  let offset = 0
+  while (offset < raw.length) {
+    if (raw[offset] === 0x00) {
+      assert.ok(offset + 12 <= raw.length, 'Truncated binary header')
+      assert.equal(raw[offset + 1], 0x4b)
+      assert.equal(raw[offset + 2], 0x42)
+      assert.equal(raw[offset + 3], 0x01)
+      const metaLen = raw.readUInt32BE(offset + 4)
+      const payloadLen = raw.readUInt32BE(offset + 8)
+      const metaStart = offset + 12
+      const payloadStart = metaStart + metaLen
+      const end = payloadStart + payloadLen
+      assert.ok(end <= raw.length, 'Truncated binary frame body')
+      const meta = JSON.parse(raw.subarray(metaStart, payloadStart).toString('utf8'))
+      frames.push({
+        kind: 'binary',
+        meta,
+        payload: new Uint8Array(raw.subarray(payloadStart, end)),
+      })
+      offset = end
+    } else {
+      const nl = raw.indexOf(0x0a, offset)
+      assert.ok(nl > offset, 'Missing NDJSON newline')
+      frames.push({ kind: 'json', frame: JSON.parse(raw.subarray(offset, nl).toString('utf8')) })
+      offset = nl + 1
+    }
+  }
+  return frames
+}
+
+export async function verifyLiveBinaryPipe(LivePipeWriter, encodeLiveBinaryFrame) {
+  const frame = (seq, payload) => ({
+    v: 1,
+    op: 'binary',
+    id: 0,
+    service: 'rd',
+    token: 0,
+    data: { event: 'frame', sessionSeq: 1, hostId: `h-${SECRET}`, seq },
+    payload,
+  })
+  const jpeg1 = makeMinimalJpeg(640, 360)
+  const jpeg2 = makeMinimalJpeg(800, 600)
+  const jpeg3 = makeMinimalJpeg(1024, 768)
+  const invalid = frame(0, new Uint8Array(0))
+  assert.equal(encodeLiveBinaryFrame(invalid), null)
+  assert.equal(encodeLiveBinaryFrame(frame(1, new Uint8Array(4 * 1024 * 1024 + 1))), null)
+  for (const extra of [
+    { id: 1 },
+    { service: 'files' },
+    { token: 1 },
+    { data: 'x'.repeat(16384) },
+  ]) {
+    assert.equal(encodeLiveBinaryFrame({ ...frame(1, jpeg1), ...extra }), null)
+  }
+
+  // The writer serializes mixed JSON + binary frames, honors backpressure, coalesces queued
+  // binary frames to depth 1, preserves JSON control ordering, and redacts metadata only.
+  const chunks = []
+  let backpressure = false
+  let corkDepth = 0
+  const emitter = new EventEmitter()
+  const stream = {
+    writable: true,
+    destroyed: false,
+    write(chunk, cb) {
+      const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk)
+      if (bytes.length > 0) chunks.push(bytes)
+      cb?.(null)
+      return !backpressure
+    },
+    once(event, fn) {
+      emitter.once(event, fn)
+    },
+    off(event, fn) {
+      emitter.off(event, fn)
+    },
+    cork() {
+      corkDepth += 1
+    },
+    uncork() {
+      corkDepth -= 1
+    },
+  }
+
+  let invalidCount = 0
+  let overflowCount = 0
+  const options = {
+    onError: () => assert.fail('Unexpected pipe failure'),
+    redact: (s) => s.replaceAll(SECRET, '[redacted]'),
+    maxQueuedJsonBytes: 256,
+    maxQueuedJsonFrames: 4,
+    onInvalidBinary: () => {
+      invalidCount += 1
+    },
+    onOverflow: () => {
+      overflowCount += 1
+    },
+  }
+  const writer = new LivePipeWriter(stream, options)
+
+  // Trigger backpressure on the first JSON write.
+  backpressure = true
+  assert.equal(writer.write({ v: 1, op: 'accepted', id: 0 }), true)
+  const writesWhilePaused = chunks.length
+  assert.equal(writesWhilePaused, 1)
+
+  // Queue binary seq=1, a JSON control event, then binary seq=2 and seq=3 while paused.
+  assert.equal(writer.write(frame(1, jpeg1)), true)
+  assert.equal(
+    writer.write({
+      v: 1,
+      op: 'service',
+      service: 'rd',
+      id: 0,
+      token: 0,
+      data: { event: 'phase', phase: 'live' },
+    }),
+    true,
+  )
+  assert.equal(writer.write(frame(2, jpeg2)), true)
+  assert.equal(writer.write(frame(3, jpeg3)), true)
+  assert.equal(writer.write(invalid), false)
+  assert.equal(invalidCount, 1)
+  assert.equal(chunks.length, writesWhilePaused, 'No writes may occur while waiting for drain')
+  assert.equal(writer.droppedBinaryFrames, 2)
+
+  // Release backpressure and drain.
+  backpressure = false
+  emitter.emit('drain')
+  await writer.finish()
+  assert.equal(corkDepth, 0)
+
+  const parsed = parseWireStream(Buffer.concat(chunks))
+  assert.equal(parsed.length, 3)
+  assert.deepEqual(parsed[0], { kind: 'json', frame: { v: 1, op: 'accepted', id: 0 } })
+  assert.equal(parsed[1].kind, 'json')
+  assert.equal(parsed[1].frame.data.event, 'phase')
+  assert.equal(parsed[2].kind, 'binary')
+  assert.equal(parsed[2].meta.data.seq, 3)
+  assert.equal(parsed[2].meta.data.hostId, 'h-[redacted]')
+  assert.deepEqual(parsed[2].payload, jpeg3)
+
+  assert.equal(writer.write(frame(4, jpeg1)), false)
+  // A new blocked pipe fails visibly when its control queue fills.
+  backpressure = true
+  const blocked = new LivePipeWriter(stream, options)
+  for (let i = 0; i < 7; i++) {
+    assert.equal(blocked.write({ v: 1, op: 'accepted', id: i }), i < 5)
+  }
+  assert.equal(overflowCount, 1)
+  await blocked.finish()
 }
 
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
-  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-rd.ts'), {
+  const opts = {
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
-  })
-  await verifyLiveRd(module.RdService)
+  }
+  const [{ module: rdMod }, { module: protoMod }, { module: pipeMod }] = await Promise.all([
+    runnerImport(path.join(import.meta.dirname, 'live-rd.ts'), opts),
+    runnerImport(path.join(import.meta.dirname, 'live-protocol.ts'), opts),
+    runnerImport(path.join(import.meta.dirname, 'live-pipe.ts'), opts),
+  ])
+  await verifyLiveRd(rdMod.RdService)
+  await verifyLiveBinaryPipe(pipeMod.LivePipeWriter, protoMod.encodeLiveBinaryFrame)
   console.log('Live rd checks passed.')
 }

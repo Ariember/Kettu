@@ -1,24 +1,17 @@
-// Local development entry. The stdio pipe is private to this GPUI process.
+// Local development and packaged desktop host entry.
+// The stdio pipe is private to this GPUI process and carries NDJSON plus
+// length-delimited binary frames for high-rate Remote Desktop JPEG video.
 import process from 'node:process'
 import type { AgentStatus } from '@shared/agent-host'
-import { createRedactor } from '@shared/log/redact'
 import { writeLog } from '@shared/log/process-log'
 import { LiveClient } from './live-client'
+import { LivePipeWriter } from './live-pipe'
 import type { LiveResponse } from './live-protocol'
 import { startLiveService } from './live-service'
 
 // A 1 MiB editable file can expand sixfold when escaped as JSON. Leave room
 // for the selected directory, relative path and the versioned envelope.
 const MAX_LINE = 7 * 1024 * 1024
-const redact = createRedactor()
-
-function encode(frame: LiveResponse): string {
-  return (
-    JSON.stringify(frame, (_key, value: unknown) =>
-      typeof value === 'string' ? redact(value) : value,
-    ) + '\n'
-  )
-}
 
 export async function startLiveHost(): Promise<void> {
   let client: LiveClient | undefined
@@ -29,16 +22,34 @@ export async function startLiveHost(): Promise<void> {
     stopped = true
     process.stdin.destroy()
   }
+  const writer = new LivePipeWriter(process.stdout, {
+    onOverflow() {
+      failed = true
+      writeLog('error', 'live-host', 'pipe_queue_overflow')
+      stop()
+    },
+    onInvalidBinary() {
+      writeLog('warn', 'live-host', 'invalid_binary_frame')
+    },
+    onError() {
+      failed = true
+      stop()
+    },
+  })
   function write(frame: LiveResponse): void {
     if (frame.op === 'agents' && !frame.discovering) {
       const preferred = service?.runtime.settings.defaultAgent()
       if (preferred) frame.defaultAgent = preferred
     }
-    if (!stopped) process.stdout.write(encode(frame))
+    if (!stopped) writer.write(frame)
   }
   process.stdout.once('error', () => {
     failed = true
+    writer.abort()
     stop()
+  })
+  process.stdout.once('close', () => {
+    writer.abort()
   })
   process.stdin.once('end', stop)
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGBREAK'] as const) {
@@ -119,9 +130,7 @@ export async function startLiveHost(): Promise<void> {
       failed = true
     }
     // Flush the final frame before exiting, including when startup failed.
-    if (process.stdout.writable) {
-      await new Promise<void>((resolve) => process.stdout.write('', () => resolve()))
-    }
+    await writer.finish()
     process.exit(failed ? 1 : 0)
   }
 }

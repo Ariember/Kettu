@@ -9,7 +9,6 @@
 
 import type { ChildProcess } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { watch as watchFs, type FSWatcher } from 'node:fs'
 import { readFile, realpath, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -50,6 +49,7 @@ import {
 } from '../connection'
 import type { HostedContext } from '../driver'
 import { t } from '../i18n'
+import { watchDirectory, type DirectoryWatch } from '../native-watch'
 import {
   addTokenTotals,
   toolEntryId,
@@ -265,7 +265,7 @@ interface NavigationOutcome {
   error?: string
 }
 
-/** Live incremental `.jsonl` reader and optional `fs.watch` handle for an opened Pi subagent. */
+/** Live incremental `.jsonl` reader and optional directory watch handle for an opened Pi subagent. */
 interface LiveSubagentTail {
   sessionId: string
   parentSessionId: string
@@ -276,7 +276,7 @@ interface LiveSubagentTail {
   forkResolved: boolean
   skippedParentCount: number
   mapper: SessionMapper
-  watcher: FSWatcher | null
+  watcher: DirectoryWatch | null
   debounce: ReturnType<typeof setTimeout> | null
   reading: boolean
   pendingRead: boolean
@@ -4172,26 +4172,52 @@ export class PiConnection implements AgentConnection {
   }
 
   private attachSubagentFsWatcher(tail: LiveSubagentTail): void {
-    if (!tail.file || tail.watcher) return
+    if (this.done || !tail.file || tail.watcher) return
+    const folder = path.dirname(tail.file)
+    const targetName = path.basename(tail.file)
+    const caseInsensitive = this.platform === 'win32'
+    const expectedName = caseInsensitive ? targetName.toLowerCase() : targetName
+    const warn = (): void => {
+      this.hooks.log('warn', 'Pi transcript watch failed. Updates will follow session snapshots.')
+    }
     try {
-      const watcher = watchFs(tail.file, () => {
+      const isCurrent = (): boolean =>
+        !this.done && this.subagentWatchers.get(tail.sessionId) === tail && tail.watcher === watcher
+      const scheduleSync = (delayMs: number): void => {
+        if (!isCurrent()) return
         if (tail.debounce) clearTimeout(tail.debounce)
         tail.debounce = setTimeout(() => {
           tail.debounce = null
+          if (!isCurrent()) return
           const rec = this.subagentRegistries.get(tail.parentSessionId)?.get(tail.sessionId)
           const isTerminal = rec !== undefined && !rec.isRunning
           void this.syncWatchedSubagent(tail, isTerminal).then(() => {
-            if (isTerminal) this.closeSubagentFsWatcher(tail)
+            if (isTerminal && isCurrent()) this.closeSubagentFsWatcher(tail)
           })
-        }, SUBAGENT_WATCH_DEBOUNCE_MS)
+        }, delayMs)
         tail.debounce.unref?.()
-      })
-      watcher.on('error', () => {
-        this.closeSubagentFsWatcher(tail)
-      })
+      }
+      const watcher = watchDirectory(
+        folder,
+        (name) => {
+          if (name && (caseInsensitive ? name.toLowerCase() : name) !== expectedName) return
+          scheduleSync(SUBAGENT_WATCH_DEBOUNCE_MS)
+        },
+        () => {
+          if (!isCurrent()) return
+          this.closeSubagentFsWatcher(tail)
+          warn()
+        },
+        {
+          persistent: true,
+          onReady: () => {
+            if (!tail.debounce) scheduleSync(0)
+          },
+        },
+      )
       tail.watcher = watcher
     } catch {
-      // Fall back to snapshot-driven incremental sync if fs.watch cannot attach.
+      warn()
     }
   }
 

@@ -23,7 +23,8 @@ import {
   unlink,
 } from 'node:fs/promises'
 import path from 'node:path'
-import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite'
+import type { SQLInputValue, SQLOutputValue } from 'node:sqlite'
+import { openSqlite, type SqliteDatabase } from '../native-sqlite'
 
 const SQLITE_MAGIC = 'SQLite format 3\0'
 const SQLITE_HEADER_BYTES = 100
@@ -141,7 +142,7 @@ function vacuumInto(
   destination: string,
   options: { readOnly: boolean; timeout: number },
 ): void {
-  const db = new DatabaseSync(dbPath, options)
+  const db = openSqlite(dbPath, options)
   try {
     try {
       db.exec(`PRAGMA busy_timeout = ${options.timeout};`)
@@ -257,7 +258,7 @@ interface TableDiff {
   deleteRows: Record<string, SQLOutputValue>[]
 }
 
-function readUserTables(db: DatabaseSync): TableSchema[] {
+function readUserTables(db: SqliteDatabase): TableSchema[] {
   const tableRows = db
     .prepare(
       `SELECT name, sql FROM sqlite_master
@@ -309,7 +310,7 @@ function readUserTables(db: DatabaseSync): TableSchema[] {
   return schemas
 }
 
-function readTableColumns(db: DatabaseSync, table: string): string[] {
+function readTableColumns(db: SqliteDatabase, table: string): string[] {
   const rows = db.prepare(`PRAGMA table_info(${quoteIdent(table)})`).all() as Array<{
     name?: unknown
   }>
@@ -317,7 +318,7 @@ function readTableColumns(db: DatabaseSync, table: string): string[] {
 }
 
 function readAllRows(
-  db: DatabaseSync,
+  db: SqliteDatabase,
   table: string,
   columns: readonly string[],
 ): Record<string, SQLOutputValue>[] {
@@ -329,12 +330,12 @@ function readAllRows(
 }
 
 function computeDiffs(materializedPath: string, baselinePath: string | null): TableDiff[] {
-  const targetDb = new DatabaseSync(materializedPath, { readOnly: true, readBigInts: true })
-  let baseDb: DatabaseSync | null = null
+  const targetDb = openSqlite(materializedPath, { readOnly: true, readBigInts: true })
+  let baseDb: SqliteDatabase | null = null
   try {
     if (baselinePath) {
       try {
-        baseDb = new DatabaseSync(baselinePath, { readOnly: true, readBigInts: true })
+        baseDb = openSqlite(baselinePath, { readOnly: true, readBigInts: true })
       } catch {
         baseDb = null
       }
@@ -429,7 +430,7 @@ function normalizeCreateIndexSql(sql: string): string {
 }
 
 function applyDiffsToSource(sourcePath: string, diffs: readonly TableDiff[]): void {
-  const db = new DatabaseSync(sourcePath, { timeout: SYNC_BUSY_TIMEOUT_MS, readBigInts: true })
+  const db = openSqlite(sourcePath, { timeout: SYNC_BUSY_TIMEOUT_MS, readBigInts: true })
   try {
     try {
       db.exec(`PRAGMA busy_timeout = ${SYNC_BUSY_TIMEOUT_MS};`)

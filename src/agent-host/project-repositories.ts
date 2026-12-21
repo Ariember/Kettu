@@ -7,9 +7,16 @@ import { readdir, readFile, realpath as fsRealpath, stat } from 'node:fs/promise
 import path from 'node:path'
 import { parse as parseJsonc } from 'jsonc-parser'
 import type { SuggestedFolder } from '@shared/agent-host'
+import { writeLog } from '@shared/log/process-log'
 import type { Platform } from '@shared/platform'
 import { GIT_TIMEOUT_MS, type Exec } from './git/exec'
 import { mapLimit } from './map-limit'
+import {
+  NativeWatchSession,
+  resolveNativeWatchKernel,
+  type NativeWatchKernel,
+  type NativeWatchTarget,
+} from './native-watch'
 import { canonicalizePath, folderName, isAbsolutePath, isInside, pathKey } from './paths'
 import { parseDotGitPointer, resolveGitPath } from './worktrees/git'
 
@@ -838,9 +845,12 @@ export interface RepositoryIndexDeps {
   platform: Platform
   exec?: Exec
   watch?: WatchFolder
+  /** Optional native watch kernel override for tests; defaults to hostKernel() when bundled. */
+  nativeWatch?: NativeWatchKernel
   debounceMs?: number
   realpath?: (value: string) => Promise<string>
   isDirectory?: (value: string) => Promise<boolean>
+  log?(level: 'warn', message: string): void
   /** A watched folder changed what a project's scan finds. */
   onChange(projectPath: string): void
 }
@@ -853,6 +863,8 @@ interface Entry {
   loading: Promise<ProjectScan> | null
   generation: number
   watchers: { close(): void }[]
+  nativeSession: NativeWatchSession | null
+  watchedFolders: string[] | null
   timer: ReturnType<typeof setTimeout> | null
 }
 
@@ -918,6 +930,8 @@ export class ProjectRepositoryIndex {
         loading: null,
         generation: 0,
         watchers: [],
+        nativeSession: null,
+        watchedFolders: null,
         timer: null,
       }
       this.entries.set(key, entry)
@@ -957,8 +971,23 @@ export class ProjectRepositoryIndex {
 
   private close(entry: Entry): void {
     for (const watcher of entry.watchers.splice(0)) watcher.close()
+    const session = entry.nativeSession
+    entry.nativeSession = null
+    entry.watchedFolders = null
+    session?.close()
     if (entry.timer !== null) clearTimeout(entry.timer)
     entry.timer = null
+  }
+
+  private isCurrent(entry: Entry): boolean {
+    return !this.disposed && this.entries.get(this.key(entry.projectPath)) === entry
+  }
+
+  private warn(projectPath: string, error: unknown): void {
+    const detail = error instanceof Error ? error.message : String(error)
+    const message = `Watching the repositories of ${projectPath} failed: ${detail}`
+    if (this.deps.log) this.deps.log('warn', message)
+    else writeLog('warn', 'host', message)
   }
 
   private load(entry: Entry): Promise<ProjectScan> {
@@ -994,7 +1023,7 @@ export class ProjectRepositoryIndex {
           addedInRepository: new Map(added),
           suggestedFolders,
         }
-        if (entry.generation === generation && !this.disposed) {
+        if (entry.generation === generation && this.isCurrent(entry)) {
           entry.value = scan
           entry.loading = null
           this.watch(entry, discovery)
@@ -1011,6 +1040,12 @@ export class ProjectRepositoryIndex {
   }
 
   private watch(entry: Entry, discovery: Discovery): void {
+    const native =
+      this.deps.watch !== undefined ? undefined : resolveNativeWatchKernel(this.deps.nativeWatch)
+    if (native) {
+      this.watchNative(entry, discovery, native)
+      return
+    }
     this.close(entry)
     const watch = this.deps.watch ?? watchFolder
     for (const folder of [entry.projectPath, ...discovery.plainFolders]) {
@@ -1022,16 +1057,87 @@ export class ProjectRepositoryIndex {
     }
   }
 
+  private watchNative(entry: Entry, discovery: Discovery, kernel: NativeWatchKernel): void {
+    const previous = entry.watchedFolders
+    if (
+      entry.nativeSession &&
+      previous?.length === discovery.plainFolders.length &&
+      previous.every((folder, i) => folder === discovery.plainFolders[i])
+    )
+      return
+    entry.watchedFolders = discovery.plainFolders
+    const targets: NativeWatchTarget[] = [
+      { id: '', path: entry.projectPath, recursive: false, required: true },
+      ...discovery.plainFolders.map((folder) => ({
+        id: folder,
+        path: folder,
+        boundary: entry.projectPath,
+        recursive: false,
+        required: false,
+      })),
+    ]
+    if (entry.nativeSession) {
+      entry.nativeSession.updateTargets(targets)
+      return
+    }
+    const fail = (error: unknown, drop = true): void => {
+      if (drop && entry.nativeSession === session) {
+        this.close(entry)
+      }
+      this.warn(entry.projectPath, error)
+    }
+    // One scan after opening or expanding the watch set catches repositories
+    // created during asynchronous attachment. Identical sets need no update.
+    const reconcile = (): void => {
+      if (this.isCurrent(entry) && entry.nativeSession === session) this.schedule(entry)
+    }
+    const session = new NativeWatchSession({
+      kernel,
+      watch: { targets, filter: { entriesOnly: true } },
+      onTargetsUpdated: reconcile,
+      onEvent: (event) => {
+        if (!this.isCurrent(entry) || entry.nativeSession !== session) return
+        if (event.kind === 'error') {
+          fail(
+            event.message || 'Native repository watch failed',
+            event.fatal || event.targetId === '',
+          )
+          return
+        }
+        if (event.rescan) {
+          this.warn(entry.projectPath, event.message || 'Filesystem watch event queue overflowed')
+        }
+        if (event.rescan || event.truncated || event.entries.some((item) => !item.path)) {
+          entry.watchedFolders = null
+        }
+        if (event.rescan || event.entries.length > 0 || event.truncated) this.schedule(entry)
+      },
+      onError: (error) => fail(error),
+    })
+    entry.nativeSession = session
+    void session.ready.then(reconcile, (error: unknown) => {
+      if (this.isCurrent(entry) && entry.nativeSession === session) fail(error)
+    })
+  }
+
   private schedule(entry: Entry): void {
-    if (this.disposed || this.entries.get(this.key(entry.projectPath)) !== entry) return
+    if (!this.isCurrent(entry)) return
     if (entry.timer !== null) clearTimeout(entry.timer)
     entry.timer = setTimeout(() => {
       entry.timer = null
+      if (!this.isCurrent(entry)) return
       // The last scan stays readable while the new one runs.
       const before = entry.value
-      void this.load(entry).then((after) => {
-        if (!this.disposed && !sameScan(before, after)) this.deps.onChange(entry.projectPath)
-      })
+      const generation = entry.generation + 1
+      void this.load(entry).then(
+        (after) => {
+          if (!this.isCurrent(entry) || entry.generation !== generation) return
+          if (!sameScan(before, after)) this.deps.onChange(entry.projectPath)
+        },
+        (error: unknown) => {
+          if (this.isCurrent(entry)) this.warn(entry.projectPath, error)
+        },
+      )
     }, this.deps.debounceMs ?? RESCAN_DEBOUNCE_MS)
     entry.timer.unref?.()
   }

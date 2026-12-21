@@ -7,10 +7,11 @@
 import type { BigIntStats } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
-import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite'
+import type { SQLOutputValue } from 'node:sqlite'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { getEnv } from '../../find-command'
+import { openSqlite, type SqliteDatabase, type SqliteStatement } from '../../native-sqlite'
 import { unchanged } from '../lines'
 import {
   normalizeModel,
@@ -208,7 +209,7 @@ function rowOf(row: Row, agentId: AgentId, fallbackAt: number): UsageRow | null 
   }
 }
 
-function tableColumns(db: DatabaseSync, table: string): Set<string> {
+function tableColumns(db: SqliteDatabase, table: string): Set<string> {
   try {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name?: unknown }[]
     return new Set(
@@ -241,7 +242,7 @@ function readDatabase(
   fallbackAt: number,
   context: ScanContext,
 ): boolean {
-  const db = new DatabaseSync(file, { readOnly: true, timeout: BUSY_TIMEOUT_MS })
+  const db = openSqlite(file, { readOnly: true, timeout: BUSY_TIMEOUT_MS })
   try {
     const usageCols = tableColumns(db, 'model_usage')
     if (!usageCols.has('id')) return true
@@ -270,7 +271,7 @@ function readDatabase(
       FROM model_usage u
       ${hasSession ? 'LEFT JOIN session s ON s.id = u.session_id' : ''}
       WHERE u.session_id = ?`
-    const sessionStmt: StatementSync = db.prepare(query)
+    const sessionStmt: SqliteStatement = db.prepare(query)
 
     const sessions = db
       .prepare(

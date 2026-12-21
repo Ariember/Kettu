@@ -88,8 +88,8 @@ describe('readConfigAliases', () => {
 
   const write = (name: string, lines: string[]): Promise<void> =>
     writeFile(path.join(home, name), lines.join('\n'))
-  const read = () =>
-    readConfigAliases(path.join(home, '.ssh', 'config'), { home, platform: 'linux' })
+  // The fixture includes absolute paths created by the host filesystem.
+  const read = () => readConfigAliases(path.join(home, '.ssh', 'config'), { home })
 
   it('follows Include in place: ~, paths relative to ~/.ssh, globs in order', async () => {
     await write('.ssh/config', [

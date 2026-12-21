@@ -1,7 +1,6 @@
 import { access, lstat, mkdir, readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
 import type { HostEvent } from '@shared/agent-host'
 import { browserHostFile } from '@shared/browser-host'
@@ -13,6 +12,7 @@ import { configureAgyWorker } from '../../../src/agent-host/acp/agy-worker-clien
 import { createGitService } from '../../../src/agent-host/git'
 import { AgentHost } from '../../../src/agent-host/host'
 import { hostKernel, nativeHost } from '../../../src/agent-host/native-kernel'
+import { openSqlite } from '../../../src/agent-host/native-sqlite'
 import { isAbsolutePath, isInside, samePath } from '../../../src/agent-host/paths'
 import { settingsTargets } from '../../../src/agent-host/prepared'
 import { nodeThreadWorker } from '../../../src/agent-host/threads/store'
@@ -72,7 +72,11 @@ async function canonical(path: string): Promise<string> {
   }
 }
 
-async function lockProfile(): Promise<{ dir: string; lock: DatabaseSync }> {
+interface ProfileLock {
+  close(): void | Promise<void>
+}
+
+async function lockProfile(): Promise<{ dir: string; lock: ProfileLock }> {
   // The override names a parent, never a profile. Do not follow a redirected profile leaf.
   const parent = process.env.KETTU_GPUI_DATA_DIR ?? appData()
   if (!isAbsolutePath(parent, process.platform)) throw new ServiceError('host_start_failed')
@@ -96,7 +100,13 @@ async function lockProfile(): Promise<{ dir: string; lock: DatabaseSync }> {
 
   // Hold a kernel-backed SQLite lock until shutdown has flushed all stores. Never unlink
   // the file: another process may already have opened it, including after a crash.
-  const lock = new DatabaseSync(join(dir, lockName))
+  const file = join(dir, lockName)
+  if (nativeHost) {
+    const lock = await hostKernel().lockProfile(file)
+    if (!lock) throw new ServiceError('profile_busy')
+    return { dir, lock }
+  }
+  const lock = openSqlite(file)
   try {
     lock.exec('BEGIN EXCLUSIVE')
   } catch (error) {
@@ -139,7 +149,7 @@ export async function startLiveService(
   // Fail a damaged installation before opening the user's profile or workers.
   if (nativeHost) hostKernel()
   const port = new AdapterPort(onEvent)
-  let lock: DatabaseSync | undefined
+  let lock: ProfileLock | undefined
   let host: AgentHost | undefined
   let desktopCalls: LiveDesktopCalls | undefined
   let credentials: LiveCredentials | undefined
@@ -189,7 +199,7 @@ export async function startLiveService(
       await run(() => ssh?.close() ?? Promise.resolve())
       await run(() => diagnostics?.close() ?? Promise.resolve())
       if (failed) throw new ServiceError('cleanup_failed')
-      lock?.close()
+      await lock?.close()
     } catch {
       // A failed shutdown may leave a writer alive. Keep its lock until process exit.
       throw new ServiceError('cleanup_failed')

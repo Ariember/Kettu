@@ -2188,6 +2188,7 @@ export class AgentHost {
       processes: { platform, trees: this.trees },
     })
     this.mcpDiscovery = new McpDiscoveryService({
+      log,
       seen: seenMcpFile(options.userDataPath, log),
       files: () =>
         mcpConfigPaths(
