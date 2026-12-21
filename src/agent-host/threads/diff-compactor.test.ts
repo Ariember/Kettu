@@ -290,7 +290,7 @@ describe('DiffCompactor background incremental migration', () => {
     expect(singleDiff.oldStart).toBeGreaterThan(590)
     expect(structuredDiffToPatch(singleDiff)).toContain(`@@ -${singleDiff.oldStart},`)
     expect(
-      reverseFileOps({ exists: true, text: fileAAfter }, [
+      await reverseFileOps({ exists: true, text: fileAAfter }, [
         {
           kind: 'edit',
           oldText: singleDiff.oldText!,
@@ -307,7 +307,7 @@ describe('DiffCompactor background incremental migration', () => {
     expect(multiDiff.newText).toBe('')
     expect(multiDiff.hunks).toHaveLength(2)
     expect(
-      reverseFileOps({ exists: true, text: fileBAfter }, [
+      await reverseFileOps({ exists: true, text: fileBAfter }, [
         { kind: 'edit', oldText: '', newText: '', hunks: hunksOfDiff(multiDiff)! },
       ]),
     ).toEqual({ ok: true, action: 'revert', afterExists: true, afterText: fileB })

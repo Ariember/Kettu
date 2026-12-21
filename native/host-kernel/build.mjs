@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
-import { copyFile, mkdir } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -25,4 +26,37 @@ export async function buildHostKernel(destination) {
   await mkdir(destination, { recursive: true })
   await copyFile(file, join(destination, 'kettu-host.node'))
   await copyFile(join(crate, 'LICENSE-Pinara'), join(destination, 'LICENSE-Pinara'))
+}
+
+// Windows keeps the DLL mapped until process exit. Only publish a complete,
+// immutable image, outside any per-run bundle that may be removed or rebuilt.
+export async function publishHostKernel(file, directory) {
+  const digest = async (path) =>
+    createHash('sha256')
+      .update(await readFile(path))
+      .digest('hex')
+  const hash = await digest(file)
+  const target = join(directory, `kettu-host-${hash}.node`)
+  try {
+    await rename(file, target)
+  } catch (error) {
+    if (!['EEXIST', 'EACCES', 'EPERM', 'EBUSY'].includes(error.code)) throw error
+    if ((await digest(target)) !== hash) throw error
+  }
+  return target
+}
+
+// Vitest, the isolated preview and its standalone checks use the same ABI as
+// the packaged host. Cargo decides whether a rebuild is necessary.
+export async function testKernelDefines() {
+  const directory = join(crate, '../../out/host-kernel')
+  await mkdir(directory, { recursive: true })
+  const staging = await mkdtemp(join(directory, 'build-'))
+  try {
+    await buildHostKernel(staging)
+    const file = await publishHostKernel(join(staging, 'kettu-host.node'), directory)
+    return { __KETTU_KERNEL_FILE__: JSON.stringify(file) }
+  } finally {
+    await rm(staging, { recursive: true, force: true })
+  }
 }

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, unlink, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -239,6 +239,24 @@ describe('watchSettings', () => {
 })
 
 describe('watchSettings native integration', () => {
+  it('lets the draft owner verify content after a metadata-only change', async () => {
+    const root = await makeTempDir('kettu-draft-settings-')
+    const file = path.join(root, 'models.json')
+    await writeFile(file, '{}')
+    const changed = vi.fn()
+    const warn = vi.fn()
+    const stop = watchSettings([{ dir: root, names: ['models.json'] }], changed, 20, warn, {
+      metadataOnly: true,
+    })
+    try {
+      await utimes(file, 1_700_000_000, 1_700_000_000)
+      await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1), { timeout: 3000 })
+      expect(warn).not.toHaveBeenCalled()
+    } finally {
+      stop()
+    }
+  })
+
   it('uses one session for all targets, filters names with win32 casing, dedupes identical writes, and attaches child dirs', async () => {
     const root = await makeTempDir('kettu-prepared-native-')
     const home = path.join(root, 'home')

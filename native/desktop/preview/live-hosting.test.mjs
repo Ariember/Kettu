@@ -1050,11 +1050,13 @@ export async function verifyLiveHosting(deps) {
 
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
+  const { testKernelDefines } = await import('../../host-kernel/build.mjs')
   const previewDir = import.meta.dirname
   const repoRoot = path.resolve(previewDir, '../../..')
   const toImportPath = (filePath) => JSON.stringify(filePath.replace(/\\/g, '/'))
 
   const { module } = await runnerImport('\0virtual:live-hosting-entry', {
+    define: await testKernelDefines(),
     resolve: { alias: { '@shared': path.join(repoRoot, 'src/shared') } },
     plugins: [
       {

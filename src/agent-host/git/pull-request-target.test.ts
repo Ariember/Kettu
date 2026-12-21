@@ -1,13 +1,12 @@
-import { EventEmitter } from 'node:events'
 import { describe, expect, it } from 'vitest'
 import type { PullRequestExpectedTarget } from '@shared/agent-host'
 import type { GitStatus } from '@shared/git'
 import { HostError } from '../errors'
+import { createFakeNativeKernel } from '../testing/native-watch'
 import { createValidators } from '../validate'
 import type { Exec, ExecResult } from './exec'
 import { assertPullRequestTarget, parsePullRequestExpectedTarget } from './pull-request-target'
 import { createGitService } from './service'
-import type { WatchFn } from './watch'
 
 const OID_1 = '1'.repeat(40)
 const OID_2 = '2'.repeat(40)
@@ -22,21 +21,6 @@ function ok(stdout = ''): ExecResult {
 
 function fail(stderr = 'git failed'): ExecResult {
   return { code: 1, stdout: '', stderr, failure: null, message: '' }
-}
-
-function createFakeWatch(): WatchFn {
-  return () => {
-    const emitter = new EventEmitter()
-    return Object.assign(emitter, {
-      close() {},
-      ref() {
-        return this
-      },
-      unref() {
-        return this
-      },
-    }) as unknown as ReturnType<WatchFn>
-  }
 }
 
 function makeStatus(overrides: Partial<GitStatus> = {}): GitStatus {
@@ -203,7 +187,7 @@ function createMockPullRequestHarness(options?: {
     },
     {
       exec,
-      watch: createFakeWatch(),
+      nativeWatch: createFakeNativeKernel().kernel,
     },
   )
 

@@ -1,5 +1,5 @@
 // Native host-kernel bridge for bounded-output system `ssh` commands
-// (`exec`, `readFile`, `probe`, and forward warmup) on the live desktop host.
+// (`exec`, `readFile`, `probe`, and forward warmup).
 
 import { hostKernel, normalizeProcessEnv } from '../native-kernel'
 
@@ -66,7 +66,7 @@ export interface NativeBufferedCommandOptions {
   registerActive?: (handle: ActiveCommandHandle) => boolean
   /** Removes the active child handle and returns whether teardown triggered the kill. */
   unregisterActive?: (handle: ActiveCommandHandle) => boolean
-  /** Optional kernel override for unit tests. Defaults to the live desktop host kernel. */
+  /** Optional kernel override for unit tests. Defaults to the native host kernel. */
   kernel?: NativeCommandKernel
 }
 

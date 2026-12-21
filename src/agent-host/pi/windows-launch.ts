@@ -5,7 +5,7 @@
 import { open, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
-import { findCommand, isExecutableFile, needsShell, type Env } from '../find-command'
+import { executableProbe, findCommand, needsShell, type Env } from '../find-command'
 import { quoteCmd } from '../quote'
 
 /** Safe ceiling for `cmd.exe` command lines (leaves headroom below 8,191 for `/d /s /c` and `%*`). */
@@ -48,7 +48,7 @@ async function readHead(file: string, limit: number): Promise<string> {
 const DEFAULT_SHIM_DEPS: WindowsShimDeps = {
   readText: readHead,
   isFile: async (file) => (await stat(file).catch(() => null))?.isFile() ?? false,
-  isExecutable: (file) => isExecutableFile(file, 'win32'),
+  isExecutable: executableProbe('win32'),
 }
 
 /** Rejects shims that set custom environment variables (e.g. `NODE_PATH` or `PI_CODING_AGENT_DIR`). */

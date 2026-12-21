@@ -1,4 +1,4 @@
-// Exercise the real TerminalManager and xterm parser without starting a shell.
+// Exercise the real TerminalManager and native Rust screen parser without starting a shell.
 // Run alone with `node native/desktop/preview/live-terminal.test.mjs` or pass the bundled class.
 import assert from 'node:assert/strict'
 import console from 'node:console'
@@ -1232,7 +1232,7 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
     assert.equal(openedFrame.tab.waitingPassword, false)
     assert(!openedFrame.tab.name.includes('secret-cmd-never-in-tab-name'))
 
-    // Initial replay reached xterm screen without requiring ack; subsequent burst exercises ack/resume.
+    // Initial replay reached native screen without requiring ack; subsequent burst exercises ack/resume.
     const replayScreen = await waitFor(
       (f) =>
         f.action === 'screen' &&
@@ -1770,6 +1770,7 @@ async function verifyLiveTerminalAgentFlow(TerminalService) {
 
 if (import.meta.main) {
   const { build } = await import('vite')
+  const { testKernelDefines } = await import('../../host-kernel/build.mjs')
   const root = path.resolve(import.meta.dirname, '../../..')
   const outDir = await mkdtemp(path.join(tmpdir(), 'kettu-live-terminal-'))
   try {
@@ -1778,6 +1779,7 @@ if (import.meta.main) {
       root,
       envDir: false,
       logLevel: 'silent',
+      define: await testKernelDefines(),
       resolve: { alias: { '@shared': path.resolve(root, 'src/shared') } },
       ssr: { noExternal: true },
       build: {
@@ -1790,7 +1792,7 @@ if (import.meta.main) {
             'live-terminal': path.join(import.meta.dirname, 'live-terminal.ts'),
             'live-agent-signin': path.join(import.meta.dirname, 'live-agent-signin.ts'),
           },
-          external: [/^node:/, 'node-pty'],
+          external: [/^node:/],
           output: { format: 'cjs', entryFileNames: '[name].cjs' },
         },
       },

@@ -1,7 +1,16 @@
-import { COMPACT_DIFF_THRESHOLD, compactDiffItem } from '@shared/diff-hunks'
+import type { MyersDiffOptions } from '@shared/diff-hunks'
 import type { DiffContent, DiffHunk } from '@shared/thread'
-import { hostKernel, nativeHost } from '../native-kernel'
+import { hostKernel } from '../native-kernel'
 import { toLf, type TurnScope } from '../session-updates'
+
+// Keep small edits out of N-API and out of the legacy database scan.
+export const COMPACT_DIFF_THRESHOLD = 16 * 1024
+
+export interface CompactDiffOptions extends MyersDiffOptions {
+  threshold?: number
+  maxRatio?: number
+  contextLines?: number
+}
 
 interface Edit {
   hunks: DiffHunk[]
@@ -20,20 +29,31 @@ interface Prepared {
 const pending = new WeakMap<TurnScope, Prepared[]>()
 const attempted = new WeakSet<DiffContent>()
 
-function eligible(before: string | null, after: string): before is string {
+function eligible(
+  before: string | null,
+  after: string,
+  threshold = COMPACT_DIFF_THRESHOLD,
+): before is string {
   return (
     before !== null &&
     after.length > 0 &&
-    before.length + after.length > COMPACT_DIFF_THRESHOLD &&
-    before !== after
+    before.length + after.length > threshold &&
+    before !== after &&
+    // Rust strings are UTF-8. Preserve a partial UTF-16 sequence verbatim.
+    before.isWellFormed() &&
+    after.isWellFormed()
   )
 }
 
-function materialize(item: DiffContent, result: string | null): DiffContent {
+function materialize(
+  item: DiffContent,
+  result: string | null,
+  options?: CompactDiffOptions,
+): DiffContent {
   if (result == null) {
     // A bounded diff can legitimately keep the whole input. The session
     // writer sees the very same object on the next normalization pass.
-    attempted.add(item)
+    if (!options) attempted.add(item)
     return item
   }
   const { hunks, oldLineCount, newLineCount } = JSON.parse(result) as Edit
@@ -43,37 +63,34 @@ function materialize(item: DiffContent, result: string | null): DiffContent {
 
 export function compactHostDiff(
   item: DiffContent,
-  toolKind?: string,
-  scope?: TurnScope,
+  {
+    toolKind,
+    scope,
+    options,
+  }: { toolKind?: string; scope?: TurnScope; options?: CompactDiffOptions } = {},
 ): DiffContent {
-  if (!nativeHost) return compactDiffItem(item, { toolKind })
   const { oldText, newText } = item
   if (
     toolKind === 'delete' ||
     item.oldStart !== undefined ||
     item.hunks !== undefined ||
-    attempted.has(item) ||
-    !eligible(oldText, newText)
+    (!options && attempted.has(item)) ||
+    !eligible(oldText, newText, options?.threshold)
   )
     return item
-  const edits = scope && pending.get(scope)
+  const edits = !options && scope ? pending.get(scope) : undefined
   const index = edits?.findIndex((edit) => edit.before === oldText && edit.after === newText) ?? -1
   if (scope && edits && index >= 0) {
     const [edit] = edits.splice(index, 1)
     if (!edits.length) pending.delete(scope)
     return materialize(item, edit!.result)
   }
-  // Native strings are UTF-8. Keep the original JS representation lossless
-  // for malformed UTF-16, including isolated halves at a chunk boundary.
-  if (!oldText.isWellFormed() || !newText.isWellFormed()) return compactDiffItem(item, { toolKind })
-  return materialize(item, hostKernel().compactEditSync(oldText, newText))
+  return materialize(item, hostKernel().compactEditSync(oldText, newText, options), options)
 }
 
 export async function compactWholeFile(item: DiffContent, toolKind?: string): Promise<DiffContent> {
-  if (!nativeHost) return compactDiffItem(item, { toolKind })
   const { oldText, newText } = item
   if (toolKind === 'delete' || !eligible(oldText, newText)) return item
-  if (!oldText.isWellFormed() || !newText.isWellFormed()) return compactDiffItem(item, { toolKind })
   return materialize(item, await hostKernel().compactEdit(oldText, newText))
 }
 
@@ -81,7 +98,7 @@ export function prepareIncomingEdits(
   raw: unknown,
   scopeFor: (id: string) => TurnScope | undefined,
 ): Promise<void> | undefined {
-  if (!nativeHost || !raw || typeof raw !== 'object') return
+  if (!raw || typeof raw !== 'object') return
   const { sessionId, update, toolCall } = raw as Record<string, unknown>
   const call = (update ?? toolCall) as Record<string, unknown> | null
   if (typeof sessionId !== 'string' || !Array.isArray(call?.content) || call.kind === 'delete')
@@ -99,7 +116,7 @@ export function prepareIncomingEdits(
       continue
     const before = toLf(item.oldText)
     const after = toLf(item.newText)
-    if (eligible(before, after) && before.isWellFormed() && after.isWellFormed()) {
+    if (eligible(before, after)) {
       edits.push({ before, after, result: null })
     }
   }

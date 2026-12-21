@@ -2,11 +2,9 @@
 // Files pane lists or shows may have changed on disk: inside git or outside it, after an agent's
 // edit or another program's.
 
-import { watch as fsWatch, type FSWatcher } from 'node:fs'
 import path from 'node:path'
 import type { FileList } from '@shared/files'
 import type { Platform } from '@shared/platform'
-import type { WatchFn } from './git/watch'
 import {
   NativeWatchSession,
   resolveNativeWatchKernel,
@@ -30,8 +28,7 @@ export interface FilesWatchesOptions {
   intervalMs?: number
   /** Folders watched one by one, where each needs a watcher of its own. */
   folderLimit?: number
-  watch?: WatchFn
-  /** Optional native watch kernel override for tests; defaults to hostKernel() when bundled. */
+  /** Optional native watch kernel override for tests; defaults to hostKernel(). */
   nativeWatch?: NativeWatchKernel
 }
 
@@ -109,18 +106,13 @@ export class FilesWatches {
 
   private start(key: string, root: string, before?: FolderWatch): FolderWatch {
     const { platform } = this.options
-    const native =
-      this.options.watch !== undefined
-        ? undefined
-        : resolveNativeWatchKernel(this.options.nativeWatch)
     const watch = new FolderWatch({
       root,
       recursive: this.options.recursive ?? (platform === 'darwin' || platform === 'win32'),
       debounceMs: this.options.debounceMs ?? DEBOUNCE_MS,
       intervalMs: this.options.intervalMs ?? INTERVAL_MS,
       folderLimit: this.options.folderLimit ?? FOLDER_LIMIT,
-      watch: this.options.watch ?? (fsWatch as unknown as WatchFn),
-      native,
+      native: resolveNativeWatchKernel(this.options.nativeWatch),
       onChange: () => {
         const project = this.projects.get(key)
         if (!project) return
@@ -140,15 +132,13 @@ interface FolderWatchOptions {
   debounceMs: number
   intervalMs: number
   folderLimit: number
-  watch: WatchFn
-  native?: NativeWatchKernel
+  native: NativeWatchKernel
   onChange(): void
   onError(error: Error): void
 }
 
 /** One project folder's watchers and the rules for which of their changes count. */
 class FolderWatch {
-  private readonly watchers = new Map<string, FSWatcher>()
   private nativeSession: NativeWatchSession | null = null
   private lastNativeFolders: string[] | null = null
   private lastReadsNodeModules = false
@@ -167,23 +157,7 @@ class FolderWatch {
 
   constructor(private readonly options: FolderWatchOptions) {
     this.recursive = options.recursive
-    if (options.native) {
-      this.startNative(options.native)
-      return
-    }
-    if (this.recursive) {
-      try {
-        this.add('', true)
-        return
-      } catch (error) {
-        // Recursive watching is not available here; fall back to per-folder watchers visibly.
-        this.options.onError(
-          error instanceof Error ? error : new Error(`Recursive watch failed: ${String(error)}`),
-        )
-        this.recursive = false
-      }
-    }
-    this.reconcile()
+    this.startNative(options.native)
   }
 
   get alive(): boolean {
@@ -238,8 +212,6 @@ class FolderWatch {
     this.timer = null
     this.nativeSession?.close()
     this.nativeSession = null
-    for (const watcher of this.watchers.values()) watcher.close()
-    this.watchers.clear()
   }
 
   private readsNodeModules(): boolean {
@@ -381,51 +353,17 @@ class FolderWatch {
   }
 
   private reconcile(): void {
-    if (this.closed || this.dead) return
-    if (this.nativeSession) {
-      const folders = this.wanted()
-      if (
-        this.lastNativeFolders !== null &&
-        this.lastNativeFolders.length === folders.length &&
-        this.lastNativeFolders.every((folder, index) => folder === folders[index])
-      ) {
-        return
-      }
-      this.lastNativeFolders = folders
-      this.nativeSession.updateTargets(this.nativeTargets(folders))
+    if (this.closed || this.dead || !this.nativeSession) return
+    const folders = this.wanted()
+    if (
+      this.lastNativeFolders !== null &&
+      this.lastNativeFolders.length === folders.length &&
+      this.lastNativeFolders.every((folder, index) => folder === folders[index])
+    ) {
       return
     }
-    const wanted = new Set(this.wanted())
-    for (const [folder, watcher] of this.watchers) {
-      if (wanted.has(folder)) continue
-      watcher.close()
-      this.watchers.delete(folder)
-    }
-    for (const folder of wanted) {
-      if (this.watchers.has(folder)) continue
-      try {
-        this.add(folder, false)
-      } catch (error) {
-        // Only the project's own folder must be watchable; one gone shows in the next list.
-        if (folder === '') this.fail(error)
-      }
-    }
-  }
-
-  private add(folder: string, recursive: boolean): void {
-    const at = folder === '' ? this.options.root : path.join(this.options.root, folder)
-    const watcher = this.options.watch(at, { recursive, persistent: false }, (_event, name) => {
-      const entry = name === null ? null : name.toString()
-      if (entry === null || entry === '') return this.trigger()
-      if (this.counts(folder === '' ? entry : `${folder}/${entry}`)) this.trigger()
-    })
-    watcher.on('error', (error: Error) => {
-      watcher.close()
-      if (this.watchers.get(folder) === watcher) this.watchers.delete(folder)
-      if (folder === '') this.fail(error)
-      else this.trigger()
-    })
-    this.watchers.set(folder, watcher)
+    this.lastNativeFolders = folders
+    this.nativeSession.updateTargets(this.nativeTargets(folders))
   }
 
   private fail(error: unknown): void {
@@ -433,8 +371,6 @@ class FolderWatch {
     this.dead = true
     this.nativeSession?.close()
     this.nativeSession = null
-    for (const watcher of this.watchers.values()) watcher.close()
-    this.watchers.clear()
     this.options.onError(error instanceof Error ? error : new Error(String(error)))
     // What the folder holds now is read once more, so the pane shows it, or why it cannot.
     this.trigger()

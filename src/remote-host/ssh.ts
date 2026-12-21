@@ -3,11 +3,10 @@
 // this computer's key on it, and each channel is `ssh -W` to the port the daemon takes channels
 // on, on that machine's loopback alone.
 
-import { spawn } from 'node:child_process'
 import { createReadStream } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import path from 'node:path'
-import { Duplex, type Writable } from 'node:stream'
+import type { Writable } from 'node:stream'
 import { t } from '@shared/hosts-text'
 import { MAX_FAILURE_DETAIL, type SshAddress } from '@shared/remote/hosts'
 import type { Platform } from '@shared/platform'
@@ -15,7 +14,6 @@ import type { DirectAddress } from '@shared/remote/protocol'
 import type { Transport } from '@shared/remote/transport'
 import installScript from '../../tools/daemon/install.sh?raw'
 import uninstallScript from '../../tools/daemon/uninstall.sh?raw'
-import { nativeHost } from '../agent-host/native-kernel'
 import { quotePosix } from '../agent-host/quote'
 import { downloadVerifiedPackage } from '../daemon/package-download'
 import { signedChecksums, type SignedRequests } from '../daemon/signed-release'
@@ -26,9 +24,7 @@ import {
   RELEASES_ENV,
   releaseSources,
 } from '../daemon/update'
-import { CLOSE_GRACE_MS } from './limits'
 import { connectNativeSshForward, formatLoopbackForward, runNativeSshCommand } from './native-ssh'
-import { streamTransport } from './stream-transport'
 
 /** The program run as ssh, and arguments before Kettu's own; tests run a fake one with node. */
 export interface SshProgram {
@@ -133,11 +129,6 @@ export interface SshRun {
   problem: SshProblem | null
 }
 
-const keepEnd = (kept: string, chunk: string): string => {
-  const next = kept + chunk
-  return next.length > MAX_OUTPUT ? next.slice(-MAX_OUTPUT) : next
-}
-
 /**
  * Runs `script` in `sh -s` on the machine, which the user's shell starts whatever it is. Settles
  * once ssh exits, is killed for taking too long, or `signal` aborts; null when it was aborted.
@@ -191,67 +182,16 @@ function spawnSshCommand(
   feedStdin: (stdin: Writable, fail: (message: string) => void) => void,
 ): Promise<SshRun | null> {
   const args = [...program.args, ...OPTIONS, ...addressArgs(address), remoteCommand]
-  if (nativeHost) {
-    return runNativeSshCommand({
-      program,
-      args,
-      timeoutMs: options.timeoutMs,
-      timeoutMessage: t('remote.sshTooSlow'),
-      signal: options.signal,
-      maxOutput: MAX_OUTPUT,
-      outputWaitMs: OUTPUT_WAIT_MS,
-      classifyProblem: sshProblem,
-      feedStdin,
-    })
-  }
-  return new Promise((resolve) => {
-    if (options.signal.aborted) return resolve(null)
-    const child = spawn(program.command, args, {
-      env: program.env ?? process.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
-    let stdout = ''
-    let stderr = ''
-    let done = false
-    const finish = (run: SshRun | null): void => {
-      if (done) return
-      done = true
-      clearTimeout(timer)
-      options.signal.removeEventListener('abort', abort)
-      resolve(run)
-    }
-    const abort = (): void => {
-      child.kill()
-      finish(null)
-    }
-    const timer = setTimeout(() => {
-      child.kill()
-      stderr += `\n${t('remote.sshTooSlow')}\n`
-    }, options.timeoutMs)
-    options.signal.addEventListener('abort', abort, { once: true })
-    child.stdout
-      .setEncoding('utf8')
-      .on('data', (chunk: string) => (stdout = keepEnd(stdout, chunk)))
-    child.stderr
-      .setEncoding('utf8')
-      .on('data', (chunk: string) => (stderr = keepEnd(stderr, chunk)))
-    // ssh that exits before reading all of stdin breaks the pipe; its exit says why.
-    child.stdin.on('error', () => {})
-    child.once('error', (error: NodeJS.ErrnoException) => {
-      const missing = error.code === 'ENOENT'
-      finish({ code: null, stdout, stderr: error.message, problem: missing ? 'missing' : null })
-    })
-    const exited = (code: number | null): void =>
-      finish({ code, stdout, stderr, problem: code === 255 ? sshProblem(stderr) : null })
-    child.once('close', exited)
-    // A process ssh leaves behind, as a ControlPersist master, may hold its output open.
-    child.once('exit', (code) => setTimeout(() => exited(code), OUTPUT_WAIT_MS).unref())
-    feedStdin(child.stdin, (message) => {
-      stderr = keepEnd(stderr, `${message}\n`)
-      child.kill()
-      finish({ code: 1, stdout, stderr, problem: null })
-    })
+  return runNativeSshCommand({
+    program,
+    args,
+    timeoutMs: options.timeoutMs,
+    timeoutMessage: t('remote.sshTooSlow'),
+    signal: options.signal,
+    maxOutput: MAX_OUTPUT,
+    outputWaitMs: OUTPUT_WAIT_MS,
+    classifyProblem: sshProblem,
+    feedStdin,
   })
 }
 
@@ -871,69 +811,27 @@ export class SshForward {
     } catch (error) {
       return Promise.reject(error)
     }
+    if (signal.aborted) return Promise.reject(signal.reason)
+    this.stderr = ''
+    this.exitCode = null
+    this.liveStderr = null
     const args = [...this.program.args, ...OPTIONS, '-W', forward, ...addressArgs(this.address)]
-    if (nativeHost) {
-      if (signal.aborted) return Promise.reject(signal.reason)
-      this.stderr = ''
-      this.exitCode = null
-      this.liveStderr = null
-      return connectNativeSshForward({
-        program: this.program,
-        args,
-        signal,
-        maxStderrBytes: MAX_FAILURE_DETAIL * 4,
-        outputWaitMs: OUTPUT_WAIT_MS,
-        onLiveStderr: (reader) => {
-          this.liveStderr = reader
-        },
-        onExit: (status) => {
-          this.stderr = status.stderr.slice(-MAX_FAILURE_DETAIL * 4)
-          this.exitCode = status.code
-        },
-        onMissing: () => {
-          this.exitCode = -1
-        },
-      })
-    }
-    return new Promise((resolve, reject) => {
-      if (signal.aborted) return reject(signal.reason)
-      this.stderr = ''
-      this.exitCode = null
-      this.liveStderr = null
-      const child = spawn(this.program.command, args, {
-        env: this.program.env ?? process.env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      })
-      const abort = (): void => {
-        child.kill()
-        reject(signal.reason)
-      }
-      signal.addEventListener('abort', abort, { once: true })
-      child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-        this.stderr = keepEnd(this.stderr, chunk).slice(-MAX_FAILURE_DETAIL * 4)
-      })
-      child.once('error', (error: NodeJS.ErrnoException) => {
-        signal.removeEventListener('abort', abort)
-        if (error.code === 'ENOENT') this.exitCode = -1
-        reject(error)
-      })
-      child.once('exit', (code) => (this.exitCode = code))
-      child.once('spawn', () => {
-        signal.removeEventListener('abort', abort)
-        const stream = Duplex.from({ readable: child.stdout, writable: child.stdin })
-        // The transport ends with ssh, whichever side it was that ended the connection.
-        child.once('close', () => stream.destroy())
-        const transport = streamTransport(stream)
-        resolve({
-          ...transport,
-          close: () => {
-            // The end of its input closes the forward; ssh that lingers is stopped.
-            transport.close()
-            setTimeout(() => child.kill(), CLOSE_GRACE_MS).unref()
-          },
-        })
-      })
+    return connectNativeSshForward({
+      program: this.program,
+      args,
+      signal,
+      maxStderrBytes: MAX_FAILURE_DETAIL * 4,
+      outputWaitMs: OUTPUT_WAIT_MS,
+      onLiveStderr: (reader) => {
+        this.liveStderr = reader
+      },
+      onExit: (status) => {
+        this.stderr = status.stderr.slice(-MAX_FAILURE_DETAIL * 4)
+        this.exitCode = status.code
+      },
+      onMissing: () => {
+        this.exitCode = -1
+      },
     })
   }
 }

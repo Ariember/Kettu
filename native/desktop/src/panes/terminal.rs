@@ -185,8 +185,8 @@ fn ensure_terminal_inputs(
         .is_none()
     {
         let placeholder = t.tr(
-            "Isolated preview — shell execution is disabled without node-pty…",
-            "隔离预览模式 — 未连接 node-pty 宿主，输入命令不会执行…",
+            "Isolated preview — shell execution is disabled…",
+            "隔离预览模式 — 未连接终端宿主，输入命令不会执行…",
         );
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let sub = cx.subscribe_in(
@@ -201,7 +201,7 @@ fn ensure_terminal_inputs(
                         this.notice(
                             this.theme.tr(
                                 "Isolated preview: no PTY shell process is connected, so commands are not executed.",
-                                "隔离预览模式：未连接终端宿主（node-pty），不会执行任何 Shell 命令。",
+                                "隔离预览模式：未连接终端宿主，不会执行任何 Shell 命令。",
                             ),
                             cx,
                         );
@@ -1140,8 +1140,8 @@ fn viewport_lines(tab: &TerminalTab, session_ctx: &SessionCtx, t: Theme) -> Vec<
     let mut lines = vec![
         format!("{} · {}", tab.name, tab.cwd),
         t.tr(
-            "Isolated GPUI terminal preview — node-pty host is not attached.",
-            "隔离 GPUI 终端预览 — 未接入 node-pty 终端宿主进程。",
+            "Isolated GPUI terminal preview — terminal host is not attached.",
+            "隔离 GPUI 终端预览 — 未接入终端宿主进程。",
         )
         .to_string(),
         t.tr(

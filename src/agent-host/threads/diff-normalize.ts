@@ -14,7 +14,7 @@ export function compactToolContent(
   for (let i = 0; i < content.length; i++) {
     const item = content[i]!
     if (item.type !== 'diff') continue
-    const compacted = compactHostDiff(item, toolKind)
+    const compacted = compactHostDiff(item, { toolKind })
     if (compacted !== item) {
       out ??= [...content]
       out[i] = compacted

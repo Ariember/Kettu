@@ -798,6 +798,7 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
 
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
+  const { testKernelDefines } = await import('../../host-kernel/build.mjs')
   const dir = await mkdtemp(path.join(tmpdir(), 'kettu-live-ssh-runner-'))
   try {
     const entry = path.join(dir, 'entry.ts')
@@ -809,6 +810,7 @@ if (import.meta.main) {
     )
     const { module } = await runnerImport(entry, {
       configFile: false,
+      define: await testKernelDefines(),
       envDir: false,
       resolve: {
         alias: {

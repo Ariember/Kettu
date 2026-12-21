@@ -1,11 +1,9 @@
 // Native host-kernel bridge for cross-platform filesystem watching.
-// Live desktop builds use the bundled Rust watcher via `hostKernel()` and fail
-// loudly if the binding is broken. Daemon, source tests and previews have
-// `nativeHost === false` and stay on Node's `fs.watch`.
+// All builds use the bundled Rust watcher via `hostKernel()` and fail loudly
+// if the binding is broken.
 
-import { watch } from 'node:fs'
 import { resolve } from 'node:path'
-import { hostKernel, nativeHost } from './native-kernel'
+import { hostKernel } from './native-kernel'
 import { pathKey } from './paths'
 
 export interface NativeWatchTarget {
@@ -59,24 +57,12 @@ export interface NativeWatchKernel {
   openWatch(options: NativeWatchOptions): Promise<NativeWatchHandle>
 }
 
-function watchKernel(): NativeWatchKernel {
-  const kernel = hostKernel() as Partial<NativeWatchKernel>
+export function resolveNativeWatchKernel(override?: NativeWatchKernel): NativeWatchKernel {
+  const kernel = override ?? hostKernel()
   if (typeof kernel.openWatch !== 'function') {
     throw new Error('The native host kernel does not expose filesystem watching')
   }
-  return kernel as NativeWatchKernel
-}
-
-/**
- * Returns the native watch kernel when bundled for live desktop execution (or
- * explicitly overridden in tests), and `undefined` in non-native environments.
- */
-export function resolveNativeWatchKernel(
-  override?: NativeWatchKernel,
-): NativeWatchKernel | undefined {
-  if (override) return override
-  if (!nativeHost) return undefined
-  return watchKernel()
+  return kernel
 }
 
 export interface NativeWatchSessionOptions {
@@ -197,7 +183,7 @@ export class NativeWatchSession {
 
 export interface DirectoryWatch {
   /** Native handles attach asynchronously. File scans can wait for the first subscription. */
-  ready?: Promise<void>
+  ready: Promise<void>
   close(): void
 }
 
@@ -220,17 +206,9 @@ export function watchDirectory(
   folder: string,
   changed: DirectoryObserver['changed'],
   failed: DirectoryObserver['failed'],
-  options?: { onReady?: () => void; persistent?: boolean },
+  options?: { onReady?: () => void },
 ): DirectoryWatch {
   const kernel = resolveNativeWatchKernel()
-  if (!kernel) {
-    const handle = watch(folder, { persistent: options?.persistent ?? false }, (_event, name) =>
-      changed(name),
-    )
-    handle.on('error', failed)
-    return handle
-  }
-
   const key = pathKey(resolve(folder), process.platform)
   let group = directories.get(key)
   if (!group) {
@@ -250,8 +228,7 @@ export function watchDirectory(
           fail(new Error(event.message || 'Directory watch failed'))
           return
         }
-        // A missing filename or an incomplete batch must recheck every
-        // tracked file, just like fs.watch's null filename.
+        // A missing filename or an incomplete batch invalidates every tracked file.
         const names =
           event.rescan || event.truncated ? [null] : event.entries.map((e) => e.path || null)
         for (const name of names) {

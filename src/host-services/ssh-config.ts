@@ -3,7 +3,6 @@
 // the address, user, port and jump hosts are what `ssh <alias>` uses. Kettu never writes the
 // config and never opens a key file.
 
-import { execFile } from 'node:child_process'
 import { glob, readFile } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import path from 'node:path'
@@ -15,7 +14,6 @@ import {
   type SshConfigHost,
   type SshConfigHosts,
 } from '@shared/remote/hosts'
-import { hostKernel, nativeHost } from '../agent-host/native-kernel'
 import {
   runNativeBufferedCommand,
   type NativeCommandKernel,
@@ -417,38 +415,24 @@ export type Resolve = (alias: string) => Promise<{ stdout: string } | 'missing' 
 export function createSystemResolve(
   home?: string,
   platform: NodeJS.Platform = process.platform,
-  kernel: NativeCommandKernel | undefined = nativeHost ? hostKernel() : undefined,
+  kernel?: NativeCommandKernel,
 ): Resolve {
   const extra = customSshConfigArgs(home, platform)
   const maxBuffer = 1024 * 1024
   const args = (alias: string): string[] => [...extra, '-G', '--', alias]
-  if (kernel) {
-    return async (alias) => {
-      const result = await runNativeBufferedCommand({
-        kernel,
-        command: 'ssh',
-        args: args(alias),
-        timeoutMs: RESOLVE_TIMEOUT_MS,
-        maxStdoutBytes: maxBuffer,
-        maxStderrBytes: maxBuffer,
-      })
-      if (result.spawnError?.code === 'ENOENT') return 'missing'
-      if (result.code !== 0 || result.truncated) return 'failed'
-      return { stdout: result.stdout.toString('utf8') }
-    }
-  }
-  return (alias) =>
-    new Promise((resolve) => {
-      execFile(
-        'ssh',
-        args(alias),
-        { timeout: RESOLVE_TIMEOUT_MS, windowsHide: true, maxBuffer },
-        (error, stdout) => {
-          if (errorCode(error) === 'ENOENT') resolve('missing')
-          else resolve(error ? 'failed' : { stdout })
-        },
-      )
+  return async (alias) => {
+    const result = await runNativeBufferedCommand({
+      kernel,
+      command: 'ssh',
+      args: args(alias),
+      timeoutMs: RESOLVE_TIMEOUT_MS,
+      maxStdoutBytes: maxBuffer,
+      maxStderrBytes: maxBuffer,
     })
+    if (result.spawnError?.code === 'ENOENT') return 'missing'
+    if (result.code !== 0 || result.truncated || result.timedOut) return 'failed'
+    return { stdout: result.stdout.toString('utf8') }
+  }
 }
 
 /** The system's `ssh -G`, killed once it takes too long. */

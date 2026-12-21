@@ -6,12 +6,10 @@
 // socket path limit) and torn down immediately on session stop, lease revoke, server removal,
 // or master toggle off. On Windows, each command opens its own connection.
 
-import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, rmdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
-import { Duplex } from 'node:stream'
 import { writeLog } from '@shared/log/process-log'
 import {
   classifySshProbeError,
@@ -44,7 +42,6 @@ import {
   sshKnownHostsFile,
 } from '../../host-services/ssh-known-hosts'
 import { writeFileAtomic } from '../../host-services/json-file'
-import { CLOSE_GRACE_MS } from '../../remote-host/limits'
 import {
   lastLines,
   OPTIONS as SSH_BASE_OPTIONS,
@@ -53,7 +50,7 @@ import {
   type SshProgram,
 } from '../../remote-host/ssh'
 import { NativeSshDuplex, normalizeNativeSshSpawnError } from '../../remote-host/native-ssh'
-import { hostKernel, nativeHost, normalizeProcessEnv } from '../native-kernel'
+import { hostKernel, normalizeProcessEnv } from '../native-kernel'
 import { quotePosix } from '../quote'
 import {
   runNativeBufferedCommand,
@@ -62,7 +59,6 @@ import {
   type NativeBufferedCommandResult as RawRunResult,
 } from './native-command'
 import {
-  appendBounded,
   classifyAuthFailureReason,
   classifyUnreachableCause,
   isGitOnlySshBanner,
@@ -868,7 +864,7 @@ export class SystemSshTransport implements SshTransport {
         sessionId: entry.sessionId,
         serverId: entry.serverId,
         openForwardStream: (_srcIp, _srcPort, remoteHost, remotePort, callback) => {
-          if (!this.isEntryActive(entry)) {
+          if (released || !this.isEntryActive(entry)) {
             callback(new Error(`SSH connection to "${options.server.alias}" is closed.`))
             return
           }
@@ -889,87 +885,39 @@ export class SystemSshTransport implements SshTransport {
             '--',
             options.server.alias,
           ]
-          if (nativeHost) {
-            void hostKernel()
-              .spawnSsh(
-                this.program.command,
-                args,
-                normalizeProcessEnv(this.program.env),
-                'managed',
-                4096,
-                MASTER_FD_GRACE_MS,
-              )
-              .then(
-                (handle) => {
-                  if (released || !this.isEntryActive(entry)) {
-                    handle.kill()
-                    callback(new Error('SSH connection closed while opening a forward.'))
-                    return
-                  }
-                  entry.activeChildren.add(handle)
-                  const stream: SshForwardStream = new NativeSshDuplex(handle)
-                  stream.once('close', () => entry.activeChildren.delete(handle))
-                  stream.close = () => {
-                    stream.destroy()
-                  }
-                  callback(undefined, stream)
-                },
-                (error) => callback(normalizeNativeSshSpawnError(error).error),
-              )
+          let kernel: ReturnType<typeof hostKernel>
+          try {
+            kernel = hostKernel()
+          } catch (error) {
+            callback(error instanceof Error ? error : new Error(String(error)))
             return
           }
-          const child = spawn(this.program.command, args, {
-            env: this.program.env ?? process.env,
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-          })
-          entry.activeChildren.add(child)
-          let settled = false
-          let stderr = ''
-          child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-            stderr = (stderr + chunk).slice(-4096)
-          })
-          child.once('error', (err) => {
-            entry.activeChildren.delete(child)
-            if (!settled) {
-              settled = true
-              callback(err)
-            }
-          })
-          child.once('close', () => {
-            entry.activeChildren.delete(child)
-          })
-          child.once('spawn', () => {
-            if (settled) return
-            settled = true
-            const stream = Duplex.from({
-              readable: child.stdout,
-              writable: child.stdin,
-            }) as SshForwardStream
-            stream.close = () => {
-              try {
-                child.stdin.end()
-              } catch {
-                // Ignore stdin close errors.
-              }
-              if (!stream.destroyed) stream.destroy()
-              setTimeout(() => {
-                if (child.exitCode === null && !child.killed) {
-                  try {
-                    child.kill()
-                  } catch {
-                    // Ignore kill errors.
-                  }
+          void kernel
+            .spawnSsh(
+              this.program.command,
+              args,
+              normalizeProcessEnv(this.program.env),
+              'managed',
+              4096,
+              MASTER_FD_GRACE_MS,
+            )
+            .then(
+              (handle) => {
+                if (released || !this.isEntryActive(entry)) {
+                  handle.kill()
+                  callback(new Error('SSH connection closed while opening a forward.'))
+                  return
                 }
-              }, CLOSE_GRACE_MS).unref()
-            }
-            child.stdin.on('error', () => {})
-            child.stdout.on('error', () => {})
-            child.once('close', () => {
-              if (!stream.destroyed) stream.destroy()
-            })
-            callback(undefined, stream)
-          })
+                entry.activeChildren.add(handle)
+                const stream: SshForwardStream = new NativeSshDuplex(handle)
+                stream.once('close', () => entry.activeChildren.delete(handle))
+                stream.close = () => {
+                  stream.destroy()
+                }
+                callback(undefined, stream)
+              },
+              (error) => callback(normalizeNativeSshSpawnError(error).error),
+            )
         },
         isClosed: () => !this.isEntryActive(entry),
         onDisconnect: (listener) => {
@@ -1639,135 +1587,33 @@ export class SystemSshTransport implements SshTransport {
     },
   ): Promise<RawRunResult> {
     if (options.signal?.aborted) return Promise.resolve(skippedCommand('aborted'))
-    if (options.entry && !this.isEntryActive(options.entry)) {
+    const { entry } = options
+    if (entry && !this.isEntryActive(entry)) {
       return Promise.resolve(skippedCommand('teardown'))
     }
 
-    if (nativeHost) {
-      const { entry } = options
-      return runNativeBufferedCommand({
-        command: this.program.command,
-        args,
-        env: this.program.env,
-        timeoutMs: options.timeoutMs,
-        maxStdoutBytes: options.maxStdoutBytes,
-        maxStderrBytes: options.maxStderrBytes,
-        masterFdGraceMs: MASTER_FD_GRACE_MS,
-        signal: options.signal,
-        ...(entry
-          ? {
-              registerActive: (handle) => {
-                if (!this.isEntryActive(entry)) return false
-                entry.activeChildren.add(handle)
-                return true
-              },
-              unregisterActive: (handle) => {
-                entry.activeChildren.delete(handle)
-                return this.teardownKilled.has(handle)
-              },
-            }
-          : {}),
-      })
-    }
-
-    return new Promise((resolve) => {
-      const child = spawn(this.program.command, args, {
-        env: this.program.env ?? process.env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      })
-      options.entry?.activeChildren.add(child)
-
-      const stdoutChunks: Buffer[] = []
-      const stderrChunks: Buffer[] = []
-      let stdoutBytes = 0
-      let stderrBytes = 0
-      let truncated = false
-      let timedOut = false
-      let aborted = false
-      let done = false
-      let exitGraceTimer: NodeJS.Timeout | null = null
-
-      const finish = (
-        code: number | null,
-        signal: NodeJS.Signals | null,
-        spawnError?: NodeJS.ErrnoException,
-      ): void => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        if (exitGraceTimer) clearTimeout(exitGraceTimer)
-        options.signal?.removeEventListener('abort', onAbort)
-        options.entry?.activeChildren.delete(child)
-        resolve({
-          code,
-          signal,
-          stdout: Buffer.concat(stdoutChunks),
-          stderr: Buffer.concat(stderrChunks).toString('utf8'),
-          truncated,
-          timedOut,
-          spawned: !spawnError,
-          aborted,
-          killedByTeardown: this.teardownKilled.has(child),
-          ...(spawnError ? { spawnError } : {}),
-        })
-      }
-
-      const onAbort = (): void => {
-        aborted = true
-        try {
-          child.kill()
-        } catch {
-          // Ignore kill errors.
-        }
-        finish(null, null)
-      }
-
-      const timer = setTimeout(() => {
-        if (done) return
-        timedOut = true
-        try {
-          child.kill()
-        } catch {
-          // Ignore kill errors.
-        }
-      }, options.timeoutMs)
-
-      options.signal?.addEventListener('abort', onAbort, { once: true })
-
-      child.stdin.on('error', () => {})
-      try {
-        child.stdin.end()
-      } catch {
-        // Ignore immediate stdin close errors.
-      }
-
-      child.stdout.on('data', (chunk: Buffer) => {
-        const next = appendBounded(stdoutChunks, stdoutBytes, chunk, options.maxStdoutBytes)
-        stdoutBytes = next.bytes
-        if (next.truncated) truncated = true
-      })
-      child.stderr.on('data', (chunk: Buffer) => {
-        const next = appendBounded(stderrChunks, stderrBytes, chunk, options.maxStderrBytes)
-        stderrBytes = next.bytes
-        if (next.truncated) truncated = true
-      })
-
-      child.once('error', (err: NodeJS.ErrnoException) => {
-        finish(null, null, err)
-      })
-      child.once('close', (code, signal) => {
-        finish(code, signal)
-      })
-      // A ControlPersist master forked by ssh may briefly keep stdio FDs open after the client exits.
-      child.once('exit', (code, signal) => {
-        exitGraceTimer = setTimeout(() => {
-          child.stdout.destroy()
-          child.stderr.destroy()
-          finish(code, signal)
-        }, MASTER_FD_GRACE_MS)
-        exitGraceTimer.unref()
-      })
+    return runNativeBufferedCommand({
+      command: this.program.command,
+      args,
+      env: this.program.env,
+      timeoutMs: options.timeoutMs,
+      maxStdoutBytes: options.maxStdoutBytes,
+      maxStderrBytes: options.maxStderrBytes,
+      masterFdGraceMs: MASTER_FD_GRACE_MS,
+      signal: options.signal,
+      ...(entry
+        ? {
+            registerActive: (handle) => {
+              if (!this.isEntryActive(entry)) return false
+              entry.activeChildren.add(handle)
+              return true
+            },
+            unregisterActive: (handle) => {
+              entry.activeChildren.delete(handle)
+              return this.teardownKilled.has(handle)
+            },
+          }
+        : {}),
     })
   }
 }

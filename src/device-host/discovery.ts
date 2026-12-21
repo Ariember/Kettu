@@ -5,7 +5,13 @@ import { execFile } from 'node:child_process'
 import { access, readlink } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { findCommand, getEnv, isExecutableFile, type Env } from '../agent-host/find-command'
+import {
+  executableProbe,
+  findCommand,
+  getEnv,
+  isExecutableFile,
+  type Env,
+} from '../agent-host/find-command'
 import type { DeviceKind, DevicePlatform, DeviceProblem, DeviceState } from '@shared/device-host'
 import type { Platform } from '@shared/platform'
 import { prepareAdbServer } from './adb-server'
@@ -88,7 +94,7 @@ export async function findTools(env: Env, platform: Platform): Promise<Tools> {
 }
 
 async function findAndroid(env: Env, platform: Platform): Promise<Pick<Tools, 'adb' | 'emulator'>> {
-  const isExecutable = (file: string): Promise<boolean> => isExecutableFile(file, platform)
+  const isExecutable = executableProbe(platform)
   const onPath = (command: string): Promise<string | null> =>
     findCommand(command, { platform, env, isExecutable })
   const adb = (await inSdk(env, platform, 'platform-tools/adb')) ?? (await onPath('adb'))

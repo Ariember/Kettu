@@ -1,9 +1,7 @@
-import { EventEmitter } from 'node:events'
-import type { FSWatcher } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { NativeWatchKernel } from '../native-watch'
 import { createFakeNativeKernel } from '../testing/native-watch'
-import { createGitDirWatchPool, watchGitDir, type GitDirChange, type WatchFn } from './watch'
+import { createGitDirWatchPool, watchGitDir, type GitDirChange } from './watch'
 
 describe('watchGitDir native integration', () => {
   afterEach(() => {
@@ -206,20 +204,9 @@ describe('watchGitDir native integration', () => {
     ).rejects.toThrow('NotFound')
   })
 
-  it('keeps injected WatchFn mocks and pool sharing intact', async () => {
+  it('shares a native watcher across pool owners until the last owner closes', async () => {
     vi.useFakeTimers()
     const fake = createFakeNativeKernel()
-    let mockListener: ((event: string, filename: string | Buffer | null) => void) | null = null
-    let closeCount = 0
-    const mockWatch: WatchFn = (_path, _options, listener) => {
-      mockListener = listener
-      const emitter = new EventEmitter() as FSWatcher
-      emitter.close = () => {
-        closeCount += 1
-      }
-      return emitter
-    }
-
     const pool = createGitDirWatchPool()
     const seenA: Array<GitDirChange | undefined> = []
     const seenB: Array<GitDirChange | undefined> = []
@@ -228,7 +215,6 @@ describe('watchGitDir native integration', () => {
       gitDir: '/repo/.git',
       commonDir: '/repo/.git',
       debounceMs: 10,
-      watch: mockWatch,
       nativeWatch: fake.kernel,
       onChange: (change) => seenA.push(change),
       onError: () => {},
@@ -237,24 +223,30 @@ describe('watchGitDir native integration', () => {
       gitDir: '/repo/.git',
       commonDir: '/repo/.git',
       debounceMs: 10,
-      watch: mockWatch,
       nativeWatch: fake.kernel,
       onChange: (change) => seenB.push(change),
       onError: () => {},
     })
 
-    expect(fake.handles).toHaveLength(0)
+    expect(fake.handles).toHaveLength(1)
     expect(pool.size()).toBe(1)
 
-    mockListener!('change', 'HEAD')
+    fake.handles[0]!.emit({
+      kind: 'change',
+      entries: [{ targetId: 'dir:git', path: 'HEAD' }],
+      truncated: false,
+      rescan: false,
+      fatal: false,
+    })
     await vi.advanceTimersByTimeAsync(15)
     expect(seenA).toEqual([{ refs: true, worktree: true }])
     expect(seenB).toEqual([{ refs: true, worktree: true }])
 
     a.close()
-    expect(closeCount).toBe(0)
+    expect(fake.handles[0]!.closed).toBe(false)
+    expect(pool.size()).toBe(1)
     b.close()
-    expect(closeCount).toBe(1)
+    expect(fake.handles[0]!.closed).toBe(true)
     expect(pool.size()).toBe(0)
   })
 })

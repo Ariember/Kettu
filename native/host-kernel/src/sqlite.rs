@@ -11,8 +11,9 @@ use napi::bindgen_prelude::{
 };
 use napi_derive::napi;
 use rusqlite::config::DbConfig;
+use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::{Value as SqlValue, ValueRef};
-use rusqlite::{CachedStatement, Connection, OpenFlags, Row, Rows, Statement};
+use rusqlite::{Batch, CachedStatement, Connection, OpenFlags, Row, Rows, Statement};
 
 const STATEMENT_CACHE_CAPACITY: usize = 256;
 const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
@@ -232,10 +233,25 @@ fn read_row<'env>(
     Ok((obj, bytes))
 }
 
-fn run(conn: &Connection, sql: &str, params: &[SqlValue]) -> rusqlite::Result<(u64, i64)> {
-    let mut stmt = prepare_bound(conn, sql, params)?;
+fn drain(stmt: &mut Statement<'_>) -> rusqlite::Result<()> {
     let mut rows = stmt.raw_query();
     while rows.next()?.is_some() {}
+    Ok(())
+}
+
+fn exec_batch(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
+    // execute_batch steps each statement only once. Some pragmas, notably
+    // incremental_vacuum, perform work on every subsequent step.
+    let mut batch = Batch::new(conn, sql);
+    while let Some(mut stmt) = batch.next()? {
+        drain(&mut stmt)?;
+    }
+    Ok(())
+}
+
+fn run(conn: &Connection, sql: &str, params: &[SqlValue]) -> rusqlite::Result<(u64, i64)> {
+    let mut stmt = prepare_bound(conn, sql, params)?;
+    drain(&mut stmt)?;
     Ok((conn.changes(), conn.last_insert_rowid()))
 }
 
@@ -301,9 +317,7 @@ impl NativeSqliteDatabase {
 
     #[napi]
     pub fn exec(&self, env: &Env, sql: String) -> Result<()> {
-        self.connection()?
-            .execute_batch(&sql)
-            .map_err(|err| sqlite_error(env, err))
+        exec_batch(self.connection()?, &sql).map_err(|err| sqlite_error(env, err))
     }
 
     #[napi]
@@ -456,7 +470,31 @@ mod tests {
     }
 
     #[test]
+    fn batch_finishes_vacuum_before_running_the_next_statement() {
+        let conn = Connection::open_in_memory().unwrap();
+        exec_batch(
+            &conn,
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             CREATE TABLE data(payload BLOB);
+             INSERT INTO data VALUES(zeroblob(262144));
+             DELETE FROM data;",
+        )
+        .unwrap();
+        let free_pages = || {
+            conn.query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = free_pages();
+        assert!(before > 4);
+        exec_batch(
+            &conn,
+            "PRAGMA incremental_vacuum(4); PRAGMA incremental_vacuum(1);",
+        )
+        .unwrap();
+        assert_eq!(free_pages(), before - 5);
+    }
 
+    #[test]
     fn supports_strict_types_transactions_wal_readonly_and_fts5_trigram() {
         let path = unique_db_path("features");
         let path_str = path.to_string_lossy();

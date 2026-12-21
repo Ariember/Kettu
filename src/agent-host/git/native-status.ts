@@ -1,30 +1,14 @@
-// Native host-kernel bridge for git status porcelain v2 parsing, with JS fallback
-// when running outside a native desktop bundle.
+// Native host-kernel bridge for git status porcelain v2 parsing.
 
 import type { ChangedFile } from '@shared/git'
-import { hostKernel, nativeHost, nativeTask } from '../native-kernel'
-import {
-  foldGitPath,
-  parseNumstat,
-  parsePorcelainFiles,
-  parsePorcelainStatus,
-  parsePorcelainEntries,
-  parsePorcelainStatusSnapshot,
-  withLineCounts,
-  type PorcelainFiles,
-  type PorcelainStatusSnapshot,
-} from './parse'
+import { hostKernel, nativeTask } from '../native-kernel'
+import { foldGitPath, type PorcelainFiles, type PorcelainStatusSnapshot } from './parse'
 
 type StatusSummary = Pick<PorcelainStatusSnapshot, 'status' | 'changedCount'>
 
 // A repository list has no need for the full tracked records or stat paths.
 export async function parseStatusSummary(output: string): Promise<StatusSummary> {
-  if (nativeHost) return hostKernel().parseStatus(output)
-  const { paths, untrackedPaths, folders } = parsePorcelainEntries(output)
-  return {
-    status: parsePorcelainStatus(output),
-    changedCount: paths.length + untrackedPaths.length + folders.length,
-  }
+  return hostKernel().parseStatus(output)
 }
 
 interface NativeChangesOutput {
@@ -44,20 +28,18 @@ export interface ParseChangesOptions {
 
 /**
  * Parses `git status --porcelain=v2 --branch -z` into status counts and fingerprint inputs
- * in a single pass, offloading to the native host kernel when bundled.
+ * in a single pass via the native host kernel.
  */
 export async function parseStatusSnapshot(
   porcelain: string,
   fingerprintLimit: number,
 ): Promise<PorcelainStatusSnapshot> {
-  return nativeHost
-    ? hostKernel().parseStatus(porcelain, fingerprintLimit)
-    : parsePorcelainStatusSnapshot(porcelain, fingerprintLimit)
+  return hostKernel().parseStatus(porcelain, fingerprintLimit)
 }
 
 /**
  * Parses `git status --porcelain=v2 -z` and optional `git diff --numstat -z` output,
- * applying any entry limit and line-count merge in the native host kernel when bundled.
+ * applying any entry limit and line-count merge in the native host kernel.
  */
 export async function parseChangesSnapshot(
   porcelain: string,
@@ -65,26 +47,13 @@ export async function parseChangesSnapshot(
 ): Promise<PorcelainFiles> {
   const { limit, numstat } = options
   const nativeLimit = limit !== null && Number.isInteger(limit) && limit >= 0 ? limit : null
-  const native = nativeTask<NativeChangesOutput>(
+  const parsed = await nativeTask<NativeChangesOutput>(
     'git.parseChanges',
     { limit: nativeLimit, numstat },
     porcelain,
   )
-  if (native !== undefined) {
-    const parsed = await native
-    const files =
-      limit !== null && nativeLimit === null ? parsed.files.slice(0, limit) : parsed.files
-    return materializeChanges(parsed, files)
-  }
-  const { files, submodules, stagedDeletedWithUntracked, stagedDeletedUntrackedCandidates } =
-    parsePorcelainFiles(porcelain)
-  const listed = limit === null ? files : files.slice(0, limit)
-  return {
-    files: numstat !== null ? withLineCounts(listed, parseNumstat(numstat)) : listed,
-    submodules,
-    stagedDeletedWithUntracked,
-    stagedDeletedUntrackedCandidates,
-  }
+  const files = limit !== null && nativeLimit === null ? parsed.files.slice(0, limit) : parsed.files
+  return materializeChanges(parsed, files)
 }
 
 function materializeChanges(raw: NativeChangesOutput, files: ChangedFile[]): PorcelainFiles {

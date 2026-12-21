@@ -3365,7 +3365,7 @@ export class AgentManager {
       ? await findCommand(program.program, {
           platform,
           env,
-          isExecutable: (file) => isExecutableFile(file, platform),
+          isExecutable: executableProbe(platform),
         })
       : null
     const run = await runProgram({
@@ -4377,7 +4377,7 @@ export class AgentManager {
         ? await findCommand('brew', {
             platform,
             env,
-            isExecutable: (file) => isExecutableFile(file, platform),
+            isExecutable: executableProbe(platform),
           })
         : null
     const ownPackage = launch.kind === 'package' && !this.targeted(h) && !!npm
@@ -4935,7 +4935,7 @@ export class AgentManager {
         platform,
         env: this.deps.env.agentEnv(),
         npm: this.deps.env.nodeProbe().npmPath,
-        isExecutable: (file) => isExecutableFile(file, platform),
+        isExecutable: executableProbe(platform),
         program: mine.path,
         npmPrefix: method === 'npm' ? (global?.dir ?? null) : null,
         globalDir: method === 'pnpm' || method === 'yarn' ? (global?.dir ?? null) : null,
@@ -5045,7 +5045,7 @@ export class AgentManager {
         ? findCommand('uvx', {
             platform,
             env,
-            isExecutable: (file) => isExecutableFile(file, platform),
+            isExecutable: executableProbe(platform),
           })
         : null,
     ])
@@ -5119,7 +5119,7 @@ export class AgentManager {
     const uvx = await findCommand('uvx', {
       platform,
       env,
-      isExecutable: (file) => isExecutableFile(file, platform),
+      isExecutable: executableProbe(platform),
     })
     if (!uvx) {
       throw new HostError(

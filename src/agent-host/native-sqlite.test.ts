@@ -1,13 +1,13 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { SQLInputValue } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   openSqlite,
   wrapNativeDatabase,
   type NativeSqliteCursorHandle,
   type NativeSqliteDatabaseHandle,
+  type SqliteInputValue,
   type SqliteRow,
 } from './native-sqlite'
 import { transaction } from './sqlite'
@@ -28,7 +28,7 @@ describe('wrapNativeDatabase', () => {
   it('streams bounded cursor batches, resets batch size on interleaved ops, and closes early', () => {
     const pulls: number[] = []
     const prepared: string[] = []
-    const boundParams: SQLInputValue[][] = []
+    const boundParams: SqliteInputValue[][] = []
     let cursorCloses = 0
     let cursorOpenCount = 0
 
@@ -154,9 +154,9 @@ describe('wrapNativeDatabase', () => {
   })
 })
 
-describe('openSqlite non-native compatibility', () => {
+describe('openSqlite', () => {
   it('supports WAL, transactions, readOnly, BigInt, blobs, and errcodes', () => {
-    const file = tempFile('compat.db')
+    const file = tempFile('native.db')
     const db = openSqlite(file)
     db.exec(`
       PRAGMA journal_mode = WAL;

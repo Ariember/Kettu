@@ -53,7 +53,6 @@ import {
   ProjectRepositoryIndex,
   type ProjectScan,
   type ScanRequest,
-  type WatchFolder,
 } from './project-repositories'
 import { detectProjectIcons, prepareProjectIconImage, ProjectIconCache } from './project-icons'
 import type { JsonFile, ProjectRecord, ProjectsFile } from './storage'
@@ -71,8 +70,6 @@ export interface ProjectsDeps {
   isDirectory?: (value: string) => Promise<boolean>
   /** Runs git, to leave out the found repositories a project's own repository ignores. */
   exec?: Exec
-  /** Replaces the folder watching that keeps the found repositories current, for tests. */
-  watchFolder?: WatchFolder
   rescanDebounceMs?: number
 }
 
@@ -164,7 +161,6 @@ export class Projects {
     this.repositories = new ProjectRepositoryIndex({
       platform: deps.platform,
       exec: deps.exec,
-      watch: deps.watchFolder,
       debounceMs: deps.rescanDebounceMs,
       realpath: this.realpath,
       isDirectory: this.isDirectory,

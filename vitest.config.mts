@@ -1,9 +1,11 @@
 import { resolve } from 'node:path'
 import { defineConfig } from 'vitest/config'
+import { testKernelDefines } from './native/host-kernel/build.mjs'
 import { pageRuntime } from './tools/build/page-runtime.ts'
 import { INTEGRATION_TESTS, ISOLATED_UNIT_TESTS } from './tools/testing/projects.mjs'
 
 export default defineConfig({
+  define: await testKernelDefines(),
   plugins: [pageRuntime(resolve('src/shared/artifact-runtime/runtime.ts'))],
   resolve: { alias: { '@shared': resolve('src/shared') } },
   test: {

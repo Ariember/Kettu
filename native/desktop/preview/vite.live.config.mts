@@ -23,8 +23,9 @@ export default defineConfig(({ mode }) => {
     envDir: false,
     logLevel: 'silent',
     define: {
-      __KETTU_HOST_KERNEL__: 'true',
-      __KETTU_DEV_KERNEL__: JSON.stringify(!packaged && process.platform === 'win32'),
+      __KETTU_KERNEL_FILE__: JSON.stringify(
+        !packaged && process.platform === 'win32' ? 'kettu-host.cjs' : 'kettu-host.node',
+      ),
       __KETTU_GPUI_PACKAGED__: JSON.stringify(packaged),
       __KETTU_GPUI_WEB_DEV_ROOT__: JSON.stringify(
         packaged ? null : resolve(root, 'out/desktop-web'),
@@ -37,7 +38,7 @@ export default defineConfig(({ mode }) => {
         name: 'kettu:live-local-only',
         enforce: 'pre',
         resolveId(id) {
-          if (/^(electron|vitest|node-pty)(\/|$)/.test(id))
+          if (/^(electron|vitest|node-pty|@xterm\/xterm)(\/|$)/.test(id))
             this.error('Unsupported live dependency')
         },
         moduleParsed({ id }) {

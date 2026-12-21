@@ -44,6 +44,7 @@ import type {
 import { HostError } from '../errors'
 import { t } from '../i18n'
 import { logText } from '../localized-error'
+import type { NativeWatchKernel } from '../native-watch'
 import { readBranches, readRemoteBranches, readRemotes, remotesFromConfigEntries } from './branches'
 import { createCoalescer, type Coalescer } from './coalesce'
 import { readCommitContext } from './commit-context'
@@ -112,12 +113,12 @@ import {
   type InferredUpstream,
   type RepoCache,
 } from './status'
-import { createGitDirWatchPool, type GitDirChange, type GitDirWatch, type WatchFn } from './watch'
+import { createGitDirWatchPool, type GitDirChange, type GitDirWatch } from './watch'
 
 export interface GitServiceOptions {
   /** Replaces the process runner. */
   exec?: Exec
-  watch?: WatchFn
+  nativeWatch?: NativeWatchKernel
   debounceMs?: number
   editDebounceMs?: number
   now?: () => number
@@ -1301,7 +1302,7 @@ export function createGitService(
         gitDir,
         commonDir,
         debounceMs: options.debounceMs,
-        watch: options.watch,
+        nativeWatch: options.nativeWatch,
         onDirty: (change) => applyWatcherDirty(state, change),
         onChange: () => scheduleWatcherRefresh(state),
         onError: (error) =>

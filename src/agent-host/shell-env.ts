@@ -15,14 +15,7 @@ import {
   type ProxySettings,
 } from '@shared/settings'
 import type { AgentId } from '@shared/thread'
-import {
-  deleteEnv,
-  findCommand,
-  getEnv,
-  isExecutableFile,
-  pathEntries,
-  type Env,
-} from './find-command'
+import { deleteEnv, findCommand, getEnv, pathEntries, pathProbe, type Env } from './find-command'
 import { t, translate, type HostMessage } from './i18n'
 import { runTool } from './process-tree'
 import {
@@ -646,7 +639,7 @@ export interface NodeProbe {
 
 /** Finds `node` and `npm` and asks `node --version`, with the agent environment. */
 export async function probeNode(env: Env, platform: Platform): Promise<NodeProbe> {
-  const lookup = { platform, env, isExecutable: (file: string) => isExecutableFile(file, platform) }
+  const lookup = { platform, env, isExecutable: pathProbe(env, platform) }
   const [nodePath, npmPath] = await Promise.all([
     findCommand('node', lookup),
     findCommand('npm', lookup),

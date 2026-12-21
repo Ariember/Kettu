@@ -14,6 +14,7 @@ import {
 } from '@shared/terminal-agent'
 import { terminalName, type TerminalInfo } from '@shared/terminal-host'
 import { version } from '../../../package.json'
+import { loadNativePty } from '../../../src/terminal-host/native-pty'
 import { ProjectRegistry } from '../../../src/terminal-host/projects'
 import type { PtySpawn, TerminalManager } from '../../../src/terminal-host/terminals'
 import type { ServiceContext } from './live-services'
@@ -37,9 +38,9 @@ import {
 import {
   activeWorkspaceOf,
   checkTerminalFields,
+  createTerminalScreen,
   displayTerminalScreen,
   invalidTerminalRequest,
-  loadTerminalScreenFactory,
   localTerminalSummary,
   parseScrollLines,
   parseSearchParams,
@@ -125,8 +126,8 @@ export class TerminalService {
     private readonly shellPath: () => string | null = () => null,
   ) {}
 
-  protected async loadPty(): Promise<PtySpawn> {
-    return (await import('./live-terminal-native')).spawnNativePty
+  protected loadPty(): Promise<PtySpawn> {
+    return loadNativePty()
   }
 
   protected now(): number {
@@ -349,14 +350,11 @@ export class TerminalService {
     latestInfo: () => TerminalInfo | null
   }> {
     const platform = this.platform()
-    const [createScreen, { TerminalManager }] = await Promise.all([
-      loadTerminalScreenFactory(),
-      import('../../../src/terminal-host/terminals'),
-    ])
+    const { TerminalManager } = await import('../../../src/terminal-host/terminals')
     if (this.closed || !this.opening.has(scope)) throw new PreviewError('session_closed')
     const projects = new ProjectRegistry(platform)
     projects.set([scope.workspace])
-    const screen = createScreen(dimensions.cols, dimensions.rows)
+    const screen = createTerminalScreen(dimensions.cols, dimensions.rows)
     // Each manager has exactly one registered root. An in-flight create for
     // another project cannot change its project registry or inherit its port.
     let createdTab: Tab | undefined

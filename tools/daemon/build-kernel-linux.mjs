@@ -1,22 +1,21 @@
 // @ts-check
-// Rebuilds node-pty's Linux native addon (`pty.node`) inside an AlmaLinux 8 (glibc 2.28) container
-// against the pinned Node.js release headers so the packaged daemon and Linux AppImage satisfy
-// install.sh's `glibc >= 2.28` contract (Ubuntu 20.04/22.04/24.04, WSL2, Debian 10+, RHEL 8+).
+// Build the daemon's Rust kernel against AlmaLinux 8 and load it with the pinned Node release.
+// This keeps install.sh's glibc 2.28 baseline on both Linux architectures.
 //
-//   node tools/daemon/build-pty-linux.mjs [--arch x64|arm64] [--image almalinux:8]
-//     [--node <folder>] [--node-out <folder>] [--out <pty.node>]
+//   node tools/daemon/build-kernel-linux.mjs [--arch x64|arm64] [--image almalinux:8]
+//     [--node <folder>] [--node-out <folder>] [--out <kettu-host.node>]
 
-import { spawn } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
-import { copyFile, cp, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
-import { createRequire } from 'node:module'
+import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseArgs } from 'node:util'
+import { parseArgs, promisify } from 'node:util'
 import { downloadNode } from './package.mjs'
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
+const run = promisify(execFile)
 
 export const DEFAULT_IMAGE = 'almalinux:8'
 export const MAX_GLIBC_VERSION = /** @type {const} */ ([2, 28])
@@ -31,7 +30,7 @@ export const MAX_GLIBCXX_VERSION = /** @type {const} */ ([3, 4, 25])
 export function dockerPlatformForArch(arch) {
   if (arch === 'x64') return 'linux/amd64'
   if (arch === 'arm64') return 'linux/arm64'
-  throw new Error(`Unsupported Linux architecture for node-pty build: ${arch}`)
+  throw new Error(`Unsupported Linux architecture for the Rust kernel: ${arch}`)
 }
 
 /**
@@ -90,7 +89,9 @@ export function verifyElfSymbolVersions(readelfOutput, limits = {}) {
   const maxGlibcxxLimit = limits.maxGlibcxx ?? MAX_GLIBCXX_VERSION
   const { glibc, glibcxx } = parseElfSymbolVersions(readelfOutput)
   if (glibc.length === 0) {
-    throw new Error('Could not find any GLIBC symbol versions in readelf output for pty.node')
+    throw new Error(
+      'Could not find any GLIBC symbol versions in readelf output for kettu-host.node',
+    )
   }
   const badGlibc = glibc.filter(
     (version) => compareVersionTuples(version.split('.').map(Number), maxGlibcLimit) > 0,
@@ -103,7 +104,9 @@ export function verifyElfSymbolVersions(readelfOutput, limits = {}) {
       ...badGlibc.map((v) => `GLIBC_${v} (max GLIBC_${maxGlibcLimit.join('.')})`),
       ...badGlibcxx.map((v) => `GLIBCXX_${v} (max GLIBCXX_${maxGlibcxxLimit.join('.')})`),
     ]
-    throw new Error(`pty.node requires incompatible Linux symbol versions: ${problems.join(', ')}`)
+    throw new Error(
+      `kettu-host.node requires incompatible Linux symbol versions: ${problems.join(', ')}`,
+    )
   }
   return {
     maxGlibc: glibc[glibc.length - 1] ?? '',
@@ -130,7 +133,8 @@ function runInherit(file, args) {
 }
 
 /**
- * Rebuilds Linux `pty.node` inside a glibc 2.28 container and verifies its ELF ABI versions.
+ * Build with the crate's pinned toolchain and vendored dependencies. The container
+ * never needs the checkout, the runner's Cargo home or any registry credentials.
  *
  * @param {{
  *   root?: string,
@@ -141,7 +145,7 @@ function runInherit(file, args) {
  *   out?: string | null,
  * }} [options]
  */
-export async function buildLinuxPty({
+export async function buildLinuxKernel({
   root = ROOT,
   arch = process.arch,
   image = DEFAULT_IMAGE,
@@ -150,15 +154,14 @@ export async function buildLinuxPty({
   out = null,
 } = {}) {
   const dockerPlatform = dockerPlatformForArch(arch)
-  const rootRequire = createRequire(path.join(root, 'package.json'))
-  const nodePtyDir = realpathSync(path.dirname(rootRequire.resolve('node-pty/package.json')))
-  const ptyRequire = createRequire(path.join(nodePtyDir, 'package.json'))
-  const nodeAddonApiDir = realpathSync(
-    path.dirname(ptyRequire.resolve('node-addon-api/package.json')),
-  )
-  const targetPath = out ?? path.join(nodePtyDir, 'build', 'Release', 'pty.node')
+  if (process.platform !== 'linux' || arch !== process.arch) {
+    throw new Error('Build the daemon kernel on a Linux runner of the target architecture')
+  }
+  const crate = path.join(root, 'native', 'host-kernel')
+  const { stdout } = await run('rustc', ['--print', 'sysroot'], { cwd: crate })
+  const targetPath = out ?? path.join(root, 'out', 'daemon', 'kettu-host.node')
 
-  const stage = await mkdtemp(path.join(os.tmpdir(), 'kettu-pty-linux-'))
+  const stage = await mkdtemp(path.join(os.tmpdir(), 'kettu-kernel-linux-'))
   try {
     let nodeDir = node
     if (!nodeDir) {
@@ -167,8 +170,7 @@ export async function buildLinuxPty({
       const downloaded = await downloadNode('linux', arch, stage)
       if (nodeOut) {
         const resolvedOut = path.resolve(nodeOut)
-        await rm(resolvedOut, { recursive: true, force: true })
-        await cp(downloaded, resolvedOut, { recursive: true })
+        await cp(downloaded, resolvedOut, { recursive: true, force: false, errorOnExist: true })
         nodeDir = resolvedOut
       } else {
         nodeDir = downloaded
@@ -177,40 +179,33 @@ export async function buildLinuxPty({
     if (!existsSync(path.join(nodeDir, 'bin', 'node'))) {
       throw new Error(`Node.js binary is missing in ${nodeDir}`)
     }
-    if (!existsSync(path.join(nodeDir, 'include', 'node', 'node_api.h'))) {
-      throw new Error(`Node-API headers are missing in ${nodeDir}`)
-    }
-
     const srcStage = path.join(stage, 'src')
     const outStage = path.join(stage, 'out')
-    await mkdir(path.join(srcStage, 'node_modules'), { recursive: true })
+    await mkdir(path.join(srcStage, '.cargo'), { recursive: true })
     await mkdir(outStage, { recursive: true })
-    for (const file of ['package.json', 'binding.gyp']) {
-      await copyFile(path.join(nodePtyDir, file), path.join(srcStage, file))
+    for (const file of [
+      'Cargo.toml',
+      'Cargo.lock',
+      'rust-toolchain.toml',
+      'build.rs',
+      'build.mjs',
+      'LICENSE-Pinara',
+      'src',
+    ]) {
+      await cp(path.join(crate, file), path.join(srcStage, file), { recursive: true })
     }
-    await cp(path.join(nodePtyDir, 'src'), path.join(srcStage, 'src'), { recursive: true })
-    await cp(nodeAddonApiDir, path.join(srcStage, 'node_modules', 'node-addon-api'), {
-      recursive: true,
-      dereference: true,
-    })
+    const vendor = await run('cargo', ['vendor', '--locked', 'vendor'], { cwd: srcStage })
+    await writeFile(path.join(srcStage, '.cargo', 'config.toml'), vendor.stdout)
 
     const containerScript = [
       'set -euo pipefail',
-      // Node 24's common.gypi passes -std=gnu++20, which AlmaLinux 8's stock GCC 8.5 rejects.
-      // gcc-toolset-12 matches Node 24's own RHEL 8 toolchain: supports gnu++20 while linking
-      // dynamically only against system glibc 2.28 and GLIBCXX_3.4.25 (via libstdc++_nonshared.a).
-      'dnf install -y --setopt=install_weak_deps=False gcc-toolset-12-gcc-c++ gcc-toolset-12-runtime make python3.11 binutils',
-      'set +u; source /opt/rh/gcc-toolset-12/enable; set -u',
-      'export PATH="/node/bin:$PATH"',
-      'export CC=/opt/rh/gcc-toolset-12/root/usr/bin/gcc CXX=/opt/rh/gcc-toolset-12/root/usr/bin/g++',
-      'cp -a /src /tmp/node-pty',
-      'cd /tmp/node-pty',
-      'PYTHON="$(command -v python3.11 || command -v python3.12 || command -v python3)"',
-      'HOME=/tmp PYTHON="$PYTHON" /node/bin/node /node/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js rebuild --nodedir=/node --release',
-      'readelf --version-info --wide build/Release/pty.node > /out/pty.version-info.txt',
-      "/node/bin/node -e \"const pty = require('./build/Release/pty.node'); if (typeof pty.fork !== 'function') throw new Error('pty.fork missing')\"",
-      'cp build/Release/pty.node /out/pty.node',
-      'if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then chown "$HOST_UID:$HOST_GID" /out/pty.node /out/pty.version-info.txt; fi',
+      'dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make binutils',
+      'export PATH="/rust/bin:/node/bin:$PATH" CARGO_TARGET_DIR=/tmp/target CARGO_NET_OFFLINE=true',
+      'cd /src',
+      `node --input-type=module -e "import { buildHostKernel } from './build.mjs'; await buildHostKernel('/out')"`,
+      'readelf --version-info --wide /out/kettu-host.node > /out/version-info.txt',
+      `node -e "const kernel = require('/out/kettu-host.node'); for (const name of ['spawnPty', 'NativeSqliteDatabase', 'openWatch', 'spawnSsh']) if (typeof kernel[name] !== 'function') throw new Error(name + ' missing')"`,
+      'chown "$HOST_UID:$HOST_GID" /out/*',
     ].join('\n')
 
     const uid = typeof process.getuid === 'function' ? String(process.getuid()) : ''
@@ -222,6 +217,8 @@ export async function buildLinuxPty({
       dockerPlatform,
       '-v',
       `${srcStage}:/src:ro`,
+      '-v',
+      `${stdout.trim()}:/rust:ro`,
       '-v',
       `${path.resolve(nodeDir)}:/node:ro`,
       '-v',
@@ -236,10 +233,10 @@ export async function buildLinuxPty({
     ]
     await runInherit('docker', dockerArgs)
 
-    const versionInfo = await readFile(path.join(outStage, 'pty.version-info.txt'), 'utf8')
+    const versionInfo = await readFile(path.join(outStage, 'version-info.txt'), 'utf8')
     const verified = verifyElfSymbolVersions(versionInfo)
     await mkdir(path.dirname(targetPath), { recursive: true })
-    await copyFile(path.join(outStage, 'pty.node'), targetPath)
+    await copyFile(path.join(outStage, 'kettu-host.node'), targetPath)
     return { targetPath, nodeDir, ...verified }
   } finally {
     await rm(stage, { recursive: true, force: true })
@@ -256,7 +253,7 @@ if (import.meta.main) {
       out: { type: 'string' },
     },
   })
-  const result = await buildLinuxPty({
+  const result = await buildLinuxKernel({
     arch: values.arch ?? process.arch,
     image: values.image ?? DEFAULT_IMAGE,
     node: values.node ? path.resolve(values.node) : null,
@@ -264,6 +261,6 @@ if (import.meta.main) {
     out: values.out ? path.resolve(values.out) : null,
   })
   console.log(
-    `Built Linux pty.node at ${result.targetPath} (max GLIBC_${result.maxGlibc}${result.maxGlibcxx ? `, max GLIBCXX_${result.maxGlibcxx}` : ''})`,
+    `Built Linux kettu-host.node at ${result.targetPath} (max GLIBC_${result.maxGlibc}${result.maxGlibcxx ? `, max GLIBCXX_${result.maxGlibcxx}` : ''})`,
   )
 }

@@ -1,4 +1,4 @@
-//! Lossless structured diff kernel ported from `src/shared/diff-hunks.ts`.
+//! Lossless structured diff kernel for live and persisted edits.
 //!
 //! Provides bounded Myers shortest-edit-script line diffing, adaptive unique-context
 //! hunk compaction, and single-pass atomic reverse hunk application.
@@ -49,6 +49,7 @@ pub struct MyersDiffOptions {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[napi_derive::napi(object)]
 pub struct CompactDiffOptions {
     #[serde(default)]
     pub max_lines: Option<f64>,

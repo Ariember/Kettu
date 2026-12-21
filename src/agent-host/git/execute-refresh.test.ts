@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
-import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
+import { createFakeNativeKernel } from '../testing/native-watch'
 import type { GitEventDraft } from './api'
 import { canToolProduceGitEvent, commandCanProduceGitEvent } from './events'
 import type { Exec, ExecResult } from './exec'
@@ -11,7 +11,6 @@ import {
   FINGERPRINT_STAT_CONCURRENCY,
   readStatus,
 } from './status'
-import type { WatchFn } from './watch'
 
 const OID_1 = '1'.repeat(40)
 const OID_2 = '2'.repeat(40)
@@ -21,21 +20,6 @@ const PR_URL = 'https://github.com/KettuAI/Kettu/pull/5435'
 
 function ok(stdout = ''): ExecResult {
   return { code: 0, stdout, stderr: '', failure: null, message: '' }
-}
-
-function createFakeWatch(): WatchFn {
-  return () => {
-    const emitter = new EventEmitter()
-    return Object.assign(emitter, {
-      close() {},
-      ref() {
-        return this
-      },
-      unref() {
-        return this
-      },
-    }) as unknown as ReturnType<WatchFn>
-  }
 }
 
 function createMockGitRepo(initial?: {
@@ -414,7 +398,12 @@ describe('GitService execute refresh throttling and session event preservation',
     let clock = 1_700_000_000_000
     const service = createGitService(
       { env: {}, log: () => {} },
-      { exec: repo.exec, watch: createFakeWatch(), editDebounceMs: 40, now: () => clock },
+      {
+        exec: repo.exec,
+        nativeWatch: createFakeNativeKernel().kernel,
+        editDebounceMs: 40,
+        now: () => clock,
+      },
     )
 
     service.retain(REPO, 'port-1')

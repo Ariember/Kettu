@@ -3,15 +3,9 @@
 // compacted diff via reverse-patch equivalence before writing, persists a resumable cursor in
 // `maintenance_state`, and reclaims freed pages via `PRAGMA incremental_vacuum(500)`.
 
-import {
-  applyReverseHunks,
-  COMPACT_DIFF_THRESHOLD,
-  compactDiffItem,
-  hunksOfDiff,
-  type CompactDiffOptions,
-} from '@shared/diff-hunks'
+import { applyReverseHunks, hunksOfDiff } from '@shared/diff-hunks'
 import { isToolContent } from '@shared/thread'
-import { compactHostDiff } from './native-diff'
+import { COMPACT_DIFF_THRESHOLD, compactHostDiff, type CompactDiffOptions } from './native-diff'
 import type { CompressibleEntryKind, ThreadDb, ThreadDbLog } from './db'
 
 /** Key under `maintenance_state` tracking the one-shot incremental diff compaction pass. */
@@ -39,7 +33,6 @@ export interface DiffCompactorOptions {
   batchSize?: number
   /** Maximum pages reclaimed per `PRAGMA incremental_vacuum(N)` step. */
   vacuumPages?: number
-  /** Optional compaction overrides (mainly for tests). */
   compactOptions?: CompactDiffOptions
   /** Called once compaction reaches `done` (or finds nothing to do); for tests. */
   onIdle?: () => void
@@ -200,9 +193,7 @@ export function compactStoredToolEntry(
   let changed = false
   const nextContent = record.content.map((item: unknown) => {
     if (!isToolContent(item) || item.type !== 'diff') return item
-    const compacted = options
-      ? compactDiffItem(item, { ...options, toolKind })
-      : compactHostDiff(item, toolKind)
+    const compacted = compactHostDiff(item, { toolKind, options })
     if (compacted === item) return item
     if (!isToolContent(compacted) || compacted.type !== 'diff') return item
     const hunks = hunksOfDiff(compacted)

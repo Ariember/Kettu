@@ -1,7 +1,6 @@
 // The page runtime's tables in the thread database: each version's declaration, each artifact's
 // data and the user's consents. Runs in the thread worker, inside ThreadDb's error handling.
 
-import type { SQLInputValue, SQLOutputValue } from 'node:sqlite'
 import { RUNTIME_VERSION } from '@shared/artifact-capabilities'
 import type { ArtifactState } from '@shared/artifacts'
 import type {
@@ -12,7 +11,12 @@ import type {
   RuntimeCall,
   RuntimeCalls,
 } from '../artifacts/runtime/calls'
-import type { SqliteDatabase, SqliteStatement } from '../native-sqlite'
+import type {
+  SqliteDatabase,
+  SqliteInputValue,
+  SqliteOutputValue,
+  SqliteStatement,
+} from '../native-sqlite'
 import type { ThreadErrorCode } from './protocol'
 
 // Every version written since has a declaration; one without declares nothing and was written
@@ -50,7 +54,7 @@ export const RUNTIME_TABLES = `
   ) STRICT, WITHOUT ROWID;
 `
 
-type Row = Record<string, SQLOutputValue>
+type Row = Record<string, SqliteOutputValue>
 
 /** How a call fails: the same errors ThreadDb throws, with the state a conflict found. */
 export type RuntimeFail = (message: string, code: ThreadErrorCode, data?: ArtifactState) => Error
@@ -144,7 +148,7 @@ function jsonPath(field: string): string {
     .join('')}`
 }
 
-function bound(value: DataFilter['value']): SQLInputValue {
+function bound(value: DataFilter['value']): SqliteInputValue {
   if (typeof value === 'boolean') return value ? 1 : 0
   return value
 }
@@ -285,7 +289,7 @@ function dataDelete(
 function dataQuery(ctx: RuntimeContext, params: RuntimeCalls['dataQuery']['params']): DataDoc[] {
   artifactIn(ctx, params.id, params.project, true, params.accountId ?? null)
   const clauses = ['artifact_id = ?', 'collection = ?']
-  const values: SQLInputValue[] = [params.id, params.collection]
+  const values: SqliteInputValue[] = [params.id, params.collection]
   for (const filter of params.where) {
     const field = 'json_extract(json, ?)'
     values.push(jsonPath(filter.field))

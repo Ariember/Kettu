@@ -1,6 +1,4 @@
-// 无损结构化 Diff 纯函数内核：有界 Myers 行差分、自适应唯一上下文归一化、
-// 单趟原子反向补丁、@pierre/diffs 兼容 unified patch 生成与旧端降级展开。
-// 零外部依赖，供 agent-host、renderer 与协议层共用。
+// Shared line diffs, patch rendering, independent reverse checks and protocol adapters.
 
 import type {
   DiffContent,
@@ -15,20 +13,11 @@ import type {
   ToolEntry,
 } from './thread'
 
-/** 触发结构化归一化的默认 `oldText.length + newText.length` 字符阈值（16 KiB）。 */
-export const COMPACT_DIFF_THRESHOLD = 16 * 1024
-
-/** 压缩收益门禁比例：归一化后总字符数必须严格小于原体积的该比例才采用，否则回退原样。 */
-export const COMPACT_DIFF_MAX_RATIO = 0.5
-
 /** 有界 Myers 行差分允许的最大中间差异区行数（`midOld.length + midNew.length`）。 */
 export const DIFF_MAX_LINES = 20_000
 
 /** 有界 Myers 行差分允许的最大编辑距离 D。 */
 export const DIFF_MAX_MYERS_D = 1_500
-
-/** 初始提取变更 hunk 时上下保留的默认上下文行数。 */
-export const DIFF_DEFAULT_CONTEXT_LINES = 3
 
 /** 单行 Myers 差分操作。 */
 export interface DiffLineOp {
@@ -42,18 +31,6 @@ export interface MyersDiffOptions {
   maxLines?: number
   /** 允许的最大编辑距离 D（默认 `DIFF_MAX_MYERS_D`）。 */
   maxD?: number
-}
-
-/** `compactDiffItem` 的可选配置。 */
-export interface CompactDiffOptions extends MyersDiffOptions {
-  /** 触发归一化的 `oldText.length + newText.length` 阈值（默认 `COMPACT_DIFF_THRESHOLD`）。 */
-  threshold?: number
-  /** 压缩后体积上限比例（默认 `COMPACT_DIFF_MAX_RATIO`）。 */
-  maxRatio?: number
-  /** 初始上下文行数（默认 `DIFF_DEFAULT_CONTEXT_LINES`）。 */
-  contextLines?: number
-  /** 所属工具类型；为 `'delete'` 时跳过归一化，原样返回。 */
-  toolKind?: string
 }
 
 /** `applyReverseHunks` 的反向补丁结果。 */
@@ -70,13 +47,6 @@ export interface StructuredDiffPatchOptions {
 export interface DiffHunkStats {
   additions: number
   deletions: number
-}
-
-/** 内部 hunk 区间（对应 `ops` 数组闭区间 `[start, end]`）。 */
-interface OpRange {
-  start: number
-  end: number
-  expandStep: number
 }
 
 const NO_NEWLINE_MARKER = '\\ No newline at end of file'
@@ -97,36 +67,7 @@ const NAMED_GIT_ESCAPES: Record<number, string> = {
   0x5c: '\\\\',
 }
 
-/** 计算文本的逻辑行数（空串为 0；非空串剥离末尾单个 `\n` 后按 `\n` 计数）。 */
-function countLogicalLines(text: string): number {
-  if (text === '') return 0
-  const body = text.endsWith('\n') ? text.slice(0, -1) : text
-  let count = 1
-  for (let i = 0; i < body.length; i++) {
-    if (body.charCodeAt(i) === 10) count++
-  }
-  return count
-}
-
-/**
- * 将基于 `text.split('\n')` 切片的 hunk 行数组无损编码为 `DiffHunk` 文本。
- *
- * 与 `hunkTextToLines` 严格互逆：
- * - `atEnd === true`：直接以 `\n` 拼接，完整保留原文件末尾是否含 `\n`（末尾哨兵 `''` 拼接后自然产生尾 `\n`）。
- * - `atEnd === false`：非空行数组以 `\n` 拼接并在末尾补足 `\n`，空数组编码为 `''`。
- */
-export function hunkLinesToText(lines: readonly string[], atEnd: boolean): string {
-  if (atEnd) return lines.join('\n')
-  return lines.length === 0 ? '' : `${lines.join('\n')}\n`
-}
-
-/**
- * 将 `DiffHunk` 文本无损解码为与 `fileText.split('\n')` 对齐的行数组。
- *
- * 与 `hunkLinesToText` 严格互逆：
- * - `atEnd === true`：直接 `text.split('\n')`（`'a\n'` -> `['a', '']`，`'a'` -> `['a']`，`''` -> `['']`）。
- * - `atEnd === false`：`''` 解码为 `[]`；非空文本剥离单个行尾 `\n` 后按 `\n` 切分。
- */
+// Only an end-anchored hunk can include the final empty line sentinel.
 export function hunkTextToLines(text: string, atEnd: boolean): string[] {
   if (atEnd) return text.split('\n')
   if (text === '') return []
@@ -296,266 +237,6 @@ function findLineSequenceMatches(
     }
   }
   return hits
-}
-
-/** 利用行倒排索引快速判断 `newLines[sliceStart..sliceStart+sliceLen)` 在考虑边界约束下是否全局唯一。 */
-function isUniqueSliceInNewLines(
-  newLines: readonly string[],
-  lineIndex: ReadonlyMap<string, readonly number[]>,
-  sliceStart: number,
-  sliceLen: number,
-  atStart: boolean,
-  atEnd: boolean,
-): boolean {
-  if (sliceLen === 0 || sliceLen > newLines.length) return false
-  // 贴合文件首行或尾行时，锚定位置唯一且 slice 本身来自 newLines 的对应端点，必然严格匹配 1 次。
-  if (atStart && atEnd) return sliceStart === 0 && sliceLen === newLines.length
-  if (atStart) return sliceStart === 0
-  if (atEnd) return sliceStart + sliceLen === newLines.length
-
-  // 在切片内挑选全文件出现频率最低的锚点行，大幅减少候选位置数。
-  let pivotOffset = 0
-  let pivotPositions = lineIndex.get(newLines[sliceStart]!) ?? []
-  for (let offset = 1; offset < sliceLen; offset++) {
-    const positions = lineIndex.get(newLines[sliceStart + offset]!) ?? []
-    if (positions.length < pivotPositions.length) {
-      pivotPositions = positions
-      pivotOffset = offset
-      if (pivotPositions.length <= 1) break
-    }
-  }
-
-  const maxStart = newLines.length - sliceLen
-  let hits = 0
-  for (let i = 0; i < pivotPositions.length; i++) {
-    const candStart = pivotPositions[i]! - pivotOffset
-    if (candStart < 0 || candStart > maxStart) continue
-    let ok = true
-    for (let j = 0; j < sliceLen; j++) {
-      if (newLines[candStart + j] !== newLines[sliceStart + j]) {
-        ok = false
-        break
-      }
-    }
-    if (ok) {
-      hits++
-      if (hits > 1) return false
-    }
-  }
-  return hits === 1
-}
-
-/** 合并重叠或紧邻（间隔 <= 1 个 op）的 hunk 区间，保持升序与互不重叠。 */
-function mergeOpRanges(ranges: readonly OpRange[]): OpRange[] {
-  if (ranges.length <= 1) return ranges.map((r) => ({ ...r }))
-  const merged: OpRange[] = [{ ...ranges[0]! }]
-  for (let i = 1; i < ranges.length; i++) {
-    const curr = ranges[i]!
-    const prev = merged[merged.length - 1]!
-    if (curr.start <= prev.end + 1) {
-      prev.end = Math.max(prev.end, curr.end)
-      prev.expandStep = Math.max(prev.expandStep, curr.expandStep)
-    } else {
-      merged.push({ ...curr })
-    }
-  }
-  return merged
-}
-
-/** 构造行数组字符长度前缀和（每行加 1 个 `\n`），用于 O(1) 估算 hunk 字符数下界以提前早停。 */
-function buildLineCharPrefix(lines: readonly string[]): Int32Array {
-  const prefix = new Int32Array(lines.length + 1)
-  for (let i = 0; i < lines.length; i++) {
-    prefix[i + 1] = prefix[i]! + lines[i]!.length + 1
-  }
-  return prefix
-}
-
-/**
- * 将超大的整文件编辑 diff 无损归一化为结构化单 Hunk 内联或多 Hunk 数组。
- *
- * 守卫与安全保障：
- * 1. 仅处理编辑类 diff（跳过新建 `oldText: null`、清空 `newText: ''`、删除 `toolKind: 'delete'`、已结构化、无变更或不超过阈值）；
- * 2. 自适应扩展每个 hunk 的上下文直至在 `newLines` 中全局唯一（遇相邻重叠则自动合并）；
- * 3. 严格通过压缩收益门禁（`< 原体积 * maxRatio`）与 `applyReverseHunks` 反向等价自验（`=== oldText`），
- *    任一条件不满足则安全回退返回原 `diff`。
- */
-export function compactDiffItem(diff: DiffContent, options?: CompactDiffOptions): DiffContent {
-  if (diff.oldText === null) return diff
-  if (diff.newText === '') return diff
-  if (options?.toolKind === 'delete') return diff
-  if (diff.hunks !== undefined || diff.oldStart !== undefined) return diff
-  if (diff.oldText === diff.newText) return diff
-
-  const threshold = options?.threshold ?? COMPACT_DIFF_THRESHOLD
-  const maxRatio = options?.maxRatio ?? COMPACT_DIFF_MAX_RATIO
-  const contextLines = Math.max(0, Math.floor(options?.contextLines ?? DIFF_DEFAULT_CONTEXT_LINES))
-
-  const originalSize = diff.oldText.length + diff.newText.length
-  if (originalSize <= threshold || maxRatio <= 0) return diff
-
-  const oldLines = diff.oldText.split('\n')
-  const newLines = diff.newText.split('\n')
-  const ops = diffLinesMyers(oldLines, newLines, options)
-  if (!ops || ops.length === 0) return diff
-
-  // 预计算每个 op 在 oldLines / newLines 中的 0-based 偏移与变更位置。
-  const oldPos = new Int32Array(ops.length + 1)
-  const newPos = new Int32Array(ops.length + 1)
-  const changeIndices: number[] = []
-  let equalCount = 0
-  let oIdx = 0
-  let nIdx = 0
-  for (let i = 0; i < ops.length; i++) {
-    oldPos[i] = oIdx
-    newPos[i] = nIdx
-    const op = ops[i]!
-    if (op.type === 'equal') {
-      equalCount++
-      oIdx++
-      nIdx++
-    } else {
-      changeIndices.push(i)
-      if (op.type === 'delete') oIdx++
-      else nIdx++
-    }
-  }
-  oldPos[ops.length] = oIdx
-  newPos[ops.length] = nIdx
-
-  if (changeIndices.length === 0 || equalCount === 0) return diff
-
-  // 初始分组：每处变更上下扩展 contextLines 行，重叠或紧邻自动合并。
-  let ranges: OpRange[] = []
-  const initialExpandStep = Math.max(1, contextLines)
-  for (let i = 0; i < changeIndices.length; i++) {
-    const idx = changeIndices[i]!
-    const hStart = Math.max(0, idx - contextLines)
-    const hEnd = Math.min(ops.length - 1, idx + contextLines)
-    const prev = ranges[ranges.length - 1]
-    if (prev && hStart <= prev.end + 1) {
-      prev.end = Math.max(prev.end, hEnd)
-    } else {
-      ranges.push({ start: hStart, end: hEnd, expandStep: initialExpandStep })
-    }
-  }
-
-  // 构建 newLines 行倒排索引与字符前缀和，加速唯一性验证与早停。
-  const lineIndex = new Map<string, number[]>()
-  for (let i = 0; i < newLines.length; i++) {
-    const line = newLines[i]!
-    const list = lineIndex.get(line)
-    if (list) list.push(i)
-    else lineIndex.set(line, [i])
-  }
-  const oldCharPrefix = buildLineCharPrefix(oldLines)
-  const newCharPrefix = buildLineCharPrefix(newLines)
-  const sizeLimit = originalSize * maxRatio
-
-  // 自适应唯一上下文扩展循环：按 3 -> 6 -> 12 -> 24... 指数倍增向外扩展，直至全局唯一。
-  let expanded = true
-  while (expanded) {
-    expanded = false
-    ranges = mergeOpRanges(ranges)
-
-    // 字符数下界已超出压缩收益阈值时提前早停（区间只会单调扩张）。
-    let lowerBoundChars = 0
-    for (let i = 0; i < ranges.length; i++) {
-      const r = ranges[i]!
-      lowerBoundChars +=
-        oldCharPrefix[oldPos[r.end + 1]!]! -
-        oldCharPrefix[oldPos[r.start]!]! +
-        (newCharPrefix[newPos[r.end + 1]!]! - newCharPrefix[newPos[r.start]!]!)
-    }
-    // 末尾 atEnd hunk 最多比前缀和少 2 个末尾 '\n'，扣减 2 后作为严格下界。
-    if (!(lowerBoundChars - 2 < sizeLimit)) return diff
-
-    for (let i = 0; i < ranges.length; i++) {
-      const r = ranges[i]!
-      const nStart = newPos[r.start]!
-      const nEnd = newPos[r.end + 1]!
-      const atStart = r.start === 0
-      const atEnd = r.end === ops.length - 1
-      const needleLen = nEnd - nStart
-
-      const unique =
-        needleLen > 0 &&
-        isUniqueSliceInNewLines(newLines, lineIndex, nStart, needleLen, atStart, atEnd)
-
-      if (!unique) {
-        if (atStart && atEnd) continue
-        const step = r.expandStep
-        r.start = Math.max(0, r.start - step)
-        r.end = Math.min(ops.length - 1, r.end + step)
-        r.expandStep = step * 2
-        expanded = true
-      }
-    }
-  }
-
-  ranges = mergeOpRanges(ranges)
-  if (ranges.length === 0) return diff
-
-  const hunks: DiffHunk[] = []
-  let compactSize = 0
-  for (let i = 0; i < ranges.length; i++) {
-    const r = ranges[i]!
-    const oStart = oldPos[r.start]!
-    const oEnd = oldPos[r.end + 1]!
-    const nStart = newPos[r.start]!
-    const nEnd = newPos[r.end + 1]!
-    const atStart = r.start === 0
-    const atEnd = r.end === ops.length - 1
-
-    const oldText = hunkLinesToText(oldLines.slice(oStart, oEnd), atEnd)
-    const newText = hunkLinesToText(newLines.slice(nStart, nEnd), atEnd)
-    compactSize += oldText.length + newText.length
-
-    hunks.push({
-      oldStart: oStart + 1,
-      newStart: nStart + 1,
-      oldText,
-      newText,
-      ...(atStart ? { atStart: true } : {}),
-      ...(atEnd ? { atEnd: true } : {}),
-    })
-  }
-
-  // 压缩收益门禁：严格小于原体积的 maxRatio。
-  if (!(compactSize < sizeLimit)) return diff
-
-  // 写前反向等价自验：确保从 newText 反向应用 hunks 字节级严格还原为 oldText。
-  const verified = applyReverseHunks(diff.newText, hunks)
-  if (!verified.ok || verified.text !== diff.oldText) return diff
-
-  const oldLineCount = countLogicalLines(diff.oldText)
-  const newLineCount = countLogicalLines(diff.newText)
-
-  if (hunks.length === 1) {
-    const only = hunks[0]!
-    return {
-      type: 'diff',
-      path: diff.path,
-      oldText: only.oldText,
-      newText: only.newText,
-      oldStart: only.oldStart,
-      newStart: only.newStart,
-      ...(only.atStart ? { atStart: true } : {}),
-      ...(only.atEnd ? { atEnd: true } : {}),
-      oldLineCount,
-      newLineCount,
-    }
-  }
-
-  return {
-    type: 'diff',
-    path: diff.path,
-    oldText: '',
-    newText: '',
-    hunks,
-    oldLineCount,
-    newLineCount,
-  }
 }
 
 /**

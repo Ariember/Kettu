@@ -1,8 +1,5 @@
-import { EventEmitter } from 'node:events'
-import type { FSWatcher } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { FilesWatches } from './files-watch'
-import type { WatchFn } from './git/watch'
 import { createFakeNativeKernel } from './testing/native-watch'
 
 describe('FilesWatches native integration', () => {
@@ -186,33 +183,43 @@ describe('FilesWatches native integration', () => {
     expect(changes).toHaveLength(0)
   })
 
-  it('prefers injected WatchFn mocks over nativeWatch', async () => {
+  it('degrades visibly from a failed recursive open to per-folder native targets', async () => {
     vi.useFakeTimers()
-    const fake = createFakeNativeKernel()
+    const fake = createFakeNativeKernel((call) => {
+      if (call === 1) throw new Error('recursive watch unsupported')
+    })
     const changes: Array<[string, string]> = []
-    let mockListener: ((event: string, filename: string | Buffer | null) => void) | null = null
-    const mockWatch: WatchFn = (_path, _options, listener) => {
-      mockListener = listener
-      const emitter = new EventEmitter() as FSWatcher
-      emitter.close = () => {}
-      return emitter
-    }
-
+    const warnings: string[] = []
     const watches = new FilesWatches({
       platform: 'darwin',
       debounceMs: 10,
       intervalMs: 50,
-      watch: mockWatch,
       nativeWatch: fake.kernel,
       changed: (portId, projectPath) => changes.push([portId, projectPath]),
-      log: () => {},
+      log: (_level, message) => warnings.push(message),
     })
 
     watches.add('/repo', 'p1', '/repo')
-    expect(fake.handles).toHaveLength(0)
-    mockListener!('change', 'README.md')
+    await vi.waitFor(() => expect(fake.handles).toHaveLength(1))
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('recursive watch unsupported')
+    expect(fake.handles[0]!.options.targets).toEqual([
+      { id: '', path: '/repo', boundary: undefined, recursive: false, required: true },
+    ])
+
     await vi.advanceTimersByTimeAsync(15)
     expect(changes).toEqual([['p1', '/repo']])
+
+    watches.listed('/repo', {
+      paths: ['src/index.ts'],
+      folders: ['src'],
+      ignoredFolders: [],
+      truncated: false,
+    })
+    await vi.waitFor(() => expect(fake.handles[0]!.targetUpdates).toHaveLength(1))
+    expect(fake.handles[0]!.targetUpdates[0]!.map((t) => t.id)).toEqual(['', 'src'])
+
     watches.stop()
+    expect(fake.handles[0]!.closed).toBe(true)
   })
 })

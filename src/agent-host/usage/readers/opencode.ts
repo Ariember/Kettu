@@ -6,10 +6,14 @@
 import type { BigIntStats } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
-import type { SQLOutputValue } from 'node:sqlite'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
-import { openSqlite, type SqliteDatabase, type SqliteStatement } from '../../native-sqlite'
+import {
+  openSqlite,
+  type SqliteDatabase,
+  type SqliteOutputValue,
+  type SqliteStatement,
+} from '../../native-sqlite'
 import { unchanged } from '../lines'
 import {
   normalizeModel,
@@ -22,7 +26,7 @@ import {
 const AGENT_ID = 'opencode'
 /** Outlasts OpenCode's own write transactions, which are short. */
 const BUSY_TIMEOUT_MS = 1000
-// SQLite's primary result codes, the low byte of node:sqlite's `errcode`.
+// SQLite's primary result codes, the low byte of SQLite's `errcode`.
 const SQLITE_BUSY = 5
 const SQLITE_LOCKED = 6
 
@@ -38,7 +42,7 @@ interface Layout {
 const LAYOUT_2: Layout = { sessions: 'session_v2', messages: 'session_message', typed: true }
 const LAYOUT_1: Layout = { sessions: 'session', messages: 'message', typed: false }
 
-type Row = Record<string, SQLOutputValue>
+type Row = Record<string, SqliteOutputValue>
 
 interface Session {
   id: string
@@ -149,11 +153,11 @@ function layoutOf(db: SqliteDatabase): Layout | null {
   return null
 }
 
-const text = (value: SQLOutputValue | undefined): string | null =>
+const text = (value: SqliteOutputValue | undefined): string | null =>
   typeof value === 'string' ? value : null
-const integer = (value: SQLOutputValue | undefined): number | null =>
+const integer = (value: SqliteOutputValue | undefined): number | null =>
   typeof value === 'number' && Number.isInteger(value) ? value : null
-const count = (value: SQLOutputValue | undefined): number => Math.max(0, integer(value) ?? 0)
+const count = (value: SqliteOutputValue | undefined): number => Math.max(0, integer(value) ?? 0)
 
 function sessionsOf(db: SqliteDatabase, layout: Layout): Session[] {
   // A message can be written after its session's own time_updated.

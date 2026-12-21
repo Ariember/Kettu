@@ -565,7 +565,9 @@ export async function verifyLiveTurnundo(TurnundoService, PortRequestError) {
 
 if (import.meta.main) {
   const { runnerImport } = await import('vite')
+  const { testKernelDefines } = await import('../../host-kernel/build.mjs')
   const opts = {
+    define: await testKernelDefines(),
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',
   }

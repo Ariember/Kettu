@@ -1,34 +1,11 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
+import { openSqlite } from './native-sqlite'
 import { EMPTY_SESSION } from './threads/model'
 import { ThreadDb, ThreadDbError } from './threads/db'
 import { transaction } from './sqlite'
-
-// Node 22.13 to 22.15 have no `isTransaction`; the databases must not rely on it.
-vi.mock('node:sqlite', async (original) => {
-  const sqlite = await original<typeof import('node:sqlite')>()
-  class OldDatabaseSync {
-    constructor(...args: ConstructorParameters<typeof sqlite.DatabaseSync>) {
-      const db = new sqlite.DatabaseSync(...args)
-      return new Proxy(db, {
-        get(target, key) {
-          if (key === 'isTransaction') return undefined
-          const value: unknown = Reflect.get(target, key, target)
-          return typeof value === 'function' ? value.bind(target) : value
-        },
-      })
-    }
-  }
-  return { ...sqlite, DatabaseSync: OldDatabaseSync }
-})
-
-// ThreadDb must use the same old constructor as the direct transaction checks.
-vi.mock('./native-sqlite', () => ({
-  openSqlite: (...args: ConstructorParameters<typeof DatabaseSync>) => new DatabaseSync(...args),
-}))
 
 const dirs: string[] = []
 
@@ -43,14 +20,8 @@ afterEach(() => {
 })
 
 describe('transaction', () => {
-  it('runs on a Node without isTransaction', () => {
-    const db = new DatabaseSync(':memory:')
-    expect(db.isTransaction).toBeUndefined()
-    db.close()
-  })
-
   it('rolls back a failed run, so the next one starts', () => {
-    const db = new DatabaseSync(':memory:')
+    const db = openSqlite(':memory:')
     db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)')
     expect(() =>
       transaction(db, () => {
@@ -64,7 +35,7 @@ describe('transaction', () => {
   })
 
   it('throws the first error when SQLite already ended the transaction', () => {
-    const db = new DatabaseSync(':memory:')
+    const db = openSqlite(':memory:')
     expect(() =>
       transaction(db, () => {
         db.exec('ROLLBACK')

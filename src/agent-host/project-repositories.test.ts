@@ -15,7 +15,6 @@ import {
   normalizeRepositoryPath,
   ProjectRepositoryIndex,
   type DeepDiscoverProgress,
-  type WatchFolder,
 } from './project-repositories'
 import { Projects } from './projects'
 import { parseProjectsFile, type JsonFile, type ProjectsFile } from './storage'
@@ -237,22 +236,10 @@ describe('Projects repository index, whitelist and rescan', () => {
     await makeRepo(addedRepo)
     await mkdir(addedPlain, { recursive: true })
 
-    const watchers = new Map<string, () => void>()
-    let closedCount = 0
-    const watchFolder: WatchFolder = (folder, onEntries) => {
-      watchers.set(folder, onEntries)
-      return {
-        close() {
-          closedCount++
-        },
-      }
-    }
-
     const store = memoryFile()
     const projects = new Projects({
       file: store.file,
       platform: PLATFORM,
-      watchFolder,
       rescanDebounceMs: 10,
     })
     await projects.load()
@@ -295,14 +282,16 @@ describe('Projects repository index, whitelist and rescan', () => {
       notified++
     })
     await makeRepo(path.join(projectDir, 'packages', 'cli'))
-    watchers.get(path.join(projectDir, 'packages'))?.()
-    await new Promise((resolve) => setTimeout(resolve, 40))
-    expect(notified).toBeGreaterThan(0)
-    const listed = await projects.listScanned()
-    expect(listed[0]?.repositories?.map((r) => r.name)).toContain('cli')
+    await vi.waitFor(
+      async () => {
+        expect(notified).toBeGreaterThan(0)
+        const listed = await projects.listScanned()
+        expect(listed[0]?.repositories?.map((r) => r.name)).toContain('cli')
+      },
+      { timeout: 3000 },
+    )
 
     projects.dispose()
-    expect(closedCount).toBeGreaterThan(0)
   })
 
   it('enforces open-folder security boundaries: allows discovered repo roots only', async () => {
@@ -337,7 +326,6 @@ describe('Projects repository index, whitelist and rescan', () => {
       file: memoryFile().file,
       platform: PLATFORM,
       exec,
-      watchFolder: () => ({ close() {} }),
     })
     await projects.load()
     await projects.add(projectDir)
@@ -427,7 +415,6 @@ describe('.code-workspace suggestions', () => {
     const projects = new Projects({
       file: memoryFile().file,
       platform: PLATFORM,
-      watchFolder: () => ({ close() {} }),
     })
     await projects.load()
     await projects.add(otherProjectDir)
@@ -655,7 +642,6 @@ describe('Projects deep scan, manual repository selection, persistence and bound
       new Projects({
         file: store.file,
         platform: PLATFORM,
-        watchFolder: () => ({ close() {} }),
       })
 
     const projects = makeProjects()
@@ -737,7 +723,6 @@ describe('Projects deep scan, manual repository selection, persistence and bound
     const reloaded = new Projects({
       file: persistedStore.file,
       platform: PLATFORM,
-      watchFolder: () => ({ close() {} }),
     })
     await reloaded.load()
     const listed = await reloaded.listScanned()
@@ -780,7 +765,6 @@ describe('Projects deep scan, manual repository selection, persistence and bound
     const projects = new Projects({
       file: store.file,
       platform: PLATFORM,
-      watchFolder: () => ({ close() {} }),
     })
     await projects.load()
     await projects.add(projectDir)
@@ -835,7 +819,6 @@ describe('Projects deep scan, manual repository selection, persistence and bound
       file: store.file,
       platform: PLATFORM,
       exec,
-      watchFolder: () => ({ close() {} }),
     })
     await projects.load()
     const created = await projects.add(superRepo)
@@ -967,6 +950,54 @@ describe('ProjectRepositoryIndex native watch', () => {
     expect(changes).toEqual([projectDir])
   })
 
+  it('publishes the requested scan before reconciling events that arrived during it', async () => {
+    const root = await realpath(await tempFolder('kettu-native-repo-reconcile-'))
+    await makeRepo(path.join(root, 'api'))
+    const fake = createFakeNativeKernel()
+    const checking = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const index = new ProjectRepositoryIndex({
+      platform: PLATFORM,
+      nativeWatch: fake.kernel,
+      debounceMs: 10,
+      onChange: () => {},
+      async isDirectory() {
+        checking.resolve()
+        await resume.promise
+        return true
+      },
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await index.get(root, {})
+      const request = { remembered: ['api'] }
+      const pending = index.get(root, request)
+      await checking.promise
+      fake.handles[0]!.emit({
+        kind: 'change',
+        entries: [{ targetId: '', path: 'cli' }],
+        truncated: false,
+        rescan: false,
+        fatal: false,
+      })
+      await vi.advanceTimersByTimeAsync(10)
+      resume.resolve()
+      const requested = await pending
+      expect(index.peek(root, request)).toBe(requested)
+      await makeRepo(path.join(root, 'cli'))
+      await vi.advanceTimersByTimeAsync(10)
+      vi.useRealTimers()
+      await vi.waitFor(() =>
+        expect(index.peek(root, request)?.discovery.repositories).toContain('cli'),
+      )
+    } finally {
+      resume.resolve()
+      vi.useRealTimers()
+      index.dispose()
+    }
+    expect(fake.handles[0]!.closed).toBe(true)
+  })
+
   it('discovers a repository created while the native watch was opening', async () => {
     const root = await realpath(await tempFolder('kettu-native-repo-opening-'))
     const ready = Promise.withResolvers<void>()
@@ -990,7 +1021,7 @@ describe('ProjectRepositoryIndex native watch', () => {
     }
   })
 
-  it('closes pending native handles on forget, handles open/fatal errors without looping, and prefers deps.watch', async () => {
+  it('closes pending native handles on forget and handles open/fatal errors without looping', async () => {
     const base = await realpath(await tempFolder('kettu-native-repo-errors-'))
     const projectDir = path.join(base, 'workspace')
     await mkdir(projectDir, { recursive: true })
@@ -1056,22 +1087,5 @@ describe('ProjectRepositoryIndex native watch', () => {
     await new Promise((resolve) => setTimeout(resolve, 40))
     expect(errorFake.handles).toHaveLength(1)
     errorIndex.dispose()
-
-    // 3) Injected deps.watch bypasses nativeWatch.
-    const unusedNative = createFakeNativeKernel()
-    const watched: string[] = []
-    const fallbackIndex = new ProjectRepositoryIndex({
-      platform: PLATFORM,
-      watch: (folder) => {
-        watched.push(folder)
-        return { close() {} }
-      },
-      nativeWatch: unusedNative.kernel,
-      onChange: () => {},
-    })
-    await fallbackIndex.get(projectDir, {})
-    expect(watched).toEqual([projectDir])
-    expect(unusedNative.handles).toHaveLength(0)
-    fallbackIndex.dispose()
   })
 })

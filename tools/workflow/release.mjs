@@ -14,7 +14,7 @@ export function releasePlan(env) {
   }
   if (CHANNEL !== 'stable' && CHANNEL !== 'beta') throw new Error('Unknown release channel')
 
-  // Each runner packages its own Node runtime and native node-pty binding.
+  // Each runner packages its own Node runtime and Rust host kernel.
   const runners = {
     'win32-x64': env.WINDOWS_RUNNER || 'windows-latest',
     'win32-arm64': 'windows-11-arm',

@@ -1,7 +1,7 @@
 // Google Antigravity（agy）Swarm 只读观测、无盘降级与 CLI 死文案剥离引擎。
 //
 // 安全铁律：本模块严格只读，绝不向 `~/.gemini/...` 写入或修改任何文件。
-// 优先通过 fs.watch + 防抖 + 轮询兜底读取 `<geminiDir>/<appDataDir>/brain/<coordinatorId>/.system_generated/swarm/`；
+// Watch the swarm directory through the host kernel, debounce changes and poll for missed updates.
 // 当磁盘目录不存在（远端执行、历史回放或测试场景）时，根据观测到的 ACP 工具调用合成 `source: 'acp_fallback'` 快照。
 
 import { readFile, stat } from 'node:fs/promises'

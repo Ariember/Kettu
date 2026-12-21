@@ -1,6 +1,6 @@
 import type { HostEvent } from '@shared/agent-host'
 import { branchProblem, branchTemplateProblem } from '@shared/branch-name'
-import { diffLinesMyers, type DiffLineOp } from '@shared/diff-hunks'
+import type { DiffLineOp } from '@shared/diff-hunks'
 import { nativeTask } from '../../../src/agent-host/native-kernel'
 import {
   DEFAULT_BRANCH_TEMPLATE,
@@ -290,8 +290,7 @@ async function preview(diff: FileDiff, file: ChangedFile) {
           type: old.length ? ('delete' as const) : ('insert' as const),
           line,
         }))
-      : await (nativeTask<DiffLineOp[] | null>('diff.lines', { oldLines: old, newLines: next }) ??
-          diffLinesMyers(old, next))
+      : await nativeTask<DiffLineOp[] | null>('diff.lines', { oldLines: old, newLines: next })
   if (!ops) return { kind: 'large' }
 
   const rows: [number | null, number | null, string][] = []

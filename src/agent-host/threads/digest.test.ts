@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { compactDiffItem } from '@shared/diff-hunks'
+import { compactHostDiff } from './native-diff'
 import type { DiffContent, ThreadEntry, ToolContent, ToolEntry } from '@shared/thread'
 import {
   diffCounts,
@@ -282,7 +282,7 @@ describe('diff counts', () => {
       ],
     })
 
-    // 通过 compactDiffItem 生成的大文件结构化单 Hunk 同样精确统计，绝不返回 null。
+    // 通过 compactHostDiff 生成的大文件结构化单 Hunk 同样精确统计，绝不返回 null。
     const hugeLines = Array.from(
       { length: 4000 },
       (_, i) => `const k${i} = "${'x'.repeat(20)}_${i}"\n`,
@@ -293,7 +293,7 @@ describe('diff counts', () => {
       newBigLines[i] = `const k${i} = "${'y'.repeat(24)}_${i}"\n`
     }
     const newBig = newBigLines.join('')
-    const compactedBig = compactDiffItem({
+    const compactedBig = compactHostDiff({
       type: 'diff',
       path: '/p/big.ts',
       oldText: oldBig,

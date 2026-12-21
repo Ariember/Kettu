@@ -4,7 +4,7 @@ import { constants } from 'node:fs'
 import { access, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
-import { nativeHost, nativeTask } from './native-kernel'
+import { nativeTask } from './native-kernel'
 
 export type Env = Record<string, string | undefined>
 
@@ -105,7 +105,7 @@ function singleLookup(platform: Platform): Lookup {
     const result = await nativeTask<{ matches: string[]; candidates: (string | null)[] }>(
       'detect.find_commands',
       { ...lookupInputs(env, platform), command, candidates, limit },
-    )!
+    )
     return result.matches.concat(result.candidates.filter((file) => file !== null))
   }
 }
@@ -197,6 +197,14 @@ async function* findCommandsJs(
 
 /** A regular file that the user may execute; on Windows the extension decides, so any file. */
 export async function isExecutableFile(file: string, platform: Platform): Promise<boolean> {
+  if (platform === process.platform) {
+    const { results } = await nativeTask<{ results: boolean[] }>('detect.check_executables', {
+      platform,
+      paths: [file],
+    })
+    return results[0]!
+  }
+  // Cross-platform fixtures exercise the target platform's permission rules.
   try {
     if (!(await stat(file)).isFile()) return false
     if (platform !== 'win32') await access(file, constants.X_OK)
@@ -208,16 +216,8 @@ export async function isExecutableFile(file: string, platform: Platform): Promis
 
 /** Host filesystem executable probe that opts real-OS lookups into the native `detect` kernel. */
 export function executableProbe(platform: Platform): Probe {
-  if (!nativeHost || platform !== process.platform)
-    return (file) => isExecutableFile(file, platform)
-  const probe: Probe = async (file) => {
-    const result = await nativeTask<{ results: boolean[] }>('detect.check_executables', {
-      platform,
-      paths: [file],
-    })!
-    return result.results[0]!
-  }
-  nativeLookups.set(probe, singleLookup(platform))
+  const probe: Probe = (file) => isExecutableFile(file, platform)
+  if (platform === process.platform) nativeLookups.set(probe, singleLookup(platform))
   return probe
 }
 
@@ -226,7 +226,7 @@ export function executableProbe(platform: Platform): Probe {
  * overrides. Keep the results for this pass alone. No pre-scan of disabled agents.
  */
 export function pathProbe(env: Env, platform: Platform): Probe {
-  if (!nativeHost || platform !== process.platform) {
+  if (platform !== process.platform) {
     return platform === 'win32' ? windowsPathProbe(env) : (file) => isExecutableFile(file, platform)
   }
   const inputs = lookupInputs(env, platform)
@@ -246,7 +246,7 @@ export function pathProbe(env: Env, platform: Platform): Probe {
     }
     const result = Promise.resolve().then(() => {
       pending = undefined
-      return nativeTask<ScanResult>('detect.scan_batch', request)!
+      return nativeTask<ScanResult>('detect.scan_batch', request)
     })
     return { request, result }
   }

@@ -4,10 +4,13 @@
 
 import { mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
-import type { SQLOutputValue } from 'node:sqlite'
-import { countMatchSpans, foldBulk, MAX_MATCH_SPANS } from '@shared/search-fold'
-import { nativeHost } from '../native-kernel'
-import { openSqlite, type SqliteDatabase, type SqliteStatement } from '../native-sqlite'
+import { foldBulk, MAX_MATCH_SPANS } from '@shared/search-fold'
+import {
+  openSqlite,
+  type SqliteDatabase,
+  type SqliteRow,
+  type SqliteStatement,
+} from '../native-sqlite'
 import { transaction } from '../sqlite'
 import type { IndexedMessage } from './messages'
 import { snippetOf } from './snippet'
@@ -67,7 +70,6 @@ const FTS = `
   END;
 `
 
-type Row = Record<string, SQLOutputValue>
 export type IndexLog = (level: 'info' | 'warn' | 'error', message: string) => void
 
 /** A session with messages that hold every word of a search, and its latest such message. */
@@ -120,9 +122,8 @@ export function isIndexDamaged(error: unknown): boolean {
 class WrongIndexError extends Error {}
 
 /**
- * Whether this SQLite can run the trigram index a file already has. A file made by a Node.js
- * with FTS5 can be opened by one without (22.13 to 22.15): reads of the messages still work, but
- * every write fires a trigger into a module that is not there.
+ * Whether this SQLite build can run the trigram index a file already has. A file made with FTS5
+ * can still be read without it, but every write fires a trigger into a module that is not there.
  */
 function runsTrigram(db: SqliteDatabase): boolean {
   try {
@@ -199,7 +200,7 @@ export class SearchIndex {
   }
 
   private static readMeta(db: SqliteDatabase): { fts: boolean } {
-    let rows: Row[]
+    let rows: SqliteRow[]
     try {
       rows = db.prepare('SELECT key, value FROM meta').all()
     } catch (error) {
@@ -486,7 +487,7 @@ export class SearchIndex {
       ) AS found JOIN source ON source.session_id = found.session_id
       ORDER BY source.updated_at DESC`,
     ).all(...params)
-    return rows.map((row: Row) => ({
+    return rows.map((row: SqliteRow) => ({
       sessionId: String(row.session_id),
       pos: Number(row.pos),
       matches: Number(row.matches),
@@ -507,23 +508,18 @@ export class SearchIndex {
   ): { matches: SessionMatch[]; capped: boolean } {
     if (words.length === 0) return { matches: [], capped: false }
     const conditions = words.map(() => 'instr(folded, ?) > 0').join(' AND ')
-    const projection = nativeHost ? 'kettu_match_count(folded, ?, ?) AS occurrences' : 'folded'
-    const args = nativeHost ? [JSON.stringify(words), MAX_MATCH_SPANS] : []
     const rows = this.sql(
-      `SELECT pos, entry_id, role, ${projection} FROM message
+      `SELECT pos, entry_id, role, kettu_match_count(folded, ?, ?) AS occurrences FROM message
        WHERE session_id = ? AND ${conditions} ORDER BY pos DESC LIMIT ?`,
-    ).all(...args, sessionId, ...words, limit + 1)
+    ).all(JSON.stringify(words), MAX_MATCH_SPANS, sessionId, ...words, limit + 1)
     const capped = rows.length > limit
     const matches = rows
       .slice(0, limit)
-      .map((row: Row): SessionMatch => ({
+      .map((row: SqliteRow): SessionMatch => ({
         pos: Number(row.pos),
         entryId: String(row.entry_id),
         role: row.role === 'user' ? 'user' : 'agent',
-        occurrences: Math.max(
-          1,
-          nativeHost ? Number(row.occurrences) : countMatchSpans(String(row.folded), words),
-        ),
+        occurrences: Math.max(1, Number(row.occurrences)),
       }))
       .reverse()
     return { matches, capped }

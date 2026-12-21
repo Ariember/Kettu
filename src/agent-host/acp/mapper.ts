@@ -599,7 +599,9 @@ function mapToolCall(
         derivedDiffSeen.add(mapped.path)
         derivedDiffLocations.push({ path: mapped.path })
       }
-      return mapped.type === 'diff' ? compactHostDiff(mapped, effectiveToolKind, ctx.scope) : mapped
+      return mapped.type === 'diff'
+        ? compactHostDiff(mapped, { toolKind: effectiveToolKind, scope: ctx.scope })
+        : mapped
     })
   }
   const explicitLocations =

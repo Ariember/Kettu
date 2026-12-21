@@ -1,22 +1,15 @@
 // 监听仓库的 git 目录，在引用或暂存区发生变化时按防抖窗口通知调用方。
 
-import { watch as fsWatch, type FSWatcher } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
+  NativeWatchSession,
   resolveNativeWatchKernel,
   type NativeWatchEvent,
   type NativeWatchFilter,
-  type NativeWatchHandle,
   type NativeWatchKernel,
   type NativeWatchTarget,
 } from '../native-watch'
-
-export type WatchFn = (
-  path: string,
-  options: { recursive?: boolean; persistent: boolean },
-  listener: (event: string, filename: string | Buffer | null) => void,
-) => FSWatcher
 
 /** 一次 git 目录变更涉及的失效维度。 */
 export interface GitDirChange {
@@ -39,8 +32,7 @@ export interface GitDirWatchOptions {
   /** 每批相关变更防抖完成后调用一次，或 watcher 失败时调用一次。 */
   onChange(change?: GitDirChange): void
   onError(error: Error): void
-  watch?: WatchFn
-  /** Optional native watch kernel override for tests; defaults to hostKernel() when bundled. */
+  /** Optional native watch kernel override for tests; defaults to hostKernel(). */
   nativeWatch?: NativeWatchKernel
 }
 
@@ -252,43 +244,15 @@ function classifyNativeEntry(targetId: string, relPath: string): GitDirChange | 
 
 const DYNAMIC_SUBDIRS: ReadonlySet<string> = new Set(['refs', 'rebase-merge', 'rebase-apply'])
 
-async function watchGitDirNative(
-  options: GitDirWatchOptions,
-  kernel: NativeWatchKernel,
-): Promise<GitDirWatch> {
+export async function watchGitDir(options: GitDirWatchOptions): Promise<GitDirWatch> {
+  const kernel = resolveNativeWatchKernel(options.nativeWatch)
   const debounced = createDebouncedTrigger(options)
   const dirs = [...new Set([options.gitDir, options.commonDir])]
   let mode: GitDirWatch['mode'] = 'recursive'
-  let handle: NativeWatchHandle
-  try {
-    handle = await kernel.openWatch({
-      targets: nativePrimaryTargets(options),
-      coalesceMs: NATIVE_GIT_COALESCE_MS,
-      filter: NATIVE_GIT_FILTER,
-    })
-  } catch (primaryError) {
-    options.onError(primaryError instanceof Error ? primaryError : new Error(String(primaryError)))
-    mode = 'fallback'
-    handle = await kernel.openWatch({
-      targets: await nativeFallbackTargets(dirs),
-      coalesceMs: NATIVE_GIT_COALESCE_MS,
-      filter: NATIVE_GIT_FILTER,
-    })
-  }
-
   let closed = false
   let alive = true
-  let closing = false
-  let refreshingTargets = false
-  let refreshTargetsQueued = false
-
-  const closeHandle = (): void => {
-    if (closing) return
-    closing = true
-    void handle.close().catch((error: unknown) => {
-      options.onError(error instanceof Error ? error : new Error(String(error)))
-    })
-  }
+  let refreshingFallback = false
+  let refreshFallbackQueued = false
 
   const needsTargetRefresh = (event: NativeWatchEvent): boolean => {
     const shallow = mode === 'fallback' || process.platform === 'linux'
@@ -304,73 +268,105 @@ async function watchGitDirNative(
     })
   }
 
-  const refreshTargets = (): void => {
+  const refreshTargets = (activeSession: NativeWatchSession): void => {
     if (closed || !alive) return
-    if (refreshingTargets) {
-      refreshTargetsQueued = true
+    if (mode !== 'fallback') {
+      activeSession.updateTargets(nativePrimaryTargets(options))
       return
     }
-    refreshingTargets = true
+    if (refreshingFallback) {
+      refreshFallbackQueued = true
+      return
+    }
+    refreshingFallback = true
     void (async () => {
       try {
         do {
-          refreshTargetsQueued = false
+          refreshFallbackQueued = false
           try {
-            const next =
-              mode === 'fallback'
-                ? await nativeFallbackTargets(dirs)
-                : nativePrimaryTargets(options)
+            const next = await nativeFallbackTargets(dirs)
             if (closed || !alive) return
-            await handle.updateTargets(next)
-            if (!closed && alive) debounced.trigger({ refs: true, worktree: false })
+            activeSession.updateTargets(next)
           } catch (error) {
-            if (!closed && alive)
+            if (!closed && alive) {
               options.onError(error instanceof Error ? error : new Error(String(error)))
+            }
           }
-        } while (refreshTargetsQueued && !closed && alive)
+        } while (refreshFallbackQueued && !closed && alive)
       } finally {
-        refreshingTargets = false
+        refreshingFallback = false
       }
     })()
   }
 
-  const onEvent = (event: NativeWatchEvent): void => {
-    if (closed || !alive) return
-    if (event.kind === 'error') {
-      const error = new Error(event.message || 'Native git directory watch failed')
-      if (event.fatal) {
-        alive = false
-        closeHandle()
-      }
-      options.onError(error)
-      debounced.trigger({ refs: true, worktree: true })
-      return
+  const openSession = async (targets: NativeWatchTarget[]): Promise<NativeWatchSession> => {
+    const next = new NativeWatchSession({
+      kernel,
+      watch: {
+        targets,
+        coalesceMs: NATIVE_GIT_COALESCE_MS,
+        filter: NATIVE_GIT_FILTER,
+      },
+      onTargetsUpdated: () => {
+        if (!closed && alive) debounced.trigger({ refs: true, worktree: false })
+      },
+      onEvent: (event) => {
+        if (closed || !alive) return
+        if (event.kind === 'error') {
+          const error = new Error(event.message || 'Native git directory watch failed')
+          if (event.fatal) {
+            alive = false
+            next.close()
+          }
+          options.onError(error)
+          debounced.trigger({ refs: true, worktree: true })
+          return
+        }
+        if (event.rescan || event.truncated) {
+          options.onError(new Error(event.message || 'Git directory watch event queue overflowed'))
+          debounced.trigger({ refs: true, worktree: true })
+          if (needsTargetRefresh(event)) refreshTargets(next)
+          return
+        }
+        let refs = false
+        let worktree = false
+        let matched = false
+        for (const entry of event.entries) {
+          const classified = classifyNativeEntry(entry.targetId, entry.path)
+          if (!classified) continue
+          refs = refs || classified.refs
+          worktree = worktree || classified.worktree
+          matched = true
+        }
+        if (matched) debounced.trigger({ refs, worktree })
+        if (needsTargetRefresh(event)) refreshTargets(next)
+      },
+      onError: (error) => {
+        options.onError(error)
+      },
+    })
+    try {
+      await next.ready
+    } catch (error) {
+      next.close()
+      throw error
     }
-    if (event.rescan || event.truncated) {
-      options.onError(new Error(event.message || 'Git directory watch event queue overflowed'))
-      debounced.trigger({ refs: true, worktree: true })
-      if (needsTargetRefresh(event)) refreshTargets()
-      return
-    }
-    let refs = false
-    let worktree = false
-    let matched = false
-    for (const entry of event.entries) {
-      const classified = classifyNativeEntry(entry.targetId, entry.path)
-      if (!classified) continue
-      refs = refs || classified.refs
-      worktree = worktree || classified.worktree
-      matched = true
-    }
-    if (matched) debounced.trigger({ refs, worktree })
-    if (needsTargetRefresh(event)) refreshTargets()
+    return next
   }
 
+  let session: NativeWatchSession
   try {
-    handle.listen(onEvent)
-  } catch (error) {
-    closeHandle()
-    throw error
+    session = await openSession(nativePrimaryTargets(options))
+  } catch (primaryError) {
+    options.onError(primaryError instanceof Error ? primaryError : new Error(String(primaryError)))
+    mode = 'fallback'
+    try {
+      session = await openSession(await nativeFallbackTargets(dirs))
+    } catch (fallbackError) {
+      closed = true
+      debounced.stop()
+      throw fallbackError
+    }
   }
 
   return {
@@ -382,71 +378,7 @@ async function watchGitDirNative(
       if (closed) return
       closed = true
       debounced.stop()
-      closeHandle()
-    },
-  }
-}
-
-export async function watchGitDir(options: GitDirWatchOptions): Promise<GitDirWatch> {
-  if (options.watch === undefined) {
-    const native = resolveNativeWatchKernel(options.nativeWatch)
-    if (native !== undefined) return watchGitDirNative(options, native)
-  }
-
-  const watch = options.watch ?? (fsWatch as unknown as WatchFn)
-  const debounced = createDebouncedTrigger(options)
-  const watchers: FSWatcher[] = []
-  let alive = true
-
-  const add = (path: string, recursive: boolean, isRefsDir: boolean): void => {
-    const watcher = watch(path, { recursive, persistent: false }, (_event, filename) => {
-      const name = filename === null ? null : filename.toString()
-      if (!shouldIgnore(name)) debounced.trigger(classifyGitDirChange(name, isRefsDir))
-    })
-    watcher.on('error', (error) => {
-      alive = false
-      watcher.close()
-      options.onError(error)
-      debounced.trigger({ refs: true, worktree: true })
-    })
-    watchers.push(watcher)
-  }
-
-  const closeAll = (): void => {
-    for (const watcher of watchers.splice(0)) watcher.close()
-  }
-
-  const dirs = [...new Set([options.gitDir, options.commonDir])]
-  let mode: GitDirWatch['mode'] = 'recursive'
-  try {
-    add(options.gitDir, true, false)
-    if (options.commonDir !== options.gitDir) {
-      add(join(options.commonDir, 'refs'), true, true)
-      add(options.commonDir, false, false)
-    }
-  } catch {
-    // Fall back to non-recursive per-directory watchers when recursive mode is unsupported.
-    closeAll()
-    mode = 'fallback'
-    for (const dir of dirs) {
-      for (const target of await fallbackTargets(dir)) {
-        try {
-          add(target.path, false, target.isRefsDir)
-        } catch (error) {
-          options.onError(error instanceof Error ? error : new Error(String(error)))
-        }
-      }
-    }
-  }
-
-  return {
-    mode,
-    get alive() {
-      return alive
-    },
-    close() {
-      debounced.stop()
-      closeAll()
+      session.close()
     },
   }
 }

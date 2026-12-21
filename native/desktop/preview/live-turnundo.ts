@@ -3,7 +3,8 @@
 // keeps real digests and tool entry IDs inside Node behind an expiring single-use handle,
 // and re-validates session/turn identity before calling atomic `sessions.undoTurn`.
 import { createHash, randomBytes } from 'node:crypto'
-import { compactDiffItem, structuredDiffToPatch } from '@shared/diff-hunks'
+import { structuredDiffToPatch } from '@shared/diff-hunks'
+import { compactHostDiff } from '../../../src/agent-host/threads/native-diff'
 import { redactLogText } from '@shared/log/process-log'
 import { PortRequestError } from '@shared/port-rpc'
 import type {
@@ -311,14 +312,14 @@ function buildReversePatch(
   if (oldText === '' && newText === '') {
     return { additions: 0, deletions: 0, preview: '' }
   }
-  const compacted = compactDiffItem(
+  const compacted = compactHostDiff(
     {
       type: 'diff',
       path: safePath,
       oldText,
       newText,
     },
-    { threshold: 0, maxRatio: 1 },
+    { options: { threshold: 0, maxRatio: 1 } },
   )
   const patch = structuredDiffToPatch(
     compacted.hunks && compacted.hunks.length > 0

@@ -9,9 +9,9 @@ import type { FromPort } from '@shared/port-rpc'
 import type { PortDevice } from '@shared/remote/device'
 import type { TerminalEvent } from '@shared/terminal-host'
 import { readCommandLine } from './command-title'
+import { loadNativePty } from './native-pty'
 import { readTtyModes } from './password'
 import { type Canonicalize, ProjectRegistry } from './projects'
-import { loadNodePty } from './pty-loader'
 import { PortServer } from './server'
 import type { Environment, FindOnPath } from './shell'
 import { type PtySpawn, TerminalManager } from './terminals'
@@ -32,7 +32,7 @@ export interface StartedTerminalHost {
 }
 
 export interface TerminalHostOptions {
-  /** Loads node-pty; tests run the host with a fake pty instead. */
+  /** Loads the native PTY; tests run the host with a fake PTY instead. */
   loadPty?: () => Promise<PtySpawn>
   /** Terminates a Windows process tree; tests override this to avoid spawning taskkill.exe. */
   killWindowsTree?: (pid: number) => Promise<void>
@@ -82,7 +82,7 @@ export function startTerminalHost(
       appVersion: message.appVersion,
       env,
       projects,
-      loadPty: options.loadPty ?? (() => loadNodePty(message.platform)),
+      loadPty: options.loadPty ?? loadNativePty,
       findOnPath: options.findOnPath,
       windowsProcesses: message.platform === 'win32' ? () => listWindowsProcesses(env) : undefined,
       unixProcesses:
@@ -137,12 +137,12 @@ export function startTerminalHost(
       warn,
     )
     send({ type: 'terminal-host:ready' })
-    // The host starts with the first terminal anyway, so loading node-pty now costs nothing and
-    // reports a broken native module before anyone types.
+    // The host starts with the first terminal anyway, so warming the native host kernel now costs
+    // nothing and reports a broken native module before anyone types.
     void terminals.warmUp().then((error) => {
       if (shuttingDown) return
       if (error) console.error(error)
-      else console.log('node-pty loaded')
+      else console.log('native pty loaded')
     })
   }
 

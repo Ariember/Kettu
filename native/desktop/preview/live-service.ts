@@ -11,8 +11,7 @@ import { version } from '../../../package.json'
 import { configureAgyWorker } from '../../../src/agent-host/acp/agy-worker-client'
 import { createGitService } from '../../../src/agent-host/git'
 import { AgentHost } from '../../../src/agent-host/host'
-import { hostKernel, nativeHost } from '../../../src/agent-host/native-kernel'
-import { openSqlite } from '../../../src/agent-host/native-sqlite'
+import { hostKernel } from '../../../src/agent-host/native-kernel'
 import { isAbsolutePath, isInside, samePath } from '../../../src/agent-host/paths'
 import { settingsTargets } from '../../../src/agent-host/prepared'
 import { nodeThreadWorker } from '../../../src/agent-host/threads/store'
@@ -73,7 +72,7 @@ async function canonical(path: string): Promise<string> {
 }
 
 interface ProfileLock {
-  close(): void | Promise<void>
+  close(): Promise<void>
 }
 
 async function lockProfile(): Promise<{ dir: string; lock: ProfileLock }> {
@@ -100,23 +99,8 @@ async function lockProfile(): Promise<{ dir: string; lock: ProfileLock }> {
 
   // Hold a kernel-backed SQLite lock until shutdown has flushed all stores. Never unlink
   // the file: another process may already have opened it, including after a crash.
-  const file = join(dir, lockName)
-  if (nativeHost) {
-    const lock = await hostKernel().lockProfile(file)
-    if (!lock) throw new ServiceError('profile_busy')
-    return { dir, lock }
-  }
-  const lock = openSqlite(file)
-  try {
-    lock.exec('BEGIN EXCLUSIVE')
-  } catch (error) {
-    lock.close()
-    const SQLITE_BUSY = 5
-    if (error instanceof Error && 'errcode' in error && error.errcode === SQLITE_BUSY) {
-      throw new ServiceError('profile_busy')
-    }
-    throw error
-  }
+  const lock = await hostKernel().lockProfile(join(dir, lockName))
+  if (!lock) throw new ServiceError('profile_busy')
   return { dir, lock }
 }
 
@@ -147,7 +131,7 @@ export async function startLiveService(
   close(): Promise<void>
 }> {
   // Fail a damaged installation before opening the user's profile or workers.
-  if (nativeHost) hostKernel()
+  hostKernel()
   const port = new AdapterPort(onEvent)
   let lock: ProfileLock | undefined
   let host: AgentHost | undefined

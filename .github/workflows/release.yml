@@ -112,11 +112,7 @@ jobs:
       - name: Install GPUI build dependencies
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: bash tools/workflow/gpui-linux-deps.sh
-      # The macOS prebuilt node-pty lacks an executable spawn-helper. The daemon also takes
-      # its addon from build/Release, so build it for the runner's Node.js.
       - run: pnpm install --frozen-lockfile
-        env:
-          npm_config_build_from_source: ${{ runner.os == 'macOS' }}
       # The desktop and the services read the version from package.json.
       - name: Set the version
         if: inputs.version != ''
@@ -143,9 +139,9 @@ jobs:
       - name: Fetch and build the device helpers
         run: node tools/install/device-helpers.mjs
       # Keep the Linux daemon's glibc 2.28 baseline even when building on Ubuntu 24.04.
-      - name: Build glibc 2.28 node-pty for Linux
+      - name: Build glibc 2.28 Rust host kernel for Linux
         if: inputs.target == 'full-signed' && runner.os == 'Linux'
-        run: node tools/daemon/build-pty-linux.mjs --node-out "$RUNNER_TEMP/daemon-node"
+        run: node tools/daemon/build-kernel-linux.mjs --node-out "$RUNNER_TEMP/daemon-node"
       # After the helpers, which the daemon's package carries beside it.
       # It has no Intel macOS package; the Intel build ships the desktop app only.
       - name: Package the daemon

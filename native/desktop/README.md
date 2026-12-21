@@ -173,7 +173,7 @@ The sample and test-host scenes leave saved sessions, credentials and the live p
 
 From the repository root, run `pnpm test:gpui` for Rust tests, the isolated test host and the live adapter contract against a simulated host port. This requires no agent credentials.
 
-The local desktop builds [the Rust host kernel](../host-kernel) as `kettu-host.node` for the Node host and its workers. It handles edit compaction and undo planning, executable discovery, file search, filesystem notifications, Git status parsing, PTY sessions and terminal screens. Local terminal processes use ConPTY on Windows and POSIX PTYs on Linux and macOS. The remote terminal uses the same screen parser and keeps shell execution on the remote host.
+The desktop and standalone daemon bundle [the Rust host kernel](../host-kernel) as `kettu-host.node` for the Node host and its workers. Vitest and the isolated test host build the same module with Cargo. The first run can take longer while Cargo compiles dependencies. It handles edit compaction and undo planning, executable discovery, file search, filesystem notifications, Git status parsing, PTY sessions and terminal screens. Local terminal processes use ConPTY on Windows and POSIX PTYs on Linux and macOS. The remote terminal uses the same screen parser and keeps shell execution on the remote host.
 
 The same kernel opens SQLite connections in the existing host workers and holds the profile lock. It uses the existing databases and migrations, with FTS5 trigram search and hit counting inside SQLite. It also frames direct and SSH streams and supervises the system SSH client. The host still owns authorization, host key checks and connection policy.
 

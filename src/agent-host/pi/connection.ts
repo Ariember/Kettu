@@ -4206,7 +4206,6 @@ export class PiConnection implements AgentConnection {
           warn()
         },
         {
-          persistent: true,
           onReady: () => {
             if (!tail.debounce) scheduleSync(0)
           },

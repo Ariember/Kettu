@@ -1,5 +1,5 @@
 // A terminal's title from the program in its foreground: its command line as a person would have
-// typed it, read from the system's process table, since node-pty gives only the program's name.
+// typed it, read from the system's process table, since the PTY gives only the program's name.
 
 import { execFile } from 'node:child_process'
 import { readFile } from 'node:fs/promises'

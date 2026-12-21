@@ -1,6 +1,6 @@
 //! Pass large file bodies directly through N-API without JSON-escaping them
 //! on the event loop. Only the compact, verified hunks travel back.
-use crate::diff::{DiffHunk, compact_diff};
+use crate::diff::{CompactDiffOptions, DiffHunk, compact_diff};
 use napi::bindgen_prelude::{AsyncTask, Env, Error, Result, Task};
 use napi_derive::napi;
 use serde::Serialize;
@@ -16,6 +16,7 @@ struct Edit {
 pub struct EditTask {
     before: String,
     after: String,
+    options: Option<CompactDiffOptions>,
 }
 
 impl Task for EditTask {
@@ -23,7 +24,7 @@ impl Task for EditTask {
     type JsValue = Option<String>;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let Some(hunks) = compact_diff(&self.before, &self.after, None) else {
+        let Some(hunks) = compact_diff(&self.before, &self.after, self.options.as_ref()) else {
             return Ok(None);
         };
         let edit = Edit {
@@ -43,10 +44,23 @@ impl Task for EditTask {
 
 #[napi]
 pub fn compact_edit(before: String, after: String) -> AsyncTask<EditTask> {
-    AsyncTask::new(EditTask { before, after })
+    AsyncTask::new(EditTask {
+        before,
+        after,
+        options: None,
+    })
 }
 
 #[napi]
-pub fn compact_edit_sync(before: String, after: String) -> Result<Option<String>> {
-    EditTask { before, after }.compute()
+pub fn compact_edit_sync(
+    before: String,
+    after: String,
+    options: Option<CompactDiffOptions>,
+) -> Result<Option<String>> {
+    EditTask {
+        before,
+        after,
+        options,
+    }
+    .compute()
 }

@@ -3,7 +3,6 @@
 
 import { existsSync, mkdirSync, renameSync } from 'node:fs'
 import path from 'node:path'
-import type { SQLOutputValue } from 'node:sqlite'
 import type { AgentId, TurnUsage } from '@shared/thread'
 import type {
   ClockRequest,
@@ -14,7 +13,12 @@ import type {
   UsageSummary,
 } from '@shared/usage'
 import { isAgyPlaceholderModel, resolveAgyModelName } from '../acp/agy-proto'
-import { openSqlite, type SqliteDatabase, type SqliteStatement } from '../native-sqlite'
+import {
+  openSqlite,
+  type SqliteDatabase,
+  type SqliteOutputValue,
+  type SqliteStatement,
+} from '../native-sqlite'
 import { transaction } from '../sqlite'
 import { normalizeModel, priceFor, PRICES, type FileCursor, type UsageRow } from './model'
 import { buildTurnUsage, parseTurnEntryId } from './record'
@@ -196,7 +200,7 @@ function upgradeToV5(db: SqliteDatabase): void {
     }
     const sessionId = typeof row.session_id === 'string' ? row.session_id : ''
     if (sessionId) {
-      pendingNeighbor.push({ key, agentId, sessionId, at: num(row.at as SQLOutputValue) })
+      pendingNeighbor.push({ key, agentId, sessionId, at: num(row.at as SqliteOutputValue) })
     }
   }
 
@@ -563,9 +567,9 @@ const isCorrupt = (error: unknown): boolean => {
   return code === SQLITE_CORRUPT || code === SQLITE_NOTADB
 }
 
-type Row = Record<string, SQLOutputValue>
+type Row = Record<string, SqliteOutputValue>
 
-const num = (value: SQLOutputValue | undefined): number => Number(value ?? 0)
+const num = (value: SqliteOutputValue | undefined): number => Number(value ?? 0)
 const quarterOf = (at: number): number => Math.floor(at / QUARTER_MS)
 const QUARTERS_A_DAY = 96
 
@@ -874,7 +878,7 @@ export class UsageDb {
     const project = row.project ?? ''
     const cost = rowCost(row.cost)
     const reported = cost === null ? 0 : 1
-    // Avoid -0, which node:sqlite binds as REAL and STRICT INTEGER columns reject.
+    // Avoid -0 before binding to STRICT INTEGER columns.
     const delta = (value: number): number => (value === 0 ? 0 : sign * value)
     sql.addBucket.run(
       quarter,

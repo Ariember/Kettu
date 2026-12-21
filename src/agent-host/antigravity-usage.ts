@@ -25,7 +25,7 @@ import {
   type AgyTokenFileName,
 } from './antigravity-token'
 import { AgentRequestError } from './connection'
-import { findCommand, getEnv, isExecutableFile, type Env } from './find-command'
+import { executableProbe, findCommand, getEnv, type Env } from './find-command'
 import { t } from './i18n'
 import { AGY_CLI } from './installed-cli'
 import { withHome } from './shell-env'
@@ -117,7 +117,7 @@ async function resolveProgram(deps: AntigravityUsageDeps): Promise<string> {
   if (p.isAbsolute(program) && (platform !== 'win32' || p.extname(program) !== '')) {
     return program
   }
-  const isExecutable = deps.isExecutable ?? ((file: string) => isExecutableFile(file, platform))
+  const isExecutable = deps.isExecutable ?? executableProbe(platform)
   const found = await findCommand(program, { platform, env, isExecutable })
   if (found) return found
   const isBareAgy =

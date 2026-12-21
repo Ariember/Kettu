@@ -23,8 +23,12 @@ import {
   unlink,
 } from 'node:fs/promises'
 import path from 'node:path'
-import type { SQLInputValue, SQLOutputValue } from 'node:sqlite'
-import { openSqlite, type SqliteDatabase } from '../native-sqlite'
+import {
+  openSqlite,
+  type SqliteDatabase,
+  type SqliteInputValue,
+  type SqliteOutputValue,
+} from '../native-sqlite'
 
 const SQLITE_MAGIC = 'SQLite format 3\0'
 const SQLITE_HEADER_BYTES = 100
@@ -198,7 +202,7 @@ function quoteIdent(name: string): string {
   return `"${name.replaceAll('"', '""')}"`
 }
 
-function encodeValue(value: SQLOutputValue | undefined): string {
+function encodeValue(value: SqliteOutputValue | undefined): string {
   if (value === undefined) return 'U'
   if (value === null) return 'N'
   if (typeof value === 'bigint') return `I:${value.toString()}`
@@ -211,11 +215,11 @@ function encodeValue(value: SQLOutputValue | undefined): string {
   return `O:${String(value)}`
 }
 
-function encodeTuple(values: readonly (SQLOutputValue | undefined)[]): string {
+function encodeTuple(values: readonly (SqliteOutputValue | undefined)[]): string {
   return values.map(encodeValue).join('\0')
 }
 
-function valuesEqual(a: SQLOutputValue | undefined, b: SQLOutputValue | undefined): boolean {
+function valuesEqual(a: SqliteOutputValue | undefined, b: SqliteOutputValue | undefined): boolean {
   if (a === b) return true
   if (a instanceof Uint8Array && b instanceof Uint8Array) {
     if (a.byteLength !== b.byteLength) return false
@@ -233,8 +237,8 @@ function valuesEqual(a: SQLOutputValue | undefined, b: SQLOutputValue | undefine
 }
 
 function rowsEqual(
-  baseRow: Record<string, SQLOutputValue>,
-  targetRow: Record<string, SQLOutputValue>,
+  baseRow: Record<string, SqliteOutputValue>,
+  targetRow: Record<string, SqliteOutputValue>,
   columns: readonly string[],
 ): boolean {
   for (const col of columns) {
@@ -253,9 +257,9 @@ interface TableSchema {
 
 interface TableDiff {
   schema: TableSchema
-  upserts: Record<string, SQLOutputValue>[]
-  deleteKeys: SQLInputValue[][]
-  deleteRows: Record<string, SQLOutputValue>[]
+  upserts: Record<string, SqliteOutputValue>[]
+  deleteKeys: SqliteInputValue[][]
+  deleteRows: Record<string, SqliteOutputValue>[]
 }
 
 function readUserTables(db: SqliteDatabase): TableSchema[] {
@@ -321,12 +325,9 @@ function readAllRows(
   db: SqliteDatabase,
   table: string,
   columns: readonly string[],
-): Record<string, SQLOutputValue>[] {
+): Record<string, SqliteOutputValue>[] {
   const select = columns.map(quoteIdent).join(', ')
-  return db.prepare(`SELECT ${select} FROM ${quoteIdent(table)}`).all() as Record<
-    string,
-    SQLOutputValue
-  >[]
+  return db.prepare(`SELECT ${select} FROM ${quoteIdent(table)}`).all()
 }
 
 function computeDiffs(materializedPath: string, baselinePath: string | null): TableDiff[] {
@@ -353,7 +354,7 @@ function computeDiffs(materializedPath: string, baselinePath: string | null): Ta
         schema.pkColumns.every((col) => baseColSet.has(col))
 
       if (schema.pkColumns.length > 0) {
-        const baseByPk = new Map<string, Record<string, SQLOutputValue>>()
+        const baseByPk = new Map<string, Record<string, SqliteOutputValue>>()
         if (pkSupportedInBase) {
           for (const row of baseRows) {
             baseByPk.set(encodeTuple(schema.pkColumns.map((col) => row[col])), row)
@@ -361,7 +362,7 @@ function computeDiffs(materializedPath: string, baselinePath: string | null): Ta
         }
         const sharedCols = schema.columns.filter((col) => baseColSet.has(col))
         const targetKeys = new Set<string>()
-        const upserts: Record<string, SQLOutputValue>[] = []
+        const upserts: Record<string, SqliteOutputValue>[] = []
         for (const row of targetRows) {
           const key = encodeTuple(schema.pkColumns.map((col) => row[col]))
           targetKeys.add(key)
@@ -370,11 +371,11 @@ function computeDiffs(materializedPath: string, baselinePath: string | null): Ta
             upserts.push(row)
           }
         }
-        const deleteKeys: SQLInputValue[][] = []
+        const deleteKeys: SqliteInputValue[][] = []
         if (pkSupportedInBase) {
           for (const [key, prior] of baseByPk) {
             if (!targetKeys.has(key)) {
-              deleteKeys.push(schema.pkColumns.map((col) => prior[col] as SQLInputValue))
+              deleteKeys.push(schema.pkColumns.map((col) => prior[col] as SqliteInputValue))
             }
           }
         }
@@ -382,7 +383,10 @@ function computeDiffs(materializedPath: string, baselinePath: string | null): Ta
           diffs.push({ schema, upserts, deleteKeys, deleteRows: [] })
         }
       } else {
-        const baseCounts = new Map<string, { row: Record<string, SQLOutputValue>; count: number }>()
+        const baseCounts = new Map<
+          string,
+          { row: Record<string, SqliteOutputValue>; count: number }
+        >()
         if (baseHasTable && schema.columns.every((col) => baseColSet.has(col))) {
           for (const row of baseRows) {
             const key = encodeTuple(schema.columns.map((col) => row[col]))
@@ -393,7 +397,7 @@ function computeDiffs(materializedPath: string, baselinePath: string | null): Ta
         }
         const targetCounts = new Map<
           string,
-          { row: Record<string, SQLOutputValue>; count: number }
+          { row: Record<string, SqliteOutputValue>; count: number }
         >()
         for (const row of targetRows) {
           const key = encodeTuple(schema.columns.map((col) => row[col]))
@@ -401,8 +405,8 @@ function computeDiffs(materializedPath: string, baselinePath: string | null): Ta
           if (entry) entry.count++
           else targetCounts.set(key, { row, count: 1 })
         }
-        const upserts: Record<string, SQLOutputValue>[] = []
-        const deleteRows: Record<string, SQLOutputValue>[] = []
+        const upserts: Record<string, SqliteOutputValue>[] = []
+        const deleteRows: Record<string, SqliteOutputValue>[] = []
         for (const [key, entry] of targetCounts) {
           const delta = entry.count - (baseCounts.get(key)?.count ?? 0)
           for (let i = 0; i < delta; i++) upserts.push(entry.row)
@@ -473,7 +477,7 @@ function applyDiffsToSource(sourcePath: string, diffs: readonly TableDiff[]): vo
                 : `INSERT OR IGNORE INTO ${quotedTable} (${colList}) VALUES (${placeholders})`
             const stmt = db.prepare(sql)
             for (const row of diff.upserts) {
-              stmt.run(...commonCols.map((col) => row[col] as SQLInputValue))
+              stmt.run(...commonCols.map((col) => row[col] as SqliteInputValue))
             }
           }
           if (diff.deleteKeys.length > 0) {
@@ -491,7 +495,7 @@ function applyDiffsToSource(sourcePath: string, diffs: readonly TableDiff[]): vo
               `INSERT INTO ${quotedTable} (${colList}) VALUES (${placeholders})`,
             )
             for (const row of diff.upserts) {
-              stmt.run(...commonCols.map((col) => row[col] as SQLInputValue))
+              stmt.run(...commonCols.map((col) => row[col] as SqliteInputValue))
             }
           }
           if (diff.deleteRows.length > 0) {
@@ -500,7 +504,7 @@ function applyDiffsToSource(sourcePath: string, diffs: readonly TableDiff[]): vo
               `DELETE FROM ${quotedTable} WHERE rowid = (SELECT rowid FROM ${quotedTable} WHERE ${where} LIMIT 1)`,
             )
             for (const row of diff.deleteRows) {
-              stmt.run(...commonCols.map((col) => row[col] as SQLInputValue))
+              stmt.run(...commonCols.map((col) => row[col] as SqliteInputValue))
             }
           }
         }

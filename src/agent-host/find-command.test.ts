@@ -4,21 +4,25 @@ import {
   executableProbe,
   findCommand,
   findCommands,
+  isExecutableFile,
   pathProbe,
   resolveCommandCandidates,
   windowsPathProbe,
 } from './find-command'
 
-const mockNativeTask = vi.hoisted(() => vi.fn<(...args: unknown[]) => unknown>(() => undefined))
+const mockNativeTask = vi.hoisted(() =>
+  vi.fn<(...args: unknown[]) => Promise<unknown>>(() =>
+    Promise.reject(new Error('unexpected nativeTask call')),
+  ),
+)
 
 vi.mock('./native-kernel', () => ({
-  nativeHost: true,
   nativeTask: (...args: unknown[]) => mockNativeTask(...args),
 }))
 
 afterEach(() => {
   mockNativeTask.mockReset()
-  mockNativeTask.mockImplementation(() => undefined)
+  mockNativeTask.mockImplementation(() => Promise.reject(new Error('unexpected nativeTask call')))
 })
 
 const env = { PATH: 'C:\\bin;D:\\Tools', PATHEXT: '.EXE;.CMD' }
@@ -134,6 +138,18 @@ it('coalesces concurrent lookups on a shared pathProbe into one native batch', a
   expect(mockNativeTask).toHaveBeenCalledTimes(1)
   expect(a).toBe(hitA)
   expect(b).toBeNull()
+})
+
+it('checks individual program paths through the host kernel', async () => {
+  const platform = process.platform as Platform
+  mockNativeTask.mockResolvedValueOnce({ results: [true] })
+  expect(await isExecutableFile(process.execPath, platform)).toBe(true)
+  expect(mockNativeTask).toHaveBeenCalledWith('detect.check_executables', {
+    platform,
+    paths: [process.execPath],
+  })
+  mockNativeTask.mockRejectedValueOnce(new Error('kernel fault'))
+  await expect(isExecutableFile(process.execPath, platform)).rejects.toThrow('kernel fault')
 })
 
 it('propagates native kernel errors instead of faking missing executables', async () => {

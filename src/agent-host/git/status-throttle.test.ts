@@ -1,8 +1,8 @@
 import type { ChildProcess, ExecFileException } from 'node:child_process'
-import { EventEmitter } from 'node:events'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ProcessControl } from '../process-tree'
+import { createFakeNativeKernel } from '../testing/native-watch'
 import {
   classifyExecPool,
   createExec,
@@ -28,7 +28,7 @@ import {
   type SummaryStat,
 } from './repositories'
 import { createGitService, editRefreshDelayMs, statusFreshMs, watcherCooldownMs } from './service'
-import { shouldIgnore, type WatchFn } from './watch'
+import { shouldIgnore } from './watch'
 
 const OID_1 = '1'.repeat(40)
 const OID_2 = '2'.repeat(40)
@@ -157,35 +157,25 @@ function createFakeFs(
 }
 
 function createControllableWatch() {
-  const listeners = new Map<
-    string,
-    Array<(event: string, filename: string | Buffer | null) => void>
-  >()
-  const watch: WatchFn = (path, _opts, listener) => {
-    const emitter = new EventEmitter()
-    const list = listeners.get(path) ?? []
-    list.push(listener)
-    listeners.set(path, list)
-    return Object.assign(emitter, {
-      close() {
-        const arr = listeners.get(path)
-        if (!arr) return
-        const idx = arr.indexOf(listener)
-        if (idx >= 0) arr.splice(idx, 1)
-      },
-      ref() {
-        return this
-      },
-      unref() {
-        return this
-      },
-    }) as unknown as ReturnType<WatchFn>
-  }
+  const fake = createFakeNativeKernel()
   return {
-    watch,
-    emit(path: string, filename: string) {
-      for (const listener of [...(listeners.get(path) ?? [])]) {
-        listener('change', filename)
+    nativeWatch: fake.kernel,
+    async ready(): Promise<void> {
+      await vi.waitFor(() => expect(fake.handles).not.toHaveLength(0))
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    },
+    emit(dir: string, filename: string) {
+      for (const handle of fake.handles) {
+        if (handle.closed) continue
+        const target = handle.options.targets.find((item) => item.path === dir)
+        if (!target) continue
+        handle.emit({
+          kind: 'change',
+          entries: [{ targetId: target.id, path: filename }],
+          truncated: false,
+          rescan: false,
+          fatal: false,
+        })
       }
     },
   }
@@ -606,9 +596,9 @@ describe('createRepositorySummaries concurrency, adaptive TTL, config cache, and
   })
 
   it('caches git config by .git/config signature across linked worktrees and refreshes on mtime change', async () => {
-    const wtRoot = '/worktrees/wt-1'
-    const wtGitDir = '/repos/main/.git/worktrees/wt-1'
-    const commonDir = '/repos/main/.git'
+    const wtRoot = resolve('/worktrees/wt-1')
+    const wtGitDir = resolve('/repos/main/.git/worktrees/wt-1')
+    const commonDir = resolve('/repos/main/.git')
     const configPath = join(commonDir, 'config')
 
     const fsEntries = new Map<
@@ -934,8 +924,8 @@ describe('GitService adaptive freshness, summary deduplication, and slow-repo co
   })
 
   it('reuses slow live status within adaptive freshness window yet refreshes immediately on epoch bumps', async () => {
-    const repo = '/slow/live'
-    const gitDir = '/slow/live/.git'
+    const repo = resolve('/slow/live')
+    const gitDir = join(repo, '.git')
     const fakeWatch = createControllableWatch()
     let clock = 1_000_000
     let statusCalls = 0
@@ -955,11 +945,12 @@ describe('GitService adaptive freshness, summary deduplication, and slow-repo co
 
     const service = createGitService(
       { env: {}, log: () => {} },
-      { exec, watch: fakeWatch.watch, debounceMs: 10, now: () => clock },
+      { exec, nativeWatch: fakeWatch.nativeWatch, debounceMs: 10, now: () => clock },
     )
 
     service.retain(repo, 'win-1')
     await service.status(repo)
+    await fakeWatch.ready()
     await vi.waitFor(() => expect(statusCalls).toBe(1))
 
     // 10s later (< 30s adaptive freshness for a 4000ms repo) with no watcher/epoch change: reuses cache!
@@ -986,8 +977,8 @@ describe('GitService adaptive freshness, summary deduplication, and slow-repo co
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     vi.setSystemTime(1_000_000)
 
-    const repo = '/slow/watch'
-    const gitDir = '/slow/watch/.git'
+    const repo = resolve('/slow/watch')
+    const gitDir = join(repo, '.git')
     const fakeWatch = createControllableWatch()
     let statusCalls = 0
 
@@ -1005,11 +996,12 @@ describe('GitService adaptive freshness, summary deduplication, and slow-repo co
 
     const service = createGitService(
       { env: {}, log: () => {} },
-      { exec, watch: fakeWatch.watch, debounceMs: 50, now: () => Date.now() },
+      { exec, nativeWatch: fakeWatch.nativeWatch, debounceMs: 50, now: () => Date.now() },
     )
 
     service.retain(repo, 'win-1')
     await service.status(repo)
+    await fakeWatch.ready()
     expect(statusCalls).toBe(1)
 
     // Immediate thrashing of .git/index right after a 4000ms refresh must wait for the 10s cooldown.
@@ -1041,8 +1033,8 @@ describe('GitService adaptive freshness, summary deduplication, and slow-repo co
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     vi.setSystemTime(1_000_000)
 
-    const repo = '/slow/inflight-watch'
-    const gitDir = '/slow/inflight-watch/.git'
+    const repo = resolve('/slow/inflight-watch')
+    const gitDir = join(repo, '.git')
     const fakeWatch = createControllableWatch()
     let statusCalls = 0
     let releaseSecond: (() => void) | null = null
@@ -1056,7 +1048,7 @@ describe('GitService adaptive freshness, summary deduplication, and slow-repo co
             releaseSecond = resolve
           })
         }
-        return ok(porcelainOutput({ branch: 'main' }), 4_000)
+        return ok(porcelainOutput({ branch: statusCalls === 1 ? 'main' : 'dev' }), 4_000)
       }
       if (args[0] === 'config') return ok('', 5)
       if (args[0] === 'for-each-ref') return ok('', 5)
@@ -1066,11 +1058,12 @@ describe('GitService adaptive freshness, summary deduplication, and slow-repo co
 
     const service = createGitService(
       { env: {}, log: () => {} },
-      { exec, watch: fakeWatch.watch, debounceMs: 50, now: () => Date.now() },
+      { exec, nativeWatch: fakeWatch.nativeWatch, debounceMs: 50, now: () => Date.now() },
     )
 
     service.retain(repo, 'win-1')
     await service.status(repo)
+    await fakeWatch.ready()
     expect(statusCalls).toBe(1)
 
     // Advance past 10s so the next refresh starts immediately.
@@ -1083,7 +1076,15 @@ describe('GitService adaptive freshness, summary deduplication, and slow-repo co
     // While refresh #2 is still running, more watcher events arrive.
     fakeWatch.emit(gitDir, 'index')
     await vi.advanceTimersByTimeAsync(100)
+    // Rust parses the status on a worker. Start the cooldown clock only after
+    // the service has published this refresh, regardless of worker latency.
+    const published = Promise.withResolvers<void>()
+    const unsubscribe = service.onChanged((status) => {
+      if (status.head.branch === 'dev') published.resolve()
+    })
     releaseSecond!()
+    await published.promise
+    unsubscribe()
     await new Promise<void>((resolve) => setImmediate(resolve))
 
     // Must NOT immediately launch refresh #3 back-to-back; waits for 10s cooldown.
@@ -1121,11 +1122,12 @@ describe('GitService adaptive freshness, summary deduplication, and slow-repo co
 
     const service = createGitService(
       { env: {}, log: () => {} },
-      { exec, watch: fakeWatch.watch, editDebounceMs: 1_500, now: () => Date.now() },
+      { exec, nativeWatch: fakeWatch.nativeWatch, editDebounceMs: 1_500, now: () => Date.now() },
     )
 
     service.retain(repo, 'win-1')
     await service.status(repo)
+    await fakeWatch.ready()
     expect(statusCalls).toBe(1)
 
     // Edit tool ends on a 4000ms repo -> debounced to 15s (not 1.5s).

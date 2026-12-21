@@ -6,29 +6,35 @@ import { queryWords } from '@shared/search-fold'
 import { INDEX_FILE, SearchIndex } from './index'
 import type { IndexedMessage } from './messages'
 
-// Stands in for a SQLite built without FTS5, such as the one in Node.js 22.13 to 22.15: anything
-// that names the trigram table or the module fails the way it does there.
+// Stands in for a SQLite built without FTS5: anything that names the trigram table or the module
+// fails the way SQLite does when FTS5 is absent.
 const sqlite = vi.hoisted(() => ({ fts5: true }))
 
 vi.mock('../native-sqlite', async () => {
-  const actual = await import('node:sqlite')
+  const actual = await vi.importActual<typeof import('../native-sqlite')>('../native-sqlite')
   const check = (sql: string): void => {
     if (!sqlite.fts5 && /fts5|message_fts/i.test(sql)) {
       throw Object.assign(new Error('no such module: fts5'), { errcode: 1 })
     }
   }
-  class Database extends actual.DatabaseSync {
-    override exec(sql: string): void {
-      check(sql)
-      super.exec(sql)
-    }
-    override prepare(sql: string): ReturnType<typeof actual.DatabaseSync.prototype.prepare> {
-      check(sql)
-      return super.prepare(sql)
-    }
-  }
   return {
-    openSqlite: (...args: ConstructorParameters<typeof Database>) => new Database(...args),
+    ...actual,
+    openSqlite: (...args: Parameters<typeof actual.openSqlite>) => {
+      const db = actual.openSqlite(...args)
+      return {
+        exec(sql: string): void {
+          check(sql)
+          db.exec(sql)
+        },
+        prepare(sql: string) {
+          check(sql)
+          return db.prepare(sql)
+        },
+        close(): void {
+          db.close()
+        },
+      }
+    },
   }
 })
 

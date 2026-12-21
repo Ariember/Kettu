@@ -72,7 +72,7 @@ jobs:
           else
             echo "gpui=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -qE '\.(ts|tsx|mts|cts|js|mjs|cjs|json|yaml|yml)$' <<< "$changed"; then
+          if grep -qE '(^native/host-kernel/|\.(ts|tsx|mts|cts|js|mjs|cjs|json|yaml|yml)$)' <<< "$changed"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "lint=true" >> "$GITHUB_OUTPUT"
           elif grep -qE '\.(css|html|svg|md)$' <<< "$changed"; then
@@ -192,7 +192,7 @@ jobs:
         with:
           node-version: 24
           cache: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER != '' && '' || 'pnpm' }}
-      # Vitest runs in Node.js with a fake node-pty.
+      # Vitest builds and loads the same Rust kernel as the desktop and daemon.
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
       - name: Run tests
         run: >-

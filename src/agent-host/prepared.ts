@@ -2,7 +2,7 @@
 // the watch on the agent's settings that replaces a prepared session when they change.
 
 import { createHash } from 'node:crypto'
-import { readFileSync, statSync, watch, type FSWatcher, type Stats } from 'node:fs'
+import { readFileSync, statSync, type Stats } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
@@ -175,19 +175,6 @@ export function settingsTargets(
 
 const MAX_SNAPSHOT_BYTES = 1024 * 1024
 
-// On macOS, libuv starts fs.watch's FSEvents stream asynchronously on a background thread
-// (especially right after closing an earlier watcher), so directory or file creations immediately
-// after watch() can miss their initial event. Reconcile newly attached watchers shortly after
-// startup to attach created subdirectories and catch missed tracked-file edits without firing on
-// unchanged files.
-const DARWIN_ATTACH_RECONCILE_DELAYS_MS = [50, 150] as const
-
-interface AttachedWatcher {
-  watcher: FSWatcher
-  dev: number
-  ino: number
-}
-
 function runtimePlatform(): Platform {
   if (process.platform === 'win32') return 'win32'
   if (process.platform === 'darwin') return 'darwin'
@@ -225,19 +212,20 @@ function snapshotError(error: unknown): string {
 }
 
 function snapshotStat(info: Stats): string {
-  if (info.isFile()) return `stat:${info.size}:${info.mtimeMs}:${info.ctimeMs}`
+  if (info.isFile())
+    return `stat:${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`
   if (info.isDirectory()) return `dir:${info.dev}:${info.ino}:${info.mtimeMs}`
   return `other:${info.size}:${info.mtimeMs}`
 }
 
-function snapshotPath(file: string): string {
+function snapshotPath(file: string, metadataOnly: boolean): string {
   let info: Stats
   try {
     info = statSync(file)
   } catch (error) {
     return snapshotError(error)
   }
-  if (info.isFile() && info.size <= MAX_SNAPSHOT_BYTES) {
+  if (!metadataOnly && info.isFile() && info.size <= MAX_SNAPSHOT_BYTES) {
     try {
       return `file:${createHash('sha256').update(readFileSync(file)).digest('hex')}`
     } catch (error) {
@@ -248,14 +236,14 @@ function snapshotPath(file: string): string {
   return snapshotStat(info)
 }
 
-async function snapshotPathAsync(file: string): Promise<string> {
+async function snapshotPathAsync(file: string, metadataOnly: boolean): Promise<string> {
   let info: Stats
   try {
     info = await stat(file)
   } catch (error) {
     return snapshotError(error)
   }
-  if (info.isFile() && info.size <= MAX_SNAPSHOT_BYTES) {
+  if (!metadataOnly && info.isFile() && info.size <= MAX_SNAPSHOT_BYTES) {
     try {
       return `file:${createHash('sha256')
         .update(await readFile(file))
@@ -268,17 +256,29 @@ async function snapshotPathAsync(file: string): Promise<string> {
   return snapshotStat(info)
 }
 
-function watchSettingsNative(
+/**
+ * Watches the targets and calls `changed` once, `delayMs` after the last change that alters a
+ * tracked settings file. A folder that does not exist, or cannot be watched, is skipped until its
+ * parent's watch sees it appear, then its own watcher is attached automatically.
+ */
+export function watchSettings(
   targets: readonly WatchTarget[],
-  trackedFiles: readonly string[],
-  initialSnapshot: string[],
-  platform: Platform,
   changed: () => void,
   delayMs: number,
   log: (message: string) => void,
-  kernel: NativeWatchKernel,
+  options?: {
+    nativeWatch?: NativeWatchKernel
+    platform?: Platform
+    /** The consumer already fingerprints content when reloading its settings. */
+    metadataOnly?: boolean
+  },
 ): () => void {
   if (targets.length === 0) return () => {}
+  const metadataOnly = options?.metadataOnly ?? false
+  const platform = options?.platform ?? runtimePlatform()
+  const trackedFiles = collectTrackedFiles(targets, platform)
+  const initialSnapshot = trackedFiles.map((file) => snapshotPath(file, metadataOnly))
+  const kernel = resolveNativeWatchKernel(options?.nativeWatch)
 
   const targetDirs = new Set(targets.map((target) => pathKey(path.resolve(target.dir), platform)))
   const nativeTargets: NativeWatchTarget[] = targets.map((target, index) => ({
@@ -305,7 +305,9 @@ function watchSettingsNative(
     try {
       do {
         recheck = false
-        const next = await Promise.all(trackedFiles.map((file) => snapshotPathAsync(file)))
+        const next = await Promise.all(
+          trackedFiles.map((file) => snapshotPathAsync(file, metadataOnly)),
+        )
         if (closed) return
         if (next.some((value, index) => value !== lastSnapshot[index])) {
           lastSnapshot = next
@@ -393,166 +395,5 @@ function watchSettingsNative(
       timer = null
     }
     session.close()
-  }
-}
-
-/**
- * Watches the targets and calls `changed` once, `delayMs` after the last change that alters a
- * tracked settings file. A folder that does not exist, or cannot be watched, is skipped until its
- * parent's watch sees it appear, then its own watcher is attached automatically.
- */
-export function watchSettings(
-  targets: readonly WatchTarget[],
-  changed: () => void,
-  delayMs: number,
-  log: (message: string) => void,
-  options?: { nativeWatch?: NativeWatchKernel; platform?: Platform },
-): () => void {
-  const platform = options?.platform ?? runtimePlatform()
-  const trackedFiles = collectTrackedFiles(targets, platform)
-  const snapshotAll = (): string[] => trackedFiles.map((file) => snapshotPath(file))
-  let lastSnapshot = snapshotAll()
-
-  const native = resolveNativeWatchKernel(options?.nativeWatch)
-  if (native) {
-    return watchSettingsNative(
-      targets,
-      trackedFiles,
-      lastSnapshot,
-      platform,
-      changed,
-      delayMs,
-      log,
-      native,
-    )
-  }
-
-  const active = new Map<number, AttachedWatcher>()
-  const loggedErrors = new Set<number>()
-  let timer: ReturnType<typeof setTimeout> | null = null
-  const startupTimers: Array<ReturnType<typeof setTimeout> | null> =
-    DARWIN_ATTACH_RECONCILE_DELAYS_MS.map(() => null)
-  let closed = false
-
-  const closeTarget = (index: number): void => {
-    const current = active.get(index)
-    if (!current) return
-    active.delete(index)
-    current.watcher.close()
-  }
-
-  const checkSnapshot = (): void => {
-    if (closed) return
-    syncWatchers()
-    const next = snapshotAll()
-    const dirty = next.some((value, index) => value !== lastSnapshot[index])
-    if (!dirty) return
-    lastSnapshot = next
-    changed()
-  }
-
-  const scheduleCheck = (): void => {
-    if (closed) return
-    if (timer) clearTimeout(timer)
-    timer = setTimeout(() => {
-      timer = null
-      checkSnapshot()
-    }, delayMs)
-  }
-
-  const scheduleDarwinReconcile = (): void => {
-    if (closed || platform !== 'darwin') return
-    DARWIN_ATTACH_RECONCILE_DELAYS_MS.forEach((reconcileDelayMs, slot) => {
-      const prev = startupTimers[slot]
-      if (prev) clearTimeout(prev)
-      const handle = setTimeout(() => {
-        startupTimers[slot] = null
-        if (closed) return
-        syncWatchers()
-        if (timer) return
-        const next = snapshotAll()
-        if (next.some((value, index) => value !== lastSnapshot[index])) {
-          scheduleCheck()
-        }
-      }, reconcileDelayMs)
-      handle.unref?.()
-      startupTimers[slot] = handle
-    })
-  }
-
-  const attachTarget = (index: number, target: WatchTarget): boolean => {
-    let info: Stats
-    try {
-      info = statSync(target.dir)
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ENOENT' || code === 'ENOTDIR') {
-        closeTarget(index)
-        loggedErrors.delete(index)
-        return false
-      }
-      if (!loggedErrors.has(index)) {
-        loggedErrors.add(index)
-        log(`Could not watch ${target.dir}: ${(error as Error).message}`)
-      }
-      return false
-    }
-    if (!info.isDirectory()) {
-      closeTarget(index)
-      return false
-    }
-    const existing = active.get(index)
-    if (existing) {
-      if (info.ino === 0 || (existing.dev === info.dev && existing.ino === info.ino)) return false
-      closeTarget(index)
-    }
-    try {
-      const watcher = watch(target.dir, { persistent: false }, (_event, name) => {
-        // Without a name, as some platforms report, any change checks the tracked snapshot.
-        if (closed || (name !== null && !matchesWatchName(target.names, String(name), platform))) {
-          return
-        }
-        syncWatchers()
-        scheduleCheck()
-      })
-      watcher.on('error', (error) => {
-        log(`Stopped watching ${target.dir}: ${error.message}`)
-        if (active.get(index)?.watcher === watcher) closeTarget(index)
-      })
-      loggedErrors.delete(index)
-      active.set(index, { watcher, dev: info.dev, ino: info.ino })
-      return true
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code !== 'ENOENT' && code !== 'ENOTDIR' && !loggedErrors.has(index)) {
-        loggedErrors.add(index)
-        log(`Could not watch ${target.dir}: ${(error as Error).message}`)
-      }
-      return false
-    }
-  }
-
-  const syncWatchers = (): void => {
-    if (closed) return
-    let attached = false
-    for (let i = 0; i < targets.length; i++) {
-      if (attachTarget(i, targets[i]!)) attached = true
-    }
-    if (attached) scheduleDarwinReconcile()
-  }
-
-  syncWatchers()
-
-  return () => {
-    closed = true
-    if (timer) clearTimeout(timer)
-    for (let i = 0; i < startupTimers.length; i++) {
-      const handle = startupTimers[i]
-      if (handle) {
-        clearTimeout(handle)
-        startupTimers[i] = null
-      }
-    }
-    for (const index of [...active.keys()]) closeTarget(index)
   }
 }

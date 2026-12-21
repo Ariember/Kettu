@@ -4,7 +4,6 @@
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
 import vm from 'node:vm'
-import type { IBufferCell, IBufferLine, Terminal as Xterm } from '@xterm/xterm'
 import type { SessionSummary } from '@shared/agent-host'
 import { createRedactor, REDACTED } from '@shared/log/redact'
 import type { Platform } from '@shared/platform'
@@ -14,11 +13,7 @@ import { RustTerminal } from './live-terminal-native'
 import { sessionWorkspaceFolder } from './live-workspace-folder'
 import { PreviewError } from './protocol'
 
-export type Terminal = RustTerminal | Xterm
-
-// Keep this branch local so Vite can prune the preview-only dynamic imports
-// before splitting chunks for the desktop runtime.
-declare const __KETTU_HOST_KERNEL__: boolean
+export type Terminal = RustTerminal
 
 export interface BufferMatchSpan {
   row: number
@@ -46,7 +41,7 @@ export interface TabSearch {
   dirty: boolean
 }
 
-// Byte offsets match GPUI StyledText; a wide character consumes two xterm cells.
+// Byte offsets match GPUI StyledText; a wide character consumes two terminal cells.
 export type Run = [row: number, start: number, end: number, fg: number, bg: number, bold: boolean]
 export type SearchHighlight = [row: number, start: number, end: number, active: boolean]
 
@@ -301,96 +296,22 @@ export function localTerminalSummary(
   }
 }
 
-export async function loadTerminalScreenFactory(): Promise<
-  (cols: number, rows: number) => Terminal
-> {
-  if (typeof __KETTU_HOST_KERNEL__ !== 'undefined' && __KETTU_HOST_KERNEL__) {
-    return (cols, rows) => new RustTerminal(cols, rows)
-  } else {
-    // Isolated JS previews do not build a native addon or spawn a real shell.
-    const [{ Terminal }, unicode] = await Promise.all([
-      import('@xterm/xterm'),
-      import('./unicode-provider'),
-    ])
-    return (cols: number, rows: number): Terminal => {
-      const screen = new Terminal({
-        cols,
-        rows,
-        scrollback: TERMINAL_FLOW.scrollback,
-        allowProposedApi: true,
-        logLevel: 'off',
-      })
-      screen.unicode.register(unicode.MODERN_UNICODE_PROVIDER)
-      screen.unicode.activeVersion = unicode.MODERN_UNICODE_VERSION
-      return screen
-    }
-  }
-}
-
-function readRowText(
-  line: IBufferLine,
-  cols: number,
-  nextLine: IBufferLine | undefined,
-  cell: IBufferCell,
-  nextCell: IBufferCell,
-): { joined: string; displayedBytes: number } {
-  let raw = ''
-  let bytes = 0
-  let endCol = cols
-  if (nextLine?.isWrapped && cols > 0) {
-    const last = line.getCell(cols - 1, cell)
-    const firstNext = nextLine.getCell(0, nextCell)
-    if (
-      last &&
-      last.getWidth() === 1 &&
-      last.getCode() === 0 &&
-      last.getChars() === '' &&
-      firstNext &&
-      firstNext.getWidth() === 2
-    ) {
-      endCol = cols - 1
-    }
-  }
-  for (let x = 0; x < endCol; x++) {
-    const c = line.getCell(x, cell)
-    if (!c || !c.getWidth()) continue
-    const glyph = c.isInvisible() ? ' '.repeat(c.getWidth()) : c.getChars() || ' '
-    raw += glyph
-    bytes += Buffer.byteLength(glyph)
-  }
-  if (bytes > 4096) {
-    return { joined: REDACTED, displayedBytes: Buffer.byteLength(REDACTED) }
-  }
-  const trimmed = raw.trimEnd()
-  const joined = nextLine?.isWrapped ? raw : trimmed
-  return { joined, displayedBytes: Buffer.byteLength(trimmed) }
+export function createTerminalScreen(cols: number, rows: number): Terminal {
+  return new RustTerminal(cols, rows)
 }
 
 function lineReader(screen: Terminal) {
-  if (screen instanceof RustTerminal) {
-    let start = -1
-    let lines: [string, boolean][] = []
-    return (row: number) => {
-      if (row < start || row >= start + lines.length) {
-        start = Math.floor(row / 128) * 128
-        lines = screen.page(start, 128, false).lines
-      }
-      const item = lines[row - start]
-      if (!item) return undefined
-      const joined = Buffer.byteLength(item[0]) > 4096 ? REDACTED : item[0]
-      return { joined, displayedBytes: Buffer.byteLength(joined.trimEnd()), isWrapped: item[1] }
-    }
-  }
-  const buffer = screen.buffer.active
-  const cell = buffer.getNullCell()
-  const nextCell = buffer.getNullCell()
+  let start = -1
+  let lines: [string, boolean][] = []
   return (row: number) => {
-    const line = buffer.getLine(row)
-    if (!line) return undefined
-    return {
-      ...readRowText(line, screen.cols, buffer.getLine(row + 1), cell, nextCell),
-      isWrapped: line.isWrapped,
+    if (row < start || row >= start + lines.length) {
+      start = Math.floor(row / 128) * 128
+      lines = screen.page(start, 128, false).lines
     }
+    const item = lines[row - start]
+    if (!item) return undefined
+    const joined = Buffer.byteLength(item[0]) > 4096 ? REDACTED : item[0]
+    return { joined, displayedBytes: Buffer.byteLength(joined.trimEnd()), isWrapped: item[1] }
   }
 }
 
@@ -915,83 +836,22 @@ export function runTerminalSearch(
   }
 }
 
-// The first 16 indices are theme tokens. Send explicit RGB colours above
-// the palette range, including the xterm 6x6x6 colour cube and greyscale.
-function color(value: number, rgb: boolean): number {
-  if (rgb) return value + 256
-  if (value < 16) return value
-  if (value >= 232) return (8 + (value - 232) * 10) * 0x010101 + 256
-  const n = value - 16
-  const channel = (i: number): number => (i === 0 ? 0 : 55 + 40 * i)
-  return (
-    (channel(Math.floor(n / 36)) << 16) +
-    (channel(Math.floor(n / 6) % 6) << 8) +
-    channel(n % 6) +
-    256
-  )
-}
-
 function readViewport(screen: Terminal) {
-  if (screen instanceof RustTerminal) {
-    const { viewportY: top, baseY: base } = screen.buffer.active
-    const page = screen.page(top, screen.rows, true)
-    const lines = page.lines.map(([text]) =>
-      Buffer.byteLength(text) > 4096 ? REDACTED : text.trimEnd(),
-    )
-    return {
-      lines,
-      runs: page.runs,
-      top,
-      base,
-      cursorX: page.cursorX,
-      cursorY: base + page.cursorY - top,
-      applicationCursor: page.applicationCursor,
-      bracketedPaste: page.bracketedPaste,
-      wrapped: (index: number) => page.lines[index]?.[1] ?? false,
-    }
-  }
-  const buffer = screen.buffer.active
-  const top = buffer.viewportY
-  const lines: string[] = []
-  const runs: Run[] = []
-  const cell = buffer.getNullCell()
-  for (let y = 0; y < screen.rows; y++) {
-    const line = buffer.getLine(top + y)
-    let text = ''
-    let bytes = 0
-    let run: Run | undefined
-    for (let x = 0; line && x < screen.cols; x++) {
-      const c = line.getCell(x, cell)
-      if (!c || !c.getWidth()) continue
-      const glyph = c.isInvisible() ? ' '.repeat(c.getWidth()) : c.getChars() || ' '
-      text += glyph
-      const start = bytes
-      bytes += Buffer.byteLength(glyph)
-      let fg = c.isFgDefault() ? -1 : color(c.getFgColor(), c.isFgRGB())
-      let bg = c.isBgDefault() ? -1 : color(c.getBgColor(), c.isBgRGB())
-      if (c.isInverse()) [fg, bg] = [bg < 0 ? 0 : bg, fg < 0 ? 7 : fg]
-      const bold = !!c.isBold()
-      if (fg < 0 && bg < 0 && !bold) continue
-      if (run && run[2] === start && run[3] === fg && run[4] === bg && run[5] === bold) {
-        run[2] = bytes
-      } else if (runs.length < 4096) {
-        run = [y, start, bytes, fg, bg, bold]
-        runs.push(run)
-      }
-    }
-    // A single cell can contain an arbitrary run of combining characters.
-    lines.push(bytes > 4096 ? REDACTED : text.trimEnd())
-  }
+  const { viewportY: top, baseY: base } = screen.buffer.active
+  const page = screen.page(top, screen.rows, true)
+  const lines = page.lines.map(([text]) =>
+    Buffer.byteLength(text) > 4096 ? REDACTED : text.trimEnd(),
+  )
   return {
     lines,
-    runs,
+    runs: page.runs,
     top,
-    base: buffer.baseY,
-    cursorX: buffer.cursorX,
-    cursorY: buffer.baseY + buffer.cursorY - top,
-    applicationCursor: screen.modes.applicationCursorKeysMode,
-    bracketedPaste: screen.modes.bracketedPasteMode,
-    wrapped: (index: number) => buffer.getLine(top + index)?.isWrapped ?? false,
+    base,
+    cursorX: page.cursorX,
+    cursorY: base + page.cursorY - top,
+    applicationCursor: page.applicationCursor,
+    bracketedPaste: page.bracketedPaste,
+    wrapped: (index: number) => page.lines[index]?.[1] ?? false,
   }
 }
 

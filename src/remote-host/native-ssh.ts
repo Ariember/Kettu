@@ -1,8 +1,7 @@
-// Native Rust SSH subprocess bridge for the live desktop host. Wraps the
-// host kernel's Tokio-managed system `ssh` child process in a Node Duplex
-// using Promise-based read/write backpressure so `SshForward` keeps using
-// `streamTransport` unchanged and `runSsh`/`pipeFileOverSsh` share the same
-// lifecycle and cancellation semantics.
+// Native Rust SSH subprocess bridge. Wraps the host kernel's Tokio-managed
+// system `ssh` child process in a Node Duplex using Promise-based read/write
+// backpressure so `SshForward` keeps using `streamTransport` unchanged and
+// `runSsh`/`pipeFileOverSsh` share the same lifecycle and cancellation semantics.
 
 import { Duplex, type Writable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'

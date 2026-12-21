@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { unwatchFile, watchFile, type Stats } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute } from 'node:path'
 import { platform } from 'node:process'
 import type { AgentOptions, AgentStatus, HostParams } from '@shared/agent-host'
 import {
@@ -9,6 +8,7 @@ import {
   buildProviderEffortOption,
   supportsModelProviders,
 } from '@shared/agent-providers'
+import { writeLog } from '@shared/log/process-log'
 import type { Platform } from '@shared/platform'
 import {
   harnessOf,
@@ -27,7 +27,7 @@ import { isValidAgyModelId } from '../../../src/agent-host/acp/agy-model'
 import { modeOf } from '../../../src/agent-host/codex/config'
 import { t } from '../../../src/agent-host/i18n'
 import { pathKey } from '../../../src/agent-host/paths'
-import type { WatchTarget } from '../../../src/agent-host/prepared'
+import { watchSettings, type WatchTarget } from '../../../src/agent-host/prepared'
 import { workflowAgents } from '../../../src/agent-host/workflow/host-agents'
 import { parseEntryId, PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
@@ -85,22 +85,14 @@ export interface CheckAgentOptions {
 // The host checks content fingerprints asynchronously. Only monitor file
 // metadata here, including files created or replaced after opening the draft.
 export function watchAgentSettings(targets: WatchTarget[], changed: () => void): () => void {
-  const files = new Set<string>()
-  for (const { dir, names } of targets) {
-    // A scratch draft has no project and must never watch the adapter's cwd.
-    if (!isAbsolute(dir)) continue
-    for (const name of names) {
-      const file = join(dir, name)
-      if (!targets.some((target) => target.dir === file)) files.add(file)
-    }
-  }
-  const onChange = (now: Stats, before: Stats) => {
-    if (now.nlink || before.nlink) changed()
-  }
-  for (const file of files) watchFile(file, { persistent: false, interval: 1000 }, onChange)
-  return () => {
-    for (const file of files) unwatchFile(file, onChange)
-  }
+  return watchSettings(
+    // Scratch drafts must never watch the adapter's working directory.
+    targets.filter(({ dir }) => isAbsolute(dir)),
+    changed,
+    200,
+    (message) => writeLog('warn', 'live-service', message),
+    { metadataOnly: true },
+  )
 }
 
 interface Selection {

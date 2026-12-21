@@ -2149,28 +2149,18 @@ async function verifyRemoteTerminalWiring(RemoteWorkspaceService) {
 
 if (import.meta.main) {
   const { build } = await import('vite')
-  const root = path.resolve(import.meta.dirname, '../../..')
   const outDir = await mkdtemp(path.join(tmpdir(), 'kettu-live-remote-workspace-'))
   try {
     await build({
-      configFile: false,
-      root,
+      configFile: path.join(import.meta.dirname, 'vite.config.mts'),
       envDir: false,
       logLevel: 'silent',
-      resolve: { alias: { '@shared': path.resolve(root, 'src/shared') } },
-      ssr: { noExternal: true, external: ['cpu-features', 'node-pty'] },
       build: {
-        ssr: true,
         outDir,
-        emptyOutDir: true,
-        minify: false,
         rolldownOptions: {
           input: {
             'live-remote-workspace': path.join(import.meta.dirname, 'live-remote-workspace.ts'),
-            'live-client': path.join(import.meta.dirname, 'live-client.ts'),
           },
-          external: [/^node:/, 'cpu-features', 'node-pty', /\.node$/],
-          output: { format: 'cjs', entryFileNames: '[name].cjs' },
         },
       },
     })

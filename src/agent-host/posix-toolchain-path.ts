@@ -6,11 +6,13 @@ import { execFile } from 'node:child_process'
 import { open, readdir, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { findCommand, isExecutableFile, pathEntries, type Env } from './find-command'
+import type { Platform } from '@shared/platform'
+import { executableProbe, findCommand, pathEntries, type Env } from './find-command'
 import { compareVersions, normalizeVersion } from './versions'
 
 const MAX_NPMRC_BYTES = 64 * 1024
 const NPM_PREFIX_TIMEOUT_MS = 3_000
+const POSIX_HOST_PLATFORM: Platform = process.platform === 'darwin' ? 'darwin' : 'linux'
 
 /** Filesystem probes for POSIX toolchain discovery, injectable for cross-platform unit tests. */
 export interface PosixToolchainFs {
@@ -42,7 +44,7 @@ export const DEFAULT_POSIX_TOOLCHAIN_FS: PosixToolchainFs = {
       return false
     }
   },
-  isExecutable: (file) => isExecutableFile(file, 'linux'),
+  isExecutable: executableProbe(POSIX_HOST_PLATFORM),
   readDir: async (dir) => {
     try {
       return await readdir(dir)
@@ -291,7 +293,7 @@ export async function discoverPosixToolchainPaths(
   if (reader) {
     const augmented = appendMissingPaths(env, discovered)
     const npmPath = await findCommand('npm', {
-      platform: 'linux',
+      platform: POSIX_HOST_PLATFORM,
       env: augmented,
       isExecutable: fs.isExecutable,
     })

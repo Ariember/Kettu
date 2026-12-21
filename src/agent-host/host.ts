@@ -382,7 +382,7 @@ import {
 } from './marketplace/mcp-config-paths'
 import { parseMcpPaste } from './marketplace/mcp-paste'
 import { importedServer, type ConfiguredMcp, type McpConfigFile } from './marketplace/mcp-config'
-import { findCommand, isExecutableFile, type Env } from './find-command'
+import { executableProbe, findCommand, isExecutableFile, pathProbe, type Env } from './find-command'
 import type { GitServiceApi, GitServiceDeps } from './git/api'
 import { createExec, type ExecRunner } from './git/exec'
 import { GitRetains } from './git/retains'
@@ -2299,7 +2299,7 @@ export class AgentHost {
         findCommand(command, {
           platform,
           env: this.env.agentEnv() as Env,
-          isExecutable: (file) => isExecutableFile(file, platform),
+          isExecutable: executableProbe(platform),
         }),
       servers: () => this.settings.marketplace.mcp,
       fetch: net,
@@ -6795,18 +6795,15 @@ export class AgentHost {
     const now = Date.now()
     if (!this.appsSeen || now - this.appsSeen.at > 60_000) {
       const { platform } = this.options
+      const env = this.env.agentEnv() as Env
+      const isExecutable = pathProbe(env, platform)
       this.appsSeen = {
         at: now,
         apps: installedTerminalApps({
           platform,
           home: this.options.homeDir ?? os.homedir(),
-          env: this.env.agentEnv(),
-          find: (command) =>
-            findCommand(command, {
-              platform,
-              env: this.env.agentEnv() as Env,
-              isExecutable: (file) => isExecutableFile(file, platform),
-            }),
+          env,
+          find: (command) => findCommand(command, { platform, env, isExecutable }),
         }),
       }
     }

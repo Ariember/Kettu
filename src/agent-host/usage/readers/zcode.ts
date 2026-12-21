@@ -7,11 +7,15 @@
 import type { BigIntStats } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
-import type { SQLOutputValue } from 'node:sqlite'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { getEnv } from '../../find-command'
-import { openSqlite, type SqliteDatabase, type SqliteStatement } from '../../native-sqlite'
+import {
+  openSqlite,
+  type SqliteDatabase,
+  type SqliteOutputValue,
+  type SqliteStatement,
+} from '../../native-sqlite'
 import { unchanged } from '../lines'
 import {
   normalizeModel,
@@ -26,7 +30,7 @@ const BUSY_TIMEOUT_MS = 1000
 const SQLITE_BUSY = 5
 const SQLITE_LOCKED = 6
 
-type Row = Record<string, SQLOutputValue>
+type Row = Record<string, SqliteOutputValue>
 
 interface Change {
   size: number
@@ -110,10 +114,10 @@ function isBusy(error: unknown): boolean {
   return code === SQLITE_BUSY || code === SQLITE_LOCKED
 }
 
-const text = (value: SQLOutputValue | undefined): string | null =>
+const text = (value: SqliteOutputValue | undefined): string | null =>
   typeof value === 'string' && value.trim() !== '' ? value.trim() : null
 
-function num(value: SQLOutputValue | undefined): number | null {
+function num(value: SqliteOutputValue | undefined): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) return value
   if (typeof value === 'bigint') return Number(value)
   if (typeof value === 'string' && value.trim() !== '') {
@@ -123,12 +127,12 @@ function num(value: SQLOutputValue | undefined): number | null {
   return null
 }
 
-const count = (value: SQLOutputValue | undefined): number => {
+const count = (value: SqliteOutputValue | undefined): number => {
   const parsed = num(value)
   return parsed !== null && parsed > 0 ? Math.trunc(parsed) : 0
 }
 
-function parseTimestamp(value: SQLOutputValue | undefined): number | null {
+function parseTimestamp(value: SqliteOutputValue | undefined): number | null {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     return value < 1e12 ? Math.trunc(value * 1000) : Math.trunc(value)
   }

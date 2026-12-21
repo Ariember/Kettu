@@ -643,6 +643,7 @@ export async function verifyLiveRemoteTerminal(
 
 if (import.meta.main) {
   const { build } = await import('vite')
+  const { testKernelDefines } = await import('../../host-kernel/build.mjs')
   const root = path.resolve(import.meta.dirname, '../../..')
   const outDir = await mkdtemp(path.join(tmpdir(), 'kettu-live-remote-terminal-'))
   try {
@@ -651,6 +652,7 @@ if (import.meta.main) {
       root,
       envDir: false,
       logLevel: 'silent',
+      define: await testKernelDefines(),
       resolve: { alias: { '@shared': path.resolve(root, 'src/shared') } },
       ssr: { noExternal: true },
       build: {

@@ -5,4 +5,5 @@ pnpm-lock.yaml
 native/ios-device/target
 native/mcp-bridge/target
 native/desktop/target
+native/host-kernel/target
 native/browser-host/target

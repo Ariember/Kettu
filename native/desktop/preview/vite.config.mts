@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import { defineConfig, type Plugin } from 'vite'
+import { testKernelDefines } from '../../host-kernel/build.mjs'
 import { csstreeInlineData } from '../../../tools/build/csstree-inline-data'
 import { pageRuntime } from '../../../tools/build/page-runtime'
 import { ssh2PureJs } from '../../../tools/build/ssh2-pure-js'
@@ -54,6 +55,7 @@ function vitestStub(): Plugin {
 
 export default defineConfig({
   root,
+  define: await testKernelDefines(),
   logLevel: 'warn',
   resolve: { alias: { '@shared': resolve(root, 'src/shared') } },
   ssr: { noExternal: true },
@@ -80,7 +82,7 @@ export default defineConfig({
         'live-client': resolve(root, 'native/desktop/preview/live-client.ts'),
         protocol: resolve(root, 'native/desktop/preview/protocol.ts'),
       },
-      external: [/^node:/, 'node-pty', /^node-datachannel(\/|$)/],
+      external: [/^node:/, /^node-datachannel(\/|$)/],
       output: {
         format: 'cjs',
         entryFileNames: '[name].cjs',

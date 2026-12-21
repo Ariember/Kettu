@@ -5,7 +5,7 @@
 //   node tools/daemon/package.mjs --out <folder> [--node <folder>] [--build <folder>]
 //
 // The package holds the Node.js release pinned below, the daemon,
-// node-pty as this checkout built it, node-datachannel with its prebuilt addon for this platform,
+// its Rust host kernel, node-datachannel with its prebuilt addon for this platform,
 // and bin/kettu, which runs the CLI on that Node.js. --node takes
 // an unpacked Node.js release in place of downloading the pinned one; --build reads the builds from a
 // folder other than out/.
@@ -130,28 +130,12 @@ export async function packageDaemon({
     path.join(build, 'daemon', 'quickjs.wasm'),
     "The plugin engine's WebAssembly file; run pnpm build first. It",
   )
+  must(path.join(build, 'daemon', 'kettu-host.node'), 'The Rust host kernel')
+  must(path.join(build, 'daemon', 'LICENSE-Pinara'), 'The terminal license')
   const stage = await mkdtemp(path.join(os.tmpdir(), 'kettu-daemon-package-'))
   try {
     const dir = path.join(stage, name)
     await cp(path.join(build, 'daemon'), path.join(dir, 'daemon'), { recursive: true })
-
-    // node-pty's loader and its binaries, which it loads from build/Release.
-    const require = createRequire(path.join(root, 'package.json'))
-    const pty = path.dirname(require.resolve('node-pty/package.json'))
-    const ptyOut = path.join(dir, 'daemon', 'node_modules', 'node-pty')
-    must(path.join(pty, 'build', 'Release', 'pty.node'), "node-pty's binary")
-    await mkdir(path.join(ptyOut, 'build', 'Release'), { recursive: true })
-    for (const file of ['package.json', 'LICENSE']) {
-      await copyFile(path.join(pty, file), path.join(ptyOut, file))
-    }
-    await cp(path.join(pty, 'lib'), path.join(ptyOut, 'lib'), {
-      recursive: true,
-      filter: (source) => !/\.(test\.js|map)$/.test(source),
-    })
-    for (const file of ['pty.node', 'spawn-helper']) {
-      const source = path.join(pty, 'build', 'Release', file)
-      if (existsSync(source)) await cp(source, path.join(ptyOut, 'build', 'Release', file))
-    }
 
     // The device host runs agent-device and serve-sim as programs, so they ship with what they
     // load; serve-sim only where it runs, macOS on Apple silicon.

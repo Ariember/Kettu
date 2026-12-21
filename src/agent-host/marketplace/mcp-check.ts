@@ -10,7 +10,7 @@ import type { McpCheck } from '@shared/mcp-discovery'
 import { createRedactor, REDACTED } from '@shared/log/redact'
 import type { Platform } from '@shared/platform'
 import type { NodeRuntime } from '@shared/host-control'
-import { findCommand, isExecutableFile, type Env } from '../find-command'
+import { executableProbe, findCommand, type Env } from '../find-command'
 import { allowsLocalMcpFetch, assertMcpUrl, createPublicFetch } from './mcp-fetch'
 
 import { resolveMcpReference } from './servers'
@@ -87,7 +87,7 @@ export async function checkMcp(
       const command = await findCommand(relative ? paths.resolve(cwd, invocation) : invocation, {
         platform: options.platform,
         env,
-        isExecutable: (file) => isExecutableFile(file, options.platform),
+        isExecutable: executableProbe(options.platform),
       })
       if (!command) return resultError('command-not-found', spec.command)
       stdio = new StdioClientTransport({

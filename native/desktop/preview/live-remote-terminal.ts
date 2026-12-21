@@ -22,11 +22,11 @@ import type { ServiceContext } from './live-services'
 import {
   activeWorkspaceOf,
   checkTerminalFields,
+  createTerminalScreen,
   DEFAULT_TERMINAL_COLS,
   DEFAULT_TERMINAL_ROWS,
   displayTerminalScreen,
   invalidTerminalRequest,
-  loadTerminalScreenFactory,
   MAX_TERMINAL_ID,
   parseScrollLines,
   parseSearchParams,
@@ -726,12 +726,6 @@ export class RemoteTerminalService {
     dimensions: { cols: number; rows: number },
     startEpoch: number,
   ): Promise<RemoteTab> {
-    const makeScreen = await loadTerminalScreenFactory()
-    if (!this.scopeStillValid(scope, startEpoch)) {
-      throw this.isAllowed()
-        ? new PreviewError('session_closed')
-        : new PreviewError('operation_restricted')
-    }
     const rawInfo = await this.rpc(
       'terminals.create',
       {
@@ -759,7 +753,7 @@ export class RemoteTerminalService {
       this.tabs.delete(info.id)
       this.disposeTabLocal(existing)
     }
-    const screen = makeScreen(dimensions.cols, dimensions.rows)
+    const screen = createTerminalScreen(dimensions.cols, dimensions.rows)
     const tab: RemoteTab = {
       ...scope,
       info,
@@ -851,7 +845,6 @@ export class RemoteTerminalService {
 
     const toAttach: RemoteTab[] = []
     const ordered: RemoteTab[] = []
-    let makeScreen: ((cols: number, rows: number) => Terminal) | null = null
 
     for (const info of eligible) {
       const existing = this.tabs.get(info.id)
@@ -882,15 +875,7 @@ export class RemoteTerminalService {
         }
         continue
       }
-      if (!makeScreen) {
-        makeScreen = await loadTerminalScreenFactory()
-        if (!this.scopeStillValid(scope, startEpoch)) {
-          throw this.isAllowed()
-            ? new PreviewError('session_closed')
-            : new PreviewError('operation_restricted')
-        }
-      }
-      const screen = makeScreen(DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS)
+      const screen = createTerminalScreen(DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS)
       const tab: RemoteTab = {
         ...scope,
         info,

@@ -2,14 +2,14 @@ import { writeFileSync } from 'node:fs'
 import { access, link, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { compactDiffItem } from '@shared/diff-hunks'
+import { compactHostDiff } from './threads/native-diff'
 import type { DiffContent, ToolEntry } from '@shared/thread'
 import type * as acp from '@agentclientprotocol/sdk/unstable'
 import { inWholeFile } from './acp/agy-tools'
 import { toolContent } from './acp/mapper'
 import { diffHunks } from './codex/mapper'
 import type { InPlaceHandle } from './files'
-import { applyTurnUndo, collectTurnFileOps, previewTurnUndo } from './turn-undo'
+import { applyTurnUndo, collectTurnFileOps, previewTurnUndo, reverseFileOps } from './turn-undo'
 import { tempFolder } from './testing/temp'
 
 const dirs: string[] = []
@@ -50,6 +50,25 @@ async function exists(filePath: string): Promise<boolean> {
 }
 
 describe('turn-undo engine', () => {
+  it('distinguishes unpaired UTF-16 units, real astral characters and replacement characters', async () => {
+    const oldText = 'before \ud800 \u{10000} \udfff \ufffd'
+    const newText = 'after \udfff \u{107ff} \ud800 \ufffd'
+    const ops = [{ kind: 'edit' as const, oldText, newText }]
+    await expect(reverseFileOps({ exists: true, text: newText }, ops)).resolves.toEqual({
+      ok: true,
+      action: 'revert',
+      afterExists: true,
+      afterText: oldText,
+    })
+    await expect(
+      reverseFileOps({ exists: true, text: newText.toWellFormed() }, ops),
+    ).resolves.toMatchObject({
+      ok: false,
+      status: 'conflict',
+      reason: 'content_mismatch',
+    })
+  })
+
   it('reverts a single-file edit and preserves CRLF line endings', async () => {
     const root = await makeWorkspace()
     const file = path.join(root, 'a.ts')
@@ -722,9 +741,9 @@ function buildLargeSource(lineCount: number, trailingNewline = true): string {
 
 /** 通过 PR 1 归一化内核生成结构化 DiffContent，确保与生产协议严格一致。 */
 function compactEdit(file: string, oldText: string, newText: string): DiffContent {
-  return compactDiffItem(
+  return compactHostDiff(
     { type: 'diff', path: file, oldText, newText },
-    { threshold: 256, maxRatio: 0.9 },
+    { options: { threshold: 256, maxRatio: 0.9 } },
   )
 }
 

@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { queryWords } from '@shared/search-fold'
 import type { ThreadEntry } from '@shared/thread'
+import { openSqlite } from '../native-sqlite'
 import { ThreadDb } from '../threads/db'
 import type { ThreadHead, ThreadWrite } from '../threads/model'
 import { INDEX_FILE, SearchIndex } from './index'
@@ -104,16 +105,21 @@ function readWriteAudit(indexFile: string): {
   msgDeletes: number
   srcWrites: number
 } {
-  const probe = new DatabaseSync(indexFile)
-  const row = probe
-    .prepare('SELECT msg_inserts, msg_updates, msg_deletes, src_writes FROM write_audit')
-    .get()!
-  probe.close()
-  return {
-    msgInserts: Number(row.msg_inserts),
-    msgUpdates: Number(row.msg_updates),
-    msgDeletes: Number(row.msg_deletes),
-    srcWrites: Number(row.src_writes),
+  // Concurrent connections must share SQLite's process-local WAL lock state
+  // on Unix. The independent fixture writer above closes before indexing.
+  const probe = openSqlite(indexFile, { readOnly: true })
+  try {
+    const row = probe
+      .prepare('SELECT msg_inserts, msg_updates, msg_deletes, src_writes FROM write_audit')
+      .get()!
+    return {
+      msgInserts: Number(row.msg_inserts),
+      msgUpdates: Number(row.msg_updates),
+      msgDeletes: Number(row.msg_deletes),
+      srcWrites: Number(row.src_writes),
+    }
+  } finally {
+    probe.close()
   }
 }
 

@@ -2,11 +2,11 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import process from 'node:process'
 import { promisify } from 'node:util'
 import { fileURLToPath, pathToFileURL, URL } from 'node:url'
-import { buildHostKernel } from '../../host-kernel/build.mjs'
+import { buildHostKernel, publishHostKernel } from '../../host-kernel/build.mjs'
 
 const preview = fileURLToPath(new URL('.', import.meta.url))
 const output = join(preview, '../../../out/desktop-live')
@@ -19,25 +19,7 @@ const cache = join(output, 'dev-bundle')
 // native image outside the per-launch directory, including for worker threads.
 async function prepareWindowsKernel(bundle) {
   if (process.platform !== 'win32') return
-  const file = join(bundle, 'kettu-host.node')
-  const digest = createHash('sha256')
-    .update(await readFile(file))
-    .digest('hex')
-  const name = `kettu-host-${digest}.node`
-  const target = join(output, name)
-  try {
-    await rename(file, target)
-  } catch (error) {
-    // Two concurrent launches can publish the same binary. A mapped image
-    // cannot be replaced, and an unrelated error must not hide a broken cache.
-    if (!['EEXIST', 'EACCES', 'EPERM', 'EBUSY'].includes(error.code)) throw error
-    if (
-      createHash('sha256')
-        .update(await readFile(target))
-        .digest('hex') !== digest
-    )
-      throw error
-  }
+  const name = basename(await publishHostKernel(join(bundle, 'kettu-host.node'), output))
   await writeFile(join(bundle, 'kettu-host.cjs'), `module.exports = require('../../${name}')\n`)
 }
 

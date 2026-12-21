@@ -2,7 +2,6 @@
 // its first two levels. What was found is kept in memory and looked for again when a watched folder
 // gains or loses an entry, so cloning or deleting a repository shows without any setting.
 
-import { watch as fsWatch } from 'node:fs'
 import { readdir, readFile, realpath as fsRealpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { parse as parseJsonc } from 'jsonc-parser'
@@ -829,23 +828,10 @@ export interface ScanRequest {
   remembered?: readonly string[]
 }
 
-/** Watches one folder, without its subfolders; `onEntries` fires when an entry is added or removed. */
-export type WatchFolder = (folder: string, onEntries: () => void) => { close(): void }
-
-const watchFolder: WatchFolder = (folder, onEntries) => {
-  const watcher = fsWatch(folder, { persistent: false }, (event) => {
-    if (event === 'rename') onEntries()
-  })
-  // A folder that went away stops being watched; the next scan watches what is there then.
-  watcher.on('error', () => watcher.close())
-  return watcher
-}
-
 export interface RepositoryIndexDeps {
   platform: Platform
   exec?: Exec
-  watch?: WatchFolder
-  /** Optional native watch kernel override for tests; defaults to hostKernel() when bundled. */
+  /** Optional native watch kernel override for tests; defaults to hostKernel(). */
   nativeWatch?: NativeWatchKernel
   debounceMs?: number
   realpath?: (value: string) => Promise<string>
@@ -862,7 +848,6 @@ interface Entry {
   value: ProjectScan | null
   loading: Promise<ProjectScan> | null
   generation: number
-  watchers: { close(): void }[]
   nativeSession: NativeWatchSession | null
   watchedFolders: string[] | null
   timer: ReturnType<typeof setTimeout> | null
@@ -929,7 +914,6 @@ export class ProjectRepositoryIndex {
         value: null,
         loading: null,
         generation: 0,
-        watchers: [],
         nativeSession: null,
         watchedFolders: null,
         timer: null,
@@ -970,7 +954,6 @@ export class ProjectRepositoryIndex {
   }
 
   private close(entry: Entry): void {
-    for (const watcher of entry.watchers.splice(0)) watcher.close()
     const session = entry.nativeSession
     entry.nativeSession = null
     entry.watchedFolders = null
@@ -1040,24 +1023,6 @@ export class ProjectRepositoryIndex {
   }
 
   private watch(entry: Entry, discovery: Discovery): void {
-    const native =
-      this.deps.watch !== undefined ? undefined : resolveNativeWatchKernel(this.deps.nativeWatch)
-    if (native) {
-      this.watchNative(entry, discovery, native)
-      return
-    }
-    this.close(entry)
-    const watch = this.deps.watch ?? watchFolder
-    for (const folder of [entry.projectPath, ...discovery.plainFolders]) {
-      try {
-        entry.watchers.push(watch(folder, () => this.schedule(entry)))
-      } catch {
-        // A folder that cannot be watched is scanned again only on request.
-      }
-    }
-  }
-
-  private watchNative(entry: Entry, discovery: Discovery, kernel: NativeWatchKernel): void {
     const previous = entry.watchedFolders
     if (
       entry.nativeSession &&
@@ -1080,6 +1045,7 @@ export class ProjectRepositoryIndex {
       entry.nativeSession.updateTargets(targets)
       return
     }
+    const kernel = resolveNativeWatchKernel(this.deps.nativeWatch)
     const fail = (error: unknown, drop = true): void => {
       if (drop && entry.nativeSession === session) {
         this.close(entry)
@@ -1126,6 +1092,16 @@ export class ProjectRepositoryIndex {
     entry.timer = setTimeout(() => {
       entry.timer = null
       if (!this.isCurrent(entry)) return
+      if (entry.loading) {
+        // A watcher must not supersede a requested scan before its result is
+        // published. Catch changes that arrived during that scan afterwards.
+        const session = entry.nativeSession
+        const reschedule = (): void => {
+          if (entry.nativeSession === session && entry.timer === null) this.schedule(entry)
+        }
+        void entry.loading.then(reschedule, reschedule)
+        return
+      }
       // The last scan stays readable while the new one runs.
       const before = entry.value
       const generation = entry.generation + 1

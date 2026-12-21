@@ -7,8 +7,14 @@ import type { Platform } from '@shared/platform'
 import type { ControlChannel, PortChannel } from '@shared/port-channel'
 import type { FromPort } from '@shared/port-rpc'
 import type { TerminalEvent } from '@shared/terminal-host'
+import { ProjectRegistry } from './projects'
 import { startTerminalHost } from './start'
-import { type PtyProcess, WINDOWS_DISPOSE_TIMEOUT_MS } from './terminals'
+import {
+  type PtyProcess,
+  type PtySpawn,
+  TerminalManager,
+  WINDOWS_DISPOSE_TIMEOUT_MS,
+} from './terminals'
 
 class FakePty implements PtyProcess {
   readonly pid: number
@@ -342,5 +348,104 @@ describe('startTerminalHost shutdown (#7049)', () => {
 
     await vi.waitFor(() => expect(exitCodes).toEqual([0]))
     expect(control.sent.filter((m) => m.type === 'terminal-host:stopped')).toHaveLength(1)
+  })
+})
+
+describe('native PTY loading and warm-up', () => {
+  it('surfaces kernel load errors in warmUp and retries after failure', async () => {
+    let calls = 0
+    const spawn: PtySpawn = async () => new FakePty(6200, 'bash')
+    const manager = new TerminalManager({
+      platform: 'linux',
+      appVersion: '0.1.85',
+      env: {},
+      projects: new ProjectRegistry('linux'),
+      sink: {
+        data: () => undefined,
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+      loadPty: async () => {
+        calls += 1
+        if (calls === 1)
+          throw new Error("version 'GLIBC_2.38' not found (required by kettu-host.node)")
+        return spawn
+      },
+    })
+
+    const error = await manager.warmUp()
+    expect(error).toContain("version 'GLIBC_2.38' not found")
+    expect(await manager.warmUp()).toBeNull()
+    expect(calls).toBe(2)
+  })
+
+  it('reports early kernel load failures on init and fails terminals.create', async () => {
+    const control = createFakeControl()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const host = startTerminalHost(control.channel, {
+        env: { SHELL: '/bin/bash' },
+        findOnPath: async () => null,
+        canonicalizeProject: async (p) => p,
+        loadPty: async () => {
+          throw new Error('Cannot find module kettu-host.node')
+        },
+        exit: () => undefined,
+      })
+
+      control.deliver(initMessage('linux', '/work/app'))
+      await vi.waitFor(() => {
+        expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('kettu-host.node'))
+      })
+
+      const client = createFakePort()
+      host.connect(client.port, 1)
+      const response = await client.request(1, 'terminals.create', {
+        projectPath: '/work/app',
+        cols: 80,
+        rows: 24,
+      })
+      expect(response).toMatchObject({
+        type: 'error',
+        id: 1,
+        error: { code: 'internal', message: expect.stringContaining('kettu-host.node') },
+      })
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it('creates terminals through an async native PtySpawn implementation', async () => {
+    const control = createFakeControl()
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const spawned = new FakePty(6300, 'bash')
+    const spawn: PtySpawn = vi.fn(async () => spawned)
+    try {
+      const host = startTerminalHost(control.channel, {
+        env: { SHELL: '/bin/bash' },
+        findOnPath: async () => null,
+        canonicalizeProject: async (p) => p,
+        loadPty: async () => spawn,
+        exit: () => undefined,
+      })
+
+      control.deliver(initMessage('linux', '/work/app'))
+      await vi.waitFor(() => {
+        expect(logSpy).toHaveBeenCalledWith('native pty loaded')
+      })
+
+      const client = createFakePort()
+      host.connect(client.port, 1)
+      const created = await client.request(1, 'terminals.create', {
+        projectPath: '/work/app',
+        cols: 80,
+        rows: 24,
+      })
+      expect(created?.type).toBe('response')
+      expect(spawn).toHaveBeenCalledTimes(1)
+    } finally {
+      logSpy.mockRestore()
+    }
   })
 })

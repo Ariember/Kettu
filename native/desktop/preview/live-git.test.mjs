@@ -1881,10 +1881,11 @@ export async function verifyMultiRepo(GitService) {
 }
 
 if (import.meta.main) {
-  const { module } = await runnerImport(
-    path.join(import.meta.dirname, 'live-git.ts'),
-    runnerOptions,
-  )
+  const { testKernelDefines } = await import('../../host-kernel/build.mjs')
+  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-git.ts'), {
+    ...runnerOptions,
+    define: await testKernelDefines(),
+  })
   await verifyLiveGit(module.GitService)
   await verifyMultiRepo(module.GitService)
   log('Live git checks passed.')

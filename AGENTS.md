@@ -63,7 +63,7 @@ Cline's `@cline/sdk` is no dependency either: the `cline` package Kettu installs
 | `native/desktop/preview`             | Isolated test scenes, local service adapter and worker builds            |
 | `src/host-services`                  | Account, settings, SSH, synchronization and other reusable host services |
 | `src/agent-host`                     | Agents, sessions, projects and Git                                       |
-| `src/terminal-host`                  | Local shells through node-pty                                            |
+| `src/terminal-host`                  | Local shells through the Rust PTY                                        |
 | `src/plugin-host`                    | Plugins in isolated QuickJS engines                                      |
 | `src/device-host`, `src/remote-host` | Device and remote connections                                            |
 | `src/daemon`                         | The headless CLI and host coordinator                                    |

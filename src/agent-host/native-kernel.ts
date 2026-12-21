@@ -1,17 +1,16 @@
 import { createRequire } from 'node:module'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, resolve } from 'node:path'
 import type { NativeSshKernel } from '../remote-host/native-ssh'
 import type { NativeStreamKernel } from '../remote-host/native-stream'
 import type { PorcelainStatusSnapshot } from './git/parse'
 import type { NativeSqliteKernel } from './native-sqlite'
 import type { NativeWatchKernel } from './native-watch'
 import type { NativeCommandKernel } from './ssh/native-command'
+import type { CompactDiffOptions } from './threads/native-diff'
 
-// Set only by the desktop live build. Source tests, the daemon and isolated
-// previews have no native dependency. A broken desktop bundle must fail loudly.
-declare const __KETTU_HOST_KERNEL__: boolean
-declare const __KETTU_DEV_KERNEL__: boolean
-export const nativeHost = typeof __KETTU_HOST_KERNEL__ !== 'undefined' && __KETTU_HOST_KERNEL__
+// Test bundles and Windows development hosts load an immutable build outside
+// their disposable directories. Shipped hosts always load the adjacent addon.
+declare const __KETTU_KERNEL_FILE__: string
 
 interface PtyHandle {
   readonly pid: number
@@ -43,7 +42,7 @@ export interface HostKernel
   runTask(method: string, input: string, stdout?: string): Promise<string>
   parseStatus(output: string, fingerprintLimit?: number): Promise<PorcelainStatusSnapshot>
   compactEdit(before: string, after: string): Promise<string | null>
-  compactEditSync(before: string, after: string): string | null
+  compactEditSync(before: string, after: string, options?: CompactDiffOptions): string | null
   spawnPty(
     file: string,
     args: string[],
@@ -58,14 +57,13 @@ export interface HostKernel
 let binding: HostKernel | undefined
 
 export function hostKernel(): HostKernel {
-  if (!nativeHost) throw new Error('The native host kernel is not bundled with this host')
   if (!binding) {
-    // Both entry points and lazy chunks live in the same immutable bundle.
-    const root = basename(__dirname) === 'chunks' ? dirname(__dirname) : __dirname
-    const dev = typeof __KETTU_DEV_KERNEL__ !== 'undefined' && __KETTU_DEV_KERNEL__
-    binding = createRequire(__filename)(
-      join(root, dev ? 'kettu-host.cjs' : 'kettu-host.node'),
-    ) as HostKernel
+    const file = typeof __filename === 'string' ? __filename : import.meta.filename
+    const dir = dirname(file)
+    const root = basename(dir) === 'chunks' ? dirname(dir) : dir
+    const name =
+      typeof __KETTU_KERNEL_FILE__ === 'string' ? __KETTU_KERNEL_FILE__ : 'kettu-host.node'
+    binding = createRequire(file)(resolve(root, name)) as HostKernel
   }
   return binding
 }
@@ -75,7 +73,9 @@ export function normalizeProcessEnv(env?: NodeJS.ProcessEnv): Record<string, str
   if (!env || env === process.env) return null
   const out: Record<string, string> = Object.create(null)
   for (const [key, value] of Object.entries(env)) {
-    if (value === undefined) continue
+    // Windows can inherit hidden drive-directory entries such as "=C:".
+    // They are not variables that Rust's Command::env can set.
+    if (value === undefined || (process.platform === 'win32' && key.startsWith('='))) continue
     out[key] = value
   }
   return out
@@ -83,12 +83,7 @@ export function normalizeProcessEnv(env?: NodeJS.ProcessEnv): Record<string, str
 
 // Pass large NUL-delimited stdout verbatim. JSON escaping each record on the
 // main thread can cost more than the actual parsing.
-export function nativeTask<T>(
-  method: string,
-  input: unknown,
-  stdout?: string,
-): Promise<T> | undefined {
-  if (!nativeHost) return undefined
+export function nativeTask<T>(method: string, input: unknown, stdout?: string): Promise<T> {
   return hostKernel()
     .runTask(method, JSON.stringify(input), stdout)
     .then((json) => JSON.parse(json) as T)

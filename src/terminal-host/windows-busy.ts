@@ -1,6 +1,5 @@
 // Detects whether a Windows shell has a non-helper child process running, using a single
-// Win32_Process snapshot instead of node-pty's private _getConsoleProcessList (whose helper
-// process attaches itself to the console and inflates the count even for an idle shell).
+// Win32_Process snapshot.
 
 import { execFile } from 'node:child_process'
 import { win32 } from 'node:path'
@@ -13,12 +12,7 @@ export interface WindowsProcess {
 }
 
 // Console infrastructure processes attached to ConPTY or WinPTY sessions are not user commands.
-const CONSOLE_HELPERS = new Set([
-  'conhost',
-  'openconsole',
-  'winpty-agent',
-  'conpty_console_list_agent',
-])
+const CONSOLE_HELPERS = new Set(['conhost', 'openconsole', 'winpty-agent'])
 
 // Must finish well under QuitFlow's BUSY_TIMEOUT_MS (2000 ms) even when WMI is slow.
 const PROCESS_LIST_TIMEOUT_MS = 1500

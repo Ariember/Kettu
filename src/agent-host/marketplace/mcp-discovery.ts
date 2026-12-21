@@ -466,7 +466,7 @@ export class McpDiscoveryService {
           },
         )
         this.watches.set(folder, { files: names, watch: watcher })
-        if (watcher.ready) pending.push(watcher.ready)
+        pending.push(watcher.ready)
       } catch {
         warn()
       }

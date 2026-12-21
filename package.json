@@ -47,7 +47,6 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "package": "pnpm typecheck && pnpm package:gpui",
-    "postinstall": "node tools/install/app-deps.mjs",
     "fetch:cua-driver": "node tools/install/cua-driver.mjs",
     "test": "vitest run",
     "test:unit": "vitest run --project unit --project isolated",
@@ -58,8 +57,7 @@
   "dependencies": {
     "agent-device": "0.22.7",
     "decompress": "4.2.1",
-    "node-datachannel": "0.33.7",
-    "node-pty": "1.1.0"
+    "node-datachannel": "0.33.7"
   },
   "devDependencies": {
     "@agentclientprotocol/sdk": "2.15.0",
@@ -83,7 +81,6 @@
     "@types/ssh2": "^1.15.6",
     "@types/ws": "8.18.2",
     "@typescript/native-preview": "7.0.0-dev.20260707.2",
-    "@xterm/xterm": "6.0.0",
     "country-flag-icons": "^1.6.20",
     "css-tree": "^3.2.1",
     "docx": "9.15.2",
@@ -115,9 +112,6 @@
     "yaml": "^2.9.1"
   },
   "pnpm": {
-    "onlyBuiltDependencies": [
-      "node-pty"
-    ],
     "patchedDependencies": {
       "@expo/serve-sim@0.15.2": "patches/@expo__serve-sim@0.15.2.patch",
       "agent-device@0.22.7": "patches/agent-device@0.22.7.patch"

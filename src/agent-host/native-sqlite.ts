@@ -1,7 +1,8 @@
-import type { SQLInputValue, SQLOutputValue } from 'node:sqlite'
-import { hostKernel, nativeHost } from './native-kernel'
+import { hostKernel } from './native-kernel'
 
-export type SqliteRow = Record<string, SQLOutputValue>
+export type SqliteInputValue = null | number | bigint | string | ArrayBufferView
+export type SqliteOutputValue = null | number | bigint | string | Uint8Array
+export type SqliteRow = Record<string, SqliteOutputValue>
 
 export interface SqliteOpenOptions {
   readOnly?: boolean
@@ -17,10 +18,10 @@ export interface SqliteRunResult {
 export interface SqliteStatement {
   readonly sourceSQL: string
   setReadBigInts(enabled: boolean): void
-  get(...params: SQLInputValue[]): SqliteRow | undefined
-  all(...params: SQLInputValue[]): SqliteRow[]
-  run(...params: SQLInputValue[]): SqliteRunResult
-  iterate(...params: SQLInputValue[]): IterableIterator<SqliteRow>
+  get(...params: SqliteInputValue[]): SqliteRow | undefined
+  all(...params: SqliteInputValue[]): SqliteRow[]
+  run(...params: SqliteInputValue[]): SqliteRunResult
+  iterate(...params: SqliteInputValue[]): IterableIterator<SqliteRow>
 }
 
 export interface SqliteDatabase {
@@ -42,10 +43,14 @@ export interface NativeSqliteCursorHandle {
 export interface NativeSqliteDatabaseHandle {
   exec(sql: string): void
   prepareSql(sql: string): void
-  get(sql: string, params: SQLInputValue[], readBigInts: boolean): SqliteRow | undefined
-  all(sql: string, params: SQLInputValue[], readBigInts: boolean): SqliteRow[]
-  run(sql: string, params: SQLInputValue[], readBigInts: boolean): SqliteRunResult
-  openCursor(sql: string, params: SQLInputValue[], readBigInts: boolean): NativeSqliteCursorHandle
+  get(sql: string, params: SqliteInputValue[], readBigInts: boolean): SqliteRow | undefined
+  all(sql: string, params: SqliteInputValue[], readBigInts: boolean): SqliteRow[]
+  run(sql: string, params: SqliteInputValue[], readBigInts: boolean): SqliteRunResult
+  openCursor(
+    sql: string,
+    params: SqliteInputValue[],
+    readBigInts: boolean,
+  ): NativeSqliteCursorHandle
   close(): void
 }
 
@@ -59,9 +64,9 @@ export interface NativeSqliteKernel {
 const CURSOR_MAX_BATCH_ROWS = 64
 const CURSOR_BATCH_BYTES = 256 * 1024
 
-function normalizeParams(params: SQLInputValue[]): SQLInputValue[] {
+function normalizeParams(params: SqliteInputValue[]): SqliteInputValue[] {
   if (params.length === 0) return params
-  let normalized: SQLInputValue[] | null = null
+  let normalized: SqliteInputValue[] | null = null
   for (let i = 0; i < params.length; i++) {
     const value = params[i]!
     if (ArrayBuffer.isView(value) && !(value instanceof Uint8Array)) {
@@ -73,9 +78,9 @@ function normalizeParams(params: SQLInputValue[]): SQLInputValue[] {
 }
 
 /**
- * Wraps a native Rust SQLite handle in the narrowed synchronous interface shared with
- * `node:sqlite`. Cursor iteration streams bounded batches and closes deterministically on early
- * abort without loading large result sets into an array.
+ * Wraps a native Rust SQLite handle in the narrowed synchronous database interface. Cursor
+ * iteration streams bounded batches and closes deterministically on early abort without loading
+ * large result sets into an array.
  */
 export function wrapNativeDatabase(
   handle: NativeSqliteDatabaseHandle,
@@ -99,19 +104,19 @@ export function wrapNativeDatabase(
         setReadBigInts(enabled: boolean): void {
           readBigInts = Boolean(enabled)
         },
-        get(...params: SQLInputValue[]): SqliteRow | undefined {
+        get(...params: SqliteInputValue[]): SqliteRow | undefined {
           opSeq++
           return handle.get(sql, normalizeParams(params), readBigInts)
         },
-        all(...params: SQLInputValue[]): SqliteRow[] {
+        all(...params: SqliteInputValue[]): SqliteRow[] {
           opSeq++
           return handle.all(sql, normalizeParams(params), readBigInts)
         },
-        run(...params: SQLInputValue[]): SqliteRunResult {
+        run(...params: SqliteInputValue[]): SqliteRunResult {
           opSeq++
           return handle.run(sql, normalizeParams(params), readBigInts)
         },
-        *iterate(...params: SQLInputValue[]): IterableIterator<SqliteRow> {
+        *iterate(...params: SqliteInputValue[]): IterableIterator<SqliteRow> {
           opSeq++
           const cursor = handle.openCursor(sql, normalizeParams(params), readBigInts)
           let batchRows = 1
@@ -140,22 +145,16 @@ export function wrapNativeDatabase(
 }
 
 /**
- * Opens a SQLite database using the bundled Rust host kernel in desktop builds, or Node's
- * `DatabaseSync` in source tests and non-native builds. Native failures always throw loudly and
- * never silently fall back to `node:sqlite`.
+ * Opens a SQLite database using the Rust host kernel.
  */
 export function openSqlite(location: string, options?: SqliteOpenOptions): SqliteDatabase {
-  if (nativeHost) {
-    const NativeDatabase = hostKernel().NativeSqliteDatabase
-    if (typeof NativeDatabase !== 'function') {
-      throw new Error('The native host kernel does not provide NativeSqliteDatabase')
-    }
-    const timeout = options?.timeout ?? 0
-    if (!Number.isInteger(timeout) || timeout < 0 || timeout > 0x7fffffff) {
-      throw new RangeError('Invalid SQLite busy timeout')
-    }
-    return wrapNativeDatabase(new NativeDatabase(location, options), options?.readBigInts)
+  const NativeDatabase = hostKernel().NativeSqliteDatabase
+  if (typeof NativeDatabase !== 'function') {
+    throw new Error('The native host kernel does not provide NativeSqliteDatabase')
   }
-  const { DatabaseSync } = process.getBuiltinModule('node:sqlite')
-  return options ? new DatabaseSync(location, options) : new DatabaseSync(location)
+  const timeout = options?.timeout ?? 0
+  if (!Number.isInteger(timeout) || timeout < 0 || timeout > 0x7fffffff) {
+    throw new RangeError('Invalid SQLite busy timeout')
+  }
+  return wrapNativeDatabase(new NativeDatabase(location, options), options?.readBigInts)
 }

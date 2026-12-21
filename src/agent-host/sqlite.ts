@@ -1,8 +1,7 @@
 import type { SqliteDatabase } from './native-sqlite'
 
 /**
- * Runs `run` in one transaction, rolled back when it throws. It never reads `db.isTransaction`,
- * which Node has only from 22.16.
+ * Runs `run` in one transaction, rolled back when it throws.
  */
 export function transaction<T>(db: Pick<SqliteDatabase, 'exec'>, run: () => T): T {
   db.exec('BEGIN')

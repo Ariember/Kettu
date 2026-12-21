@@ -13,6 +13,7 @@ import { createInterface } from 'node:readline'
 import { mock } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL, URL } from 'node:url'
+import { testKernelDefines } from '../../host-kernel/build.mjs'
 import { verifyLiveAgents } from './live-agents.test.mjs'
 import { verifyLiveClient } from './live-client.test.mjs'
 import { verifyLiveAccount } from './live-account.test.mjs'
@@ -2728,6 +2729,8 @@ async function verifyPhoneMessages(LiveClient, { AdapterPort, startTestHost }) {
 
 try {
   await verifyDesktopDependencies()
+  // Keep the first Cargo build outside the cold adapter startup deadline.
+  await testKernelDefines()
   await verifyProcessEndToEnd()
   const live = await import(pathToFileURL(path.join(outBundleDir, 'live-client.cjs')).href)
   await verifyLiveAgents(live.LiveAgents ?? live.default?.LiveAgents)

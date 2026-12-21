@@ -14,7 +14,7 @@ import {
   type FileHandle,
 } from 'node:fs/promises'
 import path from 'node:path'
-import { applyReverseHunks, diffLinesMyers, hunksOfDiff, type DiffLineOp } from '@shared/diff-hunks'
+import { hunksOfDiff } from '@shared/diff-hunks'
 import { FILE_READ_LIMIT } from '@shared/files'
 import type { Platform } from '@shared/platform'
 import type { DiffHunk, ToolEntry } from '@shared/thread'
@@ -30,11 +30,10 @@ import type {
   TurnUndoRootSummary,
 } from '@shared/turn-undo'
 import { preserveFileMode, writeHandleInPlace, type InPlaceHandle } from './files'
-import { nativeHost, nativeTask } from './native-kernel'
+import { hostKernel, nativeTask } from './native-kernel'
 import { folderName, isAbsolutePath, pathKey } from './paths'
 
 const BINARY_PROBE_BYTES = 8_000
-const HUNK_CONTEXT_LINES = 3
 const RENAME_REFUSED: ReadonlySet<string> = new Set(['EPERM', 'EACCES', 'EBUSY'])
 
 const utf8Strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
@@ -524,220 +523,6 @@ async function readDiskSnapshot(
   }
 }
 
-function findAllOccurrences(haystack: string, needle: string): number[] {
-  if (needle === '') return []
-  const indices: number[] = []
-  let from = 0
-  while (from <= haystack.length - needle.length) {
-    const found = haystack.indexOf(needle, from)
-    if (found < 0) break
-    indices.push(found)
-    from = found + 1
-  }
-  return indices
-}
-
-function isLineBounded(text: string, index: number, length: number): boolean {
-  const beforeOk = index === 0 || text[index - 1] === '\n'
-  const end = index + length
-  const afterOk = end === text.length || text[end] === '\n'
-  return beforeOk && afterOk
-}
-
-interface LineHunk {
-  oldLines: string[]
-  newLines: string[]
-  atStart: boolean
-  atEnd: boolean
-  contextCount: number
-}
-
-function buildContextHunks(ops: readonly DiffLineOp[]): LineHunk[] | null {
-  const equalCount = ops.filter((op) => op.type === 'equal').length
-  if (equalCount === 0) return null
-
-  const changeIndices: number[] = []
-  for (let i = 0; i < ops.length; i++) {
-    if (ops[i]!.type !== 'equal') changeIndices.push(i)
-  }
-  if (changeIndices.length === 0) return []
-
-  // Group changes separated by <= 2 * HUNK_CONTEXT_LINES equal lines into single hunks.
-  const ranges: { start: number; end: number }[] = []
-  for (const idx of changeIndices) {
-    const hStart = Math.max(0, idx - HUNK_CONTEXT_LINES)
-    const hEnd = Math.min(ops.length - 1, idx + HUNK_CONTEXT_LINES)
-    const prev = ranges.at(-1)
-    if (prev && hStart <= prev.end + 1) {
-      prev.end = Math.max(prev.end, hEnd)
-    } else {
-      ranges.push({ start: hStart, end: hEnd })
-    }
-  }
-
-  const hunks: LineHunk[] = []
-  for (const range of ranges) {
-    const oldLines: string[] = []
-    const newLines: string[] = []
-    let contextCount = 0
-    for (let i = range.start; i <= range.end; i++) {
-      const op = ops[i]!
-      if (op.type === 'equal') {
-        oldLines.push(op.line)
-        newLines.push(op.line)
-        contextCount++
-      } else if (op.type === 'delete') {
-        oldLines.push(op.line)
-      } else {
-        newLines.push(op.line)
-      }
-    }
-    if (contextCount === 0 || newLines.length === 0) return null
-    hunks.push({
-      oldLines,
-      newLines,
-      atStart: range.start === 0,
-      atEnd: range.end === ops.length - 1,
-      contextCount,
-    })
-  }
-  return hunks
-}
-
-function findLineSequenceMatches(
-  haystack: readonly string[],
-  needle: readonly string[],
-  atStart: boolean,
-  atEnd: boolean,
-): number[] {
-  if (needle.length === 0 || needle.length > haystack.length) return []
-  const matches: number[] = []
-  const minStart = atStart ? 0 : 0
-  const maxStart = atStart ? 0 : haystack.length - needle.length
-  for (let start = minStart; start <= maxStart; start++) {
-    if (atEnd && start + needle.length !== haystack.length) continue
-    let ok = true
-    for (let j = 0; j < needle.length; j++) {
-      if (haystack[start + j] !== needle[j]) {
-        ok = false
-        break
-      }
-    }
-    if (ok) matches.push(start)
-  }
-  return matches
-}
-
-type ReverseStepResult =
-  { ok: true; text: string } | { ok: false; reason: 'content_mismatch' | 'ambiguous_match' }
-
-/**
- * Attempts a strict, context-anchored reverse line patch when an edit's full `newText` does not
- * match verbatim because later edits modified unrelated lines elsewhere in the file.
- */
-function reverseLineHunks(
-  currentText: string,
-  oldText: string,
-  newText: string,
-): ReverseStepResult {
-  const oldLines = oldText.split('\n')
-  const newLines = newText.split('\n')
-  const ops = diffLinesMyers(oldLines, newLines)
-  if (!ops) return { ok: false, reason: 'content_mismatch' }
-  const hunks = buildContextHunks(ops)
-  if (!hunks || hunks.length === 0) return { ok: false, reason: 'content_mismatch' }
-
-  const currentLines = currentText.split('\n')
-  const matched: { start: number; end: number; oldLines: string[] }[] = []
-
-  for (const hunk of hunks) {
-    // Only require start/end anchoring when the original diff itself spanned multiple lines and
-    // touched the boundary, so unrelated lines added elsewhere still allow clean matching unless
-    // the hunk relies on boundary anchoring (missing leading/trailing context).
-    const leadingContext = hunk.atStart && hunk.oldLines[0] !== hunk.newLines[0]
-    const trailingContext =
-      hunk.atEnd &&
-      hunk.oldLines[hunk.oldLines.length - 1] !== hunk.newLines[hunk.newLines.length - 1]
-    const hits = findLineSequenceMatches(
-      currentLines,
-      hunk.newLines,
-      leadingContext,
-      trailingContext,
-    )
-    if (hits.length === 0) return { ok: false, reason: 'content_mismatch' }
-    if (hits.length > 1) return { ok: false, reason: 'ambiguous_match' }
-    const start = hits[0]!
-    const end = start + hunk.newLines.length
-    const prev = matched.at(-1)
-    if (prev && start < prev.end) {
-      return { ok: false, reason: 'content_mismatch' }
-    }
-    matched.push({ start, end, oldLines: hunk.oldLines })
-  }
-
-  const out: string[] = []
-  let cursor = 0
-  for (const item of matched) {
-    out.push(...currentLines.slice(cursor, item.start))
-    out.push(...item.oldLines)
-    cursor = item.end
-  }
-  out.push(...currentLines.slice(cursor))
-  return { ok: true, text: out.join('\n') }
-}
-
-/** Reverses a single `oldText -> newText` edit against `currentText` without guessing. */
-function reverseSingleEdit(
-  currentText: string,
-  oldText: string,
-  newText: string,
-  hunks?: readonly DiffHunk[],
-): ReverseStepResult {
-  if (hunks && hunks.length > 0) {
-    // 结构化 Diff 自带唯一上下文与严格边界锚定，直接执行单趟原子多 Hunk 反向替换。
-    return applyReverseHunks(currentText, hunks)
-  }
-  if (oldText === newText) return { ok: true, text: currentText }
-  if (newText === '') {
-    // Only unambiguous when the entire file was cleared and is still empty.
-    if (currentText === '') return { ok: true, text: oldText }
-    return { ok: false, reason: 'ambiguous_match' }
-  }
-  if (currentText === newText) {
-    return { ok: true, text: oldText }
-  }
-
-  const allHits = findAllOccurrences(currentText, newText)
-  if (newText.includes('\n')) {
-    const bounded = allHits.filter((idx) => isLineBounded(currentText, idx, newText.length))
-    if (bounded.length === 1) {
-      const at = bounded[0]!
-      return {
-        ok: true,
-        text: currentText.slice(0, at) + oldText + currentText.slice(at + newText.length),
-      }
-    }
-    if (bounded.length > 1) {
-      return { ok: false, reason: 'ambiguous_match' }
-    }
-  }
-
-  if (allHits.length === 1) {
-    const at = allHits[0]!
-    return {
-      ok: true,
-      text: currentText.slice(0, at) + oldText + currentText.slice(at + newText.length),
-    }
-  }
-  if (allHits.length > 1) {
-    return { ok: false, reason: 'ambiguous_match' }
-  }
-
-  // Exact replacement did not match; try strict context-anchored line hunks for partial-file
-  // edits or whole-file writes where unrelated lines changed later.
-  return reverseLineHunks(currentText, oldText, newText)
-}
-
 export type ReverseFileResult =
   | {
       ok: true
@@ -788,98 +573,33 @@ function hasLoneSurrogateInUndoInput(
   return false
 }
 
-/** Reverses all operations for one file in reverse chronological order against its current disk state. */
-export function reverseFileOps(
+/** The kernel never receives paths, only normalized contents and reversible edits. */
+export async function reverseFileOps(
   disk: { exists: boolean; text: string | null },
   ops: readonly FileOp[],
-): ReverseFileResult {
-  const fallbackAction = inferAction(ops)
-  // Permanent unsupported ops block reversal even if disk content also diverged after the turn.
-  for (let i = ops.length - 1; i >= 0; i--) {
-    const op = ops[i]!
-    if (op.kind === 'unsupported') {
-      return { ok: false, action: fallbackAction, status: 'unsupported', reason: op.reason }
-    }
-  }
-  let exists = disk.exists
-  let text = disk.text
-
-  for (let i = ops.length - 1; i >= 0; i--) {
-    const op = ops[i]!
-    switch (op.kind) {
-      case 'unsupported':
-        return { ok: false, action: fallbackAction, status: 'unsupported', reason: op.reason }
-      case 'create': {
-        if (!exists || text === null) {
-          return { ok: false, action: 'delete', status: 'conflict', reason: 'file_missing' }
-        }
-        if (text !== op.newText) {
-          return {
-            ok: false,
-            action: 'delete',
-            status: 'conflict',
-            reason: 'modified_after_turn',
-          }
-        }
-        exists = false
-        text = null
-        break
-      }
-      case 'delete': {
-        if (op.oldText === null) {
-          return {
-            ok: false,
-            action: 'restore',
-            status: 'unsupported',
-            reason: 'missing_before_snapshot',
-          }
-        }
-        if (exists) {
-          return {
-            ok: false,
-            action: 'restore',
-            status: 'conflict',
-            reason: 'file_already_exists',
-          }
-        }
-        exists = true
-        text = op.oldText
-        break
-      }
-      case 'edit': {
-        const hasStructuredHunks = op.hunks !== undefined && op.hunks.length > 0
-        // 多 Hunk 形态的外层 oldText/newText 均为空串，必须基于 hunk 内容判断是否为空操作。
-        if (
-          hasStructuredHunks
-            ? op.hunks!.every((hunk) => hunk.oldText === hunk.newText)
-            : op.oldText === op.newText
-        ) {
-          break
-        }
-        if (!exists || text === null) {
-          return { ok: false, action: fallbackAction, status: 'conflict', reason: 'file_missing' }
-        }
-        const reversed = reverseSingleEdit(text, op.oldText, op.newText, op.hunks)
-        if (!reversed.ok) {
-          return {
-            ok: false,
-            action: fallbackAction,
-            status: 'conflict',
-            reason: reversed.reason,
-          }
-        }
-        text = reversed.text
-        break
-      }
-    }
+): Promise<ReverseFileResult> {
+  if (!hasLoneSurrogateInUndoInput(disk, ops)) {
+    return nativeTask<ReverseFileResult>('undo.reverseFile', { disk, ops })
   }
 
-  let action: TurnUndoAction
-  if (disk.exists && !exists) action = 'delete'
-  else if (!disk.exists && exists) action = 'restore'
-  else action = 'revert'
-
-  return { ok: true, action, afterExists: exists, afterText: text }
+  // JSON in Rust requires Unicode scalars. For malformed edits, map every
+  // surrogate unit (even paired ones) to its own scalar so literal astral
+  // characters cannot collide with an escaped unit during matching.
+  const input = JSON.stringify({ disk, ops }, (_key, value: unknown) =>
+    typeof value === 'string'
+      ? value.replace(/[\ud800-\udfff]/g, (unit) =>
+          String.fromCodePoint(0x10000 + unit.charCodeAt(0) - 0xd800),
+        )
+      : value,
+  )
+  const output = await hostKernel().runTask('undo.reverseFile', input)
+  const result = JSON.parse(output) as ReverseFileResult
+  if (result.ok && result.afterText) {
+    result.afterText = result.afterText.replace(/[\u{10000}-\u{107ff}]/gu, (unit) =>
+      String.fromCharCode(0xd800 + unit.codePointAt(0)! - 0x10000),
+    )
+  }
+  return result
 }
 
 interface PlannedWrite {
@@ -1069,11 +789,7 @@ async function buildPlan(options: {
     }
 
     const diskState = { exists: disk.exists, text: disk.textLf }
-    const nativeReverse =
-      !nativeHost || hasLoneSurrogateInUndoInput(diskState, item.ops)
-        ? undefined
-        : nativeTask<ReverseFileResult>('undo.reverseFile', { disk: diskState, ops: item.ops })
-    const reversed = nativeReverse ? await nativeReverse : reverseFileOps(diskState, item.ops)
+    const reversed = await reverseFileOps(diskState, item.ops)
     if (!reversed.ok) {
       affectedFiles.push({
         path: item.path,

@@ -4,7 +4,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, renameSync, statfsSync } from 'node:fs'
 import path from 'node:path'
-import type { SQLOutputValue } from 'node:sqlite'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import { AUTOFIX_PHASES, type AutoFixPhase, type AutoFixWatch } from '@shared/autofix'
 import { RUNTIME_VERSION } from '@shared/artifact-capabilities'
@@ -58,7 +57,12 @@ import type { RuntimeCall } from '../artifacts/runtime/calls'
 import type { RoutineCall, RoutineCalls, RoutineRunStats } from '../routines/calls'
 import { indexedMessage, type IndexedMessage } from '../search/messages'
 import { isDiskFullError } from '../disk-full'
-import { openSqlite, type SqliteDatabase, type SqliteStatement } from '../native-sqlite'
+import {
+  openSqlite,
+  type SqliteDatabase,
+  type SqliteOutputValue,
+  type SqliteStatement,
+} from '../native-sqlite'
 import { transaction } from '../sqlite'
 import { taskRecordOf, type TaskCall, type TaskCalls } from '../workflow/model'
 import type { AutoFixCall, AutoFixCalls } from '../autofix/calls'
@@ -182,7 +186,7 @@ function encodeStoredEntryJson(
   return encoded.length < json.length * 0.85 ? encoded : json
 }
 
-function decodeStoredEntryJson(value: SQLOutputValue | undefined): string | null {
+function decodeStoredEntryJson(value: SqliteOutputValue | undefined): string | null {
   if (typeof value !== 'string') return null
   if (!value.startsWith(ENTRY_GZIP_PREFIX)) return value
   try {
@@ -761,7 +765,7 @@ function isFull(error: unknown, folder: string): boolean {
   }
 }
 
-type Row = Record<string, SQLOutputValue>
+type Row = Record<string, SqliteOutputValue>
 
 // An artifact with its latest version; it shows under the session that made that version, or
 // under its creator when the user made it.
@@ -773,7 +777,7 @@ const LISTING = `
       WHERE f.artifact_id = a.id AND f.n = a.head AND f.path = '${CANVAS_FILE}') AS canvas
   FROM artifacts a JOIN artifact_versions v ON v.artifact_id = a.id AND v.n = a.head`
 
-const optionalText = (value: SQLOutputValue | undefined): string | null =>
+const optionalText = (value: SqliteOutputValue | undefined): string | null =>
   value === null || value === undefined ? null : String(value)
 
 function artifactVisible(ownerAccountId: string | null, accountId: string | null): boolean {
@@ -843,7 +847,6 @@ const stateOf = (artifact: ArtifactRecord): ArtifactState => ({
 })
 
 function prepareAll(db: SqliteDatabase) {
-  // Plain `?` marks only: Node 22 binds no positional arguments to numbered ones such as `?1`.
   const sql = (text: string): SqliteStatement => db.prepare(text)
   return {
     thread: sql(
@@ -3541,7 +3544,7 @@ export class ThreadDb {
 
   // PR AutoFix watches.
 
-  private mapAutoFixRow(row: Record<string, SQLOutputValue>): AutoFixWatch {
+  private mapAutoFixRow(row: Record<string, SqliteOutputValue>): AutoFixWatch {
     const rawPhase = String(row.phase)
     const phase: AutoFixPhase = (AUTOFIX_PHASES as readonly string[]).includes(rawPhase)
       ? (rawPhase as AutoFixPhase)
@@ -3598,21 +3601,21 @@ export class ThreadDb {
 
   autofixGet({ prUrl }: AutoFixCalls['get']['params']): AutoFixCalls['get']['result'] {
     return this.guard((sql) => {
-      const row = sql.getAutoFixWatch.get(prUrl) as Record<string, SQLOutputValue> | undefined
+      const row = sql.getAutoFixWatch.get(prUrl) as Record<string, SqliteOutputValue> | undefined
       return row ? this.mapAutoFixRow(row) : null
     }, null)
   }
 
   autofixAll(): AutoFixCalls['all']['result'] {
     return this.guard((sql) => {
-      const rows = sql.allAutoFixWatches.all() as Record<string, SQLOutputValue>[]
+      const rows = sql.allAutoFixWatches.all() as Record<string, SqliteOutputValue>[]
       return rows.map((row) => this.mapAutoFixRow(row))
     }, [])
   }
 
   autofixActive(): AutoFixCalls['active']['result'] {
     return this.guard((sql) => {
-      const rows = sql.activeAutoFixWatches.all() as Record<string, SQLOutputValue>[]
+      const rows = sql.activeAutoFixWatches.all() as Record<string, SqliteOutputValue>[]
       return rows.map((row) => this.mapAutoFixRow(row))
     }, [])
   }

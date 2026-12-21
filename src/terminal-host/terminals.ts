@@ -49,7 +49,7 @@ import {
 import { collectUnixBusyTerminals, type UnixProcess } from './unix-busy'
 import { hasRunningChildProcess, type WindowsProcess } from './windows-busy'
 
-/** The part of node-pty's `IPty` the manager uses, so tests can drive it with a fake. */
+/** The PTY process interface the manager uses, so tests can drive it with a fake. */
 export interface PtyProcess {
   readonly pid: number
   readonly process: string
@@ -110,7 +110,7 @@ export interface TerminalManagerOptions {
   env: Environment
   projects: ProjectRegistry
   sink: TerminalSink
-  /** Loads node-pty on first use, so a native load failure disables terminals and nothing else. */
+  /** Loads the PTY on first use, so a native load failure disables terminals and nothing else. */
   loadPty: () => Promise<PtySpawn>
   findOnPath?: FindOnPath
   resolveShellOptions?: ResolveShellOptions
@@ -318,7 +318,7 @@ export class TerminalManager {
     })
   }
 
-  /** Loads node-pty ahead of the first terminal; resolves to why it cannot load, or null. */
+  /** Warms up the PTY ahead of the first terminal; resolves to why it cannot load, or null. */
   async warmUp(): Promise<string | null> {
     try {
       await this.loadPty()

@@ -1,7 +1,6 @@
 //! Pure in-memory reverse-application kernel for turn undo planning.
 //!
-//! Ported from `reverseFileOps` in `src/agent-host/turn-undo.ts`. This module
-//! never receives filesystem paths and performs no I/O; the host owns path
+//! This module never receives filesystem paths or performs I/O. The host owns path
 //! validation, disk reads/writes, digests, and rollback.
 
 use serde::{Deserialize, Serialize};

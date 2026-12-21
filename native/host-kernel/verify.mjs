@@ -27,7 +27,6 @@ async function bundle(outDir) {
       envDir: false,
       logLevel: 'silent',
       resolve: { alias: { '@shared': shared } },
-      define: { __KETTU_HOST_KERNEL__: 'true' },
       ssr: { noExternal: true },
       build: {
         ssr: true,
@@ -44,7 +43,6 @@ async function bundle(outDir) {
             reference: join(shared, 'diff-hunks.ts'),
             edits: join(host, 'threads/native-diff.ts'),
             git: join(host, 'git/native-status.ts'),
-            parse: join(host, 'git/parse.ts'),
             kernel: join(host, 'native-kernel.ts'),
             sqlite: join(host, 'native-sqlite.ts'),
             mirror: join(host, 'providers/sqlite-mirror.ts'),
@@ -76,34 +74,77 @@ async function bundle(outDir) {
 async function verify(dir) {
   const require = createRequire(import.meta.url)
   const load = (name) => require(join(dir, name + '.cjs'))
-  const { nativeHost, nativeTask } = load('kernel')
-  assert.equal(nativeHost, true)
+  const { hostKernel, nativeTask } = load('kernel')
+  assert.equal(hostKernel(), require(join(dir, 'kettu-host.node')))
   await verifyRuntime(dir, load)
   const { compactHostDiff, prepareIncomingEdits } = load('edits')
-  const { compactDiffItem, hunksOfDiff } = load('reference')
+  const { applyReverseHunks, hunksOfDiff } = load('reference')
   const oldText = Array.from({ length: 1500 }, (_, i) => 'line number ' + i).join('\n')
   const newText = oldText.replace('number 400', 'updated 🦊').replace('number 995', 'updated 中文')
   const diff = { type: 'diff', path: 'sample', oldText, newText }
   const scope = {}
   const update = { sessionUpdate: 'tool_call', content: [diff] }
   await prepareIncomingEdits({ sessionId: 'test', update }, () => scope)
-  const compact = compactHostDiff({ ...diff }, 'edit', scope)
-  assert.deepEqual(compact, compactDiffItem(diff))
+  const compact = compactHostDiff({ ...diff }, { toolKind: 'edit', scope })
+  assert.deepEqual(compact, compactHostDiff({ ...diff }))
+  assert.equal(compact.oldLineCount, 1500)
+  assert.equal(compact.newLineCount, 1500)
   const hunks = hunksOfDiff(compact)
   assert.equal(hunks.length, 2)
+  assert.deepEqual(
+    hunks.map((h) => [h.oldStart, h.newStart]),
+    [
+      [398, 398],
+      [993, 993],
+    ],
+  )
+  assert.deepEqual(applyReverseHunks(newText, hunks), { ok: true, text: oldText })
   const ops = [{ kind: 'edit', oldText: '', newText: '', hunks }]
   const disk = { exists: true, text: newText }
   const undo = await nativeTask('undo.reverseFile', { ops, disk })
   assert.deepEqual(undo, { ok: true, action: 'revert', afterExists: true, afterText: oldText })
 
   // Absent branch data must cross N-API as null, including on an unborn HEAD.
-  for (const output of [
-    '# branch.oid (initial)\0# branch.head main\0? new file\0',
-    '# branch.head (detached)\0' + '2 R. N... 1 1 1 a b R100 new\0old\0? dir/\0',
-  ]) {
-    const actual = await load('git').parseStatusSnapshot(output, 1)
-    assert.deepEqual(actual, load('parse').parsePorcelainStatusSnapshot(output, 1))
+  const initial = {
+    status: {
+      oid: null,
+      branch: 'main',
+      detached: false,
+      upstream: null,
+      ahead: null,
+      behind: 0,
+      staged: 0,
+      unstaged: 0,
+      untracked: 1,
+      conflicted: 0,
+    },
+    changedCount: 1,
+    recordsBlob: '',
+    trackedStatPaths: [],
+    trackedTailBlob: '',
+    untrackedStatPaths: ['new file'],
+    untrackedTailBlob: '',
+    folders: [],
+    untrackedPaths: [],
   }
+  const { parseStatusSnapshot } = load('git')
+  assert.deepEqual(
+    await parseStatusSnapshot('# branch.oid (initial)\0# branch.head main\0? new file\0', 1),
+    initial,
+  )
+  const rename = '2 R. N... 1 1 1 a b R100 new\0old\0'
+  assert.deepEqual(
+    await parseStatusSnapshot('# branch.head (detached)\0' + rename + '? dir/\0', 1),
+    {
+      ...initial,
+      status: { ...initial.status, branch: null, detached: true, staged: 1 },
+      changedCount: 2,
+      recordsBlob: rename,
+      trackedStatPaths: ['new'],
+      untrackedStatPaths: [],
+      folders: ['dir/'],
+    },
+  )
   const matches = await nativeTask(
     'files.parseGrep',
     { query: 'target', limit: 2, matchChars: 12 },

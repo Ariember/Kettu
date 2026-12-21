@@ -1,4 +1,4 @@
-//! Rust operations shared by the local desktop host and its workers.
+//! Rust operations shared by the desktop, daemon and their workers.
 mod detect;
 mod diff;
 mod edits;

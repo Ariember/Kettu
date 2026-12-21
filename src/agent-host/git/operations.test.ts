@@ -17,8 +17,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createExec, type Exec } from './exec'
+import { parseChangesSnapshot } from './native-status'
 import { commitFiles, discardFiles, resolveChangeTargets } from './operations'
-import { parsePorcelainFiles } from './parse'
 import { createGitService } from './service'
 
 const ENV = {
@@ -1423,7 +1423,7 @@ describe('staged deletion with case-only untracked replacement (#8106)', () => {
     }
   })
 
-  it('indexes exact and case/Unicode-folded untracked candidates in parsePorcelainFiles', () => {
+  it('indexes exact and case/Unicode-folded untracked candidates in parseChangesSnapshot', async () => {
     const hash = '1111111111111111111111111111111111111111'
     const zero = '0000000000000000000000000000000000000000'
     const output = [
@@ -1447,7 +1447,7 @@ describe('staged deletion with case-only untracked replacement (#8106)', () => {
       '',
     ].join('\0')
 
-    const parsed = parsePorcelainFiles(output)
+    const parsed = await parseChangesSnapshot(output, { limit: null, numstat: null })
     expect([...parsed.stagedDeletedWithUntracked]).toEqual(['Exact.txt'])
     expect(parsed.stagedDeletedUntrackedCandidates).toEqual(
       new Map([

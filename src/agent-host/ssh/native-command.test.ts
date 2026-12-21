@@ -66,6 +66,7 @@ describe('native SSH config resolution', () => {
     const outcomes = [
       makeOutput({ stdout }),
       makeOutput({ stdout, truncated: true }),
+      makeOutput({ stdout, timedOut: true }),
       makeOutput({ stdout, code: 255 }),
       makeOutput({ spawned: false, code: null, spawnErrorCode: 'ENOENT' }),
     ]
@@ -79,6 +80,7 @@ describe('native SSH config resolution', () => {
       maxStdoutBytes: 1024 * 1024,
       maxStderrBytes: 1024 * 1024,
     })
+    expect(await resolve('dev')).toBe('failed')
     expect(await resolve('dev')).toBe('failed')
     expect(await resolve('dev')).toBe('failed')
     expect(await resolve('dev')).toBe('missing')

@@ -19,6 +19,7 @@ import {
 } from '@shared/thread'
 import { reverseFileOps } from '../turn-undo'
 import { compactToolContent, compactToolDiffPatch, compactToolEntryDiffs } from './diff-normalize'
+import { compactHostDiff } from './native-diff'
 
 function makeLargeFile(lineCount: number, prefix = 'const line_'): string {
   const lines = Array.from({ length: lineCount }, (_, i) => `${prefix}${i + 1} = ${i + 1};`)
@@ -49,7 +50,24 @@ function makeTool(overrides: Partial<ToolEntry> = {}): ToolEntry {
 const dummySession = { id: 's1' } as SessionView
 
 describe('write-path diff normalization', () => {
-  it('compacts large single-hunk and multi-hunk edit diffs losslessly with accurate line numbers', () => {
+  it('can compact an edit after a stricter size limit rejected it', () => {
+    const oldText = makeLargeFile(800)
+    const newText = editLine(oldText, 230, 'updated')
+    const edit: DiffContent = { type: 'diff', path: '/repo/test.ts', oldText, newText }
+    expect(compactHostDiff(edit, { options: { maxRatio: 0 } })).toBe(edit)
+    const compacted = compactHostDiff(edit)
+    expect(compacted.oldStart).toBe(227)
+    expect(applyReverseHunks(newText, hunksOfDiff(compacted)!)).toEqual({ ok: true, text: oldText })
+  })
+
+  it('keeps incomplete UTF-16 input verbatim instead of persisting a replacement character', () => {
+    const oldText = makeLargeFile(800) + '\ud800'
+    const newText = editLine(oldText, 230, 'updated')
+    const content: ToolContent[] = [{ type: 'diff', path: '/repo/partial.ts', oldText, newText }]
+    expect(compactToolContent(content, 'edit')).toBe(content)
+  })
+
+  it('compacts large single-hunk and multi-hunk edit diffs losslessly with accurate line numbers', async () => {
     const before = makeLargeFile(700)
     const singleAfter = editLine(before, 320, 'const line_320 = 99999;')
     const multiAfter = editLine(
@@ -89,7 +107,7 @@ describe('write-path diff normalization', () => {
     expect(multi.hunks![1]!.oldStart).toBeGreaterThan(610)
 
     // Both compacted diffs restore exact original content byte-for-byte via turn-undo.
-    const revSingle = reverseFileOps({ exists: true, text: singleAfter }, [
+    const revSingle = await reverseFileOps({ exists: true, text: singleAfter }, [
       {
         kind: 'edit',
         oldText: single.oldText!,
@@ -99,7 +117,7 @@ describe('write-path diff normalization', () => {
     ])
     expect(revSingle).toEqual({ ok: true, action: 'revert', afterExists: true, afterText: before })
 
-    const revMulti = reverseFileOps({ exists: true, text: multiAfter }, [
+    const revMulti = await reverseFileOps({ exists: true, text: multiAfter }, [
       { kind: 'edit', oldText: multi.oldText!, newText: multi.newText, hunks: hunksOfDiff(multi)! },
     ])
     expect(revMulti).toEqual({ ok: true, action: 'revert', afterExists: true, afterText: before })
