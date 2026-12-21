@@ -332,7 +332,7 @@ pub(super) fn css_shadow(y: f32, blur: f32, color: Hsla) -> BoxShadow {
     BoxShadow::new(px(0.), px(y), color).blur_radius(px(blur / 2.))
 }
 
-pub(super) fn card_shadows(t: Theme, focused: bool) -> Vec<BoxShadow> {
+pub(crate) fn card_shadows(t: Theme, focused: bool) -> Vec<BoxShadow> {
     let ink = t.c("canvas-ink");
     let mut shadows = vec![css_shadow(0., 0., t.c("border-subtle")).spread_radius(px(0.5))];
     if !t.dark {

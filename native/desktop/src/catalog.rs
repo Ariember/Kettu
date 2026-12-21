@@ -22,7 +22,119 @@ use crate::{Page, Workbench};
 pub(crate) enum MarketSpace {
     Discover,
     Installed,
+    Updates,
+    Builtin,
     You,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MarketSort {
+    #[default]
+    Popular,
+    Az,
+}
+
+impl MarketSort {
+    pub(crate) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Popular => t.tr("Popular", "热门"),
+            Self::Az => t.tr("A–Z", "按名称"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkillScenario {
+    Docs,
+    Frontend,
+    Backend,
+    Mobile,
+    Dev,
+    Security,
+}
+
+impl SkillScenario {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Docs,
+        Self::Frontend,
+        Self::Backend,
+        Self::Mobile,
+        Self::Dev,
+        Self::Security,
+    ];
+
+    pub(crate) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Docs => t.tr("Documents", "文档"),
+            Self::Frontend => t.tr("Frontend", "前端"),
+            Self::Backend => t.tr("Backend", "后端"),
+            Self::Mobile => t.tr("Mobile", "移动"),
+            Self::Dev => t.tr("Development", "开发"),
+            Self::Security => t.tr("Security", "安全"),
+        }
+    }
+
+    pub(crate) fn swatch_token(self) -> &'static str {
+        match self {
+            Self::Docs => "tile-sky",
+            Self::Frontend => "tile-pink",
+            Self::Backend => "tile-teal",
+            Self::Mobile => "tile-cyan",
+            Self::Dev => "tile-violet",
+            Self::Security => "tile-amber",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum McpCategory {
+    Development,
+    Design,
+    Data,
+    Productivity,
+    Bots,
+}
+
+impl McpCategory {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Development,
+        Self::Design,
+        Self::Data,
+        Self::Productivity,
+        Self::Bots,
+    ];
+
+    pub(crate) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::Development => t.tr("Development", "开发"),
+            Self::Design => t.tr("Design", "设计"),
+            Self::Data => t.tr("Data", "数据"),
+            Self::Productivity => t.tr("Productivity", "效率"),
+            Self::Bots => t.tr("Bots & alerts", "Bot 与提醒"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ThemeModeFilter {
+    #[default]
+    All,
+    Both,
+    Light,
+    Dark,
+}
+
+impl ThemeModeFilter {
+    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Both, Self::Light, Self::Dark];
+
+    pub(crate) fn label(self, t: Theme) -> &'static str {
+        match self {
+            Self::All => t.tr("All", "全部"),
+            Self::Both => t.tr("Light & Dark", "浅色和深色"),
+            Self::Light => t.tr("Light", "浅色"),
+            Self::Dark => t.tr("Dark", "深色"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +175,43 @@ impl MarketKindFilter {
             Self::Skills => t.tr("Skills", "技能"),
             Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
             Self::Workflows => t.tr("Workflows", "工作流"),
-            Self::Themes => t.tr("Themes", "主题"),
+            Self::Themes => t.tr("Appearance", "外观"),
+        }
+    }
+
+    pub(crate) fn page_title(self, t: Theme) -> &'static str {
+        match self {
+            Self::All => t.tr("Discover", "发现"),
+            _ => self.label(t),
+        }
+    }
+
+    pub(crate) fn subtitle(self, t: Theme) -> &'static str {
+        match self {
+            Self::All => t.tr(
+                "Install once. Works in every agent on this computer.",
+                "安装一次，这台电脑上的每个智能体都能使用。",
+            ),
+            Self::Plugins => t.tr(
+                "Extensions that add messaging channels, tools, and integrations to every agent.",
+                "为你的所有智能体增加消息频道、工具与集成能力的扩展。",
+            ),
+            Self::Skills => t.tr(
+                "Reusable instructions and domain expertise your agents pick up automatically.",
+                "你的智能体可以自动调用的可复用指令与领域经验。",
+            ),
+            Self::Mcp => t.tr(
+                "Connect every agent to your repositories, issues, docs, and local tools.",
+                "让每个智能体连接到你的代码库、问题追踪、文档和本机工具。",
+            ),
+            Self::Workflows => t.tr(
+                "Repeatable multi-step routines with clear review and handoff checkpoints.",
+                "包含清晰审批与交接节点的可复用多步骤工作流。",
+            ),
+            Self::Themes => t.tr(
+                "Color themes and visual styles for Kettu on this computer.",
+                "适用于这台电脑上 Kettu 的配色主题与外观风格。",
+            ),
         }
     }
 }
@@ -82,8 +230,8 @@ impl InstalledFilter {
     pub(crate) const ALL: [Self; 6] = [
         Self::All,
         Self::Plugins,
-        Self::Skills,
         Self::Mcp,
+        Self::Skills,
         Self::Workflows,
         Self::Themes,
     ];
@@ -101,12 +249,12 @@ impl InstalledFilter {
 
     pub(crate) fn label(self, t: Theme) -> &'static str {
         match self {
-            Self::All => t.tr("All", "全部"),
+            Self::All => t.tr("Overview", "概览"),
             Self::Plugins => t.tr("Plugins", "插件"),
             Self::Skills => t.tr("Skills", "技能"),
             Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
             Self::Workflows => t.tr("Workflows", "工作流"),
-            Self::Themes => t.tr("Themes", "主题"),
+            Self::Themes => t.tr("Appearance", "外观"),
         }
     }
 }
@@ -195,6 +343,15 @@ pub(crate) struct Catalog {
     pub(crate) discover_kind: MarketKindFilter,
     pub(crate) installed_filter: InstalledFilter,
     pub(crate) market_view: MarketSubView,
+    pub(crate) market_sort: MarketSort,
+    pub(crate) sort_menu_open: bool,
+    pub(crate) add_menu_open: bool,
+    pub(crate) rail_drawer_open: bool,
+    pub(crate) inbox_drawer_open: bool,
+    pub(crate) skill_scenario: Option<SkillScenario>,
+    pub(crate) mcp_category: Option<McpCategory>,
+    pub(crate) theme_mode_filter: ThemeModeFilter,
+    pub(crate) expanded_section: Option<String>,
     pub(crate) smart_add_open: Option<SmartAddKind>,
     pub(crate) publish_callout_open: bool,
     pub(crate) expanded_dev: bool,
@@ -228,6 +385,15 @@ impl Default for Catalog {
             discover_kind: MarketKindFilter::All,
             installed_filter: InstalledFilter::All,
             market_view: MarketSubView::Directory,
+            market_sort: MarketSort::Popular,
+            sort_menu_open: false,
+            add_menu_open: false,
+            rail_drawer_open: false,
+            inbox_drawer_open: false,
+            skill_scenario: None,
+            mcp_category: None,
+            theme_mode_filter: ThemeModeFilter::All,
+            expanded_section: None,
             smart_add_open: None,
             publish_callout_open: false,
             expanded_dev: false,
@@ -304,6 +470,60 @@ impl Catalog {
 }
 
 impl Workbench {
+    pub(crate) fn focus_marketplace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_inputs(window, cx);
+        if self.live.is_some() {
+            self.live_market.add_menu_open = false;
+            self.live_market.sort_menu_open = false;
+            self.live_market.rail_drawer_open = true;
+        } else {
+            self.catalog.add_menu_open = false;
+            self.catalog.sort_menu_open = false;
+            self.catalog.rail_drawer_open = true;
+        }
+        if let Some(inp) = self.catalog.inputs.market_search.clone() {
+            inp.update(cx, |state, cx| {
+                state.focus(window, cx);
+                if !state.is_composing() {
+                    state.select_all(window, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_marketplace_popups(&mut self) -> bool {
+        let mut changed = false;
+        if self.live.is_some() {
+            for flag in [
+                &mut self.live_market.add_menu_open,
+                &mut self.live_market.sort_menu_open,
+                &mut self.live_market.inbox_drawer_open,
+                &mut self.live_market.rail_drawer_open,
+                &mut self.live_market.publish_callout_open,
+            ] {
+                if *flag {
+                    *flag = false;
+                    changed = true;
+                }
+            }
+        } else {
+            for flag in [
+                &mut self.catalog.add_menu_open,
+                &mut self.catalog.sort_menu_open,
+                &mut self.catalog.inbox_drawer_open,
+                &mut self.catalog.rail_drawer_open,
+                &mut self.catalog.publish_callout_open,
+            ] {
+                if *flag {
+                    *flag = false;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub(crate) fn render_catalog(
         &mut self,
         page: Page,
@@ -576,7 +796,7 @@ impl Workbench {
             self.catalog.inputs.last_zh = Some(t.zh);
             if let Some(inp) = &self.catalog.inputs.market_search {
                 inp.update(cx, |s, cx| {
-                    s.set_placeholder(t.tr("Search the Marketplace", "搜索市场"), window, cx);
+                    s.set_placeholder(t.tr("Search", "搜索"), window, cx);
                 });
             }
             let add_kind = self

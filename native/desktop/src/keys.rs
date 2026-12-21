@@ -262,7 +262,7 @@ impl Workbench {
             }
             if self.overlay.is_none()
                 && self.page == crate::Page::Marketplace
-                && self.dismiss_plugin_review(cx)
+                && (self.dismiss_plugin_review(cx) || self.dismiss_marketplace_popups())
             {
                 cx.notify();
                 cx.stop_propagation();
@@ -310,6 +310,12 @@ impl Workbench {
             if !self.focus_computer_files_filter(window, cx) {
                 self.focus_settings_search(window, cx);
             }
+        } else if self.overlay.is_none()
+            && self.page == crate::Page::Marketplace
+            && matches("Mod+F")
+            && !self.composer.is_composing(cx)
+        {
+            self.focus_marketplace_search(window, cx);
         } else if matches("Mod+Q")
             && !self.composer.is_composing(cx)
             && handles_quit_shortcut(

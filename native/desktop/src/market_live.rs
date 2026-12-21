@@ -209,9 +209,13 @@ pub(crate) struct LiveCommunityItem {
     #[serde(default)]
     pub(crate) updated_at: String,
     #[serde(default)]
+    pub(crate) category: Option<String>,
+    #[serde(default)]
     pub(crate) tags: Vec<String>,
     #[serde(default)]
     pub(crate) runtime_tier: Option<String>,
+    #[serde(default)]
+    pub(crate) steps_count: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1037,6 +1041,16 @@ pub(crate) struct State {
     pub(crate) space: Option<MarketSpace>,
     pub(crate) discover_kind: Option<MarketKindFilter>,
     pub(crate) installed_filter: Option<InstalledFilter>,
+    pub(crate) sort: crate::catalog::MarketSort,
+    pub(crate) sort_menu_open: bool,
+    pub(crate) add_menu_open: bool,
+    pub(crate) rail_drawer_open: bool,
+    pub(crate) inbox_drawer_open: bool,
+    pub(crate) publish_callout_open: bool,
+    pub(crate) skill_scenario: Option<crate::catalog::SkillScenario>,
+    pub(crate) mcp_category: Option<crate::catalog::McpCategory>,
+    pub(crate) theme_mode_filter: crate::catalog::ThemeModeFilter,
+    pub(crate) last_checked_ms: Option<u64>,
     pub(crate) expanded_section: Option<String>,
     pub(crate) active_detail: Option<LiveDetailTarget>,
 

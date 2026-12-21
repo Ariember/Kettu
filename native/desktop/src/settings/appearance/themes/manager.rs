@@ -330,6 +330,22 @@ impl Workbench {
             .len()
     }
 
+    pub(crate) fn active_theme_name(&self) -> String {
+        let manifest = &self.settings.appearance.themes.active.manifest;
+        if !manifest.name.trim().is_empty() {
+            return manifest.name.clone();
+        }
+        if let Some(entry) = manifest
+            .installed
+            .iter()
+            .find(|item| item.id == manifest.chosen)
+            && !entry.name.trim().is_empty()
+        {
+            return entry.name.clone();
+        }
+        "Kettu".to_owned()
+    }
+
     pub(crate) fn theme_listing_actions(
         &self,
         listing: &str,

@@ -320,7 +320,7 @@ impl Workbench {
         None
     }
 
-    fn render_live_market_builtin_kettu_body(
+    pub(crate) fn render_live_market_builtin_kettu_body(
         &self,
         two_cols: bool,
         cx: &mut gpui::Context<Self>,

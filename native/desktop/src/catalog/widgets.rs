@@ -414,9 +414,75 @@ fn brand_layers(layers: &'static [(&[u8], &str)], size: f32, t: Theme) -> Div {
 }
 
 pub(crate) fn item_tile(brand: TileBrand, big: bool, t: Theme) -> Div {
-    let box_sz = if big { 64. } else { 40. };
-    let radius = if big { 17. } else { 11. };
-    let mark_sz = if big { 32. } else { 22. };
+    item_tile_sized(brand, if big { 64. } else { 40. }, t)
+}
+
+pub(crate) fn kettu_fox_icon(size: f32) -> gpui::Img {
+    use std::sync::{Arc, LazyLock};
+    static FOX: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Svg,
+            include_bytes!(concat!(env!("OUT_DIR"), "/board-fox.svg")).to_vec(),
+        ))
+    });
+    gpui::img(FOX.clone())
+        .size(px(size))
+        .rounded(px((size * 0.25).clamp(3., 16.)))
+        .flex_none()
+}
+
+pub(crate) fn tile_accent_color(brand: TileBrand, t: Theme) -> Hsla {
+    match brand {
+        TileBrand::GitHub => t.c("tile-slate"),
+        TileBrand::GitLab => t.c("brand-gitlab"),
+        TileBrand::Figma => t.c("tile-pink"),
+        TileBrand::RemoteDesktop => t.c("tile-sky"),
+        TileBrand::Telegram => t.c("tile-sky"),
+        TileBrand::Notion => t.c("tile-slate"),
+        TileBrand::Feishu => t.c("tile-cyan"),
+        TileBrand::Linear => t.c("brand-linear"),
+        TileBrand::Playwright => t.c("tile-emerald"),
+        TileBrand::Sentry => t.c("tile-violet"),
+        TileBrand::Stripe => t.c("brand-stripe"),
+        TileBrand::Chrome => t.c("tile-sky"),
+        TileBrand::Vercel => t.c("tile-slate"),
+        TileBrand::DesignTeal => t.c("tile-cyan"),
+        TileBrand::WorkflowTeal => t.c("tile-teal"),
+        TileBrand::ReviewViolet => t.c("tile-violet"),
+        TileBrand::ThemePaper | TileBrand::ThemeDefault => t.c("tile-pink"),
+        TileBrand::Kettu => t.c("send"),
+    }
+}
+
+pub(crate) fn tile_watermark_svg(brand: TileBrand, size: f32, color: Hsla) -> gpui::AnyElement {
+    match brand {
+        TileBrand::GitHub => brand_svg(SVG_GITHUB, size, color).into_any_element(),
+        TileBrand::GitLab => brand_svg(SVG_GITLAB, size, color).into_any_element(),
+        TileBrand::Linear => brand_svg(SVG_LINEAR, size, color).into_any_element(),
+        TileBrand::Notion => brand_svg(SVG_NOTION, size, color).into_any_element(),
+        TileBrand::Playwright => brand_svg(SVG_PLAYWRIGHT, size, color).into_any_element(),
+        TileBrand::Sentry => brand_svg(SVG_SENTRY, size, color).into_any_element(),
+        TileBrand::Stripe => brand_svg(SVG_STRIPE, size, color).into_any_element(),
+        TileBrand::Vercel => brand_svg(SVG_VERCEL, size, color).into_any_element(),
+        TileBrand::Telegram => brand_svg(SVG_TELEGRAM, size, color).into_any_element(),
+        TileBrand::RemoteDesktop => icon("ComputerIcon", size, color).into_any_element(),
+        TileBrand::Figma => icon("PaintBrush01Icon", size, color).into_any_element(),
+        TileBrand::Feishu => icon("Message01Icon", size, color).into_any_element(),
+        TileBrand::Chrome => icon("BrowserIcon", size, color).into_any_element(),
+        TileBrand::DesignTeal => icon("Edit02Icon", size, color).into_any_element(),
+        TileBrand::WorkflowTeal => icon("Flowchart01Icon", size, color).into_any_element(),
+        TileBrand::ReviewViolet => icon("Doc01Icon", size, color).into_any_element(),
+        TileBrand::ThemePaper | TileBrand::ThemeDefault => {
+            icon("PaintBoardIcon", size, color).into_any_element()
+        }
+        TileBrand::Kettu => icon("PlugSocketIcon", size, color).into_any_element(),
+    }
+}
+
+pub(crate) fn item_tile_sized(brand: TileBrand, box_sz: f32, t: Theme) -> Div {
+    let radius = (box_sz * 0.25).clamp(8., 17.);
+    let mark_sz = (box_sz * 0.52).clamp(15., 34.);
+    let big = box_sz >= 56.;
 
     let base = row()
         .flex_none()
@@ -429,7 +495,7 @@ pub(crate) fn item_tile(brand: TileBrand, big: bool, t: Theme) -> Div {
     match brand {
         TileBrand::RemoteDesktop => base.bg(t.c("shell-ink")).child(brand_layers(
             REMOTE_DESKTOP_LAYERS,
-            if big { 40. } else { 24. },
+            (box_sz * 0.62).clamp(18., 40.),
             t,
         )),
         TileBrand::Figma => base

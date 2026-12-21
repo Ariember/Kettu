@@ -20,6 +20,7 @@ impl MarketKind {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn plural_label(self, t: Theme) -> &'static str {
         match self {
             Self::Plugin => t.tr("Plugins", "插件"),
@@ -76,6 +77,7 @@ pub(crate) struct MarketItem {
     pub(crate) enabled: bool,
     pub(crate) agents: Vec<&'static str>,
     pub(crate) workflow_id: Option<&'static str>,
+    #[allow(dead_code)]
     pub(crate) theme_swatches: Option<([&'static str; 4], bool)>,
 }
 
