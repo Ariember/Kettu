@@ -12,6 +12,7 @@ import { version } from '../../../package.json'
 import { configureAgyWorker } from '../../../src/agent-host/acp/agy-worker-client'
 import { createGitService } from '../../../src/agent-host/git'
 import { AgentHost } from '../../../src/agent-host/host'
+import { hostKernel, nativeHost } from '../../../src/agent-host/native-kernel'
 import { isAbsolutePath, isInside, samePath } from '../../../src/agent-host/paths'
 import { settingsTargets } from '../../../src/agent-host/prepared'
 import { nodeThreadWorker } from '../../../src/agent-host/threads/store'
@@ -135,6 +136,8 @@ export async function startLiveService(
   runtime: DesktopRuntime
   close(): Promise<void>
 }> {
+  // Fail a damaged installation before opening the user's profile or workers.
+  if (nativeHost) hostKernel()
   const port = new AdapterPort(onEvent)
   let lock: DatabaseSync | undefined
   let host: AgentHost | undefined

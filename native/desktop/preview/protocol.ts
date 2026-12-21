@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -34,7 +35,7 @@ import type {
   ToolEntry,
   UserContent,
 } from '@shared/thread'
-import { isToolContentDigest, toolContentItems } from '@shared/thread'
+import { entryTextLineage, isToolContentDigest, toolContentItems } from '@shared/thread'
 import type { WireRecords } from './records'
 import type { WireRequestsPage } from './requests'
 import { authorizationOrigin, validateMarketBrowserUrl } from './authorization-url'
@@ -235,6 +236,22 @@ export interface WireQueueItem {
   editable?: true
 }
 
+export type ThreadAppendKind = 'assistant' | 'thinking'
+
+export interface ThreadAppend {
+  index: number
+  kind: ThreadAppendKind
+  anchor?: string
+  baseBytes: number
+  text: string
+}
+
+export interface ThreadDiff {
+  from: number
+  messages: WireMessage[]
+  append?: ThreadAppend
+}
+
 export type AdapterResponse =
   | { v: 1; op: 'ready' }
   | { v: 1; op: 'side'; id: number; chat: WireSideChat }
@@ -259,6 +276,7 @@ export type AdapterResponse =
       id: number
       from: number
       messages: WireMessage[]
+      append?: ThreadAppend
       info: DisplayInfo | null
       running: boolean
       more: boolean
@@ -1379,6 +1397,58 @@ export function messageAnchor(sessionId: string, entryId: string): string {
     .digest('hex')
 }
 
+const wireLineage = new WeakMap<WireMessage, symbol>()
+const wireUtf8Bytes = new WeakMap<WireMessage, { len: number; bytes: number }>()
+
+function hasLoneSurrogate(text: string): boolean {
+  return /[\ud800-\udfff]/u.test(text)
+}
+
+function appendableText(message: WireMessage): { kind: ThreadAppendKind; text: string } | null {
+  if (message.kind === 'assistant') {
+    return { kind: 'assistant', text: message.text }
+  }
+  if (message.kind === 'tool' && message.title === 'Thinking' && message.info === undefined) {
+    return { kind: 'thinking', text: message.body }
+  }
+  return null
+}
+
+function tryTailAppend(prev: WireMessage, next: WireMessage, index: number): ThreadAppend | null {
+  if (!prev.anchor || prev.anchor !== next.anchor) return null
+  const before = appendableText(prev)
+  const after = appendableText(next)
+  if (!before || !after || before.kind !== after.kind) return null
+  if (after.text.length <= before.text.length) return null
+
+  const prevLineage = wireLineage.get(prev)
+  const sameLineage = prevLineage !== undefined && prevLineage === wireLineage.get(next)
+  if (!sameLineage && !after.text.startsWith(before.text)) return null
+
+  const cached = wireUtf8Bytes.get(prev)
+  let baseBytes: number
+  if (cached !== undefined && cached.len === before.text.length) {
+    baseBytes = cached.bytes
+  } else {
+    if (hasLoneSurrogate(before.text)) return null
+    baseBytes = Buffer.byteLength(before.text, 'utf8')
+    wireUtf8Bytes.set(prev, { len: before.text.length, bytes: baseBytes })
+  }
+
+  const delta = after.text.slice(before.text.length)
+  if (delta.length === 0 || hasLoneSurrogate(delta)) return null
+  const deltaBytes = Buffer.byteLength(delta, 'utf8')
+  wireUtf8Bytes.set(next, { len: after.text.length, bytes: baseBytes + deltaBytes })
+
+  return {
+    index,
+    kind: after.kind,
+    ...(next.anchor !== undefined ? { anchor: next.anchor } : {}),
+    baseBytes,
+    text: delta,
+  }
+}
+
 /**
  * Memoizes `ThreadEntry -> WireMessage` by object identity (`applyPatches` preserves untouched
  * `ThreadEntry` references), keeping 1,000-entry streaming diffs O(changed entries).
@@ -1468,6 +1538,9 @@ export class MessageMapper {
           this.computerGeneration,
         )
         if (this.live) this.anchored(mapped, state.session.id, entry.id)
+        if (mapped !== null && (entry.kind === 'agent' || entry.kind === 'thought')) {
+          wireLineage.set(mapped, entryTextLineage(entry))
+        }
         this.cache.set(entry, mapped)
       }
       if (mapped !== null) messages.push(mapped)
@@ -1497,12 +1570,22 @@ export function sameWireMessage(a: WireMessage, b: WireMessage): boolean {
   if (a.kind !== b.kind || a.anchor !== b.anchor) return false
   switch (a.kind) {
     case 'user':
-    case 'assistant':
       return a.text === (b as typeof a).text
+    case 'assistant': {
+      const other = b as typeof a
+      if (a.text.length !== other.text.length) return false
+      const lineageA = wireLineage.get(a)
+      if (lineageA !== undefined && lineageA === wireLineage.get(other)) return true
+      return a.text === other.text
+    }
     case 'tool': {
       const other = b as typeof a
+      if (a.title !== other.title || a.body.length !== other.body.length) return false
+      if (a.info === undefined && other.info === undefined) {
+        const lineageA = wireLineage.get(a)
+        if (lineageA !== undefined && lineageA === wireLineage.get(other)) return true
+      }
       return (
-        a.title === other.title &&
         a.body === other.body &&
         (a.info === other.info || JSON.stringify(a.info) === JSON.stringify(other.info))
       )
@@ -2287,15 +2370,18 @@ export interface SentThreadSnapshot {
 
 /**
  * Computes the minimal tail replacement `{ from, messages }` from `previous` to `next` so every
- * emitted frame satisfies `previous.slice(0, from).concat(messages) deepEquals next`. Also
- * returns an empty-tail delta (`from: next.messages.length, messages: []`) whenever only
- * display metadata, `running`, `more`, `queue`, or `paused` changed.
+ * emitted frame satisfies `previous.slice(0, from).concat(messages) deepEquals next`. When
+ * `allowAppend` is true and the first changed row is a pure well-formed suffix append onto an
+ * `assistant` or `Thinking` message with the same anchor, emits an `append` delta instead of
+ * resending the accumulated text. Also returns an empty-tail delta whenever only display
+ * metadata, `running`, `more`, `queue`, or `paused` changed.
  */
 export function diffThreadMessages(
   previous: SentThreadSnapshot | null,
   next: SentThreadSnapshot,
   forceFull = false,
-): { from: number; messages: WireMessage[] } | null {
+  allowAppend = false,
+): ThreadDiff | null {
   if (forceFull || previous === null) {
     return { from: 0, messages: next.messages }
   }
@@ -2314,6 +2400,23 @@ export function diffThreadMessages(
     sameWireQueue(previous.queue, next.queue)
   ) {
     return null
+  }
+  if (allowAppend && common < limit) {
+    const append = tryTailAppend(previous.messages[common]!, next.messages[common]!, common)
+    if (append) {
+      let tailFrom = common + 1
+      while (
+        tailFrom < limit &&
+        sameWireMessage(previous.messages[tailFrom]!, next.messages[tailFrom]!)
+      ) {
+        tailFrom++
+      }
+      return {
+        from: tailFrom,
+        messages: next.messages.slice(tailFrom),
+        append,
+      }
+    }
   }
   return {
     from: common,

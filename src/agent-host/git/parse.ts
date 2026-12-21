@@ -803,6 +803,47 @@ export function parsePorcelainEntries(output: string): PorcelainEntries {
   return result
 }
 
+export interface PorcelainStatusSnapshot {
+  status: PorcelainStatus
+  /** Unique changed/untracked entry count matching `RepositorySummary.changed`. */
+  changedCount: number
+  /** Tracked porcelain records concatenated with trailing NUL bytes for SHA-1 fingerprinting. */
+  recordsBlob: string
+  /** Up to `fingerprintLimit` tracked paths to `lstat`. */
+  trackedStatPaths: string[]
+  /** Tracked paths beyond `fingerprintLimit`, each suffixed with `\0\0` for SHA-1. */
+  trackedTailBlob: string
+  /** Untracked paths to `lstat` when `folders` is empty. */
+  untrackedStatPaths: string[]
+  /** Untracked paths beyond `fingerprintLimit` when `folders` is empty, suffixed with `\0\0`. */
+  untrackedTailBlob: string
+  /** Untracked folder entries ending with `/`. */
+  folders: string[]
+  /** Untracked file paths kept as fallback when `folders` is non-empty and `ls-files` fails. */
+  untrackedPaths: string[]
+}
+
+export function parsePorcelainStatusSnapshot(
+  output: string,
+  fingerprintLimit: number,
+): PorcelainStatusSnapshot {
+  const { records, paths, untrackedPaths, folders } = parsePorcelainEntries(output)
+  const remaining = folders.length ? 0 : Math.max(0, fingerprintLimit - paths.length)
+  const tail = (items: string[], start: number) =>
+    items.length > start ? items.slice(start).join('\0\0') + '\0\0' : ''
+  return {
+    status: parsePorcelainStatus(output),
+    changedCount: paths.length + untrackedPaths.length + folders.length,
+    recordsBlob: records.length ? records.join('\0') + '\0' : '',
+    trackedStatPaths: paths.slice(0, fingerprintLimit),
+    trackedTailBlob: tail(paths, fingerprintLimit),
+    untrackedStatPaths: untrackedPaths.slice(0, remaining),
+    untrackedTailBlob: folders.length ? '' : tail(untrackedPaths, remaining),
+    folders,
+    untrackedPaths: folders.length ? untrackedPaths : [],
+  }
+}
+
 // The rest of a record after `count` space-separated fields; a path may hold spaces.
 function fieldsAfter(record: string, count: number): string | null {
   let at = 0

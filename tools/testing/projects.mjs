@@ -53,6 +53,7 @@ export const ISOLATED_UNIT_TESTS = [
   'src/agent-host/bots/bots.test.ts',
   'src/agent-host/bots/webhooks.test.ts',
   'src/agent-host/claude/claude-root-sandbox.test.ts',
+  'src/agent-host/find-command.test.ts',
   'src/agent-host/mcp-router/router.test.ts',
   'src/agent-host/pi/extension.test.ts',
   'src/agent-host/process-tree.test.ts',

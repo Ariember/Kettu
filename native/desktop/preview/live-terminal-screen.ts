@@ -1,17 +1,24 @@
-// Shared headless xterm screen projection, redacted scrollback search, and request validation
+// Shared screen projection, redacted scrollback search, and request validation
 // helpers used by both local TerminalService and outbound RemoteTerminalService.
 // Pure in-memory parsing only: never touches local PTYs, processes, or disk.
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
 import vm from 'node:vm'
-import type { IBufferCell, IBufferLine, Terminal } from '@xterm/xterm'
+import type { IBufferCell, IBufferLine, Terminal as Xterm } from '@xterm/xterm'
 import type { SessionSummary } from '@shared/agent-host'
 import { createRedactor, REDACTED } from '@shared/log/redact'
 import type { Platform } from '@shared/platform'
 import { TERMINAL_FLOW, type TerminalInfo } from '@shared/terminal-host'
 import { stripPasswordPromptSuffix } from '../../../src/terminal-host/sensitive-output'
+import { RustTerminal } from './live-terminal-native'
 import { sessionWorkspaceFolder } from './live-workspace-folder'
 import { PreviewError } from './protocol'
+
+export type Terminal = RustTerminal | Xterm
+
+// Keep this branch local so Vite can prune the preview-only dynamic imports
+// before splitting chunks for the desktop runtime.
+declare const __KETTU_HOST_KERNEL__: boolean
 
 export interface BufferMatchSpan {
   row: number
@@ -297,21 +304,26 @@ export function localTerminalSummary(
 export async function loadTerminalScreenFactory(): Promise<
   (cols: number, rows: number) => Terminal
 > {
-  const [{ Terminal }, unicode] = await Promise.all([
-    import('@xterm/xterm'),
-    import('./unicode-provider'),
-  ])
-  return (cols: number, rows: number): Terminal => {
-    const screen = new Terminal({
-      cols,
-      rows,
-      scrollback: TERMINAL_FLOW.scrollback,
-      allowProposedApi: true,
-      logLevel: 'off',
-    })
-    screen.unicode.register(unicode.MODERN_UNICODE_PROVIDER)
-    screen.unicode.activeVersion = unicode.MODERN_UNICODE_VERSION
-    return screen
+  if (typeof __KETTU_HOST_KERNEL__ !== 'undefined' && __KETTU_HOST_KERNEL__) {
+    return (cols, rows) => new RustTerminal(cols, rows)
+  } else {
+    // Isolated JS previews do not build a native addon or spawn a real shell.
+    const [{ Terminal }, unicode] = await Promise.all([
+      import('@xterm/xterm'),
+      import('./unicode-provider'),
+    ])
+    return (cols: number, rows: number): Terminal => {
+      const screen = new Terminal({
+        cols,
+        rows,
+        scrollback: TERMINAL_FLOW.scrollback,
+        allowProposedApi: true,
+        logLevel: 'off',
+      })
+      screen.unicode.register(unicode.MODERN_UNICODE_PROVIDER)
+      screen.unicode.activeVersion = unicode.MODERN_UNICODE_VERSION
+      return screen
+    }
   }
 }
 
@@ -352,6 +364,34 @@ function readRowText(
   const trimmed = raw.trimEnd()
   const joined = nextLine?.isWrapped ? raw : trimmed
   return { joined, displayedBytes: Buffer.byteLength(trimmed) }
+}
+
+function lineReader(screen: Terminal) {
+  if (screen instanceof RustTerminal) {
+    let start = -1
+    let lines: [string, boolean][] = []
+    return (row: number) => {
+      if (row < start || row >= start + lines.length) {
+        start = Math.floor(row / 128) * 128
+        lines = screen.page(start, 128, false).lines
+      }
+      const item = lines[row - start]
+      if (!item) return undefined
+      const joined = Buffer.byteLength(item[0]) > 4096 ? REDACTED : item[0]
+      return { joined, displayedBytes: Buffer.byteLength(joined.trimEnd()), isWrapped: item[1] }
+    }
+  }
+  const buffer = screen.buffer.active
+  const cell = buffer.getNullCell()
+  const nextCell = buffer.getNullCell()
+  return (row: number) => {
+    const line = buffer.getLine(row)
+    if (!line) return undefined
+    return {
+      ...readRowText(line, screen.cols, buffer.getLine(row + 1), cell, nextCell),
+      isWrapped: line.isWrapped,
+    }
+  }
 }
 
 function validateRegex(query: string, caseSensitive: boolean): { flags: string; valid: boolean } {
@@ -506,11 +546,8 @@ function findMatches(
     return { matches: [], invalidRegex: true, truncated: false, truncatedReason: null }
   }
 
-  const buffer = screen.buffer.active
-  const totalLines = buffer.length
-  const cols = screen.cols
-  const cell = buffer.getNullCell()
-  const nextCell = buffer.getNullCell()
+  const totalLines = screen.buffer.active.length
+  const readLine = lineReader(screen)
   const matches: BufferMatch[] = []
   const deadline = Date.now() + SEARCH_BUDGET_MS
   const lowerQuery = caseSensitive ? query : query.toLowerCase()
@@ -540,11 +577,14 @@ function findMatches(
     const maxCollect = MAX_SEARCH_LINE_CHARS + 512
 
     while (row < totalLines) {
-      const line = buffer.getLine(row)
-      if (!line) break
+      const line = readLine(row)
+      if (!line) {
+        lineTruncated = true
+        row = totalLines
+        break
+      }
       if (row > startRow && !line.isWrapped) break
-      const next = row + 1 < totalLines ? buffer.getLine(row + 1) : undefined
-      const { joined, displayedBytes } = readRowText(line, cols, next, cell, nextCell)
+      const { joined, displayedBytes } = line
       if (original.length < maxCollect) {
         const remaining = maxCollect - original.length
         const piece = joined.length > remaining ? joined.slice(0, remaining) : joined
@@ -891,7 +931,25 @@ function color(value: number, rgb: boolean): number {
   )
 }
 
-export function displayTerminalScreen(screen: Terminal, search?: TabSearch): TerminalScreenFrame {
+function readViewport(screen: Terminal) {
+  if (screen instanceof RustTerminal) {
+    const { viewportY: top, baseY: base } = screen.buffer.active
+    const page = screen.page(top, screen.rows, true)
+    const lines = page.lines.map(([text]) =>
+      Buffer.byteLength(text) > 4096 ? REDACTED : text.trimEnd(),
+    )
+    return {
+      lines,
+      runs: page.runs,
+      top,
+      base,
+      cursorX: page.cursorX,
+      cursorY: base + page.cursorY - top,
+      applicationCursor: page.applicationCursor,
+      bracketedPaste: page.bracketedPaste,
+      wrapped: (index: number) => page.lines[index]?.[1] ?? false,
+    }
+  }
   const buffer = screen.buffer.active
   const top = buffer.viewportY
   const lines: string[] = []
@@ -924,25 +982,37 @@ export function displayTerminalScreen(screen: Terminal, search?: TabSearch): Ter
     // A single cell can contain an arbitrary run of combining characters.
     lines.push(bytes > 4096 ? REDACTED : text.trimEnd())
   }
+  return {
+    lines,
+    runs,
+    top,
+    base: buffer.baseY,
+    cursorX: buffer.cursorX,
+    cursorY: buffer.baseY + buffer.cursorY - top,
+    applicationCursor: screen.modes.applicationCursorKeysMode,
+    bracketedPaste: screen.modes.bracketedPasteMode,
+    wrapped: (index: number) => buffer.getLine(top + index)?.isWrapped ?? false,
+  }
+}
+
+export function displayTerminalScreen(screen: Terminal, search?: TabSearch): TerminalScreenFrame {
+  const { lines, runs, wrapped, ...frame } = readViewport(screen)
   // Mask the logical line before splitting it back into screen rows: a secret
   // can span a soft wrap, a colour change or several PTY callbacks.
   let privateKey = false
   const redactedRows = new Set<number>()
   for (let i = 0; i < lines.length;) {
     let end = i + 1
-    while (end < lines.length && buffer.getLine(top + end)?.isWrapped) end++
+    while (end < lines.length && wrapped(end)) end++
     let prefix = ''
-    if (i === 0) {
+    if (i === 0 && wrapped(0)) {
+      const { top } = frame
+      const readLine = lineReader(screen)
       let start = top
-      while (
-        start > 0 &&
-        top - start < 128 &&
-        buffer.getLine(start)?.isWrapped &&
-        prefix.length < 4096
-      ) {
-        prefix = (buffer.getLine(--start)?.translateToString(true) ?? '') + prefix
+      while (start > 0 && top - start < 128 && readLine(start)?.isWrapped && prefix.length < 4096) {
+        prefix = (readLine(--start)?.joined.trimEnd() ?? '') + prefix
       }
-      if (buffer.getLine(start)?.isWrapped) {
+      if (readLine(start)?.isWrapped) {
         lines.fill(REDACTED, i, end)
         for (let r = i; r < end; r++) redactedRows.add(r)
         i = end
@@ -964,12 +1034,7 @@ export function displayTerminalScreen(screen: Terminal, search?: TabSearch): Ter
   return {
     lines,
     runs: safeRuns,
-    top,
-    base: buffer.baseY,
-    cursorX: buffer.cursorX,
-    cursorY: buffer.baseY + buffer.cursorY - top,
-    applicationCursor: screen.modes.applicationCursorKeysMode,
-    bracketedPaste: screen.modes.bracketedPasteMode,
+    ...frame,
     ...(search ? { search: projectSearch(screen, lines, search) } : {}),
   }
 }

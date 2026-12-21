@@ -16,7 +16,8 @@ import {
 import { t } from '../i18n'
 import { insideRoot } from './details'
 import { expectOk, failureText, type Exec, type ExecResult } from './exec'
-import { foldGitPath, parsePorcelainFiles } from './parse'
+import { foldGitPath } from './parse'
+import { parseChangesSnapshot } from './native-status'
 
 export const SYNC_TIMEOUT_MS = 60_000
 export const PUBLISH_TIMEOUT_MS = 120_000
@@ -596,7 +597,11 @@ async function readStagedDeletedUntrackedCandidates(
     ? ['status', '--porcelain=v2', '-z', '--untracked-files=all']
     : literal('status', '--porcelain=v2', '-z', '--untracked-files=all', '--', ...queryPaths)
   const result = await exec('git', args, { cwd: root, timeoutMs: DISCARD_TIMEOUT_MS })
-  return parsePorcelainFiles(expectOk('git status', result).stdout).stagedDeletedUntrackedCandidates
+  const snapshot = await parseChangesSnapshot(expectOk('git status', result).stdout, {
+    limit: 0,
+    numstat: null,
+  })
+  return snapshot.stagedDeletedUntrackedCandidates
 }
 
 /**

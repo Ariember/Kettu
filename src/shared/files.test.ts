@@ -1039,6 +1039,11 @@ describe('batch copy/move target validation helpers (#7267)', () => {
 })
 
 describe('formatFileMatchPreview (#7251)', () => {
+  it('keeps a two-unit window bounded after a leading cut without splitting emoji', () => {
+    expect(formatFileMatchPreview('before needle and a long tail', 'needle', 2)).toBe('…n')
+    expect(formatFileMatchPreview('before 🦊 and a long tail', '🦊', 2)).toBe('…')
+  })
+
   it('keeps lines within maxChars unchanged while stripping a trailing CR', () => {
     const exactLimit = `${' '.repeat(294)}needle`
     expect(exactLimit).toHaveLength(FILE_MATCH_CHARS)

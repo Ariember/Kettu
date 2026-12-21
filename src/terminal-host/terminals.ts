@@ -68,7 +68,7 @@ export type PtySpawn = (
   file: string,
   args: string[],
   options: { name: string; cols: number; rows: number; cwd: string; env: Record<string, string> },
-) => PtyProcess
+) => PtyProcess | Promise<PtyProcess>
 
 export interface TerminalSink {
   data(id: string, data: string, ports: Iterable<string>): void
@@ -222,8 +222,8 @@ interface Terminal {
   windowsBusyStartedAt: number
   readyTimer: NodeJS.Timeout | null
   readyLimit: NodeJS.Timeout | null
-  /** Resolves once the command is typed, false when it could not be. */
-  typed: ((ok: boolean) => void) | null
+  /** A failed write differs from a shell refusing bracketed paste. */
+  typed: ((ok: boolean | 'write_failed') => void) | null
   tail: string // the latest output, for the line the cursor waits on
   lastOutputAt: number
   /** 最近一次被用户或 Agent 操作的时间戳，用于 LRU 回收与复用排序。 */
@@ -1141,16 +1141,7 @@ export class TerminalManager {
       { agentId: call.agentId, sessionId: call.sessionId, fromReply: true },
       { title: typedTitle(command) },
     )
-    const terminal = this.get(info.id)
-    const typed = await new Promise<boolean>((resolve) => {
-      if (!terminal.command) resolve(terminal.pty !== null)
-      else terminal.typed = resolve
-    })
-    if (!typed) {
-      this.kill(info.id)
-      return failure('failed', t('terminal.noBracketedPaste'))
-    }
-    return { result: { kind: 'terminal', terminal: agentView(this.get(info.id)) } }
+    return this.waitForCommand(info.id)
   }
 
   /**
@@ -1186,16 +1177,23 @@ export class TerminalManager {
         autoRun: true,
       },
     )
-    const terminal = this.get(info.id)
-    const typed = await new Promise<boolean>((resolve) => {
+    return this.waitForCommand(info.id)
+  }
+
+  private async waitForCommand(id: string): Promise<TerminalCallAnswer> {
+    const terminal = this.get(id)
+    const typed = await new Promise<boolean | 'write_failed'>((resolve) => {
       if (!terminal.command) resolve(terminal.pty !== null)
       else terminal.typed = resolve
     })
-    if (!typed) {
-      this.kill(info.id)
-      return failure('failed', t('terminal.noBracketedPaste'))
+    if (typed !== true) {
+      if (this.terminals.get(id) === terminal) this.kill(id)
+      return failure(
+        'failed',
+        typed === 'write_failed' ? t('terminal.writeFailed') : t('terminal.noBracketedPaste'),
+      )
     }
-    return { result: { kind: 'terminal', terminal: agentView(this.get(info.id)) } }
+    return { result: { kind: 'terminal', terminal: agentView(this.get(id)) } }
   }
 
   /**
@@ -1427,7 +1425,7 @@ export class TerminalManager {
       this.stopPty(terminal)
       let pty: PtyProcess
       try {
-        pty = this.spawnPtyProcess(terminal, spawnPty, shell, false)
+        pty = await this.spawnPtyProcess(terminal, spawnPty, shell, false)
       } catch (error) {
         if (previousExitCode === null) {
           terminal.command = null
@@ -1616,12 +1614,12 @@ export class TerminalManager {
     }
   }
 
-  private spawnPtyProcess(
+  private async spawnPtyProcess(
     terminal: Terminal,
     spawnPty: PtySpawn,
     shell: ShellSpec,
     authCommand: boolean,
-  ): PtyProcess {
+  ): Promise<PtyProcess> {
     try {
       const baseEnv = shellEnvironment(
         this.options.env,
@@ -1638,7 +1636,7 @@ export class TerminalManager {
       const env = authCommand
         ? applyTerminalProxy(baseEnv, this.proxy, this.options.platform)
         : baseEnv
-      return spawnPty(shell.file, shell.args, {
+      return await spawnPty(shell.file, shell.args, {
         name: 'xterm-256color',
         cols: terminal.cols,
         rows: terminal.rows,
@@ -1675,7 +1673,7 @@ export class TerminalManager {
     if (this.disposed || terminal.closed) {
       throw new TerminalError('not_found', t('terminal.terminalGone', { id: terminal.info.id }))
     }
-    const pty = this.spawnPtyProcess(terminal, spawnPty, terminal.shell, terminal.authCommand)
+    const pty = await this.spawnPtyProcess(terminal, spawnPty, terminal.shell, terminal.authCommand)
     if (this.disposed || terminal.closed) {
       this.teardownPty(pty)
       throw new TerminalError('not_found', t('terminal.terminalGone', { id: terminal.info.id }))
@@ -1951,19 +1949,31 @@ export class TerminalManager {
     const { typed } = terminal
     terminal.command = null
     terminal.typed = null
+    // This runs from a readiness timer. The PTY can close before its exit
+    // event arrives, or reject a full input queue. Never retry a command.
+    const write = (data: string): boolean => {
+      try {
+        pty.write(data)
+        return true
+      } catch {
+        this.options.warn?.('The shell did not accept the pending input')
+        typed?.('write_failed')
+        return false
+      }
+    }
     if (terminal.autoRun && command.text.includes('\n')) {
       const ok = terminal.scanner.bracketedPaste
       if (ok) {
         const text = command.text.replace(/\r?\n/g, '\r')
-        pty.write(`${BRACKETED_PASTE_START}${text}${BRACKETED_PASTE_END}\r`)
+        if (!write(`${BRACKETED_PASTE_START}${text}${BRACKETED_PASTE_END}\r`)) return
       }
       typed?.(ok)
       return
     }
     if (terminal.autoRun || isAuthRun) {
+      if (!write(`${command.text}\r`)) return
       terminal.commandTypedAt = this.now()
       terminal.commandCompleted = false
-      pty.write(`${command.text}\r`)
       typed?.(true)
       if (isAuthRun && this.options.platform === 'win32' && this.options.windowsProcesses) {
         terminal.watchWindowsBusy = true
@@ -1973,7 +1983,7 @@ export class TerminalManager {
       return
     }
     if (!command.text.includes('\n')) {
-      pty.write(command.text)
+      write(command.text)
       return
     }
     // Without bracketed paste each newline would run a line; the user must press Enter.
@@ -1982,7 +1992,7 @@ export class TerminalManager {
       return
     }
     const text = command.text.replace(/\r?\n/g, '\r')
-    pty.write(`${BRACKETED_PASTE_START}${text}${BRACKETED_PASTE_END}`)
+    write(`${BRACKETED_PASTE_START}${text}${BRACKETED_PASTE_END}`)
   }
 
   private exited(terminal: Terminal, exitCode: number, signal: number | undefined): void {

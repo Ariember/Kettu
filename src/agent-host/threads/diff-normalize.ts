@@ -2,7 +2,7 @@
 // persistence. Guarantees all harnesses share the same lossless compaction boundary without
 // affecting file creations (`oldText: null`), deletions (`toolKind: 'delete'`), or small edits.
 
-import { compactDiffItem } from '@shared/diff-hunks'
+import { compactHostDiff } from './native-diff'
 import type { EntryChanges, Patch, ThreadState, ToolContent, ToolEntry } from '@shared/thread'
 
 /** Compacts eligible large edit diffs inside a tool content array, preserving identity when unchanged. */
@@ -14,7 +14,7 @@ export function compactToolContent(
   for (let i = 0; i < content.length; i++) {
     const item = content[i]!
     if (item.type !== 'diff') continue
-    const compacted = compactDiffItem(item, { toolKind })
+    const compacted = compactHostDiff(item, toolKind)
     if (compacted !== item) {
       out ??= [...content]
       out[i] = compacted

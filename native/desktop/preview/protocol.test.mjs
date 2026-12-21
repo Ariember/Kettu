@@ -1,0 +1,233 @@
+// Run alone with `node native/desktop/preview/protocol.test.mjs`.
+// Targeted regression tests for streaming assistant/thinking tail-append diffs.
+import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
+import console from 'node:console'
+import path from 'node:path'
+
+function baseInfo(overrides = {}) {
+  return {
+    title: 'Stream',
+    createdAt: 1,
+    updatedAt: 2,
+    turnStartedAt: 1,
+    suggestion: null,
+    model: null,
+    effort: null,
+    mode: null,
+    contextPercent: null,
+    contextUsed: null,
+    contextSize: null,
+    context: null,
+    usage: null,
+    plan: null,
+    ...overrides,
+  }
+}
+
+function snap(messages, overrides = {}) {
+  return {
+    info: baseInfo(),
+    messages,
+    running: true,
+    more: false,
+    queue: [],
+    paused: false,
+    ...overrides,
+  }
+}
+
+function applyWireDiff(previous, diff) {
+  const next = previous.slice(0, diff.from).map((msg) => ({ ...msg }))
+  if (diff.append) {
+    const { index, kind, anchor, baseBytes, text } = diff.append
+    assert.ok(index < diff.from)
+    assert.ok(text.length > 0)
+    const target = next[index]
+    assert.ok(target)
+    assert.equal(target.anchor, anchor)
+    if (kind === 'assistant') {
+      assert.equal(target.kind, 'assistant')
+      assert.equal(Buffer.byteLength(target.text, 'utf8'), baseBytes)
+      target.text += text
+    } else {
+      assert.equal(target.kind, 'tool')
+      assert.equal(target.title, 'Thinking')
+      assert.equal(target.info, undefined)
+      assert.equal(Buffer.byteLength(target.body, 'utf8'), baseBytes)
+      target.body += text
+    }
+  }
+  return [...next, ...diff.messages]
+}
+
+export function verifyStreamAppendProtocol({ diffThreadMessages, encodeAdapterResponse }) {
+  const a1 = 'a'.repeat(64)
+  const a2 = 'b'.repeat(64)
+  const u1 = 'c'.repeat(64)
+  const t1 = 'd'.repeat(64)
+
+  // 1. Default mode (allowAppend = false) stays compatible with v1 test-host frames.
+  const prevAssistant = snap([
+    { kind: 'user', anchor: u1, text: 'hi' },
+    { kind: 'assistant', anchor: a1, text: 'Hello' },
+  ])
+  const nextAssistant = snap([
+    { kind: 'user', anchor: u1, text: 'hi' },
+    { kind: 'assistant', anchor: a1, text: 'Hello 世界 🚀\u2028!' },
+  ])
+  const v1Diff = diffThreadMessages(prevAssistant, nextAssistant)
+  assert.deepEqual(v1Diff, {
+    from: 1,
+    messages: [{ kind: 'assistant', anchor: a1, text: 'Hello 世界 🚀\u2028!' }],
+  })
+  assert.equal('append' in v1Diff, false)
+
+  // 2. Live mode (allowAppend = true) emits only the UTF-8 suffix and exact baseBytes.
+  const appendDiff = diffThreadMessages(prevAssistant, nextAssistant, false, true)
+  assert.deepEqual(appendDiff, {
+    from: 2,
+    messages: [],
+    append: {
+      index: 1,
+      kind: 'assistant',
+      anchor: a1,
+      baseBytes: 5,
+      text: ' 世界 🚀\u2028!',
+    },
+  })
+  assert.deepEqual(applyWireDiff(prevAssistant.messages, appendDiff), nextAssistant.messages)
+
+  // Encoded line escapes U+2028/U+2029 and parses back with exact UTF-8 byte lengths.
+  const encoded = encodeAdapterResponse({
+    v: 1,
+    op: 'thread',
+    id: 0,
+    ...appendDiff,
+    info: nextAssistant.info,
+    running: true,
+    more: false,
+    queue: [],
+    paused: false,
+  })
+  assert.equal(encoded.includes('\u2028'), false)
+  assert.equal(JSON.parse(encoded).append.text, ' 世界 🚀\u2028!')
+
+  // 3. Thinking append + newly added trailing assistant message in the same batch.
+  const prevThinking = snap([
+    { kind: 'user', anchor: u1, text: 'hi' },
+    { kind: 'tool', anchor: t1, title: 'Thinking', body: 'step 1' },
+  ])
+  const nextThinkingAndReply = snap([
+    { kind: 'user', anchor: u1, text: 'hi' },
+    { kind: 'tool', anchor: t1, title: 'Thinking', body: 'step 1\nstep 2' },
+    { kind: 'assistant', anchor: a1, text: 'Answer' },
+  ])
+  const combinedDiff = diffThreadMessages(prevThinking, nextThinkingAndReply, false, true)
+  assert.deepEqual(combinedDiff, {
+    from: 2,
+    messages: [{ kind: 'assistant', anchor: a1, text: 'Answer' }],
+    append: {
+      index: 1,
+      kind: 'thinking',
+      anchor: t1,
+      baseBytes: 6,
+      text: '\nstep 2',
+    },
+  })
+  assert.deepEqual(
+    applyWireDiff(prevThinking.messages, combinedDiff),
+    nextThinkingAndReply.messages,
+  )
+
+  // 4. Rewritten prefix, truncation, anchor swap, and non-text diffs never use append.
+  const rewritten = snap([
+    { kind: 'user', anchor: u1, text: 'hi' },
+    { kind: 'assistant', anchor: a1, text: 'HELLO world' },
+  ])
+  const rewrittenDiff = diffThreadMessages(prevAssistant, rewritten, false, true)
+  assert.equal(rewrittenDiff.from, 1)
+  assert.equal('append' in rewrittenDiff, false)
+  assert.deepEqual(rewrittenDiff.messages, [rewritten.messages[1]])
+
+  const truncated = snap([
+    { kind: 'user', anchor: u1, text: 'hi' },
+    { kind: 'assistant', anchor: a1, text: 'Hel' },
+  ])
+  const truncatedDiff = diffThreadMessages(prevAssistant, truncated, false, true)
+  assert.equal(truncatedDiff.from, 1)
+  assert.equal('append' in truncatedDiff, false)
+
+  const anchorSwap = snap([
+    { kind: 'user', anchor: u1, text: 'hi' },
+    { kind: 'assistant', anchor: a2, text: 'Hello more' },
+  ])
+  const anchorSwapDiff = diffThreadMessages(prevAssistant, anchorSwap, false, true)
+  assert.equal(anchorSwapDiff.from, 1)
+  assert.equal('append' in anchorSwapDiff, false)
+
+  // A real tool titled "Thinking" with `info` must never emit a thinking append.
+  const toolBefore = snap([
+    {
+      kind: 'tool',
+      anchor: t1,
+      title: 'Thinking',
+      body: 'run',
+      info: { kind: 'other', status: 'in_progress', path: null, changes: [] },
+    },
+  ])
+  const toolAfter = snap([
+    {
+      kind: 'tool',
+      anchor: t1,
+      title: 'Thinking',
+      body: 'run done',
+      info: { kind: 'other', status: 'completed', path: null, changes: [] },
+    },
+  ])
+  const toolDiff = diffThreadMessages(toolBefore, toolAfter, false, true)
+  assert.equal(toolDiff.from, 0)
+  assert.equal('append' in toolDiff, false)
+
+  // User messages and permission cards never emit append.
+  const userBefore = snap([{ kind: 'user', anchor: u1, text: 'hi' }])
+  const userAfter = snap([{ kind: 'user', anchor: u1, text: 'hi there' }])
+  const userDiff = diffThreadMessages(userBefore, userAfter, false, true)
+  assert.equal('append' in userDiff, false)
+
+  // 5. Split UTF-16 surrogate pair falls back to full replacement cleanly, then resumes append.
+  const splitHigh = snap([{ kind: 'assistant', anchor: a1, text: 'hi\uD83D' }])
+  const splitComplete = snap([{ kind: 'assistant', anchor: a1, text: 'hi\uD83D\uDE00' }])
+  const splitMore = snap([{ kind: 'assistant', anchor: a1, text: 'hi\uD83D\uDE00!' }])
+  const splitFallback = diffThreadMessages(splitHigh, splitComplete, false, true)
+  assert.equal(splitFallback.from, 0)
+  assert.equal('append' in splitFallback, false)
+  const resumed = diffThreadMessages(splitComplete, splitMore, false, true)
+  assert.deepEqual(resumed, {
+    from: 1,
+    messages: [],
+    append: {
+      index: 0,
+      kind: 'assistant',
+      anchor: a1,
+      baseBytes: 6,
+      text: '!',
+    },
+  })
+
+  // 6. forceFull always replays from 0 without append.
+  const full = diffThreadMessages(prevAssistant, nextAssistant, true, true)
+  assert.equal(full.from, 0)
+  assert.equal('append' in full, false)
+  assert.deepEqual(full.messages, nextAssistant.messages)
+}
+
+if (import.meta.main) {
+  const { runnerImport } = await import('vite')
+  const { module } = await runnerImport(path.join(import.meta.dirname, 'protocol.ts'), {
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+  })
+  verifyStreamAppendProtocol(module)
+  console.log('Protocol stream-append checks passed.')
+}

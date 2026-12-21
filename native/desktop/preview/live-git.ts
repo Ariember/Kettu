@@ -1,6 +1,7 @@
 import type { HostEvent } from '@shared/agent-host'
 import { branchProblem, branchTemplateProblem } from '@shared/branch-name'
-import { diffLinesMyers } from '@shared/diff-hunks'
+import { diffLinesMyers, type DiffLineOp } from '@shared/diff-hunks'
+import { nativeTask } from '../../../src/agent-host/native-kernel'
 import {
   DEFAULT_BRANCH_TEMPLATE,
   GIT_GRAPH_DEFAULT_LIMIT,
@@ -265,7 +266,7 @@ function switchFailureKind(error: unknown): 'busy' | 'localChanges' | 'exists' |
 
 // Diff before crossing the pipe. Mask whole sides first, including multi-line keys,
 // so that neither raw file contents nor fragments of a redacted key reach GPUI.
-function preview(diff: FileDiff, file: ChangedFile) {
+async function preview(diff: FileDiff, file: ChangedFile) {
   if (diff.binary) return { kind: 'binary' }
   if (diff.tooLarge) return { kind: 'large' }
   const { oldText, newText } = diff
@@ -289,7 +290,8 @@ function preview(diff: FileDiff, file: ChangedFile) {
           type: old.length ? ('delete' as const) : ('insert' as const),
           line,
         }))
-      : diffLinesMyers(old, next)
+      : await (nativeTask<DiffLineOp[] | null>('diff.lines', { oldLines: old, newLines: next }) ??
+          diffLinesMyers(old, next))
   if (!ops) return { kind: 'large' }
 
   const rows: [number | null, number | null, string][] = []
@@ -538,7 +540,7 @@ export class GitService {
             ref: oid,
           })
           requireValid(diff.path === path)
-          return preview(diff, file)
+          return await preview(diff, file)
         }
         case 'commit': {
           fields(req, 'version', 'confirmed', 'message', 'paths')

@@ -5,6 +5,7 @@ mod notifications;
 pub(crate) mod remote;
 pub(crate) mod review;
 mod services;
+mod stream;
 mod transport;
 
 pub(crate) use transport::Shutdown;
@@ -259,6 +260,8 @@ enum Update {
         from: usize,
         messages: Vec<WireRow>,
         #[serde(default)]
+        append: Option<stream::ThreadAppend>,
+        #[serde(default)]
         info: Option<Box<crate::session::HostInfo>>,
         running: bool,
         more: bool,
@@ -319,6 +322,14 @@ struct RemoteSession {
     prompt: Option<crate::composer::Submission>,
 }
 
+struct ThreadFrame {
+    from: usize,
+    rows: Vec<WireRow>,
+    append: Option<stream::ThreadAppend>,
+    running: bool,
+    more: bool,
+}
+
 struct ThreadChange {
     from: usize,
     prepended: usize,
@@ -365,6 +376,49 @@ impl RemoteSession {
             && self.page_error.is_none()
             && self.page_auto_loaded_at != Some(msg_count)
             && self.page_auto_cooldown.is_none_or(|until| now >= until)
+    }
+
+    fn apply_thread(
+        &mut self,
+        session: &mut Session,
+        frame: ThreadFrame,
+        live: bool,
+    ) -> Result<ThreadChange, &'static str> {
+        let ThreadFrame {
+            from,
+            rows,
+            append,
+            running,
+            more,
+        } = frame;
+        let old = session.messages.len();
+        if from > old {
+            return Err(if live {
+                "snapshot_failed"
+            } else {
+                "Unexpected gap in test host thread"
+            });
+        }
+        if let Some(append) = append {
+            stream::validate_append(&append, session, &self.anchors, from, live)?;
+            if from == old && rows.is_empty() {
+                let changed_from = stream::apply_append_validated(&append, session);
+                session.running = running;
+                session.waiting = !self.permissions.is_empty();
+                self.more = more;
+                return Ok(ThreadChange {
+                    from: changed_from,
+                    prepended: 0,
+                });
+            }
+            let append_index = stream::apply_append_validated(&append, session);
+            let messages = self.map_rows(from, rows);
+            let mut change = self.replace(session, from, messages, running, more)?;
+            change.from = change.from.min(append_index);
+            return Ok(change);
+        }
+        let messages = self.map_rows(from, rows);
+        self.replace(session, from, messages, running, more)
     }
 
     fn map_rows(&mut self, from: usize, rows: Vec<WireRow>) -> Vec<WireMessage> {
@@ -1106,6 +1160,7 @@ impl Workbench {
                 epoch,
                 from,
                 messages,
+                append,
                 info,
                 running,
                 more,
@@ -1130,8 +1185,17 @@ impl Workbench {
                     .get_mut(&id)
                     .ok_or("Unwatched test host session")?;
                 let finished = session.running && !running;
-                let messages = state.map_rows(from, messages);
-                let change = state.replace(session, from, messages, running, more)?;
+                let change = state.apply_thread(
+                    session,
+                    ThreadFrame {
+                        from,
+                        rows: messages,
+                        append,
+                        running,
+                        more,
+                    },
+                    self.live.is_some(),
+                )?;
                 state.finish_page(from, std::time::Instant::now());
                 let pending = self
                     .live
@@ -1650,5 +1714,186 @@ mod tests {
         assert!(!state.page_loading);
         assert_eq!(state.page_error, None);
         assert!(state.can_auto_load(10, start));
+    }
+
+    #[test]
+    fn thread_append_merges_tail_and_trailing_rows_safely() {
+        let (mut state, mut session) = thread();
+        let initial: Response = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "op": "thread",
+            "id": 0,
+            "epoch": 3,
+            "from": 0,
+            "messages": [
+                { "kind": "user", "anchor": "u1", "text": "hello" },
+                { "kind": "tool", "anchor": "t1", "title": "Thinking", "body": "step 1" }
+            ],
+            "running": true,
+            "more": false,
+            "queue": [],
+            "paused": false
+        }))
+        .unwrap();
+        let Update::Thread {
+            from,
+            messages,
+            append,
+            running,
+            more,
+            ..
+        } = initial.update
+        else {
+            panic!("expected thread update");
+        };
+        assert!(append.is_none());
+        state
+            .apply_thread(
+                &mut session,
+                ThreadFrame {
+                    from,
+                    rows: messages,
+                    append,
+                    running,
+                    more,
+                },
+                true,
+            )
+            .unwrap();
+        if let Message::Tool { expanded, .. } = &mut session.messages[1] {
+            *expanded = true;
+        }
+
+        // Fast-path streaming append onto Thinking block preserves expanded state and anchor.
+        let stream_frame: Response = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "op": "thread",
+            "id": 0,
+            "epoch": 3,
+            "from": 2,
+            "messages": [],
+            "append": {
+                "index": 1,
+                "kind": "thinking",
+                "anchor": "t1",
+                "baseBytes": 6,
+                "text": " -> 完成"
+            },
+            "running": true,
+            "more": false,
+            "queue": [],
+            "paused": false
+        }))
+        .unwrap();
+        let Update::Thread {
+            from,
+            messages,
+            append,
+            running,
+            more,
+            ..
+        } = stream_frame.update
+        else {
+            panic!("expected thread update");
+        };
+        let change = state
+            .apply_thread(
+                &mut session,
+                ThreadFrame {
+                    from,
+                    rows: messages,
+                    append,
+                    running,
+                    more,
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(change.from, 1);
+        assert_eq!(change.prepended, 0);
+        assert_eq!(state.anchors[1].as_deref(), Some("t1"));
+        assert!(matches!(
+            &session.messages[1],
+            Message::Tool { body, expanded: true, info: None, .. } if body == "step 1 -> 完成"
+        ));
+
+        // Combined append on Thinking + new trailing Assistant message in one frame.
+        let combined: Response = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "op": "thread",
+            "id": 0,
+            "epoch": 3,
+            "from": 2,
+            "messages": [
+                { "kind": "assistant", "anchor": "a1", "text": "Reply" }
+            ],
+            "append": {
+                "index": 1,
+                "kind": "thinking",
+                "anchor": "t1",
+                "baseBytes": "step 1 -> 完成".len(),
+                "text": "!"
+            },
+            "running": true,
+            "more": false,
+            "queue": [],
+            "paused": false
+        }))
+        .unwrap();
+        let Update::Thread {
+            from,
+            messages,
+            append,
+            running,
+            more,
+            ..
+        } = combined.update
+        else {
+            panic!("expected thread update");
+        };
+        let change = state
+            .apply_thread(
+                &mut session,
+                ThreadFrame {
+                    from,
+                    rows: messages,
+                    append,
+                    running,
+                    more,
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(change.from, 1);
+        assert_eq!(session.messages.len(), 3);
+        assert_eq!(state.anchors[2].as_deref(), Some("a1"));
+        assert_eq!(session.messages[2], Message::Assistant("Reply".into()));
+
+        // Invalid append leaves messages and anchors untouched.
+        let bad_append = stream::ThreadAppend {
+            index: 2,
+            kind: stream::AppendKind::Assistant,
+            anchor: Some("a1".into()),
+            base_bytes: 999,
+            text: "!".into(),
+        };
+        assert_eq!(
+            state
+                .apply_thread(
+                    &mut session,
+                    ThreadFrame {
+                        from: 3,
+                        rows: vec![],
+                        append: Some(bad_append),
+                        running: false,
+                        more: false,
+                    },
+                    true,
+                )
+                .err(),
+            Some("snapshot_failed")
+        );
+        assert_eq!(session.messages[2], Message::Assistant("Reply".into()));
+        assert!(session.running);
     }
 }

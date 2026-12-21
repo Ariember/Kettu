@@ -1,9 +1,9 @@
 // Outbound remote terminal service for GPUI `--live` remote host windows.
 // Uses only the dedicated RemoteTerminalPort (same online connection as the remote workspace),
-// parses remote VT streams in headless xterm memory, enforces strict project/session/user-owned
+// parses remote VT streams in memory, enforces strict project/session/user-owned
 // isolation, and never touches local PTYs, local disk, or non-whitelisted RPC methods.
 import { Buffer } from 'node:buffer'
-import type { Terminal } from '@xterm/xterm'
+import type { Terminal } from './live-terminal-screen'
 import type { HostEvent } from '@shared/agent-host'
 import type { SurfaceControl } from '@shared/control'
 import type { Platform } from '@shared/platform'

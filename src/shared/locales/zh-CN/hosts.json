@@ -39,6 +39,7 @@
     "unknownProject": "终端只能在已知项目的文件夹里打开",
     "outsideProject": "终端只能在所属项目的文件夹里打开",
     "shellExited": "Shell 已退出",
+    "writeFailed": "终端未能将命令发送给 Shell。",
     "noSuchTerminal": "这个会话里没有终端“{{id}}”",
     "terminalGone": "没有终端“{{id}}”",
     "unavailable": "终端用不了：{{reason}}",

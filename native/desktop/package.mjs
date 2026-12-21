@@ -4,7 +4,6 @@ import { execFileSync } from 'node:child_process'
 import {
   access,
   copyFile,
-  cp,
   mkdir,
   mkdtemp,
   readFile,
@@ -13,10 +12,10 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { build } from 'vite'
+import { buildHostKernel } from '../host-kernel/build.mjs'
 import { copyDevices } from './preview/package-devices.mjs'
 import { copyCuaDriver } from './preview/package-cua-driver.mjs'
 import { copyPeers } from './preview/package-peers.mjs'
@@ -26,7 +25,6 @@ const desktop = import.meta.dirname
 const root = resolve(desktop, '../..')
 const target = process.platform + '-' + process.arch
 const suffix = process.platform === 'win32' ? '.exe' : ''
-const require = createRequire(import.meta.url)
 
 function run(command, args) {
   return execFileSync(command, args, {
@@ -65,30 +63,6 @@ async function nodeLicense() {
     throw new Error('Expected the LICENSE from the matching Node.js distribution')
   }
   return text
-}
-
-async function copyPty(runtime) {
-  const source = dirname(require.resolve('node-pty/package.json'))
-  const out = join(runtime, 'node_modules/node-pty')
-  await mkdir(out, { recursive: true })
-  for (const name of ['package.json', 'LICENSE']) {
-    await copyFile(join(source, name), join(out, name))
-  }
-  await cp(join(source, 'lib'), join(out, 'lib'), {
-    recursive: true,
-    filter: (name) => !name.endsWith('.map') && !name.endsWith('.test.js'),
-  })
-  const native = process.platform === 'win32' ? 'conpty.node' : 'pty.node'
-  const prebuild = join('prebuilds', target)
-  const folder = (await exists(join(source, prebuild, native))) ? prebuild : 'build/Release'
-  await access(join(source, folder, native))
-  await cp(join(source, folder), join(out, folder), {
-    recursive: true,
-    filter: (name) => !/\.(pdb|lib|exp|obj)$/.test(name) && !name.endsWith('obj'),
-  })
-  if (process.platform === 'win32') {
-    await copyFile(join(source, 'deps/winpty/LICENSE'), join(out, 'LICENSE-winpty'))
-  }
 }
 
 async function rustNotices(packages) {
@@ -132,19 +106,34 @@ async function assemble(dir) {
   }
   const runtime = join(dir, 'runtime')
   await mkdir(runtime)
-  await build({
-    configFile: join(desktop, 'preview/vite.live.config.mts'),
-    mode: 'desktop',
-    build: { outDir: runtime },
-  })
+  await Promise.all([
+    buildHostKernel(runtime),
+    build({
+      configFile: join(desktop, 'preview/vite.live.config.mts'),
+      mode: 'desktop',
+      build: { outDir: runtime },
+    }),
+  ])
+  const kernel = JSON.parse(
+    run('cargo', [
+      'metadata',
+      '--locked',
+      '--offline',
+      '--format-version=1',
+      '--filter-platform',
+      host,
+      '--manifest-path',
+      join(root, 'native/host-kernel/Cargo.toml'),
+    ]),
+  )
   await copyFile(binary, join(dir, 'Kettu' + suffix))
   for (const name of ['LICENSE', 'LICENSE-EXCEPTION']) {
     await copyFile(join(root, name), join(dir, name))
   }
-  await writeFile(join(dir, 'rust-notices.txt'), await rustNotices(metadata.packages))
+  const packages = new Map([...metadata.packages, ...kernel.packages].map((pkg) => [pkg.id, pkg]))
+  await writeFile(join(dir, 'rust-notices.txt'), await rustNotices(packages.values()))
   await copyFile(process.execPath, join(runtime, 'node' + suffix))
   await writeFile(join(runtime, 'LICENSE-node'), await nodeLicense())
-  await copyPty(runtime)
   await copyPeers(runtime, { root })
   await copyDevices(runtime, { root })
   await copyCuaDriver(runtime, { root })
@@ -152,6 +141,8 @@ async function assemble(dir) {
   run(process.execPath, [join(root, 'native/browser-host/build.mjs'), runtime])
   for (const name of [
     'desktop.cjs',
+    'kettu-host.node',
+    'LICENSE-Pinara',
     'kettu-browser-host' + suffix,
     'thread-worker.cjs',
     'usage-worker.cjs',

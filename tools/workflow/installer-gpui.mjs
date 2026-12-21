@@ -6,10 +6,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
-  accessSync,
   chmodSync,
   closeSync,
-  constants,
   copyFileSync,
   cpSync,
   existsSync,
@@ -61,7 +59,7 @@ function assertNoElectron(dir) {
 }
 
 /**
- * Verifies the installed executable, required notices/workers, `--version`, and `node-pty` binding.
+ * Verifies the installed executable, required notices/workers, `--version`, and host kernel.
  * @param {{ executable: string, noticesDir: string, runtime: string }} layout
  */
 function verifyInstalledLayout({ executable, noticesDir, runtime }) {
@@ -74,8 +72,8 @@ function verifyInstalledLayout({ executable, noticesDir, runtime }) {
   for (const file of [
     'LICENSE-node',
     'third-party-notices.txt',
-    'node_modules/node-pty/LICENSE',
-    ...(windows ? ['node_modules/node-pty/LICENSE-winpty'] : []),
+    'kettu-host.node',
+    'LICENSE-Pinara',
     'desktop.cjs',
     'kettu-browser-host' + suffix,
     'thread-worker.cjs',
@@ -96,19 +94,12 @@ function verifyInstalledLayout({ executable, noticesDir, runtime }) {
   })
   assert.equal(output.trim(), `Kettu GPUI ${version} (standalone)`)
 
-  const pty = join(runtime, 'node_modules/node-pty')
-  const prebuilt = join(pty, 'prebuilds', target)
-  const binaries = existsSync(prebuilt) ? prebuilt : join(pty, 'build/Release')
-  if (process.platform === 'darwin') accessSync(join(binaries, 'spawn-helper'), constants.X_OK)
-  const binding = join(binaries, windows ? 'conpty.node' : 'pty.node')
   const nodeTarget = execFileSync(
     join(runtime, 'node' + suffix),
     [
       '--no-global-search-paths',
       '-r',
-      pty,
-      '-r',
-      binding,
+      join(runtime, 'kettu-host.node'),
       '-p',
       "process.platform + '-' + process.arch",
     ],

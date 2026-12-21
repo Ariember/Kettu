@@ -1,0 +1,123 @@
+// Run with node native/host-kernel/verify.mjs. Exercise the shipped Node ABI,
+// including the JS adapter, without opening a user profile or an agent session.
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import process from 'node:process'
+import { build } from 'vite'
+import { verifyLiveRemoteTerminal } from '../desktop/preview/live-remote-terminal.test.mjs'
+import { verifyLiveTerminal } from '../desktop/preview/live-terminal.test.mjs'
+import { buildHostKernel } from './build.mjs'
+
+const root = resolve(import.meta.dirname, '../..')
+const preview = join(root, 'native/desktop/preview')
+const host = join(root, 'src/agent-host')
+const shared = join(root, 'src/shared')
+
+async function bundle(outDir) {
+  await Promise.all([
+    buildHostKernel(outDir),
+    build({
+      configFile: false,
+      root,
+      envDir: false,
+      logLevel: 'silent',
+      resolve: { alias: { '@shared': shared } },
+      define: { __KETTU_HOST_KERNEL__: 'true' },
+      ssr: { noExternal: true },
+      build: {
+        ssr: true,
+        outDir,
+        emptyOutDir: false,
+        minify: false,
+        rolldownOptions: {
+          input: {
+            local: join(preview, 'live-terminal.ts'),
+            remote: join(preview, 'live-remote-terminal.ts'),
+            signIn: join(preview, 'live-agent-signin.ts'),
+            protocol: join(preview, 'protocol.ts'),
+            port: join(shared, 'port-rpc.ts'),
+            reference: join(shared, 'diff-hunks.ts'),
+            edits: join(host, 'threads/native-diff.ts'),
+            git: join(host, 'git/native-status.ts'),
+            parse: join(host, 'git/parse.ts'),
+            kernel: join(host, 'native-kernel.ts'),
+          },
+          external: [/^node:/],
+          output: {
+            format: 'cjs',
+            entryFileNames: '[name].cjs',
+            chunkFileNames: 'chunks/[name]-[hash].cjs',
+          },
+        },
+      },
+    }),
+  ])
+}
+
+async function verify(dir) {
+  const require = createRequire(import.meta.url)
+  const load = (name) => require(join(dir, name + '.cjs'))
+  const { nativeHost, nativeTask } = load('kernel')
+  assert.equal(nativeHost, true)
+  const { compactHostDiff, prepareIncomingEdits } = load('edits')
+  const { compactDiffItem, hunksOfDiff } = load('reference')
+  const oldText = Array.from({ length: 1500 }, (_, i) => 'line number ' + i).join('\n')
+  const newText = oldText.replace('number 400', 'updated 🦊').replace('number 995', 'updated 中文')
+  const diff = { type: 'diff', path: 'sample', oldText, newText }
+  const scope = {}
+  const update = { sessionUpdate: 'tool_call', content: [diff] }
+  await prepareIncomingEdits({ sessionId: 'test', update }, () => scope)
+  const compact = compactHostDiff({ ...diff }, 'edit', scope)
+  assert.deepEqual(compact, compactDiffItem(diff))
+  const hunks = hunksOfDiff(compact)
+  assert.equal(hunks.length, 2)
+  const ops = [{ kind: 'edit', oldText: '', newText: '', hunks }]
+  const disk = { exists: true, text: newText }
+  const undo = await nativeTask('undo.reverseFile', { ops, disk })
+  assert.deepEqual(undo, { ok: true, action: 'revert', afterExists: true, afterText: oldText })
+
+  // Absent branch data must cross N-API as null, including on an unborn HEAD.
+  for (const output of [
+    '# branch.oid (initial)\0# branch.head main\0? new file\0',
+    '# branch.head (detached)\0' + '2 R. N... 1 1 1 a b R100 new\0old\0? dir/\0',
+  ]) {
+    const actual = await load('git').parseStatusSnapshot(output, 1)
+    assert.deepEqual(actual, load('parse').parsePorcelainStatusSnapshot(output, 1))
+  }
+  const matches = await nativeTask(
+    'files.parseGrep',
+    { query: 'target', limit: 2, matchChars: 12 },
+    'src/a\0' + '2\0target 🦊\n',
+  )
+  assert.deepEqual(matches, {
+    matches: [{ path: 'src/a', line: 2, text: 'target 🦊' }],
+    truncated: false,
+  })
+
+  await verifyLiveTerminal(load('local').TerminalService, load('signIn').signInMethods)
+  await verifyLiveRemoteTerminal(load('remote').RemoteTerminalService, {
+    PortRequestError: load('port').PortRequestError,
+    PreviewError: load('protocol').PreviewError,
+  })
+}
+
+// Let Windows unmap the loaded DLL before the parent releases the fixture.
+if (process.argv[2] === '--verify-bundle') {
+  await verify(process.argv[3])
+} else {
+  const dir = await mkdtemp(join(tmpdir(), 'kettu-host-kernel-'))
+  try {
+    await bundle(dir)
+    execFileSync(process.execPath, [import.meta.filename, '--verify-bundle', dir], {
+      windowsHide: true,
+      stdio: 'inherit',
+    })
+    process.stdout.write('Native host checks passed.\n')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}

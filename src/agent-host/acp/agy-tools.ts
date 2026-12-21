@@ -6,7 +6,7 @@
 // `~/.gemini/antigravity-cli/brain/`.
 
 import type * as acp from '@agentclientprotocol/sdk/unstable'
-import { compactDiffItem } from '@shared/diff-hunks'
+import { compactWholeFile } from '../threads/native-diff'
 import { isBinaryMediaPlaceholder, mediaKindOfName } from '@shared/media'
 import { fenced } from '../codex/mapper'
 import { unsafeCommand, type Shell } from '../command-safety'
@@ -575,9 +575,9 @@ export async function inWholeFile<T extends acp.ToolCallUpdate>(
   const edited = text.slice(0, at) + replacement + text.slice(at + target.length)
   // Normalize large whole-file edits into structured hunks with real 1-based line numbers so
   // permission cards and stored entries never carry multi-megabyte unchanged file bodies.
-  const diff = compactDiffItem(
+  const diff = await compactWholeFile(
     { type: 'diff', path: file, oldText: toLf(text), newText: toLf(edited) },
-    { toolKind: update.kind ?? undefined },
+    update.kind ?? undefined,
   )
   return { ...update, content: [diff as acp.ToolCallContent] }
 }

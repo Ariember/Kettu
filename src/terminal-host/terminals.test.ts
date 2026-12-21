@@ -539,6 +539,20 @@ describe('code blocks the user runs from a reply', () => {
     ).toMatchObject({ result: { kind: 'output' } })
   })
 
+  it('settles a reply once and reclaims the tab when the PTY closes before the ready timer', async () => {
+    const { manager, ptys } = host()
+    const pending = manager.agentCall({ ...REPLY, command: 'echo hello' })
+    await vi.advanceTimersByTimeAsync(0)
+    const write = vi.spyOn(ptys[0]!, 'write').mockImplementation(() => {
+      throw new Error('closed')
+    })
+    ptys[0]!.emit('% ')
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(await pending).toMatchObject({ error: { code: 'failed' } })
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(await manager.list()).toEqual([])
+  })
+
   it('pastes a block of several lines at once, then presses Enter', async () => {
     const { manager, ptys } = host()
     await replyRun(manager, ptys, { command: 'sudo true\npnpm dev\n' }, '\x1b[?2004h% ')

@@ -11,6 +11,7 @@ import {
   type CompactDiffOptions,
 } from '@shared/diff-hunks'
 import { isToolContent } from '@shared/thread'
+import { compactHostDiff } from './native-diff'
 import type { CompressibleEntryKind, ThreadDb, ThreadDbLog } from './db'
 
 /** Key under `maintenance_state` tracking the one-shot incremental diff compaction pass. */
@@ -199,7 +200,9 @@ export function compactStoredToolEntry(
   let changed = false
   const nextContent = record.content.map((item: unknown) => {
     if (!isToolContent(item) || item.type !== 'diff') return item
-    const compacted = compactDiffItem(item, { ...options, toolKind })
+    const compacted = options
+      ? compactDiffItem(item, { ...options, toolKind })
+      : compactHostDiff(item, toolKind)
     if (compacted === item) return item
     if (!isToolContent(compacted) || compacted.type !== 'diff') return item
     const hunks = hunksOfDiff(compacted)

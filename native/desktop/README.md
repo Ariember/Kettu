@@ -173,6 +173,10 @@ The sample and test-host scenes leave saved sessions, credentials and the live p
 
 From the repository root, run `pnpm test:gpui` for Rust tests, the isolated test host and the live adapter contract against a simulated host port. This requires no agent credentials.
 
+The local desktop builds [the Rust host kernel](../host-kernel) as `kettu-host.node` for the Node host and its workers. It handles edit compaction and undo planning, executable discovery, file search, Git status parsing, PTY sessions and terminal screens. Local terminal processes use ConPTY on Windows and POSIX PTYs on Linux and macOS. The remote terminal uses the same screen parser and keeps shell execution on the remote host.
+
+For a focused check, run `cargo test --locked` in `native/host-kernel`, then `node native/host-kernel/verify.mjs` from the repository root. The second command builds and loads the native module in a temporary bundle and exercises the adapter without starting an agent.
+
 Two opt-in checks start the real Node host. Both use a temporary profile and Git repository, run a shell command and send no agent prompts. They need Git and a working local shell. See the [live acceptance checks](../../docs/gpui-desktop.md#acceptance-checks) for manual checks that use an account.
 
 1. From the repository root, run `node native/desktop/preview/live-service-check.mjs`. It checks startup, agent detection, crash recovery, file conflicts and deletion, Git diffs, commits, branch switching, terminal output, project pins and preferences after restart. Add `--package dist/Kettu-GPUI-win32-x64` to check the native executable and run the workspace checks against a relocated copy of the packaged runtime.

@@ -10,7 +10,14 @@ import type { Platform } from '@shared/platform'
 import { programFailure, runProgram, type ProgramOptions, type ProgramRun } from './adapter-install'
 import { codexBinary, npmCodexEnv } from './codex-binary'
 import { isDesktopAppBinary } from './desktop-app-binary'
-import { findCommand, findCommands, getEnv, needsShell, type Env } from './find-command'
+import {
+  findCommand,
+  findCommands,
+  getEnv,
+  needsShell,
+  resolveCommandCandidates,
+  type Env,
+} from './find-command'
 import { t } from './i18n'
 import { compareVersions } from './versions'
 import {
@@ -985,8 +992,16 @@ async function findCandidateFile(file: string, ctx: FindCliContext): Promise<str
 
 /** The programs of the CLI's command: each on PATH in order, then where its installer puts it. */
 async function* candidates(cli: AdapterCli, ctx: FindCliContext): AsyncGenerator<string> {
+  const installedAt = cli.installedAt?.(ctx.env, ctx.platform) ?? []
+  if (ctx.files === CLI_FILES) {
+    const resolved = await resolveCommandCandidates(cli.command, installedAt, ctx)
+    if (resolved !== null) {
+      for (const file of resolved) yield file
+      return
+    }
+  }
   yield* findCommands(cli.command, ctx)
-  for (const file of cli.installedAt?.(ctx.env, ctx.platform) ?? []) {
+  for (const file of installedAt) {
     const found = await findCandidateFile(file, ctx)
     if (found) yield found
   }

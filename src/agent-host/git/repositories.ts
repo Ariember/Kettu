@@ -10,12 +10,11 @@ import {
   parseConfigEntries,
   parseGithubRemote,
   parseGitlabRemote,
-  parsePorcelainEntries,
-  parsePorcelainStatus,
   pickRemote,
   resolvePushTarget,
   type ParseGitlabRemoteOptions,
 } from './parse'
+import { parseStatusSummary } from './native-status'
 import { GIT_CONFIG_PATTERN, globalConfigFiles, readRemoteBranchUpstream } from './status'
 
 export interface RepositoryTarget {
@@ -145,8 +144,7 @@ async function readRepositorySummaryDetailed(
   if (!status || status.failure !== null || status.code !== 0) {
     return { value: FAILED, statusDurationMs, statusTimedOut, fetchedConfigEntries }
   }
-  const parsed = parsePorcelainStatus(status.stdout)
-  const entries = parsePorcelainEntries(status.stdout)
+  const { status: parsed, changedCount } = await parseStatusSummary(status.stdout)
   // An unborn branch has a name in git's output but no commit to compare.
   const unborn = parsed.oid === null
   const branch = unborn ? null : parsed.branch
@@ -180,7 +178,7 @@ async function readRepositorySummaryDetailed(
       upstream: upstreamName,
       ahead,
       behind,
-      changed: entries.paths.length + entries.untrackedPaths.length + entries.folders.length,
+      changed: changedCount,
       github: remote ? parseGithubRemote(remote.url) : null,
       gitlab: remote ? parseGitlabRemote(remote.url, gitlabOptions) : null,
       ...(unborn ? { unborn: true as const } : {}),

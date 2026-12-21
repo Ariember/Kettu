@@ -46,6 +46,7 @@ import { HostError, invalidParams, notFound } from './errors'
 import { commandFailureText, GIT_TIMEOUT_MS, type Exec, type ExecResult } from './git/exec'
 import { t } from './i18n'
 import { mapLimit } from './map-limit'
+import { nativeTask } from './native-kernel'
 import { isAbsolutePath, pathKey } from './paths'
 
 export interface FilesLimits {
@@ -1939,7 +1940,7 @@ export class FilesService {
     ])
     if (result.failure === 'max-buffer') {
       return {
-        ...parseGrep(result.stdout, query, this.limits.search, this.limits.matchChars),
+        ...(await this.parseGrepOutput(result.stdout, query)),
         truncated: true,
       }
     }
@@ -1947,6 +1948,21 @@ export class FilesService {
     if (result.failure === null && result.code === 1) return EMPTY_SEARCH
     const output = gitOutput('git grep', result)
     if (output === null) return this.scan(root, query)
+    return this.parseGrepOutput(output, query)
+  }
+
+  private async parseGrepOutput(output: string, query: string): Promise<FileSearch> {
+    if (output === '') return EMPTY_SEARCH
+    const native = nativeTask<FileSearch>(
+      'files.parseGrep',
+      {
+        query,
+        limit: this.limits.search,
+        matchChars: this.limits.matchChars,
+      },
+      output,
+    )
+    if (native !== undefined) return native
     return parseGrep(output, query, this.limits.search, this.limits.matchChars)
   }
 
@@ -2193,6 +2209,21 @@ export class FilesService {
   /** Search for a project that git cannot answer for: reads the walk's files one by one. */
   private async scan(root: string, query: string): Promise<FileSearch> {
     const { paths, truncated: walkTruncated } = await this.walk(root, this.limits.scanFiles)
+    if (paths.length === 0) return { matches: [], truncated: walkTruncated }
+    const native = nativeTask<FileSearch>('files.scanFiles', {
+      root,
+      paths,
+      query,
+      platform: this.deps.platform,
+      walkTruncated,
+      readLimit: this.limits.read,
+      htmlReadLimit: this.limits.htmlRead,
+      searchLimit: this.limits.search,
+      matchChars: this.limits.matchChars,
+      scanBytes: this.limits.scanBytes,
+    })
+    if (native !== undefined) return native
+
     const needle = query.toLowerCase()
     const matches: FileMatch[] = []
     let truncated = walkTruncated

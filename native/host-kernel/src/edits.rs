@@ -1,0 +1,52 @@
+//! Pass large file bodies directly through N-API without JSON-escaping them
+//! on the event loop. Only the compact, verified hunks travel back.
+use crate::diff::{DiffHunk, compact_diff};
+use napi::bindgen_prelude::{AsyncTask, Env, Error, Result, Task};
+use napi_derive::napi;
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Edit {
+    hunks: Vec<DiffHunk>,
+    old_line_count: usize,
+    new_line_count: usize,
+}
+
+pub struct EditTask {
+    before: String,
+    after: String,
+}
+
+impl Task for EditTask {
+    type Output = Option<String>;
+    type JsValue = Option<String>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let Some(hunks) = compact_diff(&self.before, &self.after, None) else {
+            return Ok(None);
+        };
+        let edit = Edit {
+            hunks,
+            old_line_count: self.before.lines().count(),
+            new_line_count: self.after.lines().count(),
+        };
+        serde_json::to_string(&edit)
+            .map(Some)
+            .map_err(|_| Error::from_reason("Could not encode edit hunks"))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[napi]
+pub fn compact_edit(before: String, after: String) -> AsyncTask<EditTask> {
+    AsyncTask::new(EditTask { before, after })
+}
+
+#[napi]
+pub fn compact_edit_sync(before: String, after: String) -> Result<Option<String>> {
+    EditTask { before, after }.compute()
+}

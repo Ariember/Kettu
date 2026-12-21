@@ -335,11 +335,12 @@ import {
 } from './errors'
 import {
   deleteEnv,
+  executableProbe,
   findCommand,
   getEnv,
   isExecutableFile,
   needsShell,
-  windowsPathProbe,
+  pathProbe,
   type Env,
   type FindCommandOptions,
 } from './find-command'
@@ -1747,10 +1748,8 @@ export class AgentManager {
   }
 
   private async detectBatch(harnesses: readonly Harness[]): Promise<void> {
-    const probe =
-      this.deps.platform === 'win32' && harnesses.length > 1
-        ? windowsPathProbe(this.deps.env.agentEnv())
-        : undefined
+    const env = this.deps.env.agentEnv()
+    const probe = harnesses.length > 1 ? pathProbe(env, this.deps.platform) : undefined
     await Promise.all(harnesses.map((h) => this.detect(h, probe)))
   }
 
@@ -1768,7 +1767,7 @@ export class AgentManager {
     const configuredBinaryPath = harnessSettings?.binaryPath ?? null
     const env = this.deps.env.agentEnv()
     const node = this.deps.env.nodeProbe()
-    const isExecutable = probe ?? ((file: string) => isExecutableFile(file, platform))
+    const isExecutable = probe ?? executableProbe(platform)
     const uninstalled = harnessSettings?.uninstalled === true
     let effective: Detection
     let installedCli: string | null = null

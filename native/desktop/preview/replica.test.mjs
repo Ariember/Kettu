@@ -1,0 +1,250 @@
+// Run alone with `node native/desktop/preview/replica.test.mjs`.
+// Targeted regression tests for live vs test-host streaming append in ReplicaManager.
+import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
+import console from 'node:console'
+import path from 'node:path'
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function makeSession(overrides = {}) {
+  return {
+    id: 'sess-stream',
+    agentId: 'codex',
+    projectPath: '/workspace/app',
+    acpSessionId: 'acp-1',
+    status: 'running',
+    title: 'Stream test',
+    config: [],
+    commands: [],
+    usage: null,
+    error: null,
+    turnStartedAt: 1,
+    turnStartUsed: null,
+    createdAt: 1,
+    updatedAt: 1,
+    parentId: null,
+    origin: 'user',
+    subagent: null,
+    routine: null,
+    queue: [],
+    queuePaused: false,
+    ...overrides,
+  }
+}
+
+function applyFrame(previous, frame) {
+  assert.ok(frame.from >= 0 && frame.from <= previous.length)
+  const next = previous.slice(0, frame.from).map((msg) => ({ ...msg }))
+  if (frame.append) {
+    const { index, kind, anchor, baseBytes, text } = frame.append
+    const target = next[index]
+    assert.ok(target)
+    assert.equal(target.anchor, anchor)
+    if (kind === 'assistant') {
+      assert.equal(target.kind, 'assistant')
+      assert.equal(Buffer.byteLength(target.text, 'utf8'), baseBytes)
+      target.text += text
+    } else {
+      assert.equal(target.kind, 'tool')
+      assert.equal(target.title, 'Thinking')
+      assert.equal(target.info, undefined)
+      assert.equal(Buffer.byteLength(target.body, 'utf8'), baseBytes)
+      target.body += text
+    }
+  }
+  return [...next, ...frame.messages]
+}
+
+export async function verifyReplicaStreamAppend({ ReplicaManager }) {
+  // 1. Live mode emits compact tail-append frames for streaming assistant & thinking text,
+  //    falls back on prefix rewrite, keeps full replay for watch/page/reset, and preserves bindings.
+  {
+    const session = makeSession()
+    const emitted = []
+    let clientMessages = []
+    const port = {
+      async request(method) {
+        if (method === 'sessions.open') {
+          return {
+            session,
+            entries: [
+              { kind: 'user', id: 'u1', content: [{ type: 'text', text: 'Explain' }] },
+              { kind: 'thought', id: 't1', markdown: 'Plan: ' },
+              { kind: 'agent', id: 'a1', markdown: 'Start', attachments: [], streaming: true },
+            ],
+            seq: 1,
+            older: 10,
+            plan: null,
+          }
+        }
+        if (method === 'sessions.page') {
+          return {
+            entries: [{ kind: 'user', id: 'u0', content: [{ type: 'text', text: 'Earlier' }] }],
+            older: null,
+          }
+        }
+        return undefined
+      },
+    }
+
+    const manager = new ReplicaManager({
+      port,
+      projectPath: null,
+      live: true,
+      batchWindowMs: 5,
+      emit: (frame) => {
+        emitted.push(frame)
+        if (frame.op === 'thread') clientMessages = applyFrame(clientMessages, frame)
+      },
+    })
+
+    await manager.attachNewSession(0, session.id)
+    assert.equal(emitted.at(-1).from, 0)
+    assert.equal('append' in emitted.at(-1), false)
+    const thoughtAnchor = clientMessages[1].anchor
+    const replyAnchor = clientMessages[2].anchor
+    assert.match(replyAnchor, /^[a-f0-9]{64}$/)
+
+    // Streaming assistant chunks emit only suffixes with advancing UTF-8 baseBytes.
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 2,
+      patches: [{ op: 'entry.appendText', id: 'a1', text: ' 中文' }],
+    })
+    await delay(20)
+    const chunk1 = emitted.at(-1)
+    assert.deepEqual(chunk1.messages, [])
+    assert.equal(chunk1.from, 3)
+    assert.deepEqual(chunk1.append, {
+      index: 2,
+      kind: 'assistant',
+      anchor: replyAnchor,
+      baseBytes: 5,
+      text: ' 中文',
+    })
+
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 3,
+      patches: [{ op: 'entry.appendText', id: 'a1', text: '\n```sh\necho ok\n```' }],
+    })
+    await delay(20)
+    const chunk2 = emitted.at(-1)
+    assert.deepEqual(chunk2.messages, [])
+    assert.equal(chunk2.append.baseBytes, Buffer.byteLength('Start 中文', 'utf8'))
+    assert.equal(chunk2.append.text, '\n```sh\necho ok\n```')
+
+    // Thinking entry append also streams in place without resending prefix or trailing messages.
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 4,
+      patches: [{ op: 'entry.appendText', id: 't1', text: 'step 2' }],
+    })
+    await delay(20)
+    const thoughtChunk = emitted.at(-1)
+    assert.deepEqual(thoughtChunk.messages, [])
+    assert.equal(thoughtChunk.from, 3)
+    assert.deepEqual(thoughtChunk.append, {
+      index: 1,
+      kind: 'thinking',
+      anchor: thoughtAnchor,
+      baseBytes: 6,
+      text: 'step 2',
+    })
+
+    // Finishing the turn keeps lastSent in sync so live bindings (fork/replyCommand) work.
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 5,
+      patches: [
+        { op: 'entry.update', id: 'a1', changes: { streaming: false } },
+        { op: 'session.update', changes: { status: 'ready' } },
+      ],
+    })
+    assert.equal(manager.forkReplyEntry(0, session.id, replyAnchor), 'a1')
+    assert.equal(manager.hasReplyCommand(0, session.id, replyAnchor, 'echo ok', 'linux'), true)
+
+    // Prefix rewrite via entry.update falls back to full message replacement (no append).
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 6,
+      patches: [{ op: 'entry.update', id: 'a1', changes: { markdown: 'Rewritten reply!' } }],
+    })
+    await delay(20)
+    const rewriteFrame = emitted.at(-1)
+    assert.equal(rewriteFrame.from, 2)
+    assert.equal('append' in rewriteFrame, false)
+    assert.equal(clientMessages[2].text, 'Rewritten reply!')
+
+    // Pagination and watch still emit full from: 0 snapshots without append.
+    await manager.loadOlderPage(0)
+    const pageFrame = emitted.at(-1)
+    assert.equal(pageFrame.from, 0)
+    assert.equal('append' in pageFrame, false)
+    assert.equal(clientMessages[0].text, 'Earlier')
+
+    await manager.watch(0)
+    const watchFrame = emitted.at(-1)
+    assert.equal(watchFrame.from, 0)
+    assert.equal('append' in watchFrame, false)
+
+    await manager.close()
+  }
+
+  // 2. Test-host mode (live: false) preserves v1 full-message tail replacement (no append).
+  {
+    const session = makeSession({ id: 'sess-test', agentId: 'fake-agent' })
+    const emitted = []
+    const port = {
+      async request(method) {
+        if (method === 'sessions.open') {
+          return {
+            session,
+            entries: [
+              { kind: 'user', id: 'u1', content: [{ type: 'text', text: 'hi' }] },
+              { kind: 'agent', id: 'a1', markdown: 'one', attachments: [], streaming: true },
+            ],
+            seq: 1,
+            older: null,
+            plan: null,
+          }
+        }
+        return undefined
+      },
+    }
+    const manager = new ReplicaManager({
+      port,
+      projectPath: '/workspace/app',
+      live: false,
+      batchWindowMs: 5,
+      emit: (frame) => emitted.push(frame),
+    })
+
+    await manager.attachNewSession(0, session.id)
+    manager.receivePatchBatch({
+      sessionId: session.id,
+      seq: 2,
+      patches: [{ op: 'entry.appendText', id: 'a1', text: ' two' }],
+    })
+    await delay(20)
+    const frame = emitted.at(-1)
+    assert.equal(frame.from, 1)
+    assert.equal('append' in frame, false)
+    assert.deepEqual(frame.messages, [{ kind: 'assistant', text: 'one two' }])
+
+    await manager.close()
+  }
+}
+
+if (import.meta.main) {
+  const { runnerImport } = await import('vite')
+  const { module } = await runnerImport(path.join(import.meta.dirname, 'replica.ts'), {
+    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
+    logLevel: 'silent',
+  })
+  await verifyReplicaStreamAppend(module)
+  console.log('Replica stream-append checks passed.')
+}

@@ -4,6 +4,7 @@ import { constants } from 'node:fs'
 import { access, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
+import { nativeHost, nativeTask } from './native-kernel'
 
 export type Env = Record<string, string | undefined>
 
@@ -65,6 +66,71 @@ export interface FindCommandOptions {
   isExecutable(file: string): Promise<boolean>
 }
 
+interface CandidateProbe {
+  path: string
+  allowScript: boolean
+}
+
+interface ScanResult {
+  commands: Record<string, string[]>
+  candidates: (string | null)[]
+  executables: boolean[]
+}
+
+type Probe = FindCommandOptions['isExecutable']
+type Lookup = (
+  command: string,
+  candidates: CandidateProbe[],
+  env: Env,
+  limit?: number,
+) => Promise<string[]>
+
+// Only probes created for the actual host opt in. An injected filesystem or a
+// simulated platform must never cause a native read of the user's filesystem.
+const nativeLookups = new WeakMap<Probe, Lookup>()
+
+function lookupInputs(env: Env, platform: Platform) {
+  const p = platform === 'win32' ? path.win32 : path.posix
+  return {
+    platform,
+    pathDirs: pathEntries(env, platform)
+      .filter((dir) => p.isAbsolute(dir))
+      .map((dir) => p.normalize(dir)),
+    pathExts: platform === 'win32' ? pathExtensions(env) : undefined,
+  }
+}
+
+function singleLookup(platform: Platform): Lookup {
+  return async (command, candidates, env, limit) => {
+    const result = await nativeTask<{ matches: string[]; candidates: (string | null)[] }>(
+      'detect.find_commands',
+      { ...lookupInputs(env, platform), command, candidates, limit },
+    )!
+    return result.matches.concat(result.candidates.filter((file) => file !== null))
+  }
+}
+
+function nativeFindCommands(command: string, options: FindCommandOptions, limit?: number) {
+  if (options.platform !== process.platform) return null
+  return nativeLookups.get(options.isExecutable)?.(command, [], options.env, limit) ?? null
+}
+
+/** PATH hits precede fixed locations. A JS entry point can run via its interpreter. */
+export function resolveCommandCandidates(
+  command: string,
+  candidates: readonly string[],
+  options: FindCommandOptions,
+): Promise<string[]> | null {
+  if (options.platform !== process.platform) return null
+  const lookup = nativeLookups.get(options.isExecutable)
+  if (!lookup) return null
+  return lookup(
+    command,
+    candidates.map((path) => ({ path, allowScript: /\.(?:cjs|mjs|js)$/i.test(path) })),
+    options.env,
+  )
+}
+
 /**
  * Resolves a command to an absolute path: a path is checked as is, a bare name is looked
  * up on PATH, trying each PATHEXT extension on Windows. The current directory is never
@@ -74,7 +140,9 @@ export async function findCommand(
   command: string,
   options: FindCommandOptions,
 ): Promise<string | null> {
-  for await (const file of findCommands(command, options)) return file
+  const native = await nativeFindCommands(command, options, 1)
+  if (native !== null) return native[0] ?? null
+  for await (const file of findCommandsJs(command, options)) return file
   return null
 }
 
@@ -83,6 +151,18 @@ export async function findCommand(
  * folder would run, a folder listed twice once. Looked up only as far as the caller reads.
  */
 export async function* findCommands(
+  command: string,
+  options: FindCommandOptions,
+): AsyncGenerator<string> {
+  const native = await nativeFindCommands(command, options)
+  if (native !== null) {
+    for (const file of native) yield file
+    return
+  }
+  yield* findCommandsJs(command, options)
+}
+
+async function* findCommandsJs(
   command: string,
   options: FindCommandOptions,
 ): AsyncGenerator<string> {
@@ -126,9 +206,93 @@ export async function isExecutableFile(file: string, platform: Platform): Promis
   }
 }
 
-/** One Windows detection pass probes dozens of commands × PATH × PATHEXT.
- * Share negative lookups only for this pass. Hits still need a regular-file
- * check, and a folder can allow execution without allowing enumeration. */
+/** Host filesystem executable probe that opts real-OS lookups into the native `detect` kernel. */
+export function executableProbe(platform: Platform): Probe {
+  if (!nativeHost || platform !== process.platform)
+    return (file) => isExecutableFile(file, platform)
+  const probe: Probe = async (file) => {
+    const result = await nativeTask<{ results: boolean[] }>('detect.check_executables', {
+      platform,
+      paths: [file],
+    })!
+    return result.results[0]!
+  }
+  nativeLookups.set(probe, singleLookup(platform))
+  return probe
+}
+
+/**
+ * Coalesce only the requests detection actually makes, including direct binary
+ * overrides. Keep the results for this pass alone. No pre-scan of disabled agents.
+ */
+export function pathProbe(env: Env, platform: Platform): Probe {
+  if (!nativeHost || platform !== process.platform) {
+    return platform === 'win32' ? windowsPathProbe(env) : (file) => isExecutableFile(file, platform)
+  }
+  const inputs = lookupInputs(env, platform)
+  const path = getEnv(env, 'PATH', platform)
+  const ext = getEnv(env, 'PATHEXT', platform)
+  const lookup = singleLookup(platform)
+  const commands = new Map<string, Promise<string[]>>()
+  const candidates = new Map<string, Promise<string | null>>()
+  const executables = new Map<string, Promise<boolean>>()
+
+  function schedule() {
+    const request = {
+      ...inputs,
+      commands: [] as string[],
+      candidates: [] as CandidateProbe[],
+      executables: [] as string[],
+    }
+    const result = Promise.resolve().then(() => {
+      pending = undefined
+      return nativeTask<ScanResult>('detect.scan_batch', request)!
+    })
+    return { request, result }
+  }
+  let pending: ReturnType<typeof schedule> | undefined
+
+  const probe: Probe = (file) => {
+    let hit = executables.get(file)
+    if (!hit) {
+      const { request, result } = (pending ??= schedule())
+      const i = request.executables.push(file) - 1
+      hit = result.then((scan) => scan.executables[i]!)
+      executables.set(file, hit)
+    }
+    return hit
+  }
+  nativeLookups.set(probe, async (command, specs, current, limit) => {
+    if (
+      getEnv(current, 'PATH', platform) !== path ||
+      getEnv(current, 'PATHEXT', platform) !== ext
+    ) {
+      return lookup(command, specs, current, limit)
+    }
+    let matches = commands.get(command)
+    if (!matches) {
+      const { request, result } = (pending ??= schedule())
+      request.commands.push(command)
+      matches = result.then((scan) => scan.commands[command]!)
+      commands.set(command, matches)
+    }
+    const fixed = specs.map((spec) => {
+      let hit = candidates.get(spec.path)
+      if (!hit) {
+        const { request, result } = (pending ??= schedule())
+        const i = request.candidates.push(spec) - 1
+        hit = result.then((scan) => scan.candidates[i]!)
+        candidates.set(spec.path, hit)
+      }
+      return hit
+    })
+    const [found, extra] = await Promise.all([matches, Promise.all(fixed)])
+    return found.concat(extra.filter((file) => file !== null)).slice(0, limit)
+  })
+  return probe
+}
+
+/** Share negative directory lookups for a single JavaScript detection pass. */
 export function windowsPathProbe(
   env: Env,
   list: (dir: string) => Promise<string[]> = readdir,

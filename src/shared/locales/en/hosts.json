@@ -39,6 +39,7 @@
     "unknownProject": "Terminals open only in a known project folder",
     "outsideProject": "Terminals open only in a folder of their project",
     "shellExited": "The shell has exited",
+    "writeFailed": "The terminal could not send the command to the shell.",
     "noSuchTerminal": "This session has no terminal \"{{id}}\"",
     "terminalGone": "No terminal \"{{id}}\"",
     "unavailable": "Terminals are unavailable: {{reason}}",

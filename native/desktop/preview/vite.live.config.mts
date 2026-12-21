@@ -1,4 +1,5 @@
 import { resolve } from 'node:path'
+import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import { csstreeInlineData } from '../../../tools/build/csstree-inline-data.ts'
@@ -22,6 +23,8 @@ export default defineConfig(({ mode }) => {
     envDir: false,
     logLevel: 'silent',
     define: {
+      __KETTU_HOST_KERNEL__: 'true',
+      __KETTU_DEV_KERNEL__: JSON.stringify(!packaged && process.platform === 'win32'),
       __KETTU_GPUI_PACKAGED__: JSON.stringify(packaged),
       __KETTU_GPUI_WEB_DEV_ROOT__: JSON.stringify(
         packaged ? null : resolve(root, 'out/desktop-web'),
@@ -34,7 +37,8 @@ export default defineConfig(({ mode }) => {
         name: 'kettu:live-local-only',
         enforce: 'pre',
         resolveId(id) {
-          if (/^(electron|vitest)(\/|$)/.test(id)) this.error('Unsupported live dependency')
+          if (/^(electron|vitest|node-pty)(\/|$)/.test(id))
+            this.error('Unsupported live dependency')
         },
         moduleParsed({ id }) {
           if (
@@ -53,7 +57,6 @@ export default defineConfig(({ mode }) => {
         standaloneThirdPartyNotices(
           root,
           [
-            'node-pty',
             ...(resolvePeerPackages({ root }).available ? ['node-datachannel'] : []),
             ...resolveDevicePackages({ root }).noticePackages,
             '@fontsource-variable/inter',
@@ -81,7 +84,7 @@ export default defineConfig(({ mode }) => {
           'cline-host': source('cline/cline-host.ts'),
           'device-worker': resolve(root, 'native/desktop/preview', 'device-worker.ts'),
         },
-        external: [/^node:/, 'node-pty', /^node-datachannel(\/|$)/],
+        external: [/^node:/, /^node-datachannel(\/|$)/],
         output: {
           format: 'cjs',
           entryFileNames: '[name].cjs',

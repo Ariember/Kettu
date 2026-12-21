@@ -9,12 +9,12 @@ import type { Platform } from '@shared/platform'
 import { LocalizedError } from '../localized-error'
 import { pathKey } from '../paths'
 import { expectOk, GIT_TIMEOUT_MS, type Exec, type ExecResult } from './exec'
+import { parseChangesSnapshot } from './native-status'
 import {
   parseAuthoredLog,
   parseCommitHeader,
   parseNameStatus,
   parseNumstat,
-  parsePorcelainFiles,
   withLineCounts,
   type PorcelainFiles,
 } from './parse'
@@ -89,17 +89,9 @@ export async function readChanges(
       ? null
       : git(exec, cwd, ['diff', '--no-ext-diff', '-z', '-M', '--numstat', 'HEAD', '--']),
   ])
-  const { files, submodules, stagedDeletedWithUntracked, stagedDeletedUntrackedCandidates } =
-    parsePorcelainFiles(expectOk('git status', status).stdout)
-  const listed = limit === null ? files : files.slice(0, limit)
-  return {
-    files: numbers
-      ? withLineCounts(listed, parseNumstat(expectOk('git diff', numbers).stdout))
-      : listed,
-    submodules,
-    stagedDeletedWithUntracked,
-    stagedDeletedUntrackedCandidates,
-  }
+  const porcelain = expectOk('git status', status).stdout
+  const numstat = numbers ? expectOk('git diff', numbers).stdout : null
+  return parseChangesSnapshot(porcelain, { limit, numstat })
 }
 
 /** Commits on `ref` that `HEAD` does not have, newest first. */

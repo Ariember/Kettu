@@ -347,7 +347,7 @@ export function formatFileMatchPreview(
     hasTrailing = false
   }
 
-  let end = hasTrailing ? Math.min(text.length, start + bodyLimit) : text.length
+  let end = Math.min(text.length, start + bodyLimit)
   if (
     end > start &&
     end < text.length &&

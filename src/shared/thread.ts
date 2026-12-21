@@ -3917,6 +3917,15 @@ export function appendToolOutput(entry: ThreadEntry, text: string): ThreadEntry 
 }
 
 const textLineages = new WeakMap<ThreadEntry, symbol>()
+const continuedText = new WeakSet<ThreadEntry>()
+
+// A token describes one linear history. Applying patches twice to a snapshot
+// can fork that history, so only the first successor may inherit its token.
+function continueTextLineage(prev: ThreadEntry, next: ThreadEntry): void {
+  if (continuedText.has(prev)) return
+  continuedText.add(prev)
+  textLineages.set(next, entryTextLineage(prev))
+}
 
 /**
  * Returns a token shared across consecutive `entry.appendText` updates of the same entry.
@@ -3940,17 +3949,16 @@ function preserveUnchangedTextLineage(
     (prev.kind === 'agent' || prev.kind === 'thought') &&
     (!('markdown' in changes) || changes.markdown === prev.markdown)
   ) {
-    textLineages.set(next, entryTextLineage(prev))
+    continueTextLineage(prev, next)
   } else if (
     prev.kind === 'compaction' &&
     (!('summary' in changes) || changes.summary === prev.summary)
   ) {
-    textLineages.set(next, entryTextLineage(prev))
+    continueTextLineage(prev, next)
   }
 }
 
 function appendText(entry: ThreadEntry, text: string): ThreadEntry {
-  const lineage = entryTextLineage(entry)
   let next: ThreadEntry
   switch (entry.kind) {
     case 'agent':
@@ -3963,7 +3971,7 @@ function appendText(entry: ThreadEntry, text: string): ThreadEntry {
     default:
       throw new Error(`entry.appendText does not apply to ${entry.kind} entries`)
   }
-  textLineages.set(next, lineage)
+  continueTextLineage(entry, next)
   return next
 }
 

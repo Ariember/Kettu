@@ -2,16 +2,7 @@
 // Archive the complete directory before artifact upload so Unix executables keep their modes.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import {
-  accessSync,
-  constants,
-  existsSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-} from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -45,15 +36,14 @@ try {
     assert.doesNotMatch(entry.name, /^(?:electron(?:\.exe|\.app)?|chrome_elf\.dll|.*\.asar)$/i)
   }
   const runtime = join(desktop, 'runtime')
-  const pty = join(runtime, 'node_modules/node-pty')
   for (const file of [
     'LICENSE',
     'LICENSE-EXCEPTION',
     'rust-notices.txt',
     'runtime/LICENSE-node',
     'runtime/third-party-notices.txt',
-    'runtime/node_modules/node-pty/LICENSE',
-    ...(windows ? ['runtime/node_modules/node-pty/LICENSE-winpty'] : []),
+    'runtime/kettu-host.node',
+    'runtime/LICENSE-Pinara',
     'runtime/desktop.cjs',
     'runtime/thread-worker.cjs',
     'runtime/usage-worker.cjs',
@@ -70,19 +60,13 @@ try {
   const output = execFileSync(executable, ['--version'], { cwd: desktop, encoding: 'utf8' })
   assert.equal(output.trim(), `Kettu GPUI ${version} (standalone)`)
 
-  // Windows loads its native binding lazily, so require it explicitly on the packaged Node.
-  const prebuilt = join(pty, 'prebuilds', target)
-  const binaries = existsSync(prebuilt) ? prebuilt : join(pty, 'build/Release')
-  if (process.platform === 'darwin') accessSync(join(binaries, 'spawn-helper'), constants.X_OK)
-  const binding = join(binaries, windows ? 'conpty.node' : 'pty.node')
+  // Load the actual addon with the packaged Node, outside the checkout.
   const nodeTarget = execFileSync(
     join(runtime, 'node' + suffix),
     [
       '--no-global-search-paths',
       '-r',
-      pty,
-      '-r',
-      binding,
+      join(runtime, 'kettu-host.node'),
       '-p',
       "process.platform + '-' + process.arch",
     ],

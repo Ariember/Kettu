@@ -41,6 +41,21 @@ function makeThread(entry: ThreadEntry): ThreadState {
 }
 
 describe('isAppendOnlyTransition and entryTextLineage', () => {
+  it('does not trust a shared prefix after a snapshot forks', () => {
+    const initial = makeThread({
+      kind: 'agent',
+      id: 'e1',
+      markdown: 'prefix',
+      attachments: [],
+      streaming: true,
+    })
+    const append = (text: string) =>
+      applyPatches(initial, [{ op: 'entry.appendText', id: 'e1', text }]).byId['e1']!
+    const left = entryTextLineage(append('a'))
+    const right = entryTextLineage(append('b and more'))
+    expect(isAppendOnlyTransition('prefixa', 'prefixb and more', left, right)).toBe(false)
+  })
+
   it('accepts pure appends and rejects truncations and same-length or longer mid-text rewrites without lineage', () => {
     const base = 'a'.repeat(20_000)
     expect(isAppendOnlyTransition('', 'hello')).toBe(true)

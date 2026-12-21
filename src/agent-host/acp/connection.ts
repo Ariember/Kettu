@@ -9,6 +9,7 @@
 
 import os from 'node:os'
 import { Readable, Writable } from 'node:stream'
+import { prepareIncomingEdits } from '../threads/native-diff'
 import {
   client,
   methods,
@@ -2028,6 +2029,18 @@ export class AcpConnection implements AgentConnection {
             }
             hooks.ignored(sessionId, `session update ${variant}`)
             return
+          }
+          if (
+            'method' in message &&
+            (message.method === methods.client.session.update ||
+              message.method === methods.client.session.requestPermission)
+          ) {
+            const prepared = prepareIncomingEdits(
+              message.params,
+              (id) => this.targets.get(id)?.context().scope,
+            )
+            if (prepared)
+              return prepared.then(() => controller.enqueue(this.normalizeIncomingMessage(message)))
           }
           controller.enqueue(this.normalizeIncomingMessage(message))
         },

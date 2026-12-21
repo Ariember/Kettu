@@ -30,6 +30,7 @@ import type {
   TurnUndoRootSummary,
 } from '@shared/turn-undo'
 import { preserveFileMode, writeHandleInPlace, type InPlaceHandle } from './files'
+import { nativeHost, nativeTask } from './native-kernel'
 import { folderName, isAbsolutePath, pathKey } from './paths'
 
 const BINARY_PROBE_BYTES = 8_000
@@ -759,6 +760,34 @@ function inferAction(ops: readonly FileOp[]): TurnUndoAction {
   return 'revert'
 }
 
+function hasLoneSurrogateInUndoInput(
+  disk: { exists: boolean; text: string | null },
+  ops: readonly FileOp[],
+): boolean {
+  if (disk.text !== null && !disk.text.isWellFormed()) return true
+  for (const op of ops) {
+    switch (op.kind) {
+      case 'create':
+        if (!op.newText.isWellFormed()) return true
+        break
+      case 'delete':
+        if (op.oldText !== null && !op.oldText.isWellFormed()) return true
+        break
+      case 'edit':
+        if (!op.oldText.isWellFormed() || !op.newText.isWellFormed()) return true
+        if (op.hunks) {
+          for (const hunk of op.hunks) {
+            if (!hunk.oldText.isWellFormed() || !hunk.newText.isWellFormed()) return true
+          }
+        }
+        break
+      case 'unsupported':
+        break
+    }
+  }
+  return false
+}
+
 /** Reverses all operations for one file in reverse chronological order against its current disk state. */
 export function reverseFileOps(
   disk: { exists: boolean; text: string | null },
@@ -1039,7 +1068,12 @@ async function buildPlan(options: {
       continue
     }
 
-    const reversed = reverseFileOps({ exists: disk.exists, text: disk.textLf }, item.ops)
+    const diskState = { exists: disk.exists, text: disk.textLf }
+    const nativeReverse =
+      !nativeHost || hasLoneSurrogateInUndoInput(diskState, item.ops)
+        ? undefined
+        : nativeTask<ReverseFileResult>('undo.reverseFile', { disk: diskState, ops: item.ops })
+    const reversed = nativeReverse ? await nativeReverse : reverseFileOps(diskState, item.ops)
     if (!reversed.ok) {
       affectedFiles.push({
         path: item.path,

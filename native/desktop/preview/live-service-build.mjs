@@ -6,12 +6,40 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { promisify } from 'node:util'
 import { fileURLToPath, pathToFileURL, URL } from 'node:url'
+import { buildHostKernel } from '../../host-kernel/build.mjs'
 
 const preview = fileURLToPath(new URL('.', import.meta.url))
 const output = join(preview, '../../../out/desktop-live')
 const root = join(preview, '../../..')
 const browserHost = join(root, 'native/browser-host')
+const kernel = join(root, 'native/host-kernel')
 const cache = join(output, 'dev-bundle')
+
+// Windows keeps loaded DLLs mapped through process.exit. Put only the immutable
+// native image outside the per-launch directory, including for worker threads.
+async function prepareWindowsKernel(bundle) {
+  if (process.platform !== 'win32') return
+  const file = join(bundle, 'kettu-host.node')
+  const digest = createHash('sha256')
+    .update(await readFile(file))
+    .digest('hex')
+  const name = `kettu-host-${digest}.node`
+  const target = join(output, name)
+  try {
+    await rename(file, target)
+  } catch (error) {
+    // Two concurrent launches can publish the same binary. A mapped image
+    // cannot be replaced, and an unrelated error must not hide a broken cache.
+    if (!['EEXIST', 'EACCES', 'EPERM', 'EBUSY'].includes(error.code)) throw error
+    if (
+      createHash('sha256')
+        .update(await readFile(target))
+        .digest('hex') !== digest
+    )
+      throw error
+  }
+  await writeFile(join(bundle, 'kettu-host.cjs'), `module.exports = require('../../${name}')\n`)
+}
 
 // Development builds bundle the services and lazy workers together. Invalidate
 // the whole set on edits, additions, removals or a dependency reinstall.
@@ -21,9 +49,20 @@ async function fingerprint() {
     join(root, file),
   )
   files.push(...['build.mjs', 'Cargo.toml', 'Cargo.lock'].map((name) => join(browserHost, name)))
+  files.push(
+    ...[
+      'build.mjs',
+      'build.rs',
+      'Cargo.toml',
+      'Cargo.lock',
+      'rust-toolchain.toml',
+      'LICENSE-Pinara',
+    ].map((name) => join(kernel, name)),
+  )
   for (const dir of [
     preview,
     join(browserHost, 'src'),
+    join(kernel, 'src'),
     join(root, 'src'),
     join(root, 'tools/build'),
     join(root, 'patches'),
@@ -91,14 +130,20 @@ export async function buildLiveBundle(check = false) {
   const key = check ? null : await fingerprint()
   const bundle = join(outDir, 'bundle')
   const entry = pathToFileURL(join(bundle, check ? 'live-service.cjs' : 'live-host.cjs')).href
-  if (key && (await reuse(outDir, key))) return entry
+  if (key && (await reuse(outDir, key))) {
+    await prepareWindowsKernel(bundle)
+    return entry
+  }
   const { build } = await import('vite')
-  await build({
-    configFile: join(preview, 'vite.live.config.mts'),
-    mode: check ? 'service-check' : 'production',
-    logLevel: 'silent',
-    build: { outDir: bundle },
-  })
+  await Promise.all([
+    buildHostKernel(bundle),
+    build({
+      configFile: join(preview, 'vite.live.config.mts'),
+      mode: check ? 'service-check' : 'production',
+      logLevel: 'silent',
+      build: { outDir: bundle },
+    }),
+  ])
   if (!check) {
     await promisify(execFile)(process.execPath, [join(browserHost, 'build.mjs'), bundle], {
       windowsHide: true,
@@ -110,5 +155,6 @@ export async function buildLiveBundle(check = false) {
     await writeFile(join(next, 'manifest.json'), await manifest(next, key))
     await publish(next)
   }
+  await prepareWindowsKernel(bundle)
   return entry
 }

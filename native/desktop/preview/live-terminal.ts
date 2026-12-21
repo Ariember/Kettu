@@ -1,8 +1,9 @@
-// Only the live desktop owns a PTY. xterm parses the stream here, without a DOM,
-// so neither VT control sequences nor a growing scrollback cross the UI pipe.
+// Only the live desktop owns a PTY. Rust parses the stream locally, so neither
+// VT control sequences nor a growing scrollback cross the UI pipe.
 import process from 'node:process'
-import type { Terminal } from '@xterm/xterm'
+import type { Terminal } from './live-terminal-screen'
 import type { HostEvent } from '@shared/agent-host'
+import { writeLog } from '@shared/log/process-log'
 import type { Platform } from '@shared/platform'
 import {
   MAX_SESSION_AGENT_TERMINALS,
@@ -111,7 +112,6 @@ function summary({ info, screen }: Tab): TerminalTabSummary {
 export class TerminalService {
   private readonly tabs = new Map<string, Tab>()
   private readonly opening = new Set<Scope>()
-  private readonly stopping = new Set<Promise<void>>()
   private readonly pendingReplies = new PendingReplyRegistry()
   private agentRunTail: Promise<void> = Promise.resolve()
   private lastDetachedBusy = 0
@@ -126,8 +126,7 @@ export class TerminalService {
   ) {}
 
   protected async loadPty(): Promise<PtySpawn> {
-    const { loadNodePty } = await import('../../../src/terminal-host/pty-loader')
-    return loadNodePty(this.platform())
+    return (await import('./live-terminal-native')).spawnNativePty
   }
 
   protected now(): number {
@@ -313,7 +312,13 @@ export class TerminalService {
         reply.startsWith('\x1b[') &&
         /^[?>\d;]+[Rcn]$/.test(reply.slice(2))
       ) {
-        tab.manager.input(tab.info.id, reply)
+        try {
+          tab.manager.input(tab.info.id, reply)
+        } catch {
+          // A final cursor probe can race shell exit. The output still needs
+          // its acknowledgement even if the PTY cannot accept a reply.
+          writeLog('warn', 'terminal', 'status_reply_failed')
+        }
       }
     })
   }
@@ -344,10 +349,9 @@ export class TerminalService {
     latestInfo: () => TerminalInfo | null
   }> {
     const platform = this.platform()
-    const [createScreen, { TerminalManager }, { killWindowsProcessTree }] = await Promise.all([
+    const [createScreen, { TerminalManager }] = await Promise.all([
       loadTerminalScreenFactory(),
       import('../../../src/terminal-host/terminals'),
-      import('../../../src/terminal-host/windows-kill'),
     ])
     if (this.closed || !this.opening.has(scope)) throw new PreviewError('session_closed')
     const projects = new ProjectRegistry(platform)
@@ -365,6 +369,7 @@ export class TerminalService {
       env: shellEnvironment(),
       projects,
       now: () => this.now(),
+      warn: () => writeLog('warn', 'terminal', 'terminal_io_warning'),
       loadPty: async () => {
         const spawn = await this.loadPty()
         const activeScope = createdTab ? createdTab.restartScope : scope
@@ -372,11 +377,6 @@ export class TerminalService {
           throw new PreviewError('session_closed')
         }
         return spawn
-      },
-      killWindowsTree: (pid) => {
-        const task = killWindowsProcessTree(pid)
-        this.stopping.add(task)
-        return task.finally(() => this.stopping.delete(task))
       },
       ...(platform !== 'win32'
         ? {
@@ -1467,6 +1467,5 @@ export class TerminalService {
     for (const scope of pendingScopes) scope.abort?.()
     this.pendingReplies.clear()
     for (const tab of [...this.tabs.values()]) this.stop(tab)
-    await Promise.all(this.stopping)
   }
 }

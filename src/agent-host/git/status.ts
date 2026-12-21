@@ -14,6 +14,7 @@ import {
   type ExecResult,
 } from './exec'
 import { readGlabConfigFileHosts } from './glab'
+import { parseStatusSnapshot } from './native-status'
 import {
   parseConfigEntries,
   parseExactCommitRefOid,
@@ -22,14 +23,12 @@ import {
   parseLeftRightCount,
   parseLog,
   parseOidLines,
-  parsePorcelainEntries,
-  parsePorcelainStatus,
   parseShortstat,
   pickRemote,
   resolvePushTarget,
   type KnownGitlabHost,
-  type PorcelainEntries,
   type PorcelainStatus,
+  type PorcelainStatusSnapshot,
 } from './parse'
 
 export interface RepoInfo {
@@ -215,9 +214,8 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
   ])
   const statusDurationMs = statusResult.durationMs ?? Math.max(0, ctx.now() - statusStartedAt)
   const porcelain = expectOk('git status', statusResult).stdout
-  const parsed = parsePorcelainStatus(porcelain)
-  const entries = parsePorcelainEntries(porcelain)
-  const changedCount = entries.paths.length + entries.untrackedPaths.length + entries.folders.length
+  const snapshot = await parseStatusSnapshot(porcelain, FINGERPRINT_FILES)
+  const { status: parsed, changedCount } = snapshot
   const unborn = parsed.oid === null
   // An unborn branch has a name in git's output but no commit to show or compare.
   const branch = unborn ? null : parsed.branch
@@ -280,7 +278,7 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
     baseRef = null
     base = null
     commits = []
-    fingerprint = await readFingerprint(ctx, info, entries)
+    fingerprint = await readFingerprint(ctx, info, snapshot)
   } else {
     const baseKey = refsCacheBaseKey(
       info,
@@ -309,7 +307,7 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
       // 引用纪元与 HEAD/分支/上游计数均未变化，跳过 resolveBaseRef/readBase/readCommits 子进程。
       ;[diffStat, fingerprint] = await Promise.all([
         hasTrackedChanges ? readShortstat(ctx) : { insertions: 0, deletions: 0 },
-        readFingerprint(ctx, info, entries),
+        readFingerprint(ctx, info, snapshot),
       ])
       baseRef = cachedRefs.baseRef
       base = cachedRefs.base
@@ -318,7 +316,7 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
       ;[diffStat, baseRef, fingerprint] = await Promise.all([
         hasTrackedChanges ? readShortstat(ctx) : { insertions: 0, deletions: 0 },
         resolveBaseRef(ctx, remote?.name ?? null),
-        readFingerprint(ctx, info, entries),
+        readFingerprint(ctx, info, snapshot),
       ])
       const onBase =
         baseRef !== null && branch !== null && branch === branchOfRef(baseRef, remote?.name)
@@ -398,24 +396,39 @@ async function mapWithConcurrency<T, R>(
 async function readFingerprint(
   ctx: StatusContext,
   info: RepoInfo,
-  entries: PorcelainEntries,
+  snapshot: PorcelainStatusSnapshot,
 ): Promise<string> {
-  let untracked = entries.untrackedPaths
-  if (entries.folders.length > 0) {
+  const statFile = ctx.lstat ?? lstat
+  let statPaths: string[]
+  let trailingUntracked: string[] = []
+  let trailingUntrackedStart = 0
+
+  if (snapshot.folders.length > 0) {
     // Status lists an untracked folder as one entry, so its files come from their own listing.
     const listed = await ctx.exec('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
       cwd: info.root,
       timeoutMs: GIT_TIMEOUT_MS,
       maxBuffer: UNTRACKED_LIST_MAX_BUFFER,
     })
-    untracked =
+    const untracked =
       listed.failure === null && listed.code === 0
         ? listed.stdout.split('\0').filter(Boolean)
-        : [...untracked, ...entries.folders]
+        : [...snapshot.untrackedPaths, ...snapshot.folders]
+    const remaining = Math.max(0, FINGERPRINT_FILES - snapshot.trackedStatPaths.length)
+    const statCount = Math.min(remaining, untracked.length)
+    statPaths =
+      statCount > 0
+        ? [...snapshot.trackedStatPaths, ...untracked.slice(0, statCount)]
+        : snapshot.trackedStatPaths
+    trailingUntracked = untracked
+    trailingUntrackedStart = statCount
+  } else {
+    statPaths =
+      snapshot.untrackedStatPaths.length > 0
+        ? [...snapshot.trackedStatPaths, ...snapshot.untrackedStatPaths]
+        : snapshot.trackedStatPaths
   }
-  const paths = [...entries.paths, ...untracked]
-  const statFile = ctx.lstat ?? lstat
-  const statPaths = paths.slice(0, FINGERPRINT_FILES)
+
   const looked = await mapWithConcurrency(statPaths, FINGERPRINT_STAT_CONCURRENCY, async (path) => {
     try {
       const file = await statFile(join(info.root, path))
@@ -424,14 +437,19 @@ async function readFingerprint(
       return 'missing'
     }
   })
+
   const hash = createHash('sha1')
-  for (const record of entries.records) hash.update(record).update('\0')
-  for (let i = 0; i < paths.length; i++) {
-    hash
-      .update(paths[i]!)
-      .update('\0')
-      .update(i < looked.length ? looked[i]! : '')
-      .update('\0')
+  if (snapshot.recordsBlob) hash.update(snapshot.recordsBlob)
+  for (let i = 0; i < statPaths.length; i++) {
+    hash.update(statPaths[i]!).update('\0').update(looked[i]!).update('\0')
+  }
+  if (snapshot.trackedTailBlob) hash.update(snapshot.trackedTailBlob)
+  if (snapshot.folders.length > 0) {
+    for (let i = trailingUntrackedStart; i < trailingUntracked.length; i++) {
+      hash.update(trailingUntracked[i]!).update('\0\0')
+    }
+  } else if (snapshot.untrackedTailBlob) {
+    hash.update(snapshot.untrackedTailBlob)
   }
   return hash.digest('hex')
 }

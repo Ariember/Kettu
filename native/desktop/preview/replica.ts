@@ -1514,7 +1514,7 @@ export class ReplicaManager {
     const useFull = forceFull || slot.forceFullEmit
     slot.forceFullEmit = false
 
-    const diff = diffThreadMessages(slot.lastSent, nextSnapshot, useFull)
+    const diff = diffThreadMessages(slot.lastSent, nextSnapshot, useFull, this.live)
     if (diff || emitEvenIfUnchanged) {
       if (diff) slot.lastSent = nextSnapshot
       this.emit({
@@ -1523,6 +1523,7 @@ export class ReplicaManager {
         id: slot.id,
         from: diff?.from ?? nextSnapshot.messages.length,
         messages: diff?.messages ?? [],
+        ...(diff?.append ? { append: diff.append } : {}),
         info: nextSnapshot.info,
         running: nextSnapshot.running,
         more: nextSnapshot.more,

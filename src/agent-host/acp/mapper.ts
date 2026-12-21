@@ -4,7 +4,7 @@
 
 import type * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AgentAccount } from '@shared/agent-host'
-import { compactDiffItem } from '@shared/diff-hunks'
+import { compactHostDiff } from '../threads/native-diff'
 import { WORKFLOW_CARD_TOOLS, workflowToolOfCall } from '@shared/mcp-call'
 import type { Platform } from '@shared/platform'
 import {
@@ -599,9 +599,7 @@ function mapToolCall(
         derivedDiffSeen.add(mapped.path)
         derivedDiffLocations.push({ path: mapped.path })
       }
-      return mapped.type === 'diff'
-        ? compactDiffItem(mapped, { toolKind: effectiveToolKind })
-        : mapped
+      return mapped.type === 'diff' ? compactHostDiff(mapped, effectiveToolKind, ctx.scope) : mapped
     })
   }
   const explicitLocations =
