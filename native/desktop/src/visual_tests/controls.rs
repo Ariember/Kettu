@@ -32,6 +32,37 @@ pub(super) async fn hit(id: &str, cx: &mut AsyncWindowContext) -> Result<()> {
     click(bounds(id)?.center(), cx).await
 }
 
+pub(super) async fn project_folder(
+    dir: &Path,
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    let narrow = cx.update(|_, cx| view.read(cx).layout.narrow)?;
+    if narrow {
+        cx.update(|_, cx| view.update(cx, |app, cx| app.toggle_sidebar(cx)))?;
+        super::wait_for_frame("sidebar", cx).await?;
+    }
+    let next = "folder-btn:notes-api";
+    let expanded_y = bounds(next)?.top();
+    hit("folder-btn:habit-tracker", cx).await?;
+    frame(dir, "folder-collapsed", cx).await?;
+    check(view, cx, "project folder collapses", |app, _| {
+        app.sidebar.collapsed_projects.contains("habit-tracker")
+    })?;
+    assert!(bounds(next)?.top() < expanded_y);
+    hit("folder-btn:habit-tracker", cx).await?;
+    frame(dir, "folder-expanded", cx).await?;
+    check(view, cx, "project folder expands", |app, _| {
+        !app.sidebar.collapsed_projects.contains("habit-tracker")
+    })?;
+    assert_eq!(bounds(next)?.top(), expanded_y);
+    if narrow {
+        cx.update(|_, cx| view.update(cx, |app, cx| app.toggle_sidebar(cx)))?;
+        super::wait_for_frame("sidebar", cx).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn settings_query(
     text: &str,
     view: &Entity<Workbench>,

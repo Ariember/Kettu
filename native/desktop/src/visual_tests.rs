@@ -205,7 +205,9 @@ async fn run(
         return input::welcome(path, &view, cx).await;
     }
     let original = cx.update(|_, cx| view.read(cx).pane)?;
-    if cx.update(|_, cx| !view.read(cx).demo)? {
+    if cx.update(|_, cx| view.read(cx).demo)? {
+        controls::project_folder(path, &view, cx).await?;
+    } else {
         panel::fresh(path, &view, cx).await?;
     }
     if cx.update(|window, cx| {

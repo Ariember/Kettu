@@ -2365,6 +2365,7 @@ impl Workbench {
             proj.clone(),
         );
 
+        let button_id = format!("folder-btn:{project_key}");
         scroller = scroller.child(
             row()
                 .id(SharedString::from(format!("folder-row:{project_key}")))
@@ -2392,8 +2393,8 @@ impl Workbench {
                     }),
                 )
                 .child(
-                    row()
-                        .id(SharedString::from(format!("folder-btn:{project_key}")))
+                    crate::ui::test_target(row(), &button_id)
+                        .id(SharedString::from(button_id))
                         .flex_1()
                         .min_w_0()
                         .h_full()
