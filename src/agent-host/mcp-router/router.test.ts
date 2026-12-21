@@ -38,9 +38,10 @@ import {
   type ServerCommand,
 } from './router'
 
+const RM_TEMP_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } as const
 const closers: (() => Promise<void>)[] = []
 afterEach(async () => {
-  await Promise.all(closers.splice(0).map((close) => close()))
+  for (const close of closers.splice(0).reverse()) await close()
 })
 
 /** A remote server on the old SSE transport that takes only `valid` tokens. */
@@ -164,7 +165,7 @@ async function setup(
   answers: Answers = new Answers(null),
 ) {
   const dir = await mkdtemp(path.join(tmpdir(), 'kettu-router-'))
-  closers.push(() => rm(dir, { recursive: true, force: true }))
+  closers.push(() => rm(dir, RM_TEMP_OPTIONS))
   const script = path.join(dir, 'echo.cjs')
   await writeFile(script, COMMAND_SERVER)
   const refused: string[] = []
@@ -747,7 +748,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 
   async function setupDynamic(server: MarketServer, options: { holdNotify?: boolean } = {}) {
     const dir = await mkdtemp(path.join(tmpdir(), 'kettu-router-dynamic-'))
-    closers.push(() => rm(dir, { recursive: true, force: true }))
+    closers.push(() => rm(dir, RM_TEMP_OPTIONS))
     const script = path.join(dir, 'dynamic.cjs')
     await writeFile(script, DYNAMIC_SERVER)
     let routerRef: McpRouter | null = null
@@ -1277,7 +1278,7 @@ describe('startup and shutdown race cleanup (#7546)', () => {
 
   it('terminates a slow-starting stdio MCP process and leaves no orphan instance when removed during startup', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'kettu-router-race-'))
-    closers.push(() => rm(dir, { recursive: true, force: true }))
+    closers.push(() => rm(dir, RM_TEMP_OPTIONS))
     const pidFile = path.join(dir, 'slow.pid')
     const script = path.join(dir, 'slow.cjs')
     await writeFile(
@@ -1337,7 +1338,7 @@ setInterval(() => {}, 60_000)
 
   it('terminates a slow-starting stdio MCP process when router.close() runs during startup', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'kettu-router-close-race-'))
-    closers.push(() => rm(dir, { recursive: true, force: true }))
+    closers.push(() => rm(dir, RM_TEMP_OPTIONS))
     const pidFile = path.join(dir, 'close-slow.pid')
     const script = path.join(dir, 'close-slow.cjs')
     await writeFile(
@@ -1392,7 +1393,7 @@ setInterval(() => {}, 60_000)
 
   it('awaits detached running stdio process teardown inside router.close()', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'kettu-router-drain-'))
-    closers.push(() => rm(dir, { recursive: true, force: true }))
+    closers.push(() => rm(dir, RM_TEMP_OPTIONS))
     const pidFile = path.join(dir, 'running.pid')
     const script = path.join(dir, 'running.cjs')
     await writeFile(

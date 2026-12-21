@@ -61,10 +61,10 @@ function buildProbeTargets(homeDir: string): ProbeTarget[] {
   if (homeDir) {
     // Fallback FDA-only locations if the primary TCC.db path is absent; none of these trigger a prompt.
     targets.push(
-      { command: '/bin/ls', args: ['-A', path.join(homeDir, 'Library', 'Mail')] },
+      { command: '/bin/ls', args: ['-A', path.posix.join(homeDir, 'Library', 'Mail')] },
       {
         command: '/usr/bin/head',
-        args: ['-c', '1', path.join(homeDir, 'Library', 'Safari', 'Bookmarks.plist')],
+        args: ['-c', '1', path.posix.join(homeDir, 'Library', 'Safari', 'Bookmarks.plist')],
       },
     )
   }

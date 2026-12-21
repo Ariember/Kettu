@@ -293,6 +293,7 @@ export async function verifyLiveBots(BotsService) {
               ...current,
               ...(params.changes.name !== undefined ? { name: params.changes.name } : {}),
               ...(params.changes.handle !== undefined ? { handle: params.changes.handle } : {}),
+              ...(params.changes.avatar !== undefined ? { avatar: params.changes.avatar } : {}),
               ...(params.changes.grants !== undefined ? { grants: params.changes.grants } : {}),
               ...(params.changes.chatLevel !== undefined
                 ? { chatLevel: params.changes.chatLevel }

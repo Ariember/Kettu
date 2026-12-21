@@ -11,7 +11,7 @@ const {
   logLevel: 'silent',
 })
 const canary = 'fixture-key-must-stay-local'
-const statuses = ['claude-code', 'codebuddy', 'glm', 'deepseek', 'codex', 'zcode'].flatMap(
+const statuses = ['claude-code', 'codebuddy', 'glm', 'deepseek', 'codex', 'kiro'].flatMap(
   (harnessId) => {
     const apiKey = ['glm', 'deepseek', 'codebuddy'].includes(harnessId) ? { set: false } : null
     const account = { id: harnessId, harnessId, state: 'ready', isDefault: true, apiKey }
@@ -76,7 +76,7 @@ const sources = options.slice(0, 2).map(({ id, revision }) => ({ id, revision })
 const prepare = (harness, setup) =>
   prepareAgentSetup(port, harness, true, { confirmed: true, ...setup })
 await assert.rejects(prepare('glm', { sources }), { code: 'agent_unavailable' })
-await assert.rejects(prepare('zcode', { sources }), { code: 'invalid_request' })
+await assert.rejects(prepare('kiro', { sources }), { code: 'invalid_request' })
 await assert.rejects(prepare('claude-code', { sources: [{ id: 'bad', revision: 5 }] }), {
   code: 'operation_restricted',
 })

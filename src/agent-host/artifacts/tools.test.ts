@@ -21,6 +21,7 @@ let work: string
 let tools: ArtifactTools
 let store: ArtifactStore
 let threads: ThreadStore
+const openThreads: ThreadStore[] = []
 let caller: Caller
 
 /** The thread service in this thread, answering as the worker would. */
@@ -45,7 +46,18 @@ function threadsAt(folder: string): ThreadStore {
         pending.set(id, { resolve, reject })
         handle({ id, op, call: { name, params } as never })
       })
-  return { artifact: ask('artifact'), runtime: ask('runtime') } as unknown as ThreadStore
+  const service = {
+    artifact: ask('artifact'),
+    runtime: ask('runtime'),
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        const id = ++next
+        pending.set(id, { resolve: () => resolve(), reject })
+        handle({ id, op: 'close' })
+      }),
+  } as unknown as ThreadStore
+  openThreads.push(service)
+  return service
 }
 
 beforeEach(() => {
@@ -67,7 +79,10 @@ beforeEach(() => {
   caller = { sessionId: 's1', project: work }
 })
 
-afterEach(() => rmSync(dir, { recursive: true, force: true }))
+afterEach(async () => {
+  for (const service of openThreads.splice(0)) await service.close()
+  rmSync(dir, { recursive: true, force: true })
+})
 
 async function call(name: string, input: unknown) {
   const result = await tools.call(caller, name, input)

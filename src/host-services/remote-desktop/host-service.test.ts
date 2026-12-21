@@ -912,7 +912,7 @@ describe('Remote Desktop security gate, mutex, backpressure & Stream Bus integra
     }
 
     const realBridge = new LocalRemoteDesktopPluginBridge({
-      platform: 'darwin',
+      platform: process.platform,
       socketDir,
       spawnProcess,
       materializeHelperApp: async (binaryPath) => ({
@@ -925,7 +925,7 @@ describe('Remote Desktop security gate, mutex, backpressure & Stream Bus integra
     const settings: RemoteDesktopSettings = { ...DEFAULT_REMOTE_DESKTOP_SETTINGS, enabled: true }
     const service = new RemoteDesktopHostService({
       supported: true,
-      platform: 'darwin',
+      platform: process.platform,
       getSettings: () => settings,
       getInstalledBinary: () => ({ installed: true, enabled: true, binaryPath: '/mock/bin' }),
       bridge: realBridge,
@@ -1037,7 +1037,7 @@ describe('Remote Desktop security gate, mutex, backpressure & Stream Bus integra
   it('resolves LocalRemoteDesktopPluginBridge.stop() immediately when the child process already exited', async () => {
     const socketDir = await makeTempDir()
     const bridge = new LocalRemoteDesktopPluginBridge({
-      platform: 'darwin',
+      platform: process.platform,
       socketDir,
       quitWaitMs: 5_000,
       materializeHelperApp: async (binaryPath) => ({

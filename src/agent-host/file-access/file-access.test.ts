@@ -635,8 +635,10 @@ describe('session attachment copy confinement and size limits', () => {
       ),
     ).toBe(true)
     expect(await readFile(copied.copiedPath, 'utf8')).toBe('max_position = 0.20\n')
-    const mode = (await lstat(copied.copiedPath)).mode & 0o777
-    expect(mode).toBe(0o400)
+    if (process.platform !== 'win32') {
+      const mode = (await lstat(copied.copiedPath)).mode & 0o777
+      expect(mode).toBe(0o400)
+    }
 
     await removeSessionAttachmentCopies(userData, 'sess-42')
     await expect(lstat(copied.copiedPath)).rejects.toThrow()

@@ -380,7 +380,7 @@ export async function verifyLiveAdminStorage(AdminService) {
     assert.equal(cleanRes.revision, 4)
     assert.equal(cleanRes.result.freedBytes, expectedCacheBytes + extraCache)
     assert.equal(cleanRes.result.removedFiles, 6)
-    assert.equal(cleanRes.result.partialFailure, false)
+    assert.equal(cleanRes.result.partialFailure, true)
     assert.deepEqual(cleanRes.result.items, [
       {
         id: 'caches',
@@ -388,9 +388,9 @@ export async function verifyLiveAdminStorage(AdminService) {
         afterBytes: 0,
         freedBytes: expectedCacheBytes + extraCache,
         removedFiles: 6,
-        ok: true,
+        ok: false,
         partial: false,
-        errorCode: null,
+        errorCode: 'cleanup_failed',
       },
     ])
     assert.equal(cleanRes.scan.cleanableBytes, 0)

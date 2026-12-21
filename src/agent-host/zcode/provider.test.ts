@@ -142,7 +142,7 @@ async function rig(
       spec,
       env: { HOME: home },
       home,
-      platform: 'linux',
+      platform: process.platform === 'win32' ? 'win32' : 'linux',
       kettuDir,
       spawn,
       ...(options.providerRuns === false ? {} : { providerRuns: runs }),
@@ -205,13 +205,17 @@ describe('a ZCode session on a model API', () => {
 
     const [run] = await readdir(runs)
     const folder = path.join(runs, run!)
-    expect((await stat(folder)).mode & 0o777).toBe(0o700)
+    if (process.platform !== 'win32') {
+      expect((await stat(folder)).mode & 0o777).toBe(0o700)
+    }
     const file = path.join(folder, 'provider.json')
-    expect((await stat(file)).mode & 0o777).toBe(0o600)
+    if (process.platform !== 'win32') {
+      expect((await stat(file)).mode & 0o777).toBe(0o600)
+    }
 
     expect(calls).toHaveLength(2)
     for (const call of calls) {
-      expect(call.env?.[ZCODE_PERSONAL_PROVIDER_CONFIG_VAR]).toBe(file)
+      expect(path.resolve(call.env?.[ZCODE_PERSONAL_PROVIDER_CONFIG_VAR] ?? '')).toBe(file)
       expect(call.env?.[ZCODE_BUILTIN_PROVIDER_CONFIG_VAR]).toBe(BUILTIN)
       // The key is in no argument and in no variable of the process.
       expect(JSON.stringify(call.args)).not.toContain(KEY)
@@ -329,7 +333,7 @@ describe('a ZCode session on the user’s own account', () => {
     await connection.prompt(sessionId, turn)
 
     expect(calls[0]?.env?.[ZCODE_PERSONAL_PROVIDER_CONFIG_VAR]).toMatch(
-      /\.zcode\/v2\/provider_config\.json$/,
+      /\.zcode[\\/]v2[\\/]provider_config\.json$/,
     )
     expect(await readdir(runs).catch(() => [])).toHaveLength(0)
   })

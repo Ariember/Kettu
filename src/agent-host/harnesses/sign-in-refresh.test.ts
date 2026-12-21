@@ -1431,8 +1431,9 @@ process.stdin.on('data', (chunk) => {
     expect(authCommands().some((cmd) => cmd.includes('login zai'))).toBe(true)
 
     // 独立隔离目录应自动初始化 0600 受管密钥文件。
-    const workCreds = zcodeCredentialsFile({ ZCODE_DATA_BASE_DIR: workDir }, homeDir, 'darwin')
-    expect((await stat(zcodeManagedSecretFile(workCreds, 'darwin'))).isFile()).toBe(true)
+    const hostPlatform: NodeJS.Platform = process.platform === 'win32' ? 'win32' : 'darwin'
+    const workCreds = zcodeCredentialsFile({ ZCODE_DATA_BASE_DIR: workDir }, homeDir, hostPlatform)
+    expect((await stat(zcodeManagedSecretFile(workCreds, hostPlatform))).isFile()).toBe(true)
 
     // 模拟在隔离目录完成终端登录后触发回调刷新，应自动翻转 signed-in 且不影响默认实例。
     await mkdir(path.dirname(workCreds), { recursive: true })

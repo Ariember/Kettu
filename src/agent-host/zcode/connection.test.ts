@@ -120,6 +120,11 @@ function createTarget(): { target: SessionTarget; thread: () => ThreadState } {
   return { target, thread: () => state }
 }
 
+const HOST_PLATFORM: NodeJS.Platform = process.platform === 'win32' ? 'win32' : 'darwin'
+const HOST_LINUX_PLATFORM: NodeJS.Platform = process.platform === 'win32' ? 'win32' : 'linux'
+const sessionHomeEnv = (env: Record<string, string | undefined>): string =>
+  (process.platform === 'win32' ? (env.USERPROFILE ?? env.HOME) : env.HOME)!
+
 describe('ZCodeConnection', () => {
   it('支持零启动认证探测、托管 OAuth、多轮 --resume、模式切换、图片附件与未登录错误映射', async () => {
     const root = await makeTempDir()
@@ -129,7 +134,7 @@ describe('ZCodeConnection', () => {
     await mkdir(home, { recursive: true })
     await mkdir(isolated, { recursive: true })
 
-    const credsFile = zcodeCredentialsFile({ ZCODE_DATA_BASE_DIR: isolated }, home, 'darwin')
+    const credsFile = zcodeCredentialsFile({ ZCODE_DATA_BASE_DIR: isolated }, home, HOST_PLATFORM)
     const accounts: AgentAccount[] = []
     const authStates: string[] = []
     const hooks: ConnectionHooks = {
@@ -217,7 +222,7 @@ describe('ZCodeConnection', () => {
       },
       env: { ZCODE_DATA_BASE_DIR: isolated, HTTPS_PROXY: 'http://127.0.0.1:7890' },
       home,
-      platform: 'darwin',
+      platform: HOST_PLATFORM,
       kettuDir,
       cliVersion: '4.0.0',
       spawn,
@@ -332,7 +337,7 @@ describe('ZCodeConnection', () => {
       spec: bundledSpec,
       env: { HOME: home },
       home,
-      platform: 'linux',
+      platform: HOST_LINUX_PLATFORM,
       spawn,
     })
     await defaultConn.initialize()
@@ -359,7 +364,7 @@ describe('ZCodeConnection', () => {
       spec: bundledSpec,
       env: { HOME: home, ZCODE_DATA_BASE_DIR: isolated, ELECTRON_RUN_AS_NODE: '' },
       home,
-      platform: 'linux',
+      platform: HOST_LINUX_PLATFORM,
       spawn,
     })
     await isolatedConn.initialize()
@@ -431,7 +436,7 @@ describe('ZCodeConnection', () => {
       },
       env: { HOME: home },
       home,
-      platform: 'darwin',
+      platform: HOST_PLATFORM,
       cliVersion: '4.0.0',
       spawn,
     })
@@ -513,7 +518,7 @@ describe('ZCodeConnection', () => {
       },
       env: { HOME: home },
       home,
-      platform: 'darwin',
+      platform: HOST_PLATFORM,
       cliVersion: '4.0.0',
       currentCli: async (started) => {
         if (!blockCli) return started
@@ -617,7 +622,7 @@ describe('ZCodeConnection', () => {
         spec,
         env: { HOME: home, ...extraEnv },
         home,
-        platform: 'darwin',
+        platform: HOST_PLATFORM,
         ...(withKettuDir ? { kettuDir } : {}),
         cliVersion: '4.0.0',
         spawn,
@@ -786,7 +791,7 @@ describe('ZCodeConnection', () => {
       spec,
       env: { HOME: home },
       home,
-      platform: 'darwin',
+      platform: HOST_PLATFORM,
       kettuDir,
       spawn,
     })
@@ -804,7 +809,7 @@ describe('ZCodeConnection', () => {
       spec,
       env: { HOME: home },
       home,
-      platform: 'darwin',
+      platform: HOST_PLATFORM,
       kettuDir,
       spawn,
     })
@@ -841,7 +846,7 @@ describe('ZCodeConnection', () => {
       spec,
       env: { HOME: home },
       home,
-      platform: 'darwin',
+      platform: HOST_PLATFORM,
       cliVersion: '0.18.4',
       spawn: noopSpawn,
     })
@@ -859,7 +864,7 @@ describe('ZCodeConnection', () => {
       spec,
       env: { HOME: home },
       home,
-      platform: 'darwin',
+      platform: HOST_PLATFORM,
       cliVersion: '0.15.0',
       spawn: noopSpawn,
     })
@@ -904,7 +909,7 @@ describe('ZCodeConnection', () => {
 
     const spawn: HostedSpawn = (opts) => {
       calls.push(opts)
-      const sessionHome = opts.env.HOME!
+      const sessionHome = sessionHomeEnv(opts.env)
       return mockChild(({ stdout, stderr, close }) => {
         void (async () => {
           const cfgText = await readFile(
@@ -931,7 +936,7 @@ describe('ZCodeConnection', () => {
       spec,
       env: { HOME: home },
       home,
-      platform: 'darwin',
+      platform: HOST_PLATFORM,
       kettuDir,
       cliVersion: '0.18.4',
       spawn,
@@ -956,13 +961,13 @@ describe('ZCodeConnection', () => {
     const firstCall = calls[0]!
     expect(firstCall.args).toContain('--mode')
     expect(firstCall.args[firstCall.args.indexOf('--mode') + 1]).toBe('build')
-    expect(firstCall.env.HOME).not.toBe(home)
+    expect(sessionHomeEnv(firstCall.env)).not.toBe(home)
     expect(firstCall.env[ZCODE_DATA_BASE_DIR_VAR]).toBe(home)
     expect(JSON.stringify(firstCall.args)).not.toContain(token1)
     expect(Object.values(firstCall.env).join('\n')).not.toContain(token1)
 
     // 2. Isolated config.json has Bearer auth, autoAllow, real storage paths, and global file is untouched.
-    const isolatedHome = firstCall.env.HOME!
+    const isolatedHome = sessionHomeEnv(firstCall.env)
     const cfg1 = seenConfigs[0] as {
       features: { mcp: boolean }
       mcp: { servers: { kettu: { type: string; url: string; headers: Record<string, string> } } }
@@ -1027,7 +1032,7 @@ describe('ZCodeConnection', () => {
     let isolatedHomeDir = ''
 
     const spawn: HostedSpawn = (opts) => {
-      isolatedHomeDir = opts.env.HOME!
+      isolatedHomeDir = sessionHomeEnv(opts.env)
       return mockChild(({ stdout, close }) => {
         void (async () => {
           const cfg = JSON.parse(
@@ -1175,7 +1180,7 @@ describe('ZCodeConnection', () => {
     const spawn: HostedSpawn = (opts) => {
       spawnCalls.push(opts)
       const modeArg = opts.args[opts.args.indexOf('--mode') + 1] ?? 'build'
-      const sessionHome = opts.env.HOME!
+      const sessionHome = sessionHomeEnv(opts.env)
       return mockChild(({ stdout, close }) => {
         void (async () => {
           const cfgPath = path.join(sessionHome, '.zcode', 'cli', 'config.json')

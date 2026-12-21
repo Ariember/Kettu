@@ -93,7 +93,9 @@ describe('SshVault, SshSecretsStore and SshAuditLog', () => {
 
     const rawSecretFile = await readFile(sshSecretsFile(dir), 'utf8')
     expect(rawSecretFile).not.toContain('BEGIN RSA PRIVATE KEY')
-    expect((await stat(sshSecretsFile(dir))).mode & 0o777).toBe(0o600)
+    if (process.platform !== 'win32') {
+      expect((await stat(sshSecretsFile(dir))).mode & 0o777).toBe(0o600)
+    }
 
     const bastion = await vault.upsertServer({
       alias: 'bastion-prod',

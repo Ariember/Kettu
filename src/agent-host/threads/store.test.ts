@@ -882,7 +882,7 @@ describe('Transferable 零拷贝辅助与大线程/Blob 回传', () => {
   })
 
   it('preserves search exclusions across rebuilds and writer restarts, supports find fallback, and reclaims freed space', async () => {
-    const writerExit: { fn: ((error: Error | null) => void) | null } = { fn: null }
+    const writers: Crashable[] = []
     let writerSpawns = 0
     const file = tempFile()
     const store = new ThreadStore({
@@ -892,13 +892,9 @@ describe('Transferable 零拷贝辅助与大线程/Blob 回传', () => {
         const inner = inThreadWorker(data, { startDelayMs: 5, sliceRestMs: 0 })
         if (!data.reader) {
           writerSpawns++
-          return {
-            ...inner,
-            onExit(listener) {
-              writerExit.fn = listener
-              inner.onExit(listener)
-            },
-          }
+          const worker = crashable(inner)
+          writers.push(worker)
+          return worker
         }
         return inner
       },
@@ -929,7 +925,7 @@ describe('Transferable 零拷贝辅助与大线程/Blob 回传', () => {
 
     // Simulate writer worker crash & restart: remembered exclusions must still apply on respawn.
     expect(writerSpawns).toBe(1)
-    writerExit.fn?.(new Error('simulated crash'))
+    writers[0]!.crash()
     await vi.waitFor(() => expect(writerSpawns).toBe(2))
     await store.rebuildSearchIndex()
     expect((await store.search(['shared-keep-token'])).candidates.map((c) => c.sessionId)).toEqual([

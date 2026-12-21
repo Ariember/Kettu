@@ -66,8 +66,10 @@ describe('macOS Remote Desktop helper .app materialization & cleanup', () => {
     const plist = await readFile(join(first.appPath, 'Contents', 'Info.plist'), 'utf8')
     expect(plist).toContain(REMOTE_DESKTOP_HELPER_BUNDLE_ID)
 
-    const info = await stat(first.executablePath)
-    expect(info.mode & 0o111).not.toBe(0)
+    if (process.platform !== 'win32') {
+      const info = await stat(first.executablePath)
+      expect(info.mode & 0o111).not.toBe(0)
+    }
 
     // Re-materializing the identical binary is a no-op and does not re-sign (preserves TCC grants).
     const second = await materializeRemoteDesktopHelperApp(rawBin, {

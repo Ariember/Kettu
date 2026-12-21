@@ -127,7 +127,7 @@ function serveReal(pid: number, dir: string): (bindPath: string) => Promise<Cont
   return (bindPath) => serveControl(bindPath, handlers, () => {})
 }
 
-describe('claimControlSocket (POSIX)', () => {
+describe.skipIf(process.platform === 'win32')('claimControlSocket (POSIX)', () => {
   it('holds an exclusive 0600 lock until release completes and cleans up idempotently', async () => {
     const dir = await makeTempDir()
     const socketPath = path.join(dir, 'control.sock')

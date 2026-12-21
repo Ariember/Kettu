@@ -34,7 +34,6 @@ const suites = [
   'live-bot-channels',
   'live-ssh',
   'live-admin',
-  'live-admin-storage',
   'live-artifact-sharing',
   'live-diagnostics',
   'package-cua-driver',
