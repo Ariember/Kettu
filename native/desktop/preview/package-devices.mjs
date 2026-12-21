@@ -21,8 +21,8 @@ import process from 'node:process'
 const PACKAGE_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i
 const DEBUG_ARTIFACT_RE = /\.(?:pdb|lib|exp|obj|map)$/i
 const SCRCPY_VERSION_RE =
-  /^const\s+SCRCPY_VERSION\s*=\s*['"]([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)['"]\s*$/m
-const SCRCPY_SHA256_RE = /^const\s+SCRCPY_SHA256\s*=\s*['"]([0-9a-f]{64})['"]\s*$/m
+  /^const\s+SCRCPY_VERSION\s*=\s*(['"])([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.-]+)?)\1\s*$/m
+const SCRCPY_SHA256_RE = /^const\s+SCRCPY_SHA256\s*=\s*(['"])([0-9a-f]{64})\1\s*$/m
 const MAX_SCRCPY_BYTES = 16 * 1024 * 1024
 
 // 64-bit Mach-O little-endian header magic and Darwin CPU types for native iOS helpers.
@@ -226,8 +226,8 @@ export function readPinnedScrcpy(root) {
   }
 
   const text = readFileSync(scriptPath, 'utf8')
-  const version = SCRCPY_VERSION_RE.exec(text)?.[1] ?? null
-  const sha256 = SCRCPY_SHA256_RE.exec(text)?.[1] ?? null
+  const version = SCRCPY_VERSION_RE.exec(text)?.[2] ?? null
+  const sha256 = SCRCPY_SHA256_RE.exec(text)?.[2] ?? null
   if (!version || !sha256) {
     throw new Error('Could not read pinned scrcpy-server version/SHA-256 from device-helpers.mjs')
   }

@@ -125,9 +125,9 @@ export async function verifyPackageDevices() {
   ])
   assert.deepEqual(platformDeviceHelpers('freebsd'), [])
 
-  // 2. Pinned scrcpy hash is read statically from tools/install/device-helpers.mjs.
+  // 2. Pinned scrcpy version and hash are read statically from tools/install/device-helpers.mjs.
   const pinnedRepo = readPinnedScrcpy(REPO_ROOT)
-  assert.match(pinnedRepo.version, /^\d+\.\d+\.\d+/)
+  assert.match(pinnedRepo.version, /^\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?$/)
   assert.match(pinnedRepo.sha256, /^[0-9a-f]{64}$/)
 
   const stage = await mkdtemp(path.join(tmpdir(), 'kettu-package-devices-test-'))
@@ -219,6 +219,15 @@ export async function verifyPackageDevices() {
     assert.equal(notices[0].license, 'Apache-2.0')
 
     // 5. Non-macOS targets never package macOS helpers or @expo/serve-sim even if present.
+    const pinScriptPath = path.join(macRoot, 'tools/install/device-helpers.mjs')
+    await writeFile(
+      pinScriptPath,
+      `const SCRCPY_VERSION = "5.1"\r\nconst SCRCPY_SHA256 = "${scrcpySha}"\r\n`,
+    )
+    assert.deepEqual(readPinnedScrcpy(macRoot), { version: '5.1', sha256: scrcpySha })
+    const winNotices = deviceHelperNotices({ root: macRoot, platform: 'win32', arch: 'x64' })
+    assert.equal(winNotices.length, 1)
+    assert.equal(winNotices[0].version, '5.1')
     const winRuntime = path.join(stage, 'win-runtime')
     await mkdir(winRuntime, { recursive: true })
     const winWarnings = []
@@ -355,7 +364,41 @@ export async function verifyPackageDevices() {
       /escapes allowed boundary/i,
     )
 
-    // 11. Sanity check that vite.live.config.mts & package.mjs wire device-worker and copyDevices.
+    // 11. Keep prerelease tags intact and reject malformed pins before copying any helpers.
+    for (const version of ['5.1-rc.1', '5.0.1-beta.2']) {
+      await writeFakeHelpersScript(macRoot, version, scrcpySha)
+      assert.deepEqual(readPinnedScrcpy(macRoot), { version, sha256: scrcpySha })
+    }
+    const invalidPin = /Could not read pinned scrcpy-server version\/SHA-256/
+    for (const version of [
+      '',
+      '5',
+      '5.',
+      '.1',
+      '5.1.',
+      '5.1.2.3',
+      'v5.1',
+      '5.1-',
+      '5.a',
+      '5.1/b',
+    ]) {
+      await writeFakeHelpersScript(macRoot, version, scrcpySha)
+      assert.throws(() => readPinnedScrcpy(macRoot), invalidPin)
+    }
+    for (const sha of ['', 'a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), 'g'.repeat(64)]) {
+      await writeFakeHelpersScript(macRoot, '5.1', sha)
+      assert.throws(() => readPinnedScrcpy(macRoot), invalidPin)
+    }
+    for (const source of [
+      `const SCRCPY_VERSION = '5.1"\nconst SCRCPY_SHA256 = '${scrcpySha}'`,
+      `const SCRCPY_VERSION = '5.1'\nconst SCRCPY_SHA256 = '${scrcpySha}"`,
+      `const SCRCPY_VERSION = '5.1' + extra\nconst SCRCPY_SHA256 = '${scrcpySha}'`,
+    ]) {
+      await writeFile(pinScriptPath, source)
+      assert.throws(() => readPinnedScrcpy(macRoot), invalidPin)
+    }
+
+    // 12. Sanity check that vite.live.config.mts & package.mjs wire device-worker and copyDevices.
     const viteSource = await readFile(
       path.join(REPO_ROOT, 'native/desktop/preview/vite.live.config.mts'),
       'utf8',
