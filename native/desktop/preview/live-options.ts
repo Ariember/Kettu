@@ -178,30 +178,33 @@ export class OptionsService {
 
   constructor(private readonly ctx: ServiceContext) {}
 
-  private active(id: number, epoch: number): ActiveOptions {
+  private active(id: number, epoch: number, allowStarting = false): ActiveOptions {
     const sessionId = this.ctx.session(id)
     this.ctx.sessionDirectory.checkRow(id, 'options')
     const known = this.ctx.sessionDirectory.get(sessionId)
+    const expectedProjectPath =
+      this.ctx.sessionDirectory.hostProjectPath?.(sessionId) ?? known?.projectPath
     const session = this.ctx.activeOptions(id, epoch)
     if (!session) throw new PreviewError('session_not_started')
     if (
       !known ||
+      !expectedProjectPath ||
       !this.ctx.listed(sessionId) ||
       session.id !== sessionId ||
       session.origin !== 'user' ||
       !isAgentId(session.agentId) ||
       harnessOf(session.agentId) === 'fake-agent' ||
       session.agentId !== known.agentId ||
-      session.projectPath !== known.projectPath ||
+      session.projectPath !== expectedProjectPath ||
       session.createdAt !== known.createdAt ||
       session.heldOutside
     )
       throw new PreviewError('operation_restricted')
     if (session.status === 'auth_required') throw new PreviewError('auth_required')
-    if (
-      session.switchingProvider ||
-      !['ready', 'closed', 'running', 'awaiting_permission'].includes(session.status)
-    )
+    const allowedStatuses = allowStarting
+      ? ['ready', 'closed', 'starting', 'running', 'awaiting_permission']
+      : ['ready', 'closed', 'running', 'awaiting_permission']
+    if (session.switchingProvider || !allowedStatuses.includes(session.status))
       throw new PreviewError('session_busy')
     return session
   }
@@ -234,7 +237,9 @@ export class OptionsService {
     if (
       (event.type === 'session.patches' &&
         event.batch.sessionId === waiting.sessionId &&
-        event.batch.patches.some((p) => p.op === 'session.update' && p.changes.config)) ||
+        event.batch.patches.some(
+          (p) => p.op === 'session.update' && (p.changes.config || p.changes.status !== undefined),
+        )) ||
       (event.type === 'session.removed' && event.sessionId === waiting.sessionId)
     )
       waiting.wake()
@@ -248,8 +253,9 @@ export class OptionsService {
     value: string | boolean,
   ) {
     const read = () => {
-      const current = this.active(id, epoch)
+      const current = this.active(id, epoch, true)
       if (current.id !== sessionId) throw new PreviewError('conflict')
+      if (current.status === 'starting') return undefined
       const option = current.config.find((o) => o.id === group.optionId)
       if (!option || kindOf(option) !== group.kind) throw new PreviewError('conflict')
       if (option.pending?.value === value) return { queued: true }

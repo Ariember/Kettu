@@ -295,6 +295,10 @@ export class SessionDirectory {
     return this.entries.get(key)?.summary
   }
 
+  hostProjectPath(key: string): string | undefined {
+    return this.entries.get(key)?.hostProjectPath
+  }
+
   rowKey(id: number): string | undefined {
     return this.rows.get(id)?.summary.id
   }

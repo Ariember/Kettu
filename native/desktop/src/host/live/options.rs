@@ -184,6 +184,7 @@ pub(crate) struct State {
     target: Target,
     pub token: u32,
     pub phase: Phase,
+    cycle_mode_on_load: bool,
 }
 
 impl State {
@@ -371,6 +372,16 @@ impl Workbench {
         self.load_options_for(self.sessions[self.active].live.preview.is_some(), cx);
     }
 
+    pub(crate) fn load_options_and_cycle_mode(&mut self, cx: &mut Context<Self>) {
+        let id = self.active;
+        self.load_options_for(false, cx);
+        if let Some(state) = self.sessions[id].live.options.as_deref_mut()
+            && matches!(state.phase, Phase::Loading)
+        {
+            state.cycle_mode_on_load = true;
+        }
+    }
+
     fn load_options_for(&mut self, preview: bool, cx: &mut Context<Self>) {
         let id = self.active;
         let row = &self.sessions[id];
@@ -403,6 +414,7 @@ impl Workbench {
             } else {
                 Phase::Failed("connecting".into())
             },
+            cycle_mode_on_load: false,
         }));
         cx.notify();
     }
@@ -481,6 +493,7 @@ impl Workbench {
             return;
         };
         let visible = self.active == id && self.page == Page::Chat;
+        let cycle_mode = std::mem::take(&mut state.cycle_mode_on_load);
         match state.receive(result) {
             Err(error) => {
                 let message = error_label(&error, self.theme);
@@ -521,7 +534,11 @@ impl Workbench {
                     self.notice(message, cx);
                 }
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if visible && !preview && cycle_mode {
+                    self.cycle_live_mode(cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -562,6 +579,7 @@ mod tests {
             target: Target::Session(8),
             token: 5,
             phase: Phase::Ready(Menu::parse(choices("mode"), false).unwrap()),
+            cycle_mode_on_load: false,
         };
         let pick = Pick {
             token: 5,
@@ -652,6 +670,7 @@ mod tests {
             target: Target::Session(8),
             token: 5,
             phase: Phase::Ready(Menu::parse(data.clone(), false).unwrap()),
+            cycle_mode_on_load: false,
         };
         let pick = Pick {
             token: 5,
@@ -683,6 +702,7 @@ mod tests {
             },
             token: 7,
             phase: Phase::Ready(Menu::parse(choices("effort"), true).unwrap()),
+            cycle_mode_on_load: false,
         };
         let pick = Pick {
             token: 7,

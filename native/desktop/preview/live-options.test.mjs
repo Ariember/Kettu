@@ -49,7 +49,15 @@ export async function verifyLiveOptions(LiveClient) {
     queue: [],
     usage: null,
   }
-  const sessions = [saved, { ...saved, id: 'other' }]
+  const scratchProject = path.resolve('preview-scratch')
+  const scratchSaved = {
+    ...saved,
+    id: 'scratch-saved',
+    projectPath: scratchProject,
+    scratch: true,
+    status: 'closed',
+  }
+  const sessions = [saved, { ...saved, id: 'other' }, scratchSaved]
   const frames = []
   const writes = []
   const creates = []
@@ -363,6 +371,59 @@ export async function verifyLiveOptions(LiveClient) {
   assert.deepEqual(creates[1].options, { engine: 'one', fast: true, __ultracode: false })
   assert.ok((await options(draft, 2)).error)
   assert.equal(writes.length, 8)
+  // Scratch ("No project") existing sessions validate against hostProjectPath rather than
+  // the projected empty string, and tolerate transient `starting` patches when reviving a
+  // closed session during setConfigOption.
+  let scratchSeq = 1
+  const scratchPatch = (changes) =>
+    client.receive({
+      type: 'session.patches',
+      batch: {
+        sessionId: 'scratch-saved',
+        seq: ++scratchSeq,
+        patches: [{ op: 'session.update', changes }],
+      },
+    })
+  const scratchOpen = { id: 4, op: 'open', session: 'scratch-saved', epoch: 11 }
+  const scratchList = { action: 'list', epoch: 11 }
+  config = [model, mode, effort]
+  seq = scratchSeq
+  await send(scratchOpen)
+  const scratchMenu = (await options(scratchList, 4)).data
+  assert.deepEqual(
+    scratchMenu.groups.map((g) => g.kind),
+    ['model', 'mode', 'effort'],
+  )
+  onWrite = ({ optionId, value }) => {
+    scratchPatch({ status: 'starting' })
+    setImmediate(() => {
+      config = config.map((o) => (o.id === optionId ? { ...o, value } : o))
+      scratchPatch({ status: 'ready', config })
+    })
+  }
+  const scratchModeChange = await options(
+    {
+      action: 'set',
+      kind: 'mode',
+      epoch: 11,
+      revision: scratchMenu.revision,
+      index: 1,
+      confirmed: true,
+    },
+    4,
+  )
+  assert.deepEqual(scratchModeChange.data, { queued: false })
+  assert.deepEqual(writes.at(-1), {
+    sessionId: 'scratch-saved',
+    optionId: 'mode',
+    value: 'agent-full-access',
+  })
+  // Spoofed scratch projectPath is still rejected.
+  snapshot = { projectPath: '/spoofed-scratch' }
+  await send(scratchOpen)
+  assert.equal((await options(scratchList, 4)).error, 'operation_restricted')
+  snapshot = {}
+
   await client.close()
 }
 

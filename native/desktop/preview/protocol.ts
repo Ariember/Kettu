@@ -2252,6 +2252,7 @@ function sameInfo(a: DisplayInfo, b: DisplayInfo): boolean {
   return (
     a.status === b.status &&
     a.fullAccess === b.fullAccess &&
+    a.modeLook === b.modeLook &&
     a.title === b.title &&
     a.createdAt === b.createdAt &&
     a.updatedAt === b.updatedAt &&

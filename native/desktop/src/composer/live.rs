@@ -19,8 +19,8 @@ use crate::{
     ui::{Theme, col, icon, row},
 };
 use gpui::{
-    Anchor, AnyElement, Context, Div, FontWeight, Pixels, PromptButton, PromptLevel, SharedString,
-    Size, Stateful, Window, div, prelude::*, px,
+    Anchor, AnyElement, Context, Div, FontWeight, Pixels, SharedString, Size, Stateful, Window,
+    div, prelude::*, px,
 };
 
 fn heading(t: Theme, text: &'static str) -> Div {
@@ -84,63 +84,6 @@ impl Workbench {
                 .map(|reason| label(reason, self.theme));
         }
         None
-    }
-
-    fn confirm_live_mode(
-        &self,
-        name: &str,
-        full_access: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        apply: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) {
-        let id = self.active;
-        let t = self.theme;
-        let message = if t.zh {
-            format!("将权限模式切换为“{name}”？")
-        } else {
-            format!("Change permissions to “{name}”?")
-        };
-        let detail = if full_access {
-            t.tr(
-                "Full access lets the agent run commands and change files without asking. Even while the switch is queued, the host may immediately approve some pending requests in this session and its subagents.",
-                "完全访问允许智能体无需询问就执行命令和修改文件。即使切换还在排队，主机也可能立即批准此会话和子智能体的部分待审批请求。",
-            )
-        } else {
-            t.tr(
-                "This changes which actions the agent can take without asking, including during a running turn.",
-                "此更改会影响智能体无需询问即可执行的操作，也可能影响正在进行的任务。",
-            )
-        };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &message,
-            Some(detail),
-            &[
-                PromptButton::cancel(t.tr("Cancel", "取消")),
-                PromptButton::new(if full_access {
-                    t.tr("Allow full access", "授予完全访问权限")
-                } else {
-                    t.tr("Change permissions", "更改权限")
-                }),
-            ],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            if matches!(answer.await, Ok(1)) {
-                let _ = cx.update(|window, cx| {
-                    this.update(cx, |this, cx| {
-                        if this.active == id
-                            && this.page == Page::Chat
-                            && this.composer.open_menu == Some(ComposerMenu::Permission)
-                        {
-                            apply(this, window, cx);
-                        }
-                    })
-                });
-            }
-        })
-        .detach();
     }
 
     pub(super) fn live_model(&self, index: usize, live: &Live) -> (&'static str, String, String) {
@@ -448,16 +391,13 @@ impl Workbench {
                     {
                         return;
                     }
+                    this.composer.open_menu = None;
+                    this.composer.permission_highlight = None;
+                    this.composer.focus(window, cx);
                     if unchanged {
-                        this.composer.open_menu = None;
-                        this.composer.permission_highlight = None;
-                        this.composer.focus(window, cx);
                         cx.notify();
                     } else {
-                        this.confirm_live_mode(&name, full, window, cx, move |this, _, cx| {
-                            this.composer.permission_highlight = None;
-                            this.change_option(id, pick, true, cx);
-                        });
+                        this.change_option(id, pick, true, cx);
                     }
                 }))
             }));
@@ -619,17 +559,13 @@ impl Workbench {
             let active = agent.mode.as_ref() == Some(&choice.id);
             let key = choice.id.clone();
             let agent_id = agent.id.clone();
-            let name = choice.name.clone();
-            let full = choice.full_access || choice.effective_look().is_alert();
             if active {
                 self.composer.open_menu = None;
                 self.composer.permission_highlight = None;
                 self.composer.focus(window, cx);
                 cx.notify();
             } else {
-                self.confirm_live_mode(&name, full, window, cx, move |this, window, cx| {
-                    this.pick_draft_option(ComposerMenu::Permission, &agent_id, key, window, cx);
-                });
+                self.pick_draft_option(ComposerMenu::Permission, &agent_id, key, window, cx);
             }
             return true;
         }
@@ -654,23 +590,18 @@ impl Workbench {
         };
         let queued = group.choices.iter().any(|c| c.pending);
         let unchanged = choice.pending || (choice.selected && !queued);
-        let name = choice.name.clone();
-        let full = choice.full_access || choice.effective_look().is_alert();
         let pick = Pick {
             token: state.token,
             kind: Kind::Mode,
             index: choice_idx,
         };
+        self.composer.open_menu = None;
+        self.composer.permission_highlight = None;
+        self.composer.focus(window, cx);
         if unchanged {
-            self.composer.open_menu = None;
-            self.composer.permission_highlight = None;
-            self.composer.focus(window, cx);
             cx.notify();
         } else {
-            self.confirm_live_mode(&name, full, window, cx, move |this, _, cx| {
-                this.composer.permission_highlight = None;
-                this.change_option(id, pick, true, cx);
-            });
+            self.change_option(id, pick, true, cx);
         }
         true
     }
@@ -701,7 +632,6 @@ impl Workbench {
                 let active = agent.mode.as_ref() == Some(&choice.id);
                 let key = choice.id.clone();
                 let agent_id = agent.id.clone();
-                let name = choice.name.clone();
                 let look = choice.effective_look();
                 let full = choice.full_access || look.is_alert();
                 if full && n > 0 && !prev_alert {
@@ -735,22 +665,12 @@ impl Workbench {
                             this.composer.focus(window, cx);
                             cx.notify();
                         } else {
-                            let agent_id = agent_id.clone();
-                            let key = key.clone();
-                            this.confirm_live_mode(
-                                &name,
-                                full,
+                            this.pick_draft_option(
+                                ComposerMenu::Permission,
+                                &agent_id,
+                                key.clone(),
                                 window,
                                 cx,
-                                move |this, window, cx| {
-                                    this.pick_draft_option(
-                                        ComposerMenu::Permission,
-                                        &agent_id,
-                                        key,
-                                        window,
-                                        cx,
-                                    );
-                                },
                             );
                         }
                     })),
@@ -771,7 +691,7 @@ impl Workbench {
         .into_any_element()
     }
 
-    pub(super) fn cycle_live_mode(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn cycle_live_mode(&mut self, cx: &mut Context<Self>) -> bool {
         if self.live.is_none()
             || self.page != Page::Chat
             || self
@@ -825,7 +745,7 @@ impl Workbench {
             if !session.live.current() {
                 return false;
             }
-            self.load_options(cx);
+            self.load_options_and_cycle_mode(cx);
             return true;
         };
         let Phase::Ready(menu) = &state.phase else {
