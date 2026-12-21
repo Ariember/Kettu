@@ -81,7 +81,7 @@ pnpm install
 pnpm dev
 ```
 
-`pnpm dev` starts the Rust and GPUI desktop with local services. Set `KETTU_GPUI_DATA_DIR` to an absolute parent directory to isolate the `Kettu GPUI Dev` profile for each worktree. The host uses the local CLI's existing authentication.
+`pnpm dev` starts the Rust and GPUI desktop with local services. It uses Cargo's incremental dev profile and shares build artifacts with `pnpm dev:gpui`. Use `pnpm preview` to check release performance. Set `KETTU_GPUI_DATA_DIR` to an absolute parent directory to isolate the `Kettu GPUI Dev` profile for each worktree. The host uses the local CLI's existing authentication.
 
 Use `pnpm dev:gpui --demo` for an offline workbench and `pnpm dev:gpui --test-host` for scripted interactions. See the [native desktop guide](./native/desktop/README.md) for live sessions, testing and packaging.
 
@@ -89,7 +89,8 @@ Computer use runs Cua Driver's `cua-driver` program, which is not an npm package
 
 | Command                                        | What it does                                         |
 | ---------------------------------------------- | ---------------------------------------------------- |
-| `pnpm dev` or `pnpm desktop`                   | Run the native release build with local services     |
+| `pnpm dev`                                     | Run the incremental dev build with local services    |
+| `pnpm preview` or `pnpm desktop`               | Run the native release build with local services     |
 | `pnpm test`                                    | Run the core tests                                   |
 | `pnpm lint` / `pnpm typecheck` / `pnpm format` | Lint, type-check and format the code                 |
 | `pnpm build`                                   | Type-check and build the desktop and daemon          |

@@ -14,9 +14,9 @@ The [native workbench](../native/desktop/README.md) includes the sidebar, compos
 | `pnpm dev:gpui --empty --zh`     | Native new-session screen                                      | In-memory preview                    |
 | `pnpm dev:gpui --test-host --zh` | Native client and the TypeScript test host with the fake agent | Temporary test directory             |
 | `pnpm dev:gpui --live --zh`      | Debug client and the local TypeScript agent host               | Persistent GPUI development profile  |
-| `pnpm desktop --zh`              | Release client connected to the local host from this checkout  | Persistent GPUI development profile  |
+| `pnpm dev --zh`                  | Incremental dev build with the local service (`--live`)        | Persistent GPUI development profile  |
+| `pnpm preview` or `pnpm desktop` | Native release client with the local service (`--live`)        | Persistent GPUI development profile  |
 | `pnpm package:gpui`              | Build an unpacked desktop with its own runtime                 | Opens the GPUI profile on connection |
-| `pnpm dev` or `pnpm preview`     | Native release client with the local service (`--live`)        | Persistent GPUI development profile  |
 
 For isolated checkouts in `--live`, set `KETTU_GPUI_DATA_DIR` to a separate absolute parent directory before launch. The local agent CLI still uses its own authentication.
 

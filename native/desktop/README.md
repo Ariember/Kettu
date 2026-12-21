@@ -2,7 +2,7 @@
 
 Develop the native workbench directly on `main`. GPUI draws the window, editor input, conversation, menus, panels and settings. See [desktop releases](../../CONTRIBUTING.md#desktop-releases) for packaging on GitHub Actions.
 
-Use `pnpm desktop --zh` for a [local agent session](../../docs/gpui-desktop.md#local-services) in a separate GPUI profile. Use `pnpm package:gpui` to build a desktop folder that runs outside the checkout. `pnpm dev` and `pnpm preview` also start the native desktop with local services.
+Use `pnpm dev --zh` for a [local agent session](../../docs/gpui-desktop.md#local-services) in a separate GPUI profile. Use `pnpm package:gpui` to build a desktop folder that runs outside the checkout.
 
 ## Run
 
@@ -10,10 +10,10 @@ Use the repository's Node.js and pnpm environment and install [rustup](https://r
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm desktop --zh
+pnpm dev --zh
 ```
 
-`pnpm dev`, `pnpm preview` and `pnpm desktop` launch the release client directly in `--live`. Use `pnpm dev:gpui` for debug builds and isolated scenes. The debug client defaults to `--demo`, and the packaged client defaults to `--local`.
+`pnpm dev` launches the client in `--live` with Cargo's incremental dev profile. The first build compiles dependencies. Later edits reuse the same build cache as `pnpm dev:gpui`, which defaults to `--demo` for isolated scenes. Use `pnpm preview` or `pnpm desktop` to run `--live` with release optimizations. The packaged client defaults to `--local`.
 
 | Flag            | Starting state                                               |
 | --------------- | ------------------------------------------------------------ |
@@ -64,7 +64,7 @@ Serving the page requires explicit confirmation on the hosting computer. Start r
 
 ## Work with a local agent
 
-Install and sign in to the agent's CLI first. From the repository root run `pnpm dev:gpui --live --zh` for Chinese or `pnpm dev:gpui --live --en` for English. The native client starts a local Node process from this checkout. Development launches reuse the adapter build when its inputs are unchanged. Agents appear as detection progresses.
+Install and sign in to the agent's CLI first. From the repository root run `pnpm dev --zh` for Chinese or `pnpm dev --en` for English. The native client starts a local Node process from this checkout. Development launches reuse the adapter build when its inputs are unchanged. Agents appear as detection progresses.
 
 1. Start from a new session to resume recent work from the start list, or open a local folder from **Projects** or the project picker. You can pick a folder while the app detects agents and optionally isolate the session in a Git worktree. The last folder you pick takes precedence over session restore. Pin or group projects from the sidebar menu to organize your workspace. Project pins and session pins are saved separately.
 2. Open the model menu in the composer. Click an agent on the left to preview its models, then select a model to switch agents or press Esc to keep the current one. Lists with more than six models include a search field, where the arrow keys and Enter pick a result. Check the permission mode before sending, or press `Shift+Tab` to cycle non-destructive modes without landing on Full access unexpectedly. The agent can run commands, change files and use your account according to those permissions, and Full access can skip approval prompts.
@@ -90,7 +90,7 @@ Plain-text drafts and manual stashes for established sessions follow the **Resto
 
 ### Desktop services
 
-Start `pnpm desktop` or `pnpm dev:gpui --live` from the repository root. Open **Overview**, **Artifacts**, **Routines**, **Marketplace**, **Bots**, **Remote Desktop**, **Usage** or **Settings** from the sidebar. Inside a local project or session worktree, use the sidebar menu or right-hand panel for **Files**, **Git**, **Diff**, **Terminal**, **Board**, **Artifacts**, **Deck**, **Devices** and **Swarm**. Project tools work before you send a message to an agent.
+Start `pnpm dev` from the repository root. Open **Overview**, **Artifacts**, **Routines**, **Marketplace**, **Bots**, **Remote Desktop**, **Usage** or **Settings** from the sidebar. Inside a local project or session worktree, use the sidebar menu or right-hand panel for **Files**, **Git**, **Diff**, **Terminal**, **Board**, **Artifacts**, **Deck**, **Devices** and **Swarm**. Project tools work before you send a message to an agent.
 
 - **Overview and Tasks** show pending inbox items and active workflow tasks, retaining task drafts per step and round.
 - **Board and Swarm** inspect a session's background processes (logs, output, confirmed stop and an optional floating board, off by default) and live swarm activity.

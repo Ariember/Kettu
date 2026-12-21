@@ -16,7 +16,7 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "dev": "pnpm desktop",
+    "dev": "cd native/desktop && cargo run --locked -- --live",
     "desktop": "cd native/desktop && cargo run --release --locked -- --live",
     "dev:gpui": "cd native/desktop && cargo run --locked --",
     "build:gpui": "cd native/desktop && cargo build --release --locked",
