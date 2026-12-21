@@ -1,17 +1,39 @@
+import { execFile } from 'node:child_process'
 import {
+  chmod,
+  link,
   lstat,
   mkdir,
+  readdir,
   readFile,
   readlink,
   realpath,
   rm,
+  stat,
   symlink,
+  unlink,
   writeFile,
 } from 'node:fs/promises'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import { describe, expect, it } from 'vitest'
-import { FILE_READ_LIMIT, HTML_PREVIEW_LIMIT, isDirectoryReadError } from '@shared/files'
-import { copyName, FilesService } from './files'
+import {
+  FILE_MATCH_CHARS,
+  FILE_READ_LIMIT,
+  HTML_PREVIEW_LIMIT,
+  isDirectoryReadError,
+} from '@shared/files'
+import {
+  copyName,
+  createMacosExtendedAttributesOps,
+  FilesService,
+  parsePreservableMacosXattrs,
+  preserveFileMode,
+  writeAll,
+  type FilesLimits,
+  type InPlaceHandle,
+  type RunSystemCommand,
+} from './files'
 import { createExec, type Exec } from './git/exec'
 import { tempFolder } from './testing/temp'
 
@@ -549,6 +571,59 @@ describe('FilesService ignored entries', () => {
     await rejectsWith(files.listFolder(root, 'dist/a.js'), 'invalid_params')
     await rejectsWith(files.listFolder(root, ''), 'invalid_params')
   })
+
+  it('stats existing in-project files and folders, returns null when missing, and blocks out-of-root escapes (#6769)', async () => {
+    const { root, outside, files } = await setup()
+    const sibling = `${root}-other`
+    await mkdir(sibling, { recursive: true })
+    await writeFile(path.join(outside, 'secret.md'), 'secret')
+    await writeFile(path.join(sibling, 'neighbor.md'), 'neighbor')
+    await write(root, 'docs/报告.md')
+    await write(root, 'docs/报告.docx')
+    await write(root, 'docs/报告.pdf')
+    await symlink(path.join(root, 'docs'), path.join(root, 'docs-link'))
+    await symlink(outside, path.join(root, 'away'))
+    await symlink(path.join(outside, 'secret.md'), path.join(root, 'escape.md'))
+    await symlink(sibling, path.join(root, 'neighbor'))
+
+    expect(await files.stat(root, 'docs/报告.md')).toEqual({
+      kind: 'file',
+      path: 'docs/报告.md',
+    })
+    expect(await files.stat(root, 'docs/报告.docx')).toEqual({
+      kind: 'file',
+      path: 'docs/报告.docx',
+    })
+    expect(await files.stat(root, 'docs/报告.pdf')).toEqual({
+      kind: 'file',
+      path: 'docs/报告.pdf',
+    })
+    expect(await files.stat(root, 'docs')).toEqual({
+      kind: 'folder',
+      path: 'docs',
+    })
+    // Internal symlink folders inside the project remain verifiable.
+    expect(await files.stat(root, 'docs-link/报告.md')).toEqual({
+      kind: 'file',
+      path: 'docs-link/报告.md',
+    })
+    // Missing targets and file-as-directory paths return null cleanly.
+    expect(await files.stat(root, 'docs/不存在.md')).toBeNull()
+    expect(await files.stat(root, 'docs/报告.md/child.md')).toBeNull()
+    // Traversal, absolute paths, empty paths, and external symlinks are rejected.
+    for (const bad of [
+      '',
+      '.',
+      '../outside/secret.md',
+      'docs/../../outside/secret.md',
+      '/etc/passwd',
+      'away/secret.md',
+      'escape.md',
+      'neighbor/neighbor.md',
+    ]) {
+      await rejectsWith(files.stat(root, bad), 'invalid_params')
+    }
+  })
 })
 
 describe('FilesService nested repositories', () => {
@@ -1037,6 +1112,7 @@ describe('FilesService read and write size limits', () => {
       path: 'oversize.html',
       size: HTML_PREVIEW_LIMIT + 1,
       limit: HTML_PREVIEW_LIMIT,
+      version: expect.stringMatching(/^stat:[0-9a-f]{64}$/),
     })
 
     // Non-HTML files remain capped at FILE_READ_LIMIT (1 MB).
@@ -1045,12 +1121,14 @@ describe('FilesService read and write size limits', () => {
       path: 'notes.txt',
       size: FILE_READ_LIMIT + 1,
       limit: FILE_READ_LIMIT,
+      version: expect.stringMatching(/^stat:[0-9a-f]{64}$/),
     })
     expect(await files.read(root, 'backup.html.bak')).toEqual({
       kind: 'too-large',
       path: 'backup.html.bak',
       size: FILE_READ_LIMIT + 1,
       limit: FILE_READ_LIMIT,
+      version: expect.stringMatching(/^stat:[0-9a-f]{64}$/),
     })
 
     // Agent-owned HTML files read through readAllowed follow the same HTML vs non-HTML limits.
@@ -1066,6 +1144,7 @@ describe('FilesService read and write size limits', () => {
       path: path.join(root, 'oversize.html'),
       size: HTML_PREVIEW_LIMIT + 1,
       limit: HTML_PREVIEW_LIMIT,
+      version: expect.stringMatching(/^stat:[0-9a-f]{64}$/),
     })
     expect(
       await files.readAllowed(path.join(root, 'notes.txt'), path.join(root, 'notes.txt')),
@@ -1074,6 +1153,7 @@ describe('FilesService read and write size limits', () => {
       path: path.join(root, 'notes.txt'),
       size: FILE_READ_LIMIT + 1,
       limit: FILE_READ_LIMIT,
+      version: expect.stringMatching(/^stat:[0-9a-f]{64}$/),
     })
 
     // Saving edits on a 2.5 MB HTML file succeeds, while > 10 MB HTML and > 1 MB non-HTML fail.
@@ -1105,6 +1185,7 @@ describe('FilesService read and write size limits', () => {
       path: 'a.txt',
       size: 11,
       limit: 10,
+      version: expect.stringMatching(/^stat:[0-9a-f]{64}$/),
     })
     expect((await files.read(base, 'a.html')).kind).toBe('text')
     expect(await files.read(base, 'b.html')).toEqual({
@@ -1112,6 +1193,7 @@ describe('FilesService read and write size limits', () => {
       path: 'b.html',
       size: 51,
       limit: 50,
+      version: expect.stringMatching(/^stat:[0-9a-f]{64}$/),
     })
   })
 
@@ -1182,5 +1264,1635 @@ describe('FilesService read and write size limits', () => {
       expect(rejected).toHaveLength(1)
       expect(rejected[0]!.reason).toMatchObject({ code: 'conflict' })
     }
+  })
+})
+
+function errno(code: string, syscall = 'fchmod'): NodeJS.ErrnoException {
+  return Object.assign(new Error(`${code}: ${syscall} failed`), { code, syscall })
+}
+
+describe('preserveFileMode', () => {
+  it('skips fchmod on win32 without calling handle.chmod', async () => {
+    let calls = 0
+    await preserveFileMode(
+      {
+        chmod: async () => {
+          calls++
+          throw errno('EPERM')
+        },
+      },
+      0o100644,
+      'win32',
+    )
+    expect(calls).toBe(0)
+  })
+
+  it('ignores unsupported-filesystem fchmod errors on POSIX', async () => {
+    for (const platform of ['linux', 'darwin'] as const) {
+      for (const code of ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EINVAL', 'ENOSYS']) {
+        const seenModes: number[] = []
+        await preserveFileMode(
+          {
+            chmod: async (mode) => {
+              seenModes.push(mode)
+              throw errno(code)
+            },
+          },
+          0o100644,
+          platform,
+        )
+        expect(seenModes).toEqual([0o644])
+      }
+    }
+  })
+
+  it('skips fchmod when mode has no permission bits', async () => {
+    let calls = 0
+    await preserveFileMode(
+      {
+        chmod: async () => {
+          calls++
+        },
+      },
+      0o100000,
+      'linux',
+    )
+    expect(calls).toBe(0)
+  })
+
+  it('rethrows non-permission I/O errors from fchmod on POSIX', async () => {
+    for (const code of ['EIO', 'ENOSPC', 'EBADF', 'EACCES']) {
+      const error = errno(code)
+      await expect(
+        preserveFileMode(
+          {
+            chmod: async () => {
+              throw error
+            },
+          },
+          0o644,
+          'linux',
+        ),
+      ).rejects.toBe(error)
+    }
+    const unexpected = new Error('unexpected chmod failure')
+    await expect(
+      preserveFileMode(
+        {
+          chmod: async () => {
+            throw unexpected
+          },
+        },
+        0o644,
+        'darwin',
+      ),
+    ).rejects.toBe(unexpected)
+  })
+})
+
+describe('FilesService write mode preservation', () => {
+  it('completes saves when fchmod throws EPERM or ENOTSUP without deleting the target or leaking temp files', async () => {
+    const { root } = await setup()
+    const target = path.join(root, 'README.md')
+    await writeFile(target, '# Initial\n')
+
+    for (const code of ['EPERM', 'ENOTSUP']) {
+      let chmodCalls = 0
+      const files = new FilesService({
+        exec: noGit,
+        platform: process.platform === 'win32' ? 'win32' : 'linux',
+        media: async () => null,
+        describeMedia: async () => null,
+        trash: async () => {},
+        chmodHandle: async () => {
+          chmodCalls++
+          throw errno(code)
+        },
+      })
+
+      const before = await files.read(root, 'README.md', true)
+      expect(before.kind).toBe('text')
+      if (before.kind !== 'text') continue
+
+      const nextText = `# Updated after ${code}\n`
+      const written = await files.write(root, 'README.md', nextText, before.version)
+      expect(written.size).toBe(Buffer.byteLength(nextText))
+      expect(await readFile(target, 'utf8')).toBe(nextText)
+      expect(await readdir(root)).toEqual(['README.md'])
+      expect(chmodCalls).toBe(process.platform === 'win32' ? 0 : 1)
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'preserves POSIX permission bits on native filesystems when fchmod succeeds',
+    async () => {
+      const { root, files } = await setup()
+      const script = path.join(root, 'deploy.sh')
+      await writeFile(script, '#!/bin/sh\necho old\n')
+      await chmod(script, 0o755)
+
+      await files.write(root, 'deploy.sh', '#!/bin/sh\necho new\n', null)
+      expect(await readFile(script, 'utf8')).toBe('#!/bin/sh\necho new\n')
+      expect((await stat(script)).mode & 0o777).toBe(0o755)
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'rethrows non-permission fchmod errors and leaves the target intact without temp leftovers',
+    async () => {
+      const { root } = await setup()
+      const target = path.join(root, 'notes.md')
+      await writeFile(target, 'original content\n')
+
+      const ioError = errno('EIO')
+      const files = new FilesService({
+        exec: noGit,
+        platform: 'linux',
+        media: async () => null,
+        describeMedia: async () => null,
+        trash: async () => {},
+        chmodHandle: async () => {
+          throw ioError
+        },
+      })
+
+      await expect(files.write(root, 'notes.md', 'updated content\n', null)).rejects.toBe(ioError)
+      expect(await readFile(target, 'utf8')).toBe('original content\n')
+      expect(await readdir(root)).toEqual(['notes.md'])
+    },
+  )
+})
+
+function wrapRealHandle(handle: InPlaceHandle, overrides: Partial<InPlaceHandle>): InPlaceHandle {
+  return {
+    stat: () => handle.stat(),
+    read: (buffer, offset, length, position) => handle.read(buffer, offset, length, position),
+    write: (buffer, offset, length, position) => handle.write(buffer, offset, length, position),
+    truncate: (len) => handle.truncate(len),
+    sync: () => handle.sync(),
+    ...overrides,
+  }
+}
+
+describe('writeAll', () => {
+  it('loops across short writes from a non-zero startOffset and skips empty payloads', async () => {
+    const writes: Array<{ chunk: string; position: number }> = []
+    const handle = {
+      write: async (buffer: Uint8Array, offset: number, length: number, position: number) => {
+        const take = Math.min(length, 3)
+        writes.push({
+          chunk: Buffer.from(buffer.subarray(offset, offset + take)).toString('utf8'),
+          position,
+        })
+        return { bytesWritten: take }
+      },
+    }
+
+    await writeAll(handle, Buffer.alloc(0), 10)
+    expect(writes).toEqual([])
+
+    await writeAll(handle, Buffer.from('abcdefgh', 'utf8'), 4)
+    expect(writes).toEqual([
+      { chunk: 'abc', position: 4 },
+      { chunk: 'def', position: 7 },
+      { chunk: 'gh', position: 10 },
+    ])
+  })
+
+  it('throws on zero-progress or out-of-range bytesWritten', async () => {
+    for (const bad of [0, -1, Number.NaN, 9]) {
+      await expect(
+        writeAll({ write: async () => ({ bytesWritten: bad }) }, Buffer.from('abcdefgh', 'utf8')),
+      ).rejects.toThrow()
+    }
+  })
+})
+
+describe('FilesService in-place hardlink writes (#7464)', () => {
+  function createInPlaceService(
+    wrapInPlaceHandle: (handle: InPlaceHandle) => InPlaceHandle,
+    limits?: { read?: number },
+  ): FilesService {
+    return new FilesService({
+      exec: noGit,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits,
+      wrapInPlaceHandle,
+    })
+  }
+
+  it('completes chunked short writes (3+3+2) across hardlinks while preserving inode and metadata', async () => {
+    const { root } = await setup()
+    const pathA = path.join(root, 'a.txt')
+    const pathB = path.join(root, 'b.txt')
+    await writeFile(pathA, 'old')
+    await link(pathA, pathB)
+
+    const beforeStatA = await stat(pathA)
+    const beforeStatB = await stat(pathB)
+    expect(beforeStatA.ino).toBe(beforeStatB.ino)
+    expect(beforeStatA.nlink).toBe(2)
+
+    const events: string[] = []
+    const chunksWritten: number[] = []
+    const files = createInPlaceService((raw) =>
+      wrapRealHandle(raw, {
+        write: async (buffer, offset, length, position) => {
+          const result = await raw.write(buffer, offset, Math.min(length, 3), position)
+          chunksWritten.push(result.bytesWritten)
+          events.push(`write:${result.bytesWritten}@${position}`)
+          return result
+        },
+        truncate: async (len) => {
+          events.push(`truncate:${len}`)
+          await raw.truncate(len)
+        },
+        sync: async () => {
+          events.push('sync')
+          await raw.sync()
+        },
+      }),
+    )
+
+    const before = await files.read(root, 'a.txt', true)
+    expect(before.kind).toBe('text')
+    if (before.kind !== 'text') return
+
+    const written = await files.write(root, 'a.txt', 'abcdefgh', before.version)
+
+    expect(chunksWritten).toEqual([3, 3, 2])
+    expect(events).toEqual(['write:3@0', 'write:3@3', 'write:2@6', 'truncate:8', 'sync'])
+    expect(written.size).toBe(8)
+    expect(await readFile(pathA, 'utf8')).toBe('abcdefgh')
+    expect(await readFile(pathB, 'utf8')).toBe('abcdefgh')
+
+    const afterStatA = await stat(pathA)
+    const afterStatB = await stat(pathB)
+    expect(afterStatA.ino).toBe(beforeStatA.ino)
+    expect(afterStatB.ino).toBe(beforeStatA.ino)
+    expect(afterStatA.nlink).toBe(2)
+
+    const readA = await files.read(root, 'a.txt', true)
+    const readB = await files.read(root, 'b.txt', true)
+    expect(readA).toMatchObject({
+      kind: 'text',
+      text: 'abcdefgh',
+      size: written.size,
+      version: written.version,
+    })
+    expect(readB).toMatchObject({
+      kind: 'text',
+      text: 'abcdefgh',
+      size: written.size,
+      version: written.version,
+    })
+  })
+
+  it('truncates old tail cleanly on shorter and empty chunked overwrites across hardlinks', async () => {
+    const { root } = await setup()
+    const pathA = path.join(root, 'a.txt')
+    const pathB = path.join(root, 'b.txt')
+    await writeFile(pathA, 'abcdefgh')
+    await link(pathA, pathB)
+    const originalIno = (await stat(pathA)).ino
+
+    const chunksWritten: number[] = []
+    const files = createInPlaceService((raw) =>
+      wrapRealHandle(raw, {
+        write: async (buffer, offset, length, position) => {
+          const result = await raw.write(buffer, offset, Math.min(length, 1), position)
+          chunksWritten.push(result.bytesWritten)
+          return result
+        },
+      }),
+    )
+
+    const before = await files.read(root, 'a.txt', true)
+    expect(before.kind).toBe('text')
+    if (before.kind !== 'text') return
+
+    const shorter = await files.write(root, 'a.txt', 'xy', before.version)
+    expect(chunksWritten).toEqual([1, 1])
+    expect(shorter.size).toBe(2)
+    expect(await readFile(pathA, 'utf8')).toBe('xy')
+    expect(await readFile(pathB, 'utf8')).toBe('xy')
+    expect((await stat(pathA)).ino).toBe(originalIno)
+    expect((await stat(pathB)).ino).toBe(originalIno)
+
+    const afterShorter = await files.read(root, 'b.txt', true)
+    expect(afterShorter).toMatchObject({
+      kind: 'text',
+      text: 'xy',
+      size: shorter.size,
+      version: shorter.version,
+    })
+
+    const emptied = await files.write(root, 'a.txt', '', shorter.version)
+    expect(emptied.size).toBe(0)
+    expect(await readFile(pathA, 'utf8')).toBe('')
+    expect(await readFile(pathB, 'utf8')).toBe('')
+    expect((await stat(pathA)).ino).toBe(originalIno)
+  })
+
+  it('rejects zero-progress writes and keeps or restores original content across hardlinks', async () => {
+    const { root } = await setup()
+    const pathA = path.join(root, 'zero-a.txt')
+    const pathB = path.join(root, 'zero-b.txt')
+    await writeFile(pathA, 'original-data')
+    await link(pathA, pathB)
+    const originalIno = (await stat(pathA)).ino
+
+    // Permanent zero-progress from the first write: original bytes are never pre-truncated.
+    const permanentZero = createInPlaceService((raw) =>
+      wrapRealHandle(raw, {
+        write: async () => ({ bytesWritten: 0 }),
+      }),
+    )
+    const before = await permanentZero.read(root, 'zero-a.txt', true)
+    expect(before.kind).toBe('text')
+    if (before.kind !== 'text') return
+
+    await expect(
+      permanentZero.write(root, 'zero-a.txt', 'abcdefgh', before.version),
+    ).rejects.toThrow(/no progress/i)
+    expect(await readFile(pathA, 'utf8')).toBe('original-data')
+    expect(await readFile(pathB, 'utf8')).toBe('original-data')
+    expect((await stat(pathA)).ino).toBe(originalIno)
+    expect((await stat(pathB)).ino).toBe(originalIno)
+
+    // Partial write (3 bytes) followed by a one-shot zero-progress call: rollback restores original.
+    let call = 0
+    const partialThenZero = createInPlaceService((raw) =>
+      wrapRealHandle(raw, {
+        write: async (buffer, offset, length, position) => {
+          call++
+          if (call === 2) return { bytesWritten: 0 }
+          return raw.write(buffer, offset, Math.min(length, 3), position)
+        },
+      }),
+    )
+
+    await expect(
+      partialThenZero.write(root, 'zero-a.txt', 'abcdefgh', before.version),
+    ).rejects.toThrow(/no progress/i)
+    expect(await readFile(pathA, 'utf8')).toBe('original-data')
+    expect(await readFile(pathB, 'utf8')).toBe('original-data')
+    expect((await stat(pathA)).ino).toBe(originalIno)
+    expect(await partialThenZero.read(root, 'zero-b.txt', true)).toMatchObject({
+      kind: 'text',
+      text: 'original-data',
+      version: before.version,
+    })
+  })
+
+  it('restores original content across hardlinks on mid-write failure without masking the save error', async () => {
+    const { root } = await setup()
+    const pathA = path.join(root, 'fail-a.txt')
+    const pathB = path.join(root, 'fail-b.txt')
+    await writeFile(pathA, 'original-content')
+    await link(pathA, pathB)
+    const originalIno = (await stat(pathA)).ino
+
+    const ioError = errno('EIO', 'write')
+    let failOnSecondWrite = true
+    let writeCalls = 0
+    const files = createInPlaceService((raw) =>
+      wrapRealHandle(raw, {
+        write: async (buffer, offset, length, position) => {
+          writeCalls++
+          if (failOnSecondWrite && writeCalls === 2) throw ioError
+          return raw.write(buffer, offset, Math.min(length, 3), position)
+        },
+      }),
+    )
+
+    const before = await files.read(root, 'fail-a.txt', true)
+    expect(before.kind).toBe('text')
+    if (before.kind !== 'text') return
+
+    await expect(files.write(root, 'fail-a.txt', 'abcdefgh', before.version)).rejects.toBe(ioError)
+    expect(await readFile(pathA, 'utf8')).toBe('original-content')
+    expect(await readFile(pathB, 'utf8')).toBe('original-content')
+    expect((await stat(pathA)).ino).toBe(originalIno)
+    expect((await stat(pathB)).ino).toBe(originalIno)
+
+    // Retrying with the original version succeeds once the transient fault clears.
+    failOnSecondWrite = false
+    const retried = await files.write(root, 'fail-a.txt', 'abcdefgh', before.version)
+    expect(retried.size).toBe(8)
+    expect(await readFile(pathA, 'utf8')).toBe('abcdefgh')
+    expect(await readFile(pathB, 'utf8')).toBe('abcdefgh')
+
+    // When rollback also fails, the original save error is still rethrown instead of masked.
+    const saveError = errno('ENOSPC', 'write')
+    const rollbackError = errno('EIO', 'write')
+    let failCalls = 0
+    const persistentFault = createInPlaceService((raw) =>
+      wrapRealHandle(raw, {
+        write: async (buffer, offset, length, position) => {
+          failCalls++
+          if (failCalls === 1) return raw.write(buffer, offset, Math.min(length, 3), position)
+          if (failCalls === 2) throw saveError
+          throw rollbackError
+        },
+      }),
+    )
+    await expect(
+      persistentFault.write(root, 'fail-a.txt', '12345678', retried.version),
+    ).rejects.toBe(saveError)
+  })
+
+  it('rolls back shorter, longer, and empty-origin overwrites when sync or write fails', async () => {
+    const { root } = await setup()
+
+    // 1. Shorter overwrite failing on sync after truncate(2) restores full 8-byte original.
+    const shortA = path.join(root, 'sync-short-a.txt')
+    const shortB = path.join(root, 'sync-short-b.txt')
+    await writeFile(shortA, 'abcdefgh')
+    await link(shortA, shortB)
+
+    const syncError = errno('EIO', 'fsync')
+    let failedSyncOnce = false
+    const syncFaultFiles = createInPlaceService((raw) =>
+      wrapRealHandle(raw, {
+        sync: async () => {
+          if (!failedSyncOnce) {
+            failedSyncOnce = true
+            throw syncError
+          }
+          await raw.sync()
+        },
+      }),
+    )
+    await expect(syncFaultFiles.write(root, 'sync-short-a.txt', 'xy', null)).rejects.toBe(syncError)
+    expect(await readFile(shortA, 'utf8')).toBe('abcdefgh')
+    expect(await readFile(shortB, 'utf8')).toBe('abcdefgh')
+
+    // 2. Growing overwrite failing on sync restores original shorter content and trims excess bytes.
+    const growA = path.join(root, 'sync-grow-a.txt')
+    const growB = path.join(root, 'sync-grow-b.txt')
+    await writeFile(growA, 'tiny')
+    await link(growA, growB)
+    failedSyncOnce = false
+    await expect(
+      syncFaultFiles.write(root, 'sync-grow-a.txt', 'much-longer-payload', null),
+    ).rejects.toBe(syncError)
+    expect(await readFile(growA, 'utf8')).toBe('tiny')
+    expect(await readFile(growB, 'utf8')).toBe('tiny')
+
+    // 3. Truncate failure after partial/shorter write still restores original content without needing truncate.
+    const truncA = path.join(root, 'trunc-a.txt')
+    const truncB = path.join(root, 'trunc-b.txt')
+    await writeFile(truncA, 'abcdefgh')
+    await link(truncA, truncB)
+    const truncateErr = errno('EIO', 'ftruncate')
+    const truncateFault = createInPlaceService((raw) =>
+      wrapRealHandle(raw, {
+        truncate: async () => {
+          throw truncateErr
+        },
+      }),
+    )
+    await expect(truncateFault.write(root, 'trunc-a.txt', 'xy', null)).rejects.toBe(truncateErr)
+    expect(await readFile(truncA, 'utf8')).toBe('abcdefgh')
+    expect(await readFile(truncB, 'utf8')).toBe('abcdefgh')
+
+    // 4. Empty file failing mid-write rolls back cleanly to 0 bytes.
+    const emptyA = path.join(root, 'empty-a.txt')
+    const emptyB = path.join(root, 'empty-b.txt')
+    await writeFile(emptyA, '')
+    await link(emptyA, emptyB)
+    const writeErr = errno('EIO', 'write')
+    let calls = 0
+    const midWriteFault = createInPlaceService((raw) =>
+      wrapRealHandle(raw, {
+        write: async (buffer, offset, length, position) => {
+          calls++
+          if (calls === 2) throw writeErr
+          return raw.write(buffer, offset, Math.min(length, 3), position)
+        },
+      }),
+    )
+    await expect(midWriteFault.write(root, 'empty-a.txt', 'abcdefgh', null)).rejects.toBe(writeErr)
+    expect(await readFile(emptyA, 'utf8')).toBe('')
+    expect(await readFile(emptyB, 'utf8')).toBe('')
+
+    // 5. Post-sync on-disk size mismatch fails and rolls back instead of returning assumed metadata.
+    const mismatchA = path.join(root, 'mismatch-a.txt')
+    const mismatchB = path.join(root, 'mismatch-b.txt')
+    await writeFile(mismatchA, 'original')
+    await link(mismatchA, mismatchB)
+    let statCalls = 0
+    const mismatchFault = createInPlaceService((raw) =>
+      wrapRealHandle(raw, {
+        stat: async () => {
+          statCalls++
+          const info = await raw.stat()
+          // 1st stat captures backup; 2nd stat verifies synced size.
+          if (statCalls === 2) return { size: 3 }
+          return info
+        },
+      }),
+    )
+    await expect(mismatchFault.write(root, 'mismatch-a.txt', 'abcdefgh', null)).rejects.toThrow(
+      /size mismatch/i,
+    )
+    expect(await readFile(mismatchA, 'utf8')).toBe('original')
+    expect(await readFile(mismatchB, 'utf8')).toBe('original')
+  })
+
+  it('bounds backup memory when overwriting an oversized file and still restores mid-write failures', async () => {
+    const { root } = await setup()
+    const bigA = path.join(root, 'big-a.txt')
+    const bigB = path.join(root, 'big-b.txt')
+    const original = '0123456789abcdefghijklmnopqrstuvwxyzABCD'
+    await writeFile(bigA, original)
+    await link(bigA, bigB)
+
+    const ioError = errno('EIO', 'write')
+    let readBytesTotal = 0
+    let writeCalls = 0
+    const files = createInPlaceService(
+      (raw) =>
+        wrapRealHandle(raw, {
+          read: async (buffer, offset, length, position) => {
+            const result = await raw.read(buffer, offset, length, position)
+            readBytesTotal += result.bytesRead
+            return result
+          },
+          write: async (buffer, offset, length, position) => {
+            writeCalls++
+            if (writeCalls === 2) throw ioError
+            return raw.write(buffer, offset, Math.min(length, 3), position)
+          },
+        }),
+      { read: 16 },
+    )
+
+    await expect(files.write(root, 'big-a.txt', 'abcdefgh', null)).rejects.toBe(ioError)
+    // Only the 8-byte overwritten prefix was buffered, never the full 40-byte file.
+    expect(readBytesTotal).toBe(8)
+    expect(await readFile(bigA, 'utf8')).toBe(original)
+    expect(await readFile(bigB, 'utf8')).toBe(original)
+  })
+})
+
+const execFileAsync = promisify(execFile)
+
+// Authentic binary plist encoding `["Red\n6"]` as stored by Finder in `com.apple.metadata:_kMDItemUserTags`.
+const FINDER_RED_TAG_PLIST = Buffer.from([
+  0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xa1, 0x01, 0x55, 0x52, 0x65, 0x64, 0x0a, 0x36,
+  0x08, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x10,
+])
+
+const FINDER_RED_INFO = Buffer.from([
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+])
+
+async function writeXattrHex(filePath: string, name: string, value: Buffer): Promise<void> {
+  await execFileAsync('/usr/bin/xattr', ['-wx', '--', name, value.toString('hex'), filePath], {
+    encoding: 'utf8',
+  })
+}
+
+async function readXattrBytes(filePath: string, name: string): Promise<Buffer> {
+  const { stdout } = await execFileAsync('/usr/bin/xattr', ['-px', '--', name, filePath], {
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  })
+  return Buffer.from(stdout.replace(/\s+/g, ''), 'hex')
+}
+
+async function listXattrs(filePath: string): Promise<string[]> {
+  const { stdout } = await execFileAsync('/usr/bin/xattr', ['-s', '--', filePath], {
+    encoding: 'utf8',
+  })
+  return stdout
+    .split('\n')
+    .map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
+    .filter((line) => line !== '')
+}
+
+describe('macOS extended attribute helpers (#7468)', () => {
+  it('parses preservable xattr names while skipping empty lines and kernel provenance', () => {
+    expect(parsePreservableMacosXattrs('')).toEqual([])
+    expect(parsePreservableMacosXattrs('com.apple.provenance\n')).toEqual([])
+    expect(
+      parsePreservableMacosXattrs(
+        [
+          'com.apple.provenance',
+          'com.apple.metadata:_kMDItemUserTags',
+          'com.apple.ResourceFork',
+          'com.apple.FinderInfo',
+          '-leading-dash',
+          'user.keep trailing ',
+          '',
+        ].join('\n'),
+      ),
+    ).toEqual([
+      'com.apple.metadata:_kMDItemUserTags',
+      'com.apple.ResourceFork',
+      'com.apple.FinderInfo',
+      '-leading-dash',
+      'user.keep trailing ',
+    ])
+  })
+
+  it('invokes /usr/bin/xattr and /bin/cp with LC_ALL=C and -- path guard, ignoring unsupported volumes and failing closed on errors', async () => {
+    const calls: Array<{ file: string; args: readonly string[]; lcAll: string | undefined }> = []
+    let nextOutput: { stdout: string; stderr: string } = {
+      stdout: 'com.apple.provenance\n',
+      stderr: '',
+    }
+    let nextError: Error | null = null
+
+    const runner: RunSystemCommand = async (file, args, options) => {
+      calls.push({ file, args, lcAll: options.env.LC_ALL })
+      if (nextError) {
+        const err = nextError
+        nextError = null
+        throw err
+      }
+      return nextOutput
+    }
+
+    const ops = createMacosExtendedAttributesOps(runner)
+
+    // Only com.apple.provenance => fast path returns false.
+    expect(await ops.hasExtendedAttributes('/tmp/-file.txt')).toBe(false)
+    expect(calls.at(-1)).toEqual({
+      file: '/usr/bin/xattr',
+      args: ['-s', '--', '/tmp/-file.txt'],
+      lcAll: 'C',
+    })
+
+    // User tag present => returns true.
+    nextOutput = {
+      stdout: 'com.apple.provenance\ncom.apple.metadata:_kMDItemUserTags\n',
+      stderr: '',
+    }
+    expect(await ops.hasExtendedAttributes('/tmp/tagged.txt')).toBe(true)
+
+    // Unsupported filesystem errors => returns false cleanly so saves still succeed on NFS/FUSE.
+    for (const unsupported of [
+      errno('ENOTSUP', 'listxattr'),
+      errno('EOPNOTSUPP', 'listxattr'),
+      errno('ENOSYS', 'listxattr'),
+      Object.assign(new Error('Command failed'), {
+        stderr: "xattr: [Errno 45] Operation not supported: '/mnt/file.txt'\n",
+      }),
+      Object.assign(new Error('Command failed'), {
+        stderr: "xattr: [Errno 78] Function not implemented: '/mnt/file.txt'\n",
+      }),
+    ]) {
+      nextError = unsupported
+      expect(await ops.hasExtendedAttributes('/mnt/file.txt')).toBe(false)
+    }
+
+    // Real inspection failures (e.g. EACCES or non-empty stderr) propagate fail-closed.
+    nextError = Object.assign(new Error('Command failed'), {
+      stderr: "xattr: [Errno 13] Permission denied: '/tmp/secret.txt'\n",
+    })
+    await expect(ops.hasExtendedAttributes('/tmp/secret.txt')).rejects.toThrow(/Permission denied/)
+
+    nextOutput = { stdout: '', stderr: 'xattr: unexpected warning\n' }
+    await expect(ops.hasExtendedAttributes('/tmp/warn.txt')).rejects.toThrow(/unexpected warning/)
+
+    // copyExtendedAttributes succeeds when /bin/cp exits cleanly with empty stderr.
+    nextOutput = { stdout: '', stderr: '' }
+    await ops.copyExtendedAttributes('/tmp/-src.txt', '/tmp/.tmp.kettu-tmp')
+    expect(calls.at(-1)).toEqual({
+      file: '/bin/cp',
+      args: ['--', '/tmp/-src.txt', '/tmp/.tmp.kettu-tmp'],
+      lcAll: 'C',
+    })
+
+    // Any stderr warning from /bin/cp (even exit code 0) fails closed.
+    nextOutput = {
+      stdout: '',
+      stderr:
+        'cp: /tmp/src.txt: could not copy extended attributes to /tmp/dst.txt: No space left\n',
+    }
+    await expect(ops.copyExtendedAttributes('/tmp/src.txt', '/tmp/dst.txt')).rejects.toThrow(
+      /could not copy extended attributes/,
+    )
+
+    // Non-zero exit from /bin/cp fails closed.
+    nextError = Object.assign(new Error('Command failed'), {
+      stderr: 'cp: /tmp/src.txt: Input/output error\n',
+    })
+    await expect(ops.copyExtendedAttributes('/tmp/src.txt', '/tmp/dst.txt')).rejects.toThrow(
+      /Input\/output error/,
+    )
+  })
+
+  it('never invokes macOS xattr hooks on non-darwin platforms', async () => {
+    const { root } = await setup()
+    const target = path.join(root, 'sample.txt')
+    await writeFile(target, 'before')
+
+    let nonDarwinCalls = 0
+    const nonDarwinPlatform = process.platform === 'win32' ? 'win32' : 'linux'
+    const nonDarwinFiles = new FilesService({
+      exec: noGit,
+      platform: nonDarwinPlatform,
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      macosExtendedAttributes: {
+        hasExtendedAttributes: async () => {
+          nonDarwinCalls++
+          return true
+        },
+        copyExtendedAttributes: async () => {
+          nonDarwinCalls++
+        },
+      },
+    })
+    await nonDarwinFiles.write(root, 'sample.txt', `after-${nonDarwinPlatform}`, null)
+    expect(await readFile(target, 'utf8')).toBe(`after-${nonDarwinPlatform}`)
+    expect(nonDarwinCalls).toBe(0)
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'skips xattr copy on darwin fast path and aborts before rename if xattr migration fails or swaps temp inode',
+    async () => {
+      const { root } = await setup()
+      const target = path.join(root, 'sample.txt')
+      await writeFile(target, 'before')
+
+      // On darwin, when hasExtendedAttributes returns false, copyExtendedAttributes is skipped.
+      let copyCalls = 0
+      const fastPathFiles = new FilesService({
+        exec: noGit,
+        platform: 'darwin',
+        media: async () => null,
+        describeMedia: async () => null,
+        trash: async () => {},
+        macosExtendedAttributes: {
+          hasExtendedAttributes: async () => false,
+          copyExtendedAttributes: async () => {
+            copyCalls++
+          },
+        },
+      })
+      await fastPathFiles.write(root, 'sample.txt', 'fast-after', null)
+      expect(copyCalls).toBe(0)
+      expect(await readFile(target, 'utf8')).toBe('fast-after')
+
+      await writeFile(target, 'before')
+
+      // On darwin, copy failure aborts before rename, leaves target intact, and cleans temp file.
+      const failingCopyFiles = new FilesService({
+        exec: noGit,
+        platform: 'darwin',
+        media: async () => null,
+        describeMedia: async () => null,
+        trash: async () => {},
+        macosExtendedAttributes: {
+          hasExtendedAttributes: async () => true,
+          copyExtendedAttributes: async () => {
+            throw new Error('simulated xattr copy failure')
+          },
+        },
+      })
+      await expect(failingCopyFiles.write(root, 'sample.txt', 'after', null)).rejects.toThrow(
+        /simulated xattr copy failure/,
+      )
+      expect(await readFile(target, 'utf8')).toBe('before')
+      expect(await readdir(root)).toEqual(['sample.txt'])
+
+      // On darwin, if copy swaps tempPath to a different inode, replace aborts cleanly before rename.
+      const inodeSwapFiles = new FilesService({
+        exec: noGit,
+        platform: 'darwin',
+        media: async () => null,
+        describeMedia: async () => null,
+        trash: async () => {},
+        macosExtendedAttributes: {
+          hasExtendedAttributes: async () => true,
+          copyExtendedAttributes: async (_sourcePath, tempPath) => {
+            await unlink(tempPath)
+            await writeFile(tempPath, 'swapped-inode')
+          },
+        },
+      })
+      await expect(inodeSwapFiles.write(root, 'sample.txt', 'after', null)).rejects.toThrow(
+        /identity changed/i,
+      )
+      expect(await readFile(target, 'utf8')).toBe('before')
+      expect(await readdir(root)).toEqual(['sample.txt'])
+    },
+  )
+})
+
+describe.skipIf(process.platform !== 'darwin')(
+  'FilesService macOS extended attribute preservation (#7468)',
+  () => {
+    it('preserves Finder tags, ResourceFork, FinderInfo, empty xattrs, and mode byte-for-byte on regular file saves', async () => {
+      const { root, files } = await setup()
+      const filePath = path.join(root, 'sample.txt')
+      await writeFile(filePath, 'before')
+      await chmod(filePath, 0o640)
+
+      const resourceFork = Buffer.from('sample-data', 'utf8')
+      await writeXattrHex(filePath, 'com.apple.metadata:_kMDItemUserTags', FINDER_RED_TAG_PLIST)
+      await writeXattrHex(filePath, 'com.apple.ResourceFork', resourceFork)
+      await writeXattrHex(filePath, 'com.apple.FinderInfo', FINDER_RED_INFO)
+      await writeXattrHex(filePath, 'user.empty', Buffer.alloc(0))
+
+      const initial = await files.read(root, 'sample.txt', true)
+      expect(initial.kind).toBe('text')
+      if (initial.kind !== 'text') return
+
+      // 1. Standard save: 'before' -> 'after'
+      const afterSave = await files.write(root, 'sample.txt', 'after', initial.version)
+      expect(afterSave.size).toBe(5)
+      expect(await readFile(filePath, 'utf8')).toBe('after')
+      expect((await stat(filePath)).mode & 0o777).toBe(0o640)
+      expect(await readXattrBytes(filePath, 'com.apple.metadata:_kMDItemUserTags')).toEqual(
+        FINDER_RED_TAG_PLIST,
+      )
+      expect(await readXattrBytes(filePath, 'com.apple.ResourceFork')).toEqual(resourceFork)
+      expect(await readXattrBytes(filePath, 'com.apple.FinderInfo')).toEqual(FINDER_RED_INFO)
+      expect(await listXattrs(filePath)).toContain('user.empty')
+      expect(await readXattrBytes(filePath, 'user.empty')).toEqual(Buffer.alloc(0))
+      expect(await readdir(root)).toEqual(['sample.txt'])
+
+      // 2. Shrink to empty and grow back with multi-byte UTF-8: all xattrs survive every save.
+      const emptySave = await files.write(root, 'sample.txt', '', afterSave.version)
+      expect(emptySave.size).toBe(0)
+      expect(await readFile(filePath, 'utf8')).toBe('')
+      expect(await readXattrBytes(filePath, 'com.apple.metadata:_kMDItemUserTags')).toEqual(
+        FINDER_RED_TAG_PLIST,
+      )
+      expect(await readXattrBytes(filePath, 'com.apple.ResourceFork')).toEqual(resourceFork)
+
+      const utf8Text = '中文内容 🎉\n'
+      const utf8Save = await files.write(root, 'sample.txt', utf8Text, emptySave.version)
+      expect(utf8Save.size).toBe(Buffer.byteLength(utf8Text, 'utf8'))
+      expect(await readFile(filePath, 'utf8')).toBe(utf8Text)
+      expect(await readXattrBytes(filePath, 'com.apple.metadata:_kMDItemUserTags')).toEqual(
+        FINDER_RED_TAG_PLIST,
+      )
+      expect(await readXattrBytes(filePath, 'com.apple.ResourceFork')).toEqual(resourceFork)
+      expect(await readXattrBytes(filePath, 'com.apple.FinderInfo')).toEqual(FINDER_RED_INFO)
+      expect((await stat(filePath)).mode & 0o777).toBe(0o640)
+      expect(await readdir(root)).toEqual(['sample.txt'])
+    })
+
+    it('preserves large (>1 MiB) binary ResourceForks without hitting ARG_MAX limits', async () => {
+      const { root, files } = await setup()
+      const filePath = path.join(root, 'large-rsrc.txt')
+      await writeFile(filePath, 'before')
+
+      const largeFork = Buffer.alloc(1_200_000)
+      for (let i = 0; i < largeFork.length; i++) largeFork[i] = i & 0xff
+      await writeXattrHex(filePath, 'com.apple.metadata:_kMDItemUserTags', FINDER_RED_TAG_PLIST)
+      await writeFile(path.join(filePath, '..namedfork', 'rsrc'), largeFork)
+
+      const before = await files.read(root, 'large-rsrc.txt', true)
+      expect(before.kind).toBe('text')
+      if (before.kind !== 'text') return
+
+      await files.write(root, 'large-rsrc.txt', 'after', before.version)
+      expect(await readFile(filePath, 'utf8')).toBe('after')
+      expect(await readXattrBytes(filePath, 'com.apple.metadata:_kMDItemUserTags')).toEqual(
+        FINDER_RED_TAG_PLIST,
+      )
+      const preservedFork = await readFile(path.join(filePath, '..namedfork', 'rsrc'))
+      expect(preservedFork.equals(largeFork)).toBe(true)
+      expect(await readdir(root)).toEqual(['large-rsrc.txt'])
+    })
+
+    it('preserves xattrs and read-only mode (0o444) on files with spaces, leading dash, and Unicode names', async () => {
+      const { root, files } = await setup()
+      const name = '-标签 文件.txt'
+      const filePath = path.join(root, name)
+      await writeFile(filePath, 'before')
+      const resourceFork = Buffer.from('sample-data', 'utf8')
+      await writeXattrHex(filePath, 'com.apple.metadata:_kMDItemUserTags', FINDER_RED_TAG_PLIST)
+      await writeXattrHex(filePath, 'com.apple.ResourceFork', resourceFork)
+      await chmod(filePath, 0o444)
+
+      try {
+        const before = await files.read(root, name, true)
+        expect(before.kind).toBe('text')
+        if (before.kind !== 'text') return
+
+        await files.write(root, name, 'after', before.version)
+        expect(await readFile(filePath, 'utf8')).toBe('after')
+        expect((await stat(filePath)).mode & 0o777).toBe(0o444)
+        expect(await readXattrBytes(filePath, 'com.apple.metadata:_kMDItemUserTags')).toEqual(
+          FINDER_RED_TAG_PLIST,
+        )
+        expect(await readXattrBytes(filePath, 'com.apple.ResourceFork')).toEqual(resourceFork)
+        expect(await readdir(root)).toEqual([name])
+      } finally {
+        await chmod(filePath, 0o644).catch(() => {})
+      }
+    })
+
+    it('preserves Finder tags and ResourceFork through the hard-linked writeInPlace path', async () => {
+      const { root, files } = await setup()
+      const pathA = path.join(root, 'linked-a.txt')
+      const pathB = path.join(root, 'linked-b.txt')
+      await writeFile(pathA, 'before')
+      await link(pathA, pathB)
+      const originalIno = (await stat(pathA)).ino
+
+      const resourceFork = Buffer.from('sample-data', 'utf8')
+      await writeXattrHex(pathA, 'com.apple.metadata:_kMDItemUserTags', FINDER_RED_TAG_PLIST)
+      await writeXattrHex(pathA, 'com.apple.ResourceFork', resourceFork)
+
+      const before = await files.read(root, 'linked-a.txt', true)
+      expect(before.kind).toBe('text')
+      if (before.kind !== 'text') return
+
+      await files.write(root, 'linked-a.txt', 'after', before.version)
+      expect(await readFile(pathA, 'utf8')).toBe('after')
+      expect(await readFile(pathB, 'utf8')).toBe('after')
+      expect((await stat(pathA)).ino).toBe(originalIno)
+      expect((await stat(pathB)).ino).toBe(originalIno)
+      for (const p of [pathA, pathB]) {
+        expect(await readXattrBytes(p, 'com.apple.metadata:_kMDItemUserTags')).toEqual(
+          FINDER_RED_TAG_PLIST,
+        )
+        expect(await readXattrBytes(p, 'com.apple.ResourceFork')).toEqual(resourceFork)
+      }
+    })
+
+    it('saves normal files without user xattrs cleanly and preserves mode (0o640)', async () => {
+      const { root, files } = await setup()
+      const filePath = path.join(root, 'plain.txt')
+      await writeFile(filePath, 'before')
+      await chmod(filePath, 0o640)
+
+      const before = await files.read(root, 'plain.txt', true)
+      expect(before.kind).toBe('text')
+      if (before.kind !== 'text') return
+
+      await files.write(root, 'plain.txt', 'after', before.version)
+      expect(await readFile(filePath, 'utf8')).toBe('after')
+      expect((await stat(filePath)).mode & 0o777).toBe(0o640)
+      expect(await readdir(root)).toEqual(['plain.txt'])
+    })
+
+    it('keeps original content and real xattrs intact if preserving xattrs fails before rename', async () => {
+      const { root } = await setup()
+      const filePath = path.join(root, 'protected.txt')
+      await writeFile(filePath, 'before')
+      const resourceFork = Buffer.from('sample-data', 'utf8')
+      await writeXattrHex(filePath, 'com.apple.metadata:_kMDItemUserTags', FINDER_RED_TAG_PLIST)
+      await writeXattrHex(filePath, 'com.apple.ResourceFork', resourceFork)
+
+      const realOps = createMacosExtendedAttributesOps()
+      const files = new FilesService({
+        exec: noGit,
+        platform: 'darwin',
+        media: async () => null,
+        describeMedia: async () => null,
+        trash: async () => {},
+        macosExtendedAttributes: {
+          hasExtendedAttributes: (sourcePath) => realOps.hasExtendedAttributes(sourcePath),
+          copyExtendedAttributes: async () => {
+            throw new Error('disk full while copying xattrs')
+          },
+        },
+      })
+
+      await expect(files.write(root, 'protected.txt', 'after', null)).rejects.toThrow(
+        /disk full while copying xattrs/,
+      )
+      expect(await readFile(filePath, 'utf8')).toBe('before')
+      expect(await readXattrBytes(filePath, 'com.apple.metadata:_kMDItemUserTags')).toEqual(
+        FINDER_RED_TAG_PLIST,
+      )
+      expect(await readXattrBytes(filePath, 'com.apple.ResourceFork')).toEqual(resourceFork)
+      expect(await readdir(root)).toEqual(['protected.txt'])
+    })
+  },
+)
+
+describe('FilesService atomic batch copy, move, and rename validation (#7267)', () => {
+  const canEnforcePosixPermissions =
+    process.platform !== 'win32' && (typeof process.getuid !== 'function' || process.getuid() !== 0)
+
+  it('pre-validates all copy sources before mutating disk when target is inside a later directory', async () => {
+    const { root, files } = await setup()
+    await mkdir(path.join(root, 'left'))
+    await writeFile(path.join(root, 'left/a.txt'), 'a')
+    await mkdir(path.join(root, 'z/inside'), { recursive: true })
+    await writeFile(path.join(root, 'z/inside/sub.txt'), 'sub')
+
+    await rejectsWith(files.copy(root, ['left', 'z'], 'z/inside'), 'invalid_params')
+    expect(await exists(path.join(root, 'z/inside/left'))).toBe(false)
+    expect(await readdir(path.join(root, 'z/inside'))).toEqual(['sub.txt'])
+
+    // Retrying the same invalid paste must still leave zero partial or duplicate copies.
+    await rejectsWith(files.copy(root, ['left', 'z'], 'z/inside'), 'invalid_params')
+    expect(await exists(path.join(root, 'z/inside/left'))).toBe(false)
+    expect(await exists(path.join(root, 'z/inside/left copy'))).toBe(false)
+    expect(await readdir(path.join(root, 'z/inside'))).toEqual(['sub.txt'])
+
+    // Copying the same selection into an independent empty directory succeeds cleanly.
+    await mkdir(path.join(root, 'dest'))
+    expect(await files.copy(root, ['left', 'z'], 'dest')).toEqual(['dest/left', 'dest/z'])
+    expect(await readFile(path.join(root, 'dest/left/a.txt'), 'utf8')).toBe('a')
+    expect(await readFile(path.join(root, 'dest/z/inside/sub.txt'), 'utf8')).toBe('sub')
+  })
+
+  it('rejects batch copy atomically for symlink self-containment, missing paths, .git, and escaping symlinks', async () => {
+    const { root, outside, files } = await setup()
+    await mkdir(path.join(root, 'left'))
+    await writeFile(path.join(root, 'left/a.txt'), 'a')
+    await mkdir(path.join(root, 'z/inside'), { recursive: true })
+    await mkdir(path.join(root, 'dest'))
+    await mkdir(path.join(root, '.git'))
+    await writeFile(path.join(root, '.git/HEAD'), 'ref: refs/heads/main\n')
+    await writeFile(path.join(outside, 'secret.txt'), 'secret')
+    await symlink(path.join(root, 'z'), path.join(root, 'alias'))
+    await symlink(outside, path.join(root, 'away'))
+
+    await rejectsWith(files.copy(root, ['left', 'z'], 'alias/inside'), 'invalid_params')
+    expect(await exists(path.join(root, 'z/inside/left'))).toBe(false)
+
+    await rejectsWith(files.copy(root, ['left', 'missing'], 'dest'), 'not_found')
+    await rejectsWith(files.copy(root, ['left', '.git/HEAD'], 'dest'), 'invalid_params')
+    await rejectsWith(files.copy(root, ['left', '../outside'], 'dest'), 'invalid_params')
+    await rejectsWith(files.copy(root, ['left', 'away/secret.txt'], 'dest'), 'invalid_params')
+    await rejectsWith(files.copy(root, ['left', 'left/a.txt/child'], 'dest'), 'invalid_params')
+    expect(await readdir(path.join(root, 'dest'))).toEqual([])
+  })
+
+  it.runIf(process.platform === 'darwin')(
+    'rejects batch copy atomically across case-variant directory names on macOS',
+    async () => {
+      const { root, files } = await setup()
+      await mkdir(path.join(root, 'left'))
+      await writeFile(path.join(root, 'left/a.txt'), 'a')
+      await mkdir(path.join(root, 'z/inside'), { recursive: true })
+
+      // Verify the temp volume is case-insensitive before asserting case-variant detection.
+      const caseInsensitive = await exists(path.join(root, 'Z'))
+      if (!caseInsensitive) return
+
+      await rejectsWith(files.copy(root, ['left', 'Z'], 'z/inside'), 'invalid_params')
+      expect(await exists(path.join(root, 'z/inside/left'))).toBe(false)
+    },
+  )
+
+  it('reserves unique names for duplicate basenames and copies dangling symlinks verbatim in a batch', async () => {
+    const { root, files } = await setup()
+    await mkdir(path.join(root, 'a'))
+    await mkdir(path.join(root, 'b'))
+    await mkdir(path.join(root, 'dest'))
+    await writeFile(path.join(root, 'a/same.txt'), 'one')
+    await writeFile(path.join(root, 'b/same.txt'), 'two')
+    await symlink('nowhere.txt', path.join(root, 'dangling'))
+
+    expect(await files.copy(root, ['a/same.txt', 'b/same.txt', 'dangling'], 'dest')).toEqual([
+      'dest/same.txt',
+      'dest/same copy.txt',
+      'dest/dangling',
+    ])
+    expect(await readFile(path.join(root, 'dest/same.txt'), 'utf8')).toBe('one')
+    expect(await readFile(path.join(root, 'dest/same copy.txt'), 'utf8')).toBe('two')
+    expect(await readlink(path.join(root, 'dest/dangling'))).toBe('nowhere.txt')
+  })
+
+  it.runIf(canEnforcePosixPermissions)(
+    'pre-checks POSIX permissions and rolls back partial copies on mid-batch I/O failure',
+    async () => {
+      const { root, files } = await setup()
+      await mkdir(path.join(root, 'left'))
+      await writeFile(path.join(root, 'left/a.txt'), 'a')
+      await writeFile(path.join(root, 'unreadable.txt'), 'secret')
+      await mkdir(path.join(root, 'dest'))
+      await mkdir(path.join(root, 'ro-dest'))
+      await mkdir(path.join(root, 'ro-src'))
+      await writeFile(path.join(root, 'ro-src/file.txt'), 'ro')
+      await mkdir(path.join(root, 'nested/sub'), { recursive: true })
+      await writeFile(path.join(root, 'nested/sub/blocked.txt'), 'blocked')
+
+      await chmod(path.join(root, 'unreadable.txt'), 0o000)
+      await chmod(path.join(root, 'ro-dest'), 0o555)
+      await chmod(path.join(root, 'ro-src'), 0o555)
+      await chmod(path.join(root, 'nested/sub/blocked.txt'), 0o000)
+      try {
+        await expect(files.copy(root, ['left', 'unreadable.txt'], 'dest')).rejects.toMatchObject({
+          code: 'EACCES',
+        })
+        expect(await readdir(path.join(root, 'dest'))).toEqual([])
+
+        await expect(files.copy(root, ['left'], 'ro-dest')).rejects.toMatchObject({
+          code: 'EACCES',
+        })
+
+        // Mid-copy EACCES on nested/sub/blocked.txt must roll back copied read-only ro-src too.
+        await expect(files.copy(root, ['ro-src', 'nested'], 'dest')).rejects.toMatchObject({
+          code: 'EACCES',
+        })
+        expect(await readdir(path.join(root, 'dest'))).toEqual([])
+      } finally {
+        await chmod(path.join(root, 'unreadable.txt'), 0o644).catch(() => {})
+        await chmod(path.join(root, 'ro-dest'), 0o755).catch(() => {})
+        await chmod(path.join(root, 'ro-src'), 0o755).catch(() => {})
+        await chmod(path.join(root, 'nested/sub/blocked.txt'), 0o644).catch(() => {})
+      }
+    },
+  )
+
+  it('pre-validates all batch move items atomically before renaming anything on disk', async () => {
+    const { root, outside, files } = await setup()
+    await mkdir(path.join(root, 'left'))
+    await writeFile(path.join(root, 'left/a.txt'), 'a')
+    await mkdir(path.join(root, 'z/inside'), { recursive: true })
+    await writeFile(path.join(root, 'z/inside/sub.txt'), 'sub')
+    await mkdir(path.join(root, 'dest'))
+    await mkdir(path.join(root, 'dir1'))
+    await mkdir(path.join(root, 'dir2'))
+    await writeFile(path.join(root, 'dir1/dup.txt'), '1')
+    await writeFile(path.join(root, 'dir2/dup.txt'), '2')
+    await mkdir(path.join(root, '.git'))
+    await symlink(path.join(root, 'z'), path.join(root, 'alias'))
+    await symlink(outside, path.join(root, 'away'))
+
+    // Direct and symlink self-containment reject with zero moves.
+    await rejectsWith(files.move(root, ['left', 'z'], 'z/inside'), 'invalid_params')
+    await rejectsWith(files.move(root, ['left', 'z'], 'alias/inside'), 'invalid_params')
+    expect(await exists(path.join(root, 'left/a.txt'))).toBe(true)
+    expect(await exists(path.join(root, 'z/inside/left'))).toBe(false)
+
+    // Missing, .git, escaping symlink, duplicate basenames, and ancestor+descendant overlap fail atomically.
+    await rejectsWith(files.move(root, ['left', 'missing'], 'dest'), 'not_found')
+    await rejectsWith(files.move(root, ['left', '.git'], 'dest'), 'invalid_params')
+    await rejectsWith(files.move(root, ['left', 'away/x'], 'dest'), 'invalid_params')
+    await rejectsWith(files.move(root, ['dir1/dup.txt', 'dir2/dup.txt'], 'dest'), 'conflict')
+    await rejectsWith(files.move(root, ['left', 'left/a.txt'], 'dest'), 'invalid_params')
+    expect(await exists(path.join(root, 'left/a.txt'))).toBe(true)
+    expect(await exists(path.join(root, 'dir1/dup.txt'))).toBe(true)
+    expect(await readdir(path.join(root, 'dest'))).toEqual([])
+
+    // Existing destination conflict on a later item leaves earlier items untouched.
+    await writeFile(path.join(root, 'dest/z'), 'taken')
+    await rejectsWith(files.move(root, ['left', 'z'], 'dest'), 'conflict')
+    expect(await exists(path.join(root, 'left/a.txt'))).toBe(true)
+    expect(await exists(path.join(root, 'dest/left'))).toBe(false)
+    await unlink(path.join(root, 'dest/z'))
+
+    // Moving an item already in dest is a no-op while other valid items move, links move as links.
+    await writeFile(path.join(root, 'dest/stay.txt'), 'stay')
+    await symlink('nowhere.txt', path.join(root, 'dangling'))
+    expect(await files.move(root, ['dest/stay.txt', 'left', 'dangling'], 'dest')).toEqual([
+      'dest/left',
+      'dest/dangling',
+    ])
+    expect(await exists(path.join(root, 'left'))).toBe(false)
+    expect(await readFile(path.join(root, 'dest/left/a.txt'), 'utf8')).toBe('a')
+    expect(await readFile(path.join(root, 'dest/stay.txt'), 'utf8')).toBe('stay')
+    expect(await readlink(path.join(root, 'dest/dangling'))).toBe('nowhere.txt')
+
+    // Pure no-op batch returns an empty list without mutating anything.
+    expect(await files.move(root, ['dest/stay.txt'], 'dest')).toEqual([])
+  })
+
+  it.runIf(canEnforcePosixPermissions)(
+    'pre-checks POSIX permissions before mutating any item in batch move',
+    async () => {
+      const { root, files } = await setup()
+      await mkdir(path.join(root, 'left'))
+      await writeFile(path.join(root, 'left/a.txt'), 'a')
+      await mkdir(path.join(root, 'ro-dir'))
+      await mkdir(path.join(root, 'dest'))
+      await chmod(path.join(root, 'ro-dir'), 0o555)
+      try {
+        await expect(files.move(root, ['left', 'ro-dir'], 'dest')).rejects.toMatchObject({
+          code: 'EACCES',
+        })
+        expect(await exists(path.join(root, 'left/a.txt'))).toBe(true)
+        expect(await readdir(path.join(root, 'dest'))).toEqual([])
+      } finally {
+        await chmod(path.join(root, 'ro-dir'), 0o755).catch(() => {})
+      }
+    },
+  )
+
+  it('rejects rename into a symlinked self-descendant before creating intermediate folders', async () => {
+    const { root, files } = await setup()
+    await mkdir(path.join(root, 'z'))
+    await symlink(path.join(root, 'z'), path.join(root, 'alias'))
+
+    await rejectsWith(files.rename(root, 'z', 'alias/newsub/z'), 'invalid_params')
+    expect(await exists(path.join(root, 'z/newsub'))).toBe(false)
+  })
+})
+
+describe('FilesService search preview windowing (#7251)', () => {
+  async function createSearchRepo(withGit: boolean, limits?: { matchChars?: number }) {
+    const exec = withGit ? createExec(() => process.env).exec : noGit
+    const base = await realpath(await tempFolder('kettu-files-search-'))
+    const root = path.join(base, 'project')
+    await mkdir(root)
+    if (withGit) {
+      const init = await exec('git', ['init', '-q'], { cwd: root, timeoutMs: 10_000 })
+      expect(init.code).toBe(0)
+    }
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits,
+    })
+    return { root, files }
+  }
+
+  for (const mode of ['git grep', 'non-git fallback'] as const) {
+    const withGit = mode === 'git grep'
+
+    it(`windows long lines around the first match in ${mode}`, async () => {
+      const { root, files } = await createSearchRepo(withGit)
+      const okLine = `${' '.repeat(294)}needle`
+      await writeFile(path.join(root, 'lost.txt'), `${' '.repeat(300)}needle\n`)
+      await writeFile(path.join(root, 'ok.txt'), `${okLine}\n`)
+      await writeFile(path.join(root, 'prefix-end.txt'), `${'a'.repeat(320)}needle\n`)
+      await writeFile(
+        path.join(root, 'middle.txt'),
+        `${'a'.repeat(300)}needle${'b'.repeat(300)}\r\n`,
+      )
+      await writeFile(path.join(root, 'start.txt'), `  const needle = ${'z'.repeat(350)}\n`)
+      await writeFile(path.join(root, 'cased.txt'), `${' '.repeat(310)}NeEdLeTail\n`)
+      await writeFile(
+        path.join(root, 'emoji.txt'),
+        `x${'😀'.repeat(160)}🚀needle🚀${'🎉'.repeat(160)}\n`,
+      )
+
+      const result = await files.search(root, 'NEEDLE')
+      const byPath = new Map(result.matches.map((m) => [m.path, m]))
+
+      expect(byPath.get('lost.txt')).toEqual({ path: 'lost.txt', line: 1, text: '…needle' })
+      expect(byPath.get('lost.txt')!.text.trim()).toBe('…needle')
+      expect(byPath.get('ok.txt')).toEqual({ path: 'ok.txt', line: 1, text: okLine })
+
+      expect(byPath.get('prefix-end.txt')?.text).toBe(`…${'a'.repeat(24)}needle`)
+
+      const middle = byPath.get('middle.txt')?.text
+      expect(middle).toBe(`…${'a'.repeat(24)}needle${'b'.repeat(268)}…`)
+      expect(middle).toHaveLength(FILE_MATCH_CHARS)
+      expect(middle).not.toContain('\r')
+
+      const start = byPath.get('start.txt')?.text
+      expect(start?.startsWith('  const needle = ')).toBe(true)
+      expect(start?.endsWith('…')).toBe(true)
+      expect(start).toHaveLength(FILE_MATCH_CHARS)
+
+      expect(byPath.get('cased.txt')?.text).toBe('…NeEdLeTail')
+
+      const emoji = byPath.get('emoji.txt')?.text
+      expect(emoji).toBeDefined()
+      expect(emoji!.length).toBeLessThanOrEqual(FILE_MATCH_CHARS)
+      expect(emoji!.isWellFormed()).toBe(true)
+      expect(emoji!.toLowerCase()).toContain('needle')
+      expect(emoji!.startsWith('…')).toBe(true)
+      expect(emoji!.endsWith('…')).toBe(true)
+    })
+
+    it(`matches literal regex metacharacters and multi-byte text on long lines in ${mode}`, async () => {
+      const { root, files } = await createSearchRepo(withGit, { matchChars: 40 })
+      await writeFile(
+        path.join(root, 'regex.txt'),
+        `${'p'.repeat(60)}foo.*bar[0]+(x)${'q'.repeat(60)}\n`,
+      )
+      await writeFile(
+        path.join(root, 'cjk.txt'),
+        `${'中文前缀'.repeat(20)}关键词${'后续文本'.repeat(20)}\n`,
+      )
+
+      const regexResult = await files.search(root, 'foo.*bar[0]+(x)')
+      expect(regexResult.matches).toHaveLength(1)
+      const regexText = regexResult.matches[0]!.text
+      expect(regexText.length).toBeLessThanOrEqual(40)
+      expect(regexText).toContain('foo.*bar[0]+(x)')
+      expect(regexText.startsWith('…')).toBe(true)
+      expect(regexText.endsWith('…')).toBe(true)
+
+      const cjkResult = await files.search(root, '关键词')
+      expect(cjkResult.matches).toHaveLength(1)
+      const cjkText = cjkResult.matches[0]!.text
+      expect(cjkText.length).toBeLessThanOrEqual(40)
+      expect(cjkText).toContain('关键词')
+      expect(cjkText.startsWith('…')).toBe(true)
+      expect(cjkText.endsWith('…')).toBe(true)
+    })
+  }
+
+  it('windows matches on truncated git grep max-buffer output', async () => {
+    const root = await realpath(await tempFolder('kettu-files-grep-buf-'))
+    const fakeGit: Exec = async () => ({
+      code: null,
+      stdout: `long.txt\x001\x00${' '.repeat(320)}needle\n`,
+      stderr: '',
+      failure: 'max-buffer',
+      message: 'stdout maxBuffer length exceeded',
+    })
+    const files = new FilesService({
+      exec: fakeGit,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+    })
+
+    const result = await files.search(root, 'needle')
+    expect(result).toEqual({
+      matches: [{ path: 'long.txt', line: 1, text: '…needle' }],
+      truncated: true,
+    })
+  })
+})
+
+describe('FilesService non-git content search size limits (#7250)', () => {
+  async function createSearchWorkspace(withGit: boolean, limits?: Partial<FilesLimits>) {
+    const exec = withGit ? createExec(() => process.env).exec : noGit
+    const base = await realpath(await tempFolder('kettu-files-scan-limit-'))
+    const root = path.join(base, 'project')
+    await mkdir(root)
+    if (withGit) {
+      const init = await exec('git', ['init', '-q'], { cwd: root, timeoutMs: 10_000 })
+      expect(init.code).toBe(0)
+    }
+    const files = new FilesService({
+      exec,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits,
+    })
+    return { root, files }
+  }
+
+  function paddedHtml(firstLine: string, totalBytes: number): string {
+    const head = `${firstLine}\n`
+    const pad = totalBytes - Buffer.byteLength(head, 'utf8')
+    expect(pad).toBeGreaterThanOrEqual(0)
+    return `${head}${' '.repeat(pad)}`
+  }
+
+  it('matches editable 1,048,577-byte HTML files in non-git folders just like git grep', async () => {
+    const nonGit = await createSearchWorkspace(false)
+    const gitRepo = await createSearchWorkspace(true)
+
+    const exact1MiB = paddedHtml('<p>marker</p>', FILE_READ_LIMIT)
+    const over1MiB = paddedHtml('<p>marker</p>', FILE_READ_LIMIT + 1)
+    expect(Buffer.byteLength(exact1MiB, 'utf8')).toBe(1_048_576)
+    expect(Buffer.byteLength(over1MiB, 'utf8')).toBe(1_048_577)
+
+    await writeFile(path.join(nonGit.root, 'site.html'), exact1MiB)
+    expect(await nonGit.files.search(nonGit.root, 'marker')).toEqual({
+      matches: [{ path: 'site.html', line: 1, text: '<p>marker</p>' }],
+      truncated: false,
+    })
+
+    await writeFile(path.join(nonGit.root, 'site.html'), over1MiB)
+    await writeFile(path.join(gitRepo.root, 'site.html'), over1MiB)
+
+    const readBack = await nonGit.files.read(nonGit.root, 'site.html')
+    expect(readBack.kind).toBe('text')
+    if (readBack.kind === 'text') {
+      expect(readBack.editable).toBe(true)
+      expect(readBack.size).toBe(1_048_577)
+      expect(readBack.text.startsWith('<p>marker</p>\n')).toBe(true)
+    }
+
+    const nonGitResult = await nonGit.files.search(nonGit.root, 'marker')
+    const gitResult = await gitRepo.files.search(gitRepo.root, 'marker')
+    expect(nonGitResult).toEqual({
+      matches: [{ path: 'site.html', line: 1, text: '<p>marker</p>' }],
+      truncated: false,
+    })
+    expect(nonGitResult).toEqual(gitResult)
+  })
+
+  it('matches uppercase .HTM and exact HTML_PREVIEW_LIMIT HTML files in non-git folders', async () => {
+    const { root, files } = await createSearchWorkspace(false)
+    await writeFile(
+      path.join(root, 'PAGE.HTM'),
+      paddedHtml('<p>marker-htm</p>', FILE_READ_LIMIT + 1),
+    )
+    await writeFile(
+      path.join(root, 'upper.html'),
+      paddedHtml('<p>marker-max</p>', HTML_PREVIEW_LIMIT),
+    )
+
+    expect(await files.search(root, 'marker-htm')).toEqual({
+      matches: [{ path: 'PAGE.HTM', line: 1, text: '<p>marker-htm</p>' }],
+      truncated: false,
+    })
+    expect(await files.search(root, 'marker-max')).toEqual({
+      matches: [{ path: 'upper.html', line: 1, text: '<p>marker-max</p>' }],
+      truncated: false,
+    })
+  })
+
+  it('sets truncated when non-git search skips genuinely oversized text or HTML files', async () => {
+    const { root: plainRoot, files: plainFiles } = await createSearchWorkspace(false)
+    await writeFile(
+      path.join(plainRoot, 'notes.txt'),
+      paddedHtml('marker in oversized text', FILE_READ_LIMIT + 1),
+    )
+    await writeFile(
+      path.join(plainRoot, 'backup.html.bak'),
+      paddedHtml('marker in backup', FILE_READ_LIMIT + 1),
+    )
+    expect(await plainFiles.search(plainRoot, 'marker')).toEqual({
+      matches: [],
+      truncated: true,
+    })
+
+    const { root: htmlRoot, files: htmlFiles } = await createSearchWorkspace(false)
+    await writeFile(
+      path.join(htmlRoot, 'oversize.html'),
+      paddedHtml('<p>marker-over</p>', HTML_PREVIEW_LIMIT + 1),
+    )
+    expect(await htmlFiles.search(htmlRoot, 'marker-over')).toEqual({
+      matches: [],
+      truncated: true,
+    })
+
+    // Still returns matches from smaller sibling files while signaling truncation.
+    await writeFile(path.join(htmlRoot, 'small.txt'), 'marker-over in sibling\n')
+    expect(await htmlFiles.search(htmlRoot, 'marker-over')).toEqual({
+      matches: [{ path: 'small.txt', line: 1, text: 'marker-over in sibling' }],
+      truncated: true,
+    })
+  })
+
+  it('does not falsely set truncated when skipping oversized binary files', async () => {
+    const { root, files } = await createSearchWorkspace(false)
+    const oversizedPng = Buffer.alloc(FILE_READ_LIMIT + 1, 0x41)
+    oversizedPng[8] = 0
+    const oversizedBinaryHtml = Buffer.alloc(HTML_PREVIEW_LIMIT + 1, 0x42)
+    oversizedBinaryHtml[100] = 0
+    const midBinary = Buffer.alloc(16_384, 0x43)
+    midBinary[4] = 0
+
+    await writeFile(path.join(root, 'photo.png'), oversizedPng)
+    await writeFile(path.join(root, 'blob.html'), oversizedBinaryHtml)
+    await writeFile(path.join(root, 'icon.bin'), midBinary)
+    await writeFile(path.join(root, 'readme.txt'), 'plain content without query\n')
+
+    expect(await files.search(root, 'absent-marker')).toEqual({
+      matches: [],
+      truncated: false,
+    })
+  })
+
+  it('enforces custom read, htmlRead, and total scanBytes budgets deterministically', async () => {
+    const { root: capRoot, files: capFiles } = await createSearchWorkspace(false, {
+      read: 100,
+      htmlRead: 500,
+    })
+    await writeFile(path.join(capRoot, 'page.html'), paddedHtml('<p>hit</p>', 300))
+    await writeFile(path.join(capRoot, 'plain.txt'), paddedHtml('hit', 101))
+    expect(await capFiles.search(capRoot, 'hit')).toEqual({
+      matches: [{ path: 'page.html', line: 1, text: '<p>hit</p>' }],
+      truncated: true,
+    })
+
+    const { root: budgetRoot, files: budgetFiles } = await createSearchWorkspace(false, {
+      scanBytes: 120,
+    })
+    await writeFile(path.join(budgetRoot, 'a.html'), paddedHtml('<p>other</p>', 80))
+    await writeFile(path.join(budgetRoot, 'b.html'), paddedHtml('<p>target</p>', 80))
+    await writeFile(path.join(budgetRoot, 'c.txt'), paddedHtml('target', 30))
+    expect(await budgetFiles.search(budgetRoot, 'target')).toEqual({
+      matches: [{ path: 'c.txt', line: 1, text: 'target' }],
+      truncated: true,
+    })
+    expect(await budgetFiles.search(budgetRoot, 'missing-everywhere')).toEqual({
+      matches: [],
+      truncated: true,
+    })
+
+    // Exhausting scanBytes exactly followed only by a binary file does not falsely flag truncation.
+    const { root: exactRoot, files: exactFiles } = await createSearchWorkspace(false, {
+      scanBytes: 64,
+    })
+    await writeFile(path.join(exactRoot, 'a.txt'), paddedHtml('alpha', 64))
+    const tailBin = Buffer.alloc(64, 0x61)
+    tailBin[0] = 0
+    await writeFile(path.join(exactRoot, 'z.bin'), tailBin)
+    expect(await exactFiles.search(exactRoot, 'absent')).toEqual({
+      matches: [],
+      truncated: false,
+    })
+  })
+})
+
+describe('FilesService binary and too-large version conflict handling (#7247)', () => {
+  it('versions binary files on read and enforces optimistic conflict checks on write', async () => {
+    const { root, files } = await setup()
+    const target = path.join(root, 'sample.txt')
+    await writeFile(target, 'A')
+
+    const initial = await files.read(root, 'sample.txt', true)
+    expect(initial.kind).toBe('text')
+    if (initial.kind !== 'text') return
+
+    // External overwrite turns the file into binary containing NUL bytes.
+    const bin1 = Buffer.from([0x41, 0x00, 0x42, 0x00])
+    await writeFile(target, bin1)
+
+    const binaryRead = await files.read(root, 'sample.txt', true)
+    expect(binaryRead).toEqual({
+      kind: 'binary',
+      path: 'sample.txt',
+      size: 4,
+      version: expect.stringMatching(/^[0-9a-f]{64}$/),
+    })
+    if (binaryRead.kind !== 'binary') return
+    expect(binaryRead.version).not.toBe(initial.version)
+
+    // Writing against the stale text version still fails with conflict.
+    await rejectsWith(files.write(root, 'sample.txt', 'B', initial.version), 'conflict')
+    expect(await readFile(target)).toEqual(bin1)
+
+    // Writing against the binary read's version succeeds once.
+    const written = await files.write(root, 'sample.txt', 'B', binaryRead.version)
+    expect(written.size).toBe(1)
+    expect(await readFile(target, 'utf8')).toBe('B')
+
+    // Another external binary modification after reading still triggers conflict.
+    await writeFile(target, bin1)
+    const beforeSecondEdit = await files.read(root, 'sample.txt', true)
+    expect(beforeSecondEdit.kind).toBe('binary')
+    if (beforeSecondEdit.kind !== 'binary') return
+
+    const bin2 = Buffer.from([0x41, 0x00, 0x42, 0x01])
+    await writeFile(target, bin2)
+    await rejectsWith(files.write(root, 'sample.txt', 'B', beforeSecondEdit.version), 'conflict')
+    expect(await readFile(target)).toEqual(bin2)
+  })
+
+  it('versions oversized files on read without loading full content and rejects subsequent changes', async () => {
+    const { root, files } = await setup()
+    const target = path.join(root, 'sample.txt')
+    await writeFile(target, 'A')
+
+    const initial = await files.read(root, 'sample.txt', true)
+    expect(initial.kind).toBe('text')
+    if (initial.kind !== 'text') return
+
+    // External overwrite exceeds the 1 MiB text read limit by 1 byte.
+    const largeA = Buffer.alloc(FILE_READ_LIMIT + 1, 0x41)
+    await writeFile(target, largeA)
+
+    const largeRead = await files.read(root, 'sample.txt', true)
+    expect(largeRead).toEqual({
+      kind: 'too-large',
+      path: 'sample.txt',
+      size: FILE_READ_LIMIT + 1,
+      limit: FILE_READ_LIMIT,
+      version: expect.stringMatching(/^stat:[0-9a-f]{64}$/),
+    })
+    if (largeRead.kind !== 'too-large') return
+
+    // Stale text version is rejected with conflict.
+    await rejectsWith(files.write(root, 'sample.txt', 'B', initial.version), 'conflict')
+    expect((await stat(target)).size).toBe(FILE_READ_LIMIT + 1)
+
+    // Matching the oversize version allows keeping user edits once.
+    const written = await files.write(root, 'sample.txt', 'B', largeRead.version)
+    expect(written.size).toBe(1)
+    expect(await readFile(target, 'utf8')).toBe('B')
+
+    // An external rewrite to another oversized payload (same size) after read is rejected.
+    await writeFile(target, largeA)
+    const snap1 = await files.read(root, 'sample.txt', true)
+    expect(snap1.kind).toBe('too-large')
+    if (snap1.kind !== 'too-large') return
+
+    const largeC = Buffer.alloc(FILE_READ_LIMIT + 1, 0x43)
+    await writeFile(target, largeC)
+    await rejectsWith(files.write(root, 'sample.txt', 'B', snap1.version), 'conflict')
+    expect((await readFile(target)).subarray(0, 4).toString('utf8')).toBe('CCCC')
+
+    // Shrinking back below the limit after capturing an oversize version also conflicts.
+    const snap2 = await files.read(root, 'sample.txt', true)
+    expect(snap2.kind).toBe('too-large')
+    if (snap2.kind !== 'too-large') return
+
+    await writeFile(target, 'C')
+    await rejectsWith(files.write(root, 'sample.txt', 'B', snap2.version), 'conflict')
+    expect(await readFile(target, 'utf8')).toBe('C')
   })
 })

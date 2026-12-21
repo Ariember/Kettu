@@ -21,6 +21,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { BusySession, BusyTerminal } from '@shared/host-control'
 import type { Platform } from '@shared/platform'
+import type { HostUpdatesUnavailableReason } from '@shared/remote/host-admin'
 import type { ProxySettings } from '@shared/settings'
 import {
   restartWaitsFor,
@@ -70,8 +71,19 @@ import {
 const log = createLogger('daemon-updater')
 
 const BUSY_TIMEOUT_MS = 2_000
+/** Upper bound when escalating busy-probe timeout across consecutive incomplete probes. */
+const BUSY_MAX_TIMEOUT_MS = 10_000
 const IDLE_POLL_MS = 2_000
+/** Upper bound on continuous incomplete busy probes during wait-for-idle before exiting wait cleanly. */
+const DEFAULT_WAIT_BUSY_STALL_MS = 3 * 60 * 1000
+const WAIT_BUSY_STALL_MIN_POLLS = 5
 const INSTALL_FLUSH_MS = 150
+/** Maximum time a pending confirmation stays locked to one initiator before returning to `ready`. */
+const DEFAULT_CONFIRMATION_TIMEOUT_MS = 10 * 60 * 1000
+/** Grace window after the initiating device disconnects before clearing `awaiting_confirmation`. */
+const DEFAULT_INITIATOR_OFFLINE_GRACE_MS = 60_000
+const CONTAINER_ENV_VALUES = new Set(['docker', 'podman', 'oci', 'lxc', 'kubepods', 'containerd'])
+const CONTAINER_CGROUP_RE = /(?:^|[/._-])(?:docker|containerd|kubepods|libpod)(?:[/._-]|$)/i
 /**
  * 重启阶段超时兜底时长：略短于桌面端 90s `FLEET_RESTART_TIMEOUT_MS`，
  * 确保远端安装脚本异常卡死时由守护进程主动收敛到可重试的 `failed` 状态，避免状态机死锁。
@@ -118,6 +130,10 @@ export interface DaemonBusyWork {
   terminals: BusyTerminal[]
   /** Linux systemd 服务以 KillMode=mixed 运行时为 true，重启会终止 cgroup 内全部残留进程。 */
   systemdCgroupKill?: boolean
+  /** agent-host 活跃会话探测是否完整确认；缺省视为 true（兼容旧调用方与单测）。 */
+  sessionsCovered?: boolean
+  /** terminal-host 活跃终端探测是否完整确认；缺省视为 true（兼容旧调用方与单测）。 */
+  terminalsCovered?: boolean
 }
 
 export interface InstallExitResult {
@@ -179,6 +195,8 @@ export interface DaemonUpdaterDeps {
   bundleDir: string
   /** True when the daemon runs under launchd/systemd so install.sh restarts the service cleanly. */
   service: boolean
+  /** True when running inside a Linux container (Docker/Podman/OCI), updated by image replacement. */
+  container?: boolean
   env: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
   arch?: string
@@ -191,6 +209,8 @@ export interface DaemonUpdaterDeps {
   fetch: typeof fetch
   keys?: readonly string[]
   busyWork: (timeoutMs: number) => Promise<DaemonBusyWork>
+  /** Optional live check for whether a remote confirmation initiator is still connected. */
+  isInitiatorOnline?: (deviceId: string) => boolean
   /** 守护进程持久日志目录；用于留存最近一次远程更新安装日志。 */
   logDir?: string | null
   /** 暂存与更新临时目录根路径，默认 `os.tmpdir()`。 */
@@ -199,6 +219,16 @@ export interface DaemonUpdaterDeps {
   resumeDir?: string
   /** `restarting` 状态超时兜底时长（毫秒），超时后退出 restarting 进入可重试的 failed 状态。 */
   restartTimeoutMs?: number
+  /** Poll interval while `awaiting_confirmation` to refresh busy state and expiry. */
+  confirmationPollMs?: number
+  /** Hard TTL after which an unanswered `awaiting_confirmation` returns to `ready`. */
+  confirmationTimeoutMs?: number
+  /** Grace period before an offline initiator's `awaiting_confirmation` returns to `ready`. */
+  initiatorOfflineGraceMs?: number
+  /** Base timeout in ms for busy-work probes (escalates on consecutive incomplete probes). */
+  busyTimeoutMs?: number
+  /** Max continuous duration of incomplete busy probes during `waiting_for_idle` before stopping wait. */
+  waitBusyStallMs?: number
   /** 安装包分阶段下载参数覆盖（如超时与慢源阈值，便于单测加速）。 */
   downloadOptions?: Partial<
     Pick<
@@ -578,10 +608,15 @@ export async function spawnDetachedInstallScript(
   }
 }
 
+function isBusyWorkComplete(work: DaemonBusyWork): boolean {
+  return work.sessionsCovered !== false && work.terminalsCovered !== false
+}
+
 function summarizeBusy(work: DaemonBusyWork): UpdateBusySummary {
   const waitableSessions = work.sessions.filter(restartWaitsFor).length
   const backgroundTerminals = work.terminals.filter((terminal) => terminal.background).length
   const terminalDetails = summarizeBusyTerminalDetails(work.terminals)
+  const probeIncomplete = !isBusyWorkComplete(work)
   return {
     sessions: work.sessions.length,
     waitableSessions,
@@ -589,6 +624,7 @@ function summarizeBusy(work: DaemonBusyWork): UpdateBusySummary {
     ...(backgroundTerminals > 0 ? { backgroundTerminals } : {}),
     ...(terminalDetails.length > 0 ? { terminalDetails } : {}),
     ...(work.systemdCgroupKill ? { systemdCgroupKill: true } : {}),
+    ...(probeIncomplete ? { probeIncomplete: true } : {}),
     unsavedFiles: 0,
   }
 }
@@ -597,9 +633,81 @@ function hasBusyWork(summary: UpdateBusySummary): boolean {
   return summary.sessions > 0 || summary.terminals > 0
 }
 
+function requiresConfirmation(summary: UpdateBusySummary): boolean {
+  return hasBusyWork(summary) || summary.probeIncomplete === true
+}
+
 function hasWaitableWork(summary: UpdateBusySummary): boolean {
   const foregroundTerminals = Math.max(0, summary.terminals - (summary.backgroundTerminals ?? 0))
   return summary.waitableSessions > 0 || foregroundTerminals > 0
+}
+
+/** Detects whether the daemon runs inside a Linux container (Docker/Podman/OCI/Kubernetes). */
+export async function detectContainerEnvironment(options?: {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  checkFile?: (filePath: string) => Promise<boolean>
+  readCgroup?: () => Promise<string | null>
+}): Promise<boolean> {
+  const platform = options?.platform ?? process.platform
+  if (platform !== 'linux') return false
+  const env = options?.env ?? process.env
+  const containerVar = env.container?.trim().toLowerCase()
+  if (containerVar && CONTAINER_ENV_VALUES.has(containerVar)) return true
+  if (env.KUBERNETES_SERVICE_HOST?.trim()) return true
+  const checkFile =
+    options?.checkFile ??
+    (async (filePath: string) =>
+      access(filePath).then(
+        () => true,
+        () => false,
+      ))
+  const [hasDockerEnv, hasContainerEnv] = await Promise.all([
+    checkFile('/.dockerenv'),
+    checkFile('/run/.containerenv'),
+  ])
+  if (hasDockerEnv || hasContainerEnv) return true
+  const readCgroup =
+    options?.readCgroup ?? (() => readFile('/proc/1/cgroup', 'utf8').catch(() => null))
+  const cgroup = await readCgroup()
+  return typeof cgroup === 'string' && CONTAINER_CGROUP_RE.test(cgroup)
+}
+
+function sameBusySummary(a: UpdateBusySummary, b: UpdateBusySummary): boolean {
+  if (
+    a.sessions !== b.sessions ||
+    a.waitableSessions !== b.waitableSessions ||
+    a.terminals !== b.terminals ||
+    (a.backgroundTerminals ?? 0) !== (b.backgroundTerminals ?? 0) ||
+    (a.systemdCgroupKill === true) !== (b.systemdCgroupKill === true) ||
+    (a.probeIncomplete === true) !== (b.probeIncomplete === true) ||
+    a.unsavedFiles !== b.unsavedFiles
+  ) {
+    return false
+  }
+  const aDetails = a.terminalDetails ?? []
+  const bDetails = b.terminalDetails ?? []
+  if (aDetails.length !== bDetails.length) return false
+  for (let i = 0; i < aDetails.length; i++) {
+    const left = aDetails[i]!
+    const right = bDetails[i]!
+    if (
+      left.title !== right.title ||
+      left.projectPath !== right.projectPath ||
+      left.pid !== right.pid ||
+      Boolean(left.background) !== Boolean(right.background)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function sameChoices(
+  a: readonly UpdateConfirmationAction[],
+  b: readonly UpdateConfirmationAction[],
+): boolean {
+  return a.length === b.length && a.every((choice, index) => choice === b[index])
 }
 
 function orderPackageSources(preferredSource: string, allowedSources: readonly string[]): string[] {
@@ -616,26 +724,50 @@ function orderPackageSources(preferredSource: string, allowedSources: readonly s
 
 export class DaemonUpdater implements AdminUpdates {
   readonly supported: boolean
+  readonly unavailableReason: HostUpdatesUnavailableReason | null
 
   private readonly versionsDir: string | null
   private status: UpdateStatus
   private verified: StagedRelease | null = null
   private checkInFlight: Promise<UpdateStatus> | null = null
+  private activeCheck: AbortController | null = null
   private downloadToken = 0
   private activeDownload: AbortController | null = null
-  private idleTimer: ReturnType<typeof setInterval> | null = null
+  private idleTimer: ReturnType<typeof setTimeout> | null = null
   private idleConfirmStreak = 0
   private idleChecking = false
+  private waitUnknownStreak = 0
+  private waitUnknownSince: number | null = null
+  private confirmationTimer: ReturnType<typeof setInterval> | null = null
+  private confirmationRefreshInFlight: Promise<UpdateStatus> | null = null
+  private confirmationRefreshQueued = false
+  private confirmationUnknownStreak = 0
+  private initiatorOfflineSince: number | null = null
   private restartTimer: ReturnType<typeof setTimeout> | null = null
   private activeInstallLogFile: string | undefined = undefined
   private readonly githubBetaCache: GitHubBetaCache = { etag: null, version: null }
   private lastChannel: UpdateChannel
+  private stagedChannel: UpdateChannel | null = null
+  private channelGeneration = 0
+  private activeCheckGeneration: number | null = null
   private stopped = false
 
   constructor(private readonly deps: DaemonUpdaterDeps) {
     this.versionsDir = installedVersions(deps.bundleDir)
     const installed = this.versionsDir !== null
-    this.supported = installed && deps.service
+    const container = deps.container === true
+    this.supported = !container && installed && deps.service
+    if (this.supported) {
+      this.unavailableReason = null
+    } else if (container) {
+      this.unavailableReason = 'container'
+    } else if (installed) {
+      this.unavailableReason = 'foreground'
+    } else {
+      const parentDir = path.basename(path.dirname(deps.bundleDir))
+      const isDevBuild = deps.version === '0.0.0' || parentDir === 'out' || parentDir === 'dist'
+      this.unavailableReason = isDevBuild ? 'development' : 'package_manager'
+    }
     this.lastChannel = this.channel()
     this.status = this.supported
       ? {
@@ -656,7 +788,10 @@ export class DaemonUpdater implements AdminUpdates {
           progress: null,
         }
       : {
-          state: { kind: 'off', reason: installed ? 'unsupported' : 'development' },
+          state: {
+            kind: 'off',
+            reason: this.unavailableReason === 'development' ? 'development' : 'unsupported',
+          },
           mode: 'install',
           readOnly: false,
           current: deps.version,
@@ -689,7 +824,7 @@ export class DaemonUpdater implements AdminUpdates {
   /** 读取当前守护进程上受重启/更新影响的活跃会话、终端与 cgroup 后台进程摘要。 */
   async runningWork(): Promise<RunningWork> {
     try {
-      const work = await this.deps.busyWork(BUSY_TIMEOUT_MS)
+      const work = await this.deps.busyWork(this.busyQueryTimeoutMs(0))
       return {
         sessions: work.sessions,
         terminals: work.terminals,
@@ -702,7 +837,8 @@ export class DaemonUpdater implements AdminUpdates {
 
   /**
    * Synchronizes update channel changes from daemon settings: broadcasts the updated status to
-   * connected clients and triggers an immediate background check when switching `stable -> beta`.
+   * connected clients, aborts any superseded check/download and checks immediately on
+   * `stable -> beta`, and discards pending beta or superseded in-flight state on `beta -> stable`.
    */
   settingsChanged(changed: ReadonlySet<SettingsSection>): void {
     if (this.stopped || !changed.has('updates')) return
@@ -710,31 +846,171 @@ export class DaemonUpdater implements AdminUpdates {
     const prevChannel = this.lastChannel
     if (nextChannel === prevChannel) return
     this.lastChannel = nextChannel
+    this.channelGeneration++
     if (!this.supported) return
-    // Opting into beta checks immediately; returning to stable never downgrades.
+    // Opting into beta checks immediately after aborting any superseded stable check/download;
+    // returning to stable never downgrades, but discards any pending beta update or superseded
+    // in-flight check/download so a channel switch never strands the updater in a busy phase.
     if (prevChannel === 'stable' && nextChannel === 'beta') {
-      if (this.checkInFlight) {
-        this.setStatus({ ...this.status })
-        const pending = this.checkInFlight
-        void pending.finally(() => {
-          if (!this.stopped && this.channel() === 'beta' && !this.isBusyPhase(this.status.phase)) {
-            void this.check().catch(() => {})
-          }
-        })
+      if (this.hasSupersededInFlightCheckOrDownload()) {
+        const gen = this.channelGeneration
+        this.resetPreInstallState()
+        if (!this.stopped && this.channelGeneration === gen && this.channel() === 'beta') {
+          void this.check().catch(() => {})
+        }
         return
       }
       if (!this.isBusyPhase(this.status.phase)) {
+        this.status = {
+          ...this.status,
+          requestId: null,
+          initiator: null,
+        }
         void this.check().catch(() => {})
+        return
+      }
+    } else if (prevChannel === 'beta' && nextChannel === 'stable') {
+      if (this.hasDiscardableBetaState()) {
+        this.resetPendingBetaUpdate()
         return
       }
     }
     this.setStatus({ ...this.status })
   }
 
+  /**
+   * Whether an active check or download is in flight whose completion will be ignored after
+   * `channelGeneration` advances (excludes post-download confirmation/wait/restart phases).
+   */
+  private hasSupersededInFlightCheckOrDownload(): boolean {
+    const { phase } = this.status
+    if (
+      phase === 'restarting' ||
+      phase === 'awaiting_confirmation' ||
+      phase === 'waiting_for_idle'
+    ) {
+      return false
+    }
+    return (
+      this.checkInFlight !== null ||
+      this.activeDownload !== null ||
+      phase === 'checking' ||
+      phase === 'accepted' ||
+      phase === 'downloading'
+    )
+  }
+
+  /** Whether switching `beta -> stable` has an uninstalled beta update or superseded in-flight work to discard. */
+  private hasDiscardableBetaState(): boolean {
+    if (this.status.phase === 'restarting') return false
+    if (this.hasSupersededInFlightCheckOrDownload()) return true
+    const { kind } = this.status.state
+    if (kind === 'off' || kind === 'idle') return false
+    if (this.stagedChannel === 'stable') return false
+    return kind === 'available' || kind === 'downloading' || kind === 'ready' || kind === 'error'
+  }
+
+  /**
+   * Synchronously aborts any in-flight check or download, cancels confirmation/idle watches,
+   * discards staged artifacts, and resets status to a clean idle snapshot without broadcasting.
+   */
+  private resetPreInstallState(): void {
+    this.downloadToken++
+    this.clearIdleWatch()
+    this.clearConfirmationWatch()
+    this.discardVerified()
+    this.stagedChannel = null
+    this.status = {
+      ...this.status,
+      channel: this.channel(),
+      state: { kind: 'idle', checkedAt: null },
+      phase: 'idle',
+      requestId: null,
+      initiator: null,
+      confirmation: null,
+      hostConfirmation: null,
+      restartWhenIdle: null,
+      outcome: null,
+      progress: null,
+    }
+    this.abortActiveCheck()
+    this.abortActiveDownload()
+  }
+
+  /** Synchronously cancels and clears any pre-install beta update when switching back to stable. */
+  private resetPendingBetaUpdate(): void {
+    this.resetPreInstallState()
+    this.setStatus({ ...this.status })
+  }
+
+  /** Called when agent-host reports a change in active session counts. */
+  notifyBusyChanged(): void {
+    if (this.stopped || this.status.phase !== 'awaiting_confirmation') return
+    void this.refreshConfirmation()
+  }
+
+  /** Called when connected remote devices change so an offline initiator starts its grace timer. */
+  notifyRemoteChanged(): void {
+    if (this.stopped || this.status.phase !== 'awaiting_confirmation') return
+    this.checkConfirmationExpiry()
+  }
+
+  /**
+   * Re-evaluates a pending `awaiting_confirmation` against live busy work, hard TTL expiration,
+   * and initiator connectivity. Clears the confirmation back to `ready` once idle or expired, or
+   * updates `confirmation.busy` / `choices` in place when busy counts change.
+   */
+  async refreshConfirmation(): Promise<UpdateStatus> {
+    if (
+      this.stopped ||
+      this.status.phase !== 'awaiting_confirmation' ||
+      !this.status.confirmation
+    ) {
+      return this.getStatus()
+    }
+    if (this.confirmationRefreshInFlight) {
+      this.confirmationRefreshQueued = true
+      return this.confirmationRefreshInFlight
+    }
+    const run = this.performConfirmationRefresh().finally(() => {
+      if (this.confirmationRefreshInFlight === run) {
+        this.confirmationRefreshInFlight = null
+      }
+      if (
+        this.confirmationRefreshQueued &&
+        !this.stopped &&
+        this.status.phase === 'awaiting_confirmation'
+      ) {
+        this.confirmationRefreshQueued = false
+        void this.refreshConfirmation()
+      } else {
+        this.confirmationRefreshQueued = false
+      }
+    })
+    this.confirmationRefreshInFlight = run
+    return run
+  }
+
   async check(): Promise<UpdateStatus> {
     if (!this.supported) return this.getStatus()
-    if (this.checkInFlight) return this.checkInFlight
+    if (this.checkInFlight && this.activeCheckGeneration === this.channelGeneration) {
+      return this.checkInFlight
+    }
+    if (this.status.phase === 'awaiting_confirmation') {
+      await this.refreshConfirmation()
+    }
+    if (this.stopped) return this.getStatus()
+    if (this.checkInFlight && this.activeCheckGeneration === this.channelGeneration) {
+      return this.checkInFlight
+    }
     if (this.isBusyPhase(this.status.phase)) return this.getStatus()
+
+    this.abortActiveCheck()
+    const controller = new AbortController()
+    const checkGen = this.channelGeneration
+    const checkChannel = this.channel()
+    this.activeCheck = controller
+    this.activeCheckGeneration = checkGen
 
     this.setStatus({
       ...this.status,
@@ -744,8 +1020,14 @@ export class DaemonUpdater implements AdminUpdates {
       progress: null,
     })
 
-    const run = this.performCheck().finally(() => {
-      if (this.checkInFlight === run) this.checkInFlight = null
+    const run = this.performCheck(checkGen, checkChannel, controller.signal).finally(() => {
+      if (this.activeCheck === controller) {
+        this.activeCheck = null
+      }
+      if (this.checkInFlight === run) {
+        this.checkInFlight = null
+        this.activeCheckGeneration = null
+      }
     })
     this.checkInFlight = run
     return run
@@ -753,6 +1035,12 @@ export class DaemonUpdater implements AdminUpdates {
 
   startRemoteDownload(initiator: UpdateInitiator): UpdateStatus {
     if (!this.supported) return this.getStatus()
+    if (this.status.phase === 'awaiting_confirmation') {
+      if (!this.checkConfirmationExpiry()) {
+        void this.refreshConfirmation()
+        return this.getStatus()
+      }
+    }
     if (
       this.status.phase === 'downloading' ||
       this.status.phase === 'accepted' ||
@@ -762,6 +1050,30 @@ export class DaemonUpdater implements AdminUpdates {
     ) {
       return this.getStatus()
     }
+    const verified = this.verified
+    if (this.status.phase === 'ready' && verified && verified.staged) {
+      const requestId = randomUUID()
+      const token = ++this.downloadToken
+      this.abortActiveCheck()
+      this.abortActiveDownload()
+      this.clearIdleWatch()
+      this.clearConfirmationWatch()
+      this.clearRestartWatch()
+      this.setStatus({
+        ...this.status,
+        state: { kind: 'ready', version: verified.version },
+        phase: 'accepted',
+        requestId,
+        initiator,
+        confirmation: null,
+        hostConfirmation: null,
+        outcome: null,
+        restartWhenIdle: null,
+        progress: null,
+      })
+      void this.reuseStagedOrRedownload(token, requestId, initiator, verified)
+      return this.getStatus()
+    }
     const targetVersion =
       this.status.state.kind === 'available' || this.status.state.kind === 'ready'
         ? this.status.state.version
@@ -769,8 +1081,10 @@ export class DaemonUpdater implements AdminUpdates {
 
     const requestId = randomUUID()
     const token = ++this.downloadToken
+    this.abortActiveCheck()
     this.abortActiveDownload()
     this.clearIdleWatch()
+    this.clearConfirmationWatch()
     this.clearRestartWatch()
 
     this.setStatus({
@@ -794,13 +1108,30 @@ export class DaemonUpdater implements AdminUpdates {
 
   async download(initiator?: UpdateInitiator): Promise<void> {
     if (!this.supported) return
+    if (this.status.phase === 'awaiting_confirmation') {
+      await this.refreshConfirmation()
+    }
     const who: UpdateInitiator = initiator ?? { kind: 'local', deviceId: null, deviceName: null }
     this.startRemoteDownload(who)
   }
 
   restart(initiator?: UpdateInitiator): UpdateStatus {
     if (!this.supported) return this.getStatus()
-    if (this.status.phase === 'restarting') return this.getStatus()
+    if (this.status.phase === 'awaiting_confirmation') {
+      if (!this.checkConfirmationExpiry()) {
+        void this.refreshConfirmation()
+        return this.getStatus()
+      }
+    }
+    if (
+      this.status.phase === 'restarting' ||
+      this.status.phase === 'downloading' ||
+      this.status.phase === 'accepted' ||
+      this.status.phase === 'awaiting_confirmation' ||
+      this.status.phase === 'waiting_for_idle'
+    ) {
+      return this.getStatus()
+    }
     const who: UpdateInitiator = initiator ?? { kind: 'local', deviceId: null, deviceName: null }
 
     const verified = this.verified
@@ -810,8 +1141,10 @@ export class DaemonUpdater implements AdminUpdates {
 
     const requestId = randomUUID()
     const token = ++this.downloadToken
+    this.abortActiveCheck()
     this.abortActiveDownload()
     this.clearIdleWatch()
+    this.clearConfirmationWatch()
     this.clearRestartWatch()
     this.setStatus({
       ...this.status,
@@ -833,12 +1166,25 @@ export class DaemonUpdater implements AdminUpdates {
     action: UpdateConfirmationAction,
     initiator: UpdateInitiator,
   ): UpdateStatus {
+    if (this.stopped) return this.getStatus()
     const confirmation = this.status.confirmation
     if (!confirmation || confirmation.requestId !== requestId) {
+      log.warn(
+        `Ignoring stale daemon update confirmation (requestId=${requestId}, action=${action}, active=${confirmation?.requestId ?? 'none'})`,
+      )
+      return this.getStatus()
+    }
+    if (!confirmation.choices.includes(action)) {
+      log.warn(
+        `Ignoring disallowed daemon update confirmation action=${action} (requestId=${requestId}, allowed=${confirmation.choices.join(',')})`,
+      )
       return this.getStatus()
     }
     const verified = this.verified
     if (!verified || !verified.staged) {
+      log.warn(
+        `Cannot apply daemon update confirmation (requestId=${requestId}, action=${action}): verified staged package is no longer available`,
+      )
       return this.fail(
         'install_failed',
         'Verified release package is no longer available',
@@ -847,9 +1193,15 @@ export class DaemonUpdater implements AdminUpdates {
       )
     }
 
+    const actor = initiator.deviceId ?? initiator.kind
+    log.info(
+      `Applying daemon update confirmation (version=${verified.version}, requestId=${requestId}, action=${action}, initiator=${actor})`,
+    )
+
     if (action === 'cancel') {
       this.downloadToken++
       this.clearIdleWatch()
+      this.clearConfirmationWatch()
       return this.cancelWithOutcome(
         'user_cancelled',
         requestId,
@@ -860,6 +1212,7 @@ export class DaemonUpdater implements AdminUpdates {
     if (action === 'now') {
       const token = ++this.downloadToken
       this.clearIdleWatch()
+      this.clearConfirmationWatch()
       this.launchInstall(token, requestId, initiator, verified)
       return this.getStatus()
     }
@@ -867,6 +1220,7 @@ export class DaemonUpdater implements AdminUpdates {
     // Wait for running sessions and busy terminals to settle before restarting the daemon service.
     const token = ++this.downloadToken
     this.clearIdleWatch()
+    this.clearConfirmationWatch()
     this.idleConfirmStreak = 0
     this.setStatus({
       ...this.status,
@@ -890,8 +1244,10 @@ export class DaemonUpdater implements AdminUpdates {
     if (!this.supported) return this.getStatus()
     if (this.status.phase === 'restarting') return this.getStatus()
     this.downloadToken++
+    this.abortActiveCheck()
     this.abortActiveDownload()
     this.clearIdleWatch()
+    this.clearConfirmationWatch()
     return this.cancelWithOutcome('user_cancelled', this.status.requestId ?? null, by)
   }
 
@@ -907,6 +1263,7 @@ export class DaemonUpdater implements AdminUpdates {
       this.downloadToken++
       this.abortActiveDownload()
       this.clearIdleWatch()
+      this.clearConfirmationWatch()
       this.cancelWithOutcome('permission_revoked', this.status.requestId ?? null, 'system')
     }
   }
@@ -923,8 +1280,10 @@ export class DaemonUpdater implements AdminUpdates {
   stop(): void {
     this.stopped = true
     this.downloadToken++
+    this.abortActiveCheck()
     this.abortActiveDownload()
     this.clearIdleWatch()
+    this.clearConfirmationWatch()
     this.clearRestartWatch()
     // 若暂存包尚未移交给正在运行的 install.sh，则随停止一并清理，避免遗留暂存目录。
     this.discardVerified()
@@ -974,6 +1333,15 @@ export class DaemonUpdater implements AdminUpdates {
     if (!this.stopped) this.deps.onChanged(structuredClone(withChannel))
   }
 
+  private abortActiveCheck(): void {
+    const active = this.activeCheck
+    this.activeCheck = null
+    this.checkInFlight = null
+    this.activeCheckGeneration = null
+    if (!active) return
+    active.abort(new Error('Update check cancelled'))
+  }
+
   private abortActiveDownload(): void {
     const active = this.activeDownload
     if (!active) return
@@ -1004,30 +1372,43 @@ export class DaemonUpdater implements AdminUpdates {
     }
   }
 
-  private async performCheck(): Promise<UpdateStatus> {
+  private async performCheck(
+    checkGen: number,
+    checkChannel: UpdateChannel,
+    signal: AbortSignal,
+  ): Promise<UpdateStatus> {
     const releases = this.sources()
     const ua = this.userAgent()
     let lastError: unknown = null
     let foundVersion: string | null = null
 
     for (const source of releases) {
+      if (this.stopped || checkGen !== this.channelGeneration || signal.aborted) {
+        return this.getStatus()
+      }
       try {
         const version = await latestVersion({
           releases: source,
-          channel: this.channel(),
+          channel: checkChannel,
           githubBetaCache: this.githubBetaCache,
           userAgent: ua,
           fetch: this.deps.fetch,
+          signal,
         })
         if (isNewer(this.deps.version, version)) continue
         foundVersion = version
         break
       } catch (error) {
+        if (this.stopped || checkGen !== this.channelGeneration || signal.aborted) {
+          return this.getStatus()
+        }
         lastError = error
       }
     }
 
-    if (this.stopped) return this.getStatus()
+    if (this.stopped || checkGen !== this.channelGeneration || signal.aborted) {
+      return this.getStatus()
+    }
 
     if (foundVersion === null) {
       const message = lastError instanceof Error ? lastError.message : 'Could not check for updates'
@@ -1048,11 +1429,15 @@ export class DaemonUpdater implements AdminUpdates {
     }
 
     if (isNewer(foundVersion, this.deps.version)) {
-      if (
+      const hasStaged =
         this.verified &&
         this.verified.version === foundVersion &&
         (await this.hasStagedFileOnDisk(this.verified))
-      ) {
+      if (this.stopped || checkGen !== this.channelGeneration || signal.aborted) {
+        return this.getStatus()
+      }
+      this.stagedChannel = checkChannel
+      if (hasStaged) {
         this.setStatus({
           ...this.status,
           state: { kind: 'ready', version: foundVersion },
@@ -1074,6 +1459,7 @@ export class DaemonUpdater implements AdminUpdates {
     }
 
     this.discardVerified()
+    this.stagedChannel = null
     const checkedAt = this.now()
     this.setStatus({
       ...this.status,
@@ -1118,6 +1504,8 @@ export class DaemonUpdater implements AdminUpdates {
     const controller = new AbortController()
     this.activeDownload = controller
     const signal = controller.signal
+    const downloadGen = this.channelGeneration
+    const downloadChannel = this.channel()
 
     try {
       const sources = this.sources()
@@ -1125,7 +1513,7 @@ export class DaemonUpdater implements AdminUpdates {
       const result = await latestRelease({
         version: this.deps.version,
         releases: sources,
-        channel: this.channel(),
+        channel: downloadChannel,
         githubBetaCache: this.githubBetaCache,
         userAgent: ua,
         fetch: this.deps.fetch,
@@ -1133,9 +1521,17 @@ export class DaemonUpdater implements AdminUpdates {
         signal,
         write: (text) => log.info(text.trim()),
       })
-      if (this.stopped || token !== this.downloadToken || signal.aborted) return
+      if (
+        this.stopped ||
+        token !== this.downloadToken ||
+        downloadGen !== this.channelGeneration ||
+        signal.aborted
+      ) {
+        return
+      }
       if (!result.release || !result.source) {
         this.discardVerified()
+        this.stagedChannel = null
         this.setStatus({
           ...this.status,
           state: { kind: 'idle', checkedAt: this.now() },
@@ -1159,6 +1555,7 @@ export class DaemonUpdater implements AdminUpdates {
       // 阶段 1 完成（验签脚本与校验和），进入阶段 2：在 Node 端复用 proxiedFetch 流式下载安装包。
       let lastReportedPercent = 5
       let lastReportedAt = this.now()
+      this.stagedChannel = downloadChannel
       this.setStatus({
         ...this.status,
         state: { kind: 'downloading', version: result.version, percent: 5, manual: true },
@@ -1183,7 +1580,14 @@ export class DaemonUpdater implements AdminUpdates {
         ...this.deps.downloadOptions,
         onLog: (message) => log.warn(message),
         onProgress: ({ percent }) => {
-          if (this.stopped || token !== this.downloadToken || signal.aborted) return
+          if (
+            this.stopped ||
+            token !== this.downloadToken ||
+            downloadGen !== this.channelGeneration ||
+            signal.aborted
+          ) {
+            return
+          }
           const mapped = Math.max(5, Math.min(99, 5 + Math.floor((percent * 94) / 100)))
           const currentTime = this.now()
           if (
@@ -1210,7 +1614,12 @@ export class DaemonUpdater implements AdminUpdates {
         },
       })
 
-      if (this.stopped || token !== this.downloadToken || signal.aborted) {
+      if (
+        this.stopped ||
+        token !== this.downloadToken ||
+        downloadGen !== this.channelGeneration ||
+        signal.aborted
+      ) {
         await rm(downloaded.stageDir, { recursive: true, force: true }).catch(() => {})
         return
       }
@@ -1223,6 +1632,7 @@ export class DaemonUpdater implements AdminUpdates {
       }
       this.discardVerified()
       this.verified = verified
+      this.stagedChannel = downloadChannel
       this.setStatus({
         ...this.status,
         state: { kind: 'downloading', version: verified.version, percent: 100, manual: true },
@@ -1231,9 +1641,19 @@ export class DaemonUpdater implements AdminUpdates {
         initiator,
         progress: 100,
       })
+      if (this.activeDownload === controller) {
+        this.activeDownload = null
+      }
       await this.evaluateBusyAndInstall(token, requestId, initiator, verified)
     } catch (error) {
-      if (this.stopped || token !== this.downloadToken || signal.aborted) return
+      if (
+        this.stopped ||
+        token !== this.downloadToken ||
+        downloadGen !== this.channelGeneration ||
+        signal.aborted
+      ) {
+        return
+      }
       const message = error instanceof Error ? error.message : String(error)
       log.warn(`Daemon update download failed: ${message}`)
       this.fail('download_failed', message, requestId, 'system')
@@ -1244,45 +1664,242 @@ export class DaemonUpdater implements AdminUpdates {
     }
   }
 
+  private busyQueryTimeoutMs(unknownStreak: number): number {
+    const base = this.deps.busyTimeoutMs ?? BUSY_TIMEOUT_MS
+    if (unknownStreak <= 0) return base
+    const max = Math.max(base, Math.min(BUSY_MAX_TIMEOUT_MS, base * 5))
+    return Math.min(max, base * 2 ** Math.min(unknownStreak, 3))
+  }
+
+  private async probeBusyWork(timeoutMs: number): Promise<DaemonBusyWork> {
+    try {
+      return await this.deps.busyWork(timeoutMs)
+    } catch (error) {
+      log.warn(
+        `Daemon busy work probe failed: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return {
+        sessions: [],
+        terminals: [],
+        sessionsCovered: false,
+        terminalsCovered: false,
+      }
+    }
+  }
+
+  private enterAwaitingConfirmation(
+    requestId: string,
+    initiator: UpdateInitiator,
+    verified: StagedRelease,
+    busy: UpdateBusySummary,
+  ): void {
+    const choices = updateConfirmationChoices(busy)
+    log.info(
+      `Daemon update to ${verified.version} awaiting confirmation (requestId=${requestId}, initiator=${initiator.deviceId ?? initiator.kind}, sessions=${busy.sessions}, terminals=${busy.terminals}, background=${busy.backgroundTerminals ?? 0}, probeIncomplete=${Boolean(busy.probeIncomplete)})`,
+    )
+    this.setStatus({
+      ...this.status,
+      state: { kind: 'ready', version: verified.version },
+      phase: 'awaiting_confirmation',
+      requestId,
+      initiator,
+      confirmation: {
+        requestId,
+        version: verified.version,
+        initiator,
+        busy,
+        choices,
+        requestedAt: this.now(),
+      },
+      restartWhenIdle: null,
+      outcome: null,
+      progress: null,
+    })
+    this.startConfirmationWatch(busy.probeIncomplete ? 1 : 0)
+  }
+
   private async evaluateBusyAndInstall(
     token: number,
     requestId: string,
     initiator: UpdateInitiator,
     verified: StagedRelease,
   ): Promise<void> {
-    let work: DaemonBusyWork
-    try {
-      work = await this.deps.busyWork(BUSY_TIMEOUT_MS)
-    } catch {
-      work = { sessions: [], terminals: [] }
-    }
+    const work = await this.probeBusyWork(this.busyQueryTimeoutMs(0))
     if (this.stopped || token !== this.downloadToken) return
 
     const busy = summarizeBusy(work)
-    if (hasBusyWork(busy)) {
-      const choices = updateConfirmationChoices(busy)
+    if (requiresConfirmation(busy)) {
+      this.enterAwaitingConfirmation(requestId, initiator, verified, busy)
+      return
+    }
+
+    this.launchInstall(token, requestId, initiator, verified)
+  }
+
+  private async performConfirmationRefresh(): Promise<UpdateStatus> {
+    if (
+      this.stopped ||
+      this.status.phase !== 'awaiting_confirmation' ||
+      !this.status.confirmation
+    ) {
+      return this.getStatus()
+    }
+    if (this.checkConfirmationExpiry()) {
+      return this.getStatus()
+    }
+    const confirmation = this.status.confirmation
+    const token = this.downloadToken
+    const work = await this.probeBusyWork(this.busyQueryTimeoutMs(this.confirmationUnknownStreak))
+    if (
+      this.stopped ||
+      token !== this.downloadToken ||
+      this.status.phase !== 'awaiting_confirmation' ||
+      this.status.confirmation?.requestId !== confirmation.requestId
+    ) {
+      return this.getStatus()
+    }
+    if (this.checkConfirmationExpiry()) {
+      return this.getStatus()
+    }
+    if (!isBusyWorkComplete(work)) {
+      this.confirmationUnknownStreak++
+      // Incomplete / timed-out probes must never clear awaiting_confirmation or drop observed busy counts.
+      return this.getStatus()
+    }
+    this.confirmationUnknownStreak = 0
+    const busy = summarizeBusy(work)
+    if (!requiresConfirmation(busy)) {
+      log.info(
+        `Clearing pending daemon update confirmation (version=${confirmation.version}, requestId=${confirmation.requestId}): host is now idle`,
+      )
+      this.clearConfirmationToReady()
+      return this.getStatus()
+    }
+    const choices = updateConfirmationChoices(busy)
+    if (!sameBusySummary(confirmation.busy, busy) || !sameChoices(confirmation.choices, choices)) {
       this.setStatus({
         ...this.status,
-        state: { kind: 'ready', version: verified.version },
-        phase: 'awaiting_confirmation',
-        requestId,
-        initiator,
         confirmation: {
-          requestId,
-          version: verified.version,
-          initiator,
+          ...confirmation,
           busy,
           choices,
-          requestedAt: this.now(),
         },
+      })
+    }
+    return this.getStatus()
+  }
+
+  private checkConfirmationExpiry(): boolean {
+    const confirmation = this.status.confirmation
+    if (this.stopped || this.status.phase !== 'awaiting_confirmation' || !confirmation) {
+      return false
+    }
+    const now = this.now()
+    const timeoutMs = this.deps.confirmationTimeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS
+    if (now - confirmation.requestedAt >= timeoutMs) {
+      log.info(
+        `Expiring stale daemon update confirmation (version=${confirmation.version}, requestId=${confirmation.requestId}) after ${Math.round((now - confirmation.requestedAt) / 1000)}s`,
+      )
+      this.clearConfirmationToReady()
+      return true
+    }
+    if (
+      confirmation.initiator.kind === 'remote' &&
+      confirmation.initiator.deviceId &&
+      this.deps.isInitiatorOnline
+    ) {
+      const online = this.deps.isInitiatorOnline(confirmation.initiator.deviceId)
+      if (!online) {
+        if (this.initiatorOfflineSince === null) {
+          this.initiatorOfflineSince = now
+        }
+        const graceMs = this.deps.initiatorOfflineGraceMs ?? DEFAULT_INITIATOR_OFFLINE_GRACE_MS
+        if (now - this.initiatorOfflineSince >= graceMs) {
+          log.info(
+            `Clearing daemon update confirmation (version=${confirmation.version}, requestId=${confirmation.requestId}): initiator ${confirmation.initiator.deviceId} went offline`,
+          )
+          this.clearConfirmationToReady()
+          return true
+        }
+      } else {
+        this.initiatorOfflineSince = null
+      }
+    }
+    return false
+  }
+
+  private clearConfirmationToReady(): void {
+    const fallbackVersion = this.status.confirmation?.version ?? null
+    this.clearConfirmationWatch()
+    if (this.verified && this.verified.staged) {
+      this.setStatus({
+        ...this.status,
+        state: { kind: 'ready', version: this.verified.version },
+        phase: 'ready',
+        requestId: null,
+        initiator: null,
+        confirmation: null,
+        hostConfirmation: null,
         restartWhenIdle: null,
         outcome: null,
         progress: null,
       })
       return
     }
+    if (fallbackVersion) {
+      this.setStatus({
+        ...this.status,
+        state: { kind: 'available', version: fallbackVersion, mode: 'install' },
+        phase: 'available',
+        requestId: null,
+        initiator: null,
+        confirmation: null,
+        hostConfirmation: null,
+        restartWhenIdle: null,
+        outcome: null,
+        progress: null,
+      })
+      return
+    }
+    this.setStatus({
+      ...this.status,
+      state: { kind: 'idle', checkedAt: null },
+      phase: 'idle',
+      requestId: null,
+      initiator: null,
+      confirmation: null,
+      hostConfirmation: null,
+      restartWhenIdle: null,
+      outcome: null,
+      progress: null,
+    })
+  }
 
-    this.launchInstall(token, requestId, initiator, verified)
+  private startConfirmationWatch(initialUnknownStreak = 0): void {
+    this.clearConfirmationWatch()
+    this.confirmationUnknownStreak = initialUnknownStreak
+    const confirmation = this.status.confirmation
+    if (
+      confirmation?.initiator.kind === 'remote' &&
+      confirmation.initiator.deviceId &&
+      this.deps.isInitiatorOnline &&
+      !this.deps.isInitiatorOnline(confirmation.initiator.deviceId)
+    ) {
+      this.initiatorOfflineSince = this.now()
+    }
+    const pollMs = this.deps.confirmationPollMs ?? this.deps.idlePollMs ?? IDLE_POLL_MS
+    this.confirmationTimer = setInterval(() => void this.refreshConfirmation(), pollMs)
+    this.confirmationTimer.unref?.()
+  }
+
+  private clearConfirmationWatch(): void {
+    if (this.confirmationTimer) {
+      clearInterval(this.confirmationTimer)
+      this.confirmationTimer = null
+    }
+    this.initiatorOfflineSince = null
+    this.confirmationRefreshQueued = false
+    this.confirmationUnknownStreak = 0
   }
 
   private startIdleWatch(
@@ -1292,17 +1909,88 @@ export class DaemonUpdater implements AdminUpdates {
     verified: StagedRelease,
   ): void {
     const pollMs = this.deps.idlePollMs ?? IDLE_POLL_MS
+    const scheduleNext = (): void => {
+      if (
+        this.stopped ||
+        token !== this.downloadToken ||
+        this.status.phase !== 'waiting_for_idle'
+      ) {
+        return
+      }
+      this.idleTimer = setTimeout(() => void poll(), pollMs)
+      this.idleTimer.unref?.()
+    }
     const poll = async (): Promise<void> => {
+      this.idleTimer = null
       if (this.stopped || token !== this.downloadToken || this.idleChecking) return
       this.idleChecking = true
       try {
-        const work = await this.deps.busyWork(BUSY_TIMEOUT_MS).catch(() => ({
-          sessions: [],
-          terminals: [],
-        }))
+        const work = await this.probeBusyWork(this.busyQueryTimeoutMs(this.waitUnknownStreak))
         if (this.stopped || token !== this.downloadToken) return
         const busy = summarizeBusy(work)
+        if (!isBusyWorkComplete(work)) {
+          this.idleConfirmStreak = 0
+          this.waitUnknownStreak++
+          const now = this.now()
+          if (this.waitUnknownSince === null) this.waitUnknownSince = now
+          const stallMs = this.deps.waitBusyStallMs ?? DEFAULT_WAIT_BUSY_STALL_MS
+          if (
+            this.waitUnknownStreak >= WAIT_BUSY_STALL_MIN_POLLS &&
+            now - this.waitUnknownSince >= stallMs
+          ) {
+            log.warn(
+              `Daemon busy status probes remained incomplete for ${Math.round((now - this.waitUnknownSince) / 1000)}s while waiting for idle; stopping wait without restarting`,
+            )
+            this.clearIdleWatch()
+            this.setStatus({
+              ...this.status,
+              state: { kind: 'ready', version: verified.version },
+              phase: 'ready',
+              requestId,
+              initiator,
+              confirmation: null,
+              restartWhenIdle: null,
+              outcome: this.outcome(
+                'failed',
+                'restart_failed',
+                'Busy status query timed out repeatedly while waiting for idle',
+                requestId,
+                'system',
+              ),
+              progress: null,
+            })
+            return
+          }
+          const prev = this.status.restartWhenIdle
+          const displaySessions =
+            work.sessionsCovered === false ? (prev?.sessions ?? 0) : busy.waitableSessions
+          const displayTerminals =
+            work.terminalsCovered === false ? (prev?.terminals ?? 0) : busy.terminals
+          const nextWait = {
+            sessions: displaySessions,
+            ...(displayTerminals > 0 ? { terminals: displayTerminals } : {}),
+          }
+          if (prev?.sessions !== nextWait.sessions || prev?.terminals !== nextWait.terminals) {
+            this.setStatus({
+              ...this.status,
+              restartWhenIdle: nextWait,
+            })
+          }
+          log.warn('Daemon busy probe incomplete while waiting for idle; continuing to wait')
+          scheduleNext()
+          return
+        }
+
+        this.waitUnknownStreak = 0
+        this.waitUnknownSince = null
+
         if (!hasWaitableWork(busy)) {
+          if ((busy.backgroundTerminals ?? 0) > 0) {
+            // A detached/background terminal process appeared while waiting; ask before killing it.
+            this.clearIdleWatch()
+            this.enterAwaitingConfirmation(randomUUID(), initiator, verified, busy)
+            return
+          }
           this.idleConfirmStreak++
           if (this.idleConfirmStreak >= 2) {
             this.clearIdleWatch()
@@ -1323,22 +2011,24 @@ export class DaemonUpdater implements AdminUpdates {
             restartWhenIdle: nextWait,
           })
         }
+        scheduleNext()
       } finally {
         this.idleChecking = false
       }
     }
 
-    this.idleTimer = setInterval(() => void poll(), pollMs)
-    this.idleTimer.unref?.()
+    scheduleNext()
   }
 
   private clearIdleWatch(): void {
     if (this.idleTimer) {
-      clearInterval(this.idleTimer)
+      clearTimeout(this.idleTimer)
       this.idleTimer = null
     }
     this.idleConfirmStreak = 0
     this.idleChecking = false
+    this.waitUnknownStreak = 0
+    this.waitUnknownSince = null
   }
 
   private armRestartWatch(
@@ -1389,6 +2079,7 @@ export class DaemonUpdater implements AdminUpdates {
     verified: StagedRelease,
   ): void {
     const restartTimeoutMs = this.deps.restartTimeoutMs ?? DEFAULT_RESTART_TIMEOUT_MS
+    this.clearConfirmationWatch()
     this.activeInstallLogFile = undefined
 
     this.setStatus({
@@ -1523,6 +2214,7 @@ export class DaemonUpdater implements AdminUpdates {
     requestId: string | null,
     by: 'local' | 'remote' | 'system',
   ): UpdateStatus {
+    this.clearConfirmationWatch()
     const baseState: UpdateStatus['state'] =
       this.verified && this.verified.staged
         ? { kind: 'ready', version: this.verified.version }
@@ -1550,6 +2242,7 @@ export class DaemonUpdater implements AdminUpdates {
     requestId: string | null,
     by: 'local' | 'remote' | 'system',
   ): UpdateStatus {
+    this.clearConfirmationWatch()
     this.setStatus({
       ...this.status,
       state: { kind: 'error', message, manual: true },

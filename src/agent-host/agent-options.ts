@@ -6,10 +6,16 @@
 import path from 'node:path'
 import { MAX_PINNED_MODELS, MAX_RECENT_MODELS, type AgentOptions } from '@shared/agent-host'
 import { harnessOf, isStartMode } from '@shared/agents'
-import { carriedLevel } from '@shared/effort'
+import { carriedLevel, modelHasNoLevels } from '@shared/effort'
 import { modeOptionIdFor } from '@shared/permission-modes'
 import { piPermissionModesEnabled, type HostSettings } from '@shared/settings'
-import { findSpeedOption } from '@shared/speed-option'
+import {
+  findSpeedOption,
+  isSpeedOption,
+  isSpeedOptionId,
+  speedValueForOption,
+  translateSpeedValue,
+} from '@shared/speed-option'
 import {
   isAgentId,
   isConfigValue,
@@ -17,8 +23,8 @@ import {
   type ConfigOption,
   type SlashCommand,
 } from '@shared/thread'
-import { hasEmptyAgyModelTable } from './acp/agy-model'
-import { resolveClaudeModelChoiceValue } from './claude/config'
+import { hasEmptyAgyModelTable, isSuspiciousAgyModelShrink } from './acp/agy-model'
+import { fallbackClaudeEffortOption, resolveClaudeModelChoiceValue } from './claude/config'
 import { peerSpeedOptionId, resolveCrossSpeedOption } from './codex/config'
 import { HostError, notFound } from './errors'
 import { t } from './i18n'
@@ -147,6 +153,8 @@ export function startModeIn(
 export interface ReplacedValue {
   option: ConfigOption // as the session lists it, at the agent's own value
   wanted: string | boolean
+  /** Original key in `remembered` when a peer option id (such as `service-tier` vs `fast-mode`) was dropped. */
+  rememberedId?: string
 }
 
 /** The order in which start values are set: a level is checked against its model's levels. */
@@ -265,6 +273,196 @@ export function resolveStartOption(
     }
   }
 
+  if (id === 'mode' || id === SYNTHETIC_MODE_ID) {
+    const matches = config.filter((o) => o.category === 'mode')
+    if (matches.length === 1) {
+      return { option: matches[0]!, value: asked, mapped: true }
+    }
+  }
+
+  return null
+}
+
+const THOUGHT_LEVEL_ALIASES: ReadonlySet<string> = new Set([
+  'thought_level',
+  'effort',
+  'reasoning_effort',
+])
+
+const PRE_VALIDATE_NAMED_VALUES = 30
+
+function startOptionConflictGroup(
+  key: string,
+  knownOptions: readonly ConfigOption[],
+): string | null {
+  const match = knownOptions.find((option) => option.id === key)
+  if (match) {
+    if (match.category === 'thought_level') return 'cat:thought_level'
+    if (match.category === 'model') return 'cat:model'
+    if (match.category === 'mode') return 'cat:mode'
+    if (peerSpeedOptionId(key) !== null) return 'cat:codex_speed'
+    return null
+  }
+  if (THOUGHT_LEVEL_ALIASES.has(key)) return 'cat:thought_level'
+  if (key === 'model') return 'cat:model'
+  if (key === 'mode' || key === SYNTHETIC_MODE_ID) return 'cat:mode'
+  if (peerSpeedOptionId(key) !== null) return 'cat:codex_speed'
+  return null
+}
+
+/**
+ * Merges ordered start-option layers (lowest precedence first) while deduplicating aliases that
+ * target the same option slot (such as `effort` / `reasoning_effort` vs `thought_level`, `model`,
+ * `mode` vs `__mode`, or Codex peer speed options). Later entries always evict earlier conflicting
+ * keys and retain their relative insertion order for `startOrder`.
+ */
+export function mergeStartValues(
+  knownOptions: readonly ConfigOption[],
+  ...layers: readonly (Readonly<Record<string, string | boolean>> | null | undefined)[]
+): Record<string, string | boolean> {
+  const merged: Record<string, string | boolean> = {}
+  const keyByGroup = new Map<string, string>()
+  for (const layer of layers) {
+    if (!layer) continue
+    for (const [key, value] of Object.entries(layer)) {
+      if (value === undefined) continue
+      const group = startOptionConflictGroup(key, knownOptions)
+      if (group !== null) {
+        const previousKey = keyByGroup.get(group)
+        if (previousKey !== undefined && previousKey !== key) {
+          delete merged[previousKey]
+        }
+        keyByGroup.set(group, key)
+      }
+      delete merged[key]
+      merged[key] = value
+    }
+  }
+  return merged
+}
+
+/**
+ * Resolves `startValues` against `finalConfig` in `startOrder` and deduplicates by resolved option
+ * id (last writer wins, matching `applyStartOptions`), so ghost aliases from lower-precedence
+ * layers never trigger false `lostValues` mismatches.
+ */
+export function wantedStartOptions(
+  startValues: Readonly<Record<string, string | boolean>>,
+  finalConfig: readonly ConfigOption[],
+  fallbackConfigs: readonly (readonly ConfigOption[])[],
+  shouldSkip?: (id: string, value: string | boolean) => boolean,
+): ConfigOption[] {
+  const byId = new Map<string, ConfigOption>()
+  for (const id of startOrder(finalConfig, Object.keys(startValues))) {
+    const value = startValues[id]
+    if (value === undefined || shouldSkip?.(id, value)) continue
+    const resolved = resolveStartOption(finalConfig, id, value)
+    if (resolved) {
+      byId.delete(resolved.option.id)
+      byId.set(resolved.option.id, { ...resolved.option, value: resolved.value })
+      continue
+    }
+    let fallback: ConfigOption | undefined
+    for (const list of fallbackConfigs) {
+      fallback = list.find(
+        (option) =>
+          option.id === id &&
+          option.category !== 'thought_level' &&
+          option.category !== 'model_config',
+      )
+      if (fallback) break
+    }
+    if (fallback) {
+      byId.delete(fallback.id)
+      byId.set(fallback.id, { ...fallback, value })
+    }
+  }
+  return [...byId.values()]
+}
+
+function cachedLevelForModel(
+  agentId: AgentId,
+  cached: AgentOptions,
+  modelOpt: ConfigOption | undefined,
+  modelValue: string | null,
+): ConfigOption | undefined {
+  const generic = cached.config.find(
+    (option) => option.category === 'thought_level' && option.type === 'select',
+  )
+  if (!modelOpt) return generic
+  if (modelValue === null || modelHasNoLevels(cached.noLevels, modelValue)) return undefined
+  const direct = cached.levels[modelValue]
+  if (direct) return direct
+  if (modelValue === modelOpt.value && generic) return generic
+  const choice = modelOpt.choices?.find((item) => item.value === modelValue)
+  const peer =
+    choice?.shownAs ?? modelOpt.choices?.find((item) => item.shownAs === modelValue)?.value
+  if (peer && !modelHasNoLevels(cached.noLevels, peer)) {
+    const peerLevel = cached.levels[peer] ?? (peer === modelOpt.value ? generic : undefined)
+    if (peerLevel) return peerLevel
+  }
+  if (harnessOf(agentId) === 'claude-code') {
+    return fallbackClaudeEffortOption(choice ?? { value: modelValue, name: modelValue })
+  }
+  return undefined
+}
+
+function formatPreValidateChoices(values: readonly string[], what: string): string {
+  return values.length <= PRE_VALIDATE_NAMED_VALUES ? ` Its ${what}: ${values.join(', ')}.` : ''
+}
+
+/**
+ * Pre-validates start option values against fresh cached options before launching an agent
+ * process for a non-interactive start. Returns an error message only when a requested model or
+ * thought_level value is guaranteed to fail post-start `lostValues` validation, avoiding wasted
+ * SDK cold-starts and upstream auth bursts.
+ */
+export function preValidateStartValues(
+  agentId: AgentId,
+  agentName: string,
+  startValues: Readonly<Record<string, string | boolean>>,
+  cached: AgentOptions | null,
+): string | null {
+  if (!cached || cached.config.length === 0) return null
+  const knownOptions: ConfigOption[] = [...cached.config, ...Object.values(cached.levels)]
+  const modelOpt = cached.config.find(
+    (option) => option.category === 'model' && option.type === 'select',
+  )
+  let requestedModel: [string, string | boolean] | null = null
+  let requestedEffort: [string, string | boolean] | null = null
+  for (const [key, value] of Object.entries(startValues)) {
+    if (value === undefined) continue
+    const group = startOptionConflictGroup(key, knownOptions)
+    if (group === 'cat:model') requestedModel = [key, value]
+    else if (group === 'cat:thought_level') requestedEffort = [key, value]
+  }
+
+  let effectiveModel: string | null = typeof modelOpt?.value === 'string' ? modelOpt.value : null
+  if (requestedModel && modelOpt && (modelOpt.choices?.length ?? 0) > 0) {
+    const [modelKey, modelVal] = requestedModel
+    const resolved = resolveStartOption([modelOpt], modelKey, modelVal)
+    if (!resolved || !isValueOf(modelOpt, resolved.value)) {
+      const offered = modelOpt.choices!.map((choice) => choice.value)
+      return `${agentName} has no model ${String(modelVal)}.${formatPreValidateChoices(offered, 'models')}`
+    }
+    effectiveModel = typeof resolved.value === 'string' ? resolved.value : effectiveModel
+  }
+
+  if (requestedEffort) {
+    const [effortKey, effortVal] = requestedEffort
+    const levelOpt = cachedLevelForModel(agentId, cached, modelOpt, effectiveModel)
+    if (levelOpt && levelOpt.type === 'select' && (levelOpt.choices?.length ?? 0) > 0) {
+      const resolved = resolveStartOption([levelOpt], effortKey, effortVal, {
+        carryThoughtLevel: true,
+      })
+      if (!resolved || !isValueOf(levelOpt, resolved.value)) {
+        const offered = levelOpt.choices!.map((choice) => choice.value)
+        const whose = effectiveModel !== null ? `${agentName}'s model ${effectiveModel}` : agentName
+        return `${whose} has no effort ${String(effortVal)}.${formatPreValidateChoices(offered, 'efforts')}`
+      }
+    }
+  }
+
   return null
 }
 
@@ -327,13 +525,29 @@ function withModelLevels<T extends Pick<AgentOptions, 'levels' | 'noLevels'>>(
   return next
 }
 
-/** 根据最新会话配置（及可选按模型预上报的速度选项映射）同步更新每个模型的速度选项缓存与无速度选项列表。 */
+function preserveCachedSpeedValue(
+  existing: ConfigOption | undefined,
+  incoming: ConfigOption,
+): ConfigOption {
+  if (
+    existing &&
+    existing.id === incoming.id &&
+    existing.type === incoming.type &&
+    isValueOf(incoming, existing.value)
+  ) {
+    return { ...incoming, value: existing.value }
+  }
+  return incoming
+}
+
+/** Updates per-model speed options and no-speed lists from session config and optional catalog map. */
 function updateModelSpeeds(
   speeds: Readonly<Record<string, ConfigOption>> | undefined,
   noSpeeds: readonly string[] | undefined,
   config: readonly ConfigOption[],
   modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
   trackAbsence = false,
+  preserveExistingValues = false,
 ): { speeds: Record<string, ConfigOption>; noSpeeds: string[] } {
   const nextSpeeds: Record<string, ConfigOption> = speeds ? { ...speeds } : {}
   let nextNoSpeeds = noSpeeds ? [...noSpeeds] : []
@@ -341,8 +555,11 @@ function updateModelSpeeds(
   if (modelSpeeds) {
     for (const [modelValue, option] of Object.entries(modelSpeeds)) {
       if (option) {
+        const existing = preserveExistingValues ? nextSpeeds[modelValue] : undefined
         delete nextSpeeds[modelValue]
-        nextSpeeds[modelValue] = option
+        nextSpeeds[modelValue] = preserveExistingValues
+          ? preserveCachedSpeedValue(existing, option)
+          : option
         nextNoSpeeds = nextNoSpeeds.filter((m) => m !== modelValue)
       } else {
         delete nextSpeeds[modelValue]
@@ -355,8 +572,11 @@ function updateModelSpeeds(
   if (model && typeof model.value === 'string') {
     const speed = findSpeedOption(config)
     if (speed) {
+      const existing = preserveExistingValues ? nextSpeeds[model.value] : undefined
       delete nextSpeeds[model.value]
-      nextSpeeds[model.value] = speed
+      nextSpeeds[model.value] = preserveExistingValues
+        ? preserveCachedSpeedValue(existing, speed)
+        : speed
       nextNoSpeeds = nextNoSpeeds.filter((m) => m !== model.value)
     } else if (Object.keys(nextSpeeds).length > 0 || trackAbsence) {
       delete nextSpeeds[model.value]
@@ -372,12 +592,13 @@ function updateModelSpeeds(
   }
 }
 
-/** 将 `config` 的模型速度档位观测结果写入选项条目（无记录时删除 `speeds` / `noSpeeds` 字段）。 */
+/** Writes per-model speed observations onto an AgentOptions entry. */
 function withModelSpeeds<T extends Pick<AgentOptions, 'speeds' | 'noSpeeds'>>(
   entry: T,
   config: readonly ConfigOption[],
   modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
   trackAbsence = false,
+  preserveExistingValues = false,
 ): T {
   const { speeds, noSpeeds } = updateModelSpeeds(
     entry.speeds,
@@ -385,6 +606,7 @@ function withModelSpeeds<T extends Pick<AgentOptions, 'speeds' | 'noSpeeds'>>(
     config,
     modelSpeeds,
     trackAbsence,
+    preserveExistingValues,
   )
   const next = { ...entry }
   if (Object.keys(speeds).length > 0) next.speeds = speeds
@@ -485,34 +707,73 @@ export class AgentOptionsStore {
     folderKey?: string,
     modelLevels?: Readonly<Record<string, ConfigOption | null>>,
     modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
+    options?: { allowAgyShrink?: boolean; externalConfigChanged?: boolean },
   ): ReplacedValue[] {
     if (config.length === 0) return []
     const current = this.byAgent.get(agentId)
-    // Transient network errors can cause Antigravity `session/new` to return a degraded
-    // mode-only config without models; never let it wipe an existing cached model catalog.
+    // Transient network or upstream model-table errors can cause Antigravity `session/new` to
+    // return a degraded mode-only config or a single-model fallback (e.g. Hydrogen-only); never
+    // let it wipe an existing cached multi-model catalog unless a switch or downgrade allows it.
     if (
       harnessOf(agentId) === 'antigravity' &&
       current &&
       hasModelOption(current.config) &&
-      (hasEmptyAgyModelTable(config, { requireModelOption: true }) || !hasModelOption(config))
+      (hasEmptyAgyModelTable(config, { requireModelOption: true }) ||
+        !hasModelOption(config) ||
+        (!options?.allowAgyShrink && isSuspiciousAgyModelShrink(current.config, config)))
+    ) {
+      return []
+    }
+    if (
+      (harnessOf(agentId) === 'codebuddy' || harnessOf(agentId) === 'devin') &&
+      current &&
+      hasModelOption(current.config) &&
+      !hasModelOption(config)
     ) {
       return []
     }
     const remembered = { ...current?.remembered }
     const replaced: ReplacedValue[] = []
     const before = folderKey === undefined ? undefined : current?.defaults?.[folderKey]
-    if (before) {
-      for (const [id, wanted] of Object.entries(remembered)) {
-        const option = config.find((o) => o.id === id)
-        if (!option || !(id in before) || before[id] === option.value) continue
+    const checkExternalSpeed = before !== undefined || options?.externalConfigChanged === true
+    for (const [id, wanted] of Object.entries(remembered)) {
+      if (isSpeedOptionId(id)) {
+        if (!checkExternalSpeed) continue
+        const option = representativeSpeedOption(config, modelSpeeds, id)
+        if (!option) continue
+        const previous =
+          (before ? speedValueForOption(option, before) : null) ??
+          cachedSpeedDefaultFor(option, current)
+        if (previous === null || previous === option.value) continue
+        delete remembered[id]
+        const translatedWanted = translateSpeedValue(option, id, wanted) ?? wanted
+        if (translatedWanted !== option.value) {
+          replaced.push({
+            option,
+            wanted: translatedWanted,
+            ...(id !== option.id ? { rememberedId: id } : {}),
+          })
+        }
+        continue
+      }
+      const option = config.find((o) => o.id === id)
+      if (option?.category === 'mode') {
+        if (options?.externalConfigChanged !== true) continue
+        const previous = current?.config.find((o) => o.id === id)?.value
+        if (previous === undefined || previous === option.value) continue
         delete remembered[id]
         if (wanted !== option.value) replaced.push({ option, wanted })
+        continue
       }
+      if (!before) continue
+      if (!option || !(id in before) || before[id] === option.value) continue
+      delete remembered[id]
+      if (wanted !== option.value) replaced.push({ option, wanted })
     }
     const defaults =
       folderKey === undefined
         ? current?.defaults
-        : withDefaults(current?.defaults ?? {}, folderKey, config)
+        : withDefaults(current?.defaults ?? {}, folderKey, config, modelSpeeds)
     const hadSpeed = Boolean(findSpeedOption(current?.config))
     this.put(
       withModelSpeeds(
@@ -560,6 +821,24 @@ export class AgentOptionsStore {
   ): void {
     const current = this.byAgent.get(agentId)
     if (current) {
+      // Do not let an old pre-upgrade session update or a transient degraded Antigravity response
+      // clobber an existing cached model catalog with an empty or single-model fallback list.
+      if (
+        harnessOf(agentId) === 'antigravity' &&
+        hasModelOption(current.config) &&
+        (hasEmptyAgyModelTable(config, { requireModelOption: true }) ||
+          !hasModelOption(config) ||
+          isSuspiciousAgyModelShrink(current.config, config))
+      ) {
+        return
+      }
+      if (
+        (harnessOf(agentId) === 'codebuddy' || harnessOf(agentId) === 'devin') &&
+        hasModelOption(current.config) &&
+        !hasModelOption(config)
+      ) {
+        return
+      }
       // The models it lists are what the agent offers now; the values stay its own.
       const hadSpeed = Boolean(findSpeedOption(current.config))
       this.put(
@@ -576,6 +855,7 @@ export class AgentOptionsStore {
           config,
           modelSpeeds,
           hadSpeed,
+          true,
         ),
       )
       return
@@ -640,6 +920,7 @@ export class AgentOptionsStore {
       config,
       undefined,
       hadSpeed,
+      true,
     )
     const model = option.category === 'model' ? modelInUse(config) : null
     this.put(model ? withRecent(next, model) : next)
@@ -709,7 +990,7 @@ export class AgentOptionsStore {
     const current = this.byAgent.get(agentId)
     if (current) {
       const hadSpeed = Boolean(findSpeedOption(current.config))
-      this.put(withModelSpeeds(withModelLevels(current, config), config, undefined, hadSpeed))
+      this.put(withModelSpeeds(withModelLevels(current, config), config, undefined, hadSpeed, true))
     }
   }
 
@@ -840,17 +1121,69 @@ function withList(entry: AgentOptions, list: 'pinned' | 'recent', values: string
   return next
 }
 
+function representativeSpeedOption(
+  config: readonly ConfigOption[],
+  modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
+  preferId?: string,
+): ConfigOption | null {
+  const fromConfig = findSpeedOption(config)
+  if (fromConfig && (!preferId || fromConfig.id === preferId)) return fromConfig
+  if (modelSpeeds) {
+    let selectOpt: ConfigOption | null = null
+    let first: ConfigOption | null = null
+    for (const option of Object.values(modelSpeeds)) {
+      if (!option || !isSpeedOption(option)) continue
+      if (preferId && option.id === preferId) return option
+      if (!selectOpt && option.type === 'select') selectOpt = option
+      if (!first) first = option
+    }
+    if (fromConfig) return fromConfig
+    return selectOpt ?? first
+  }
+  return fromConfig ?? null
+}
+
+function cachedSpeedDefaultFor(
+  target: ConfigOption,
+  current: AgentOptions | undefined,
+): string | boolean | null {
+  if (!current) return null
+  const fromConfig = findSpeedOption(current.config)
+  if (fromConfig) {
+    const translated = translateSpeedValue(target, fromConfig.id, fromConfig.value)
+    if (translated !== null) return translated
+  }
+  if (current.speeds) {
+    let fallback: string | boolean | null = null
+    for (const option of Object.values(current.speeds)) {
+      if (!option || !isSpeedOption(option)) continue
+      const translated = translateSpeedValue(target, option.id, option.value)
+      if (translated === null) continue
+      if (option.id === target.id) return translated
+      fallback ??= translated
+    }
+    if (fallback !== null) return fallback
+  }
+  return null
+}
+
 function withDefaults(
   defaults: Record<string, Record<string, string | boolean>>,
   folderKey: string,
   config: readonly ConfigOption[],
+  modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
 ): Record<string, Record<string, string | boolean>> {
   const next = { ...defaults }
   // The folder seen last goes to the end, so the oldest are dropped first.
   delete next[folderKey]
-  next[folderKey] = Object.fromEntries(
+  const entry = Object.fromEntries(
     config.filter((o) => FOLDER_DEFAULT_CATEGORIES.has(o.category)).map((o) => [o.id, o.value]),
   )
+  if (!findSpeedOption(config) && modelSpeeds) {
+    const speed = representativeSpeedOption([], modelSpeeds)
+    if (speed) entry[speed.id] = speed.value
+  }
+  next[folderKey] = entry
   const keys = Object.keys(next)
   for (const key of keys.slice(0, Math.max(0, keys.length - MAX_FOLDERS))) delete next[key]
   return next

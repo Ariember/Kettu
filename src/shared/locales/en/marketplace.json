@@ -16,7 +16,7 @@
       "workflow": "Workflows",
       "published": "Published",
       "plugins": "Plugins",
-      "themes": "Themes"
+      "themes": "Appearance"
     },
     "searchPublished": "Search what you published"
   },
@@ -70,6 +70,8 @@
   },
   "row": {
     "install": "Install",
+    "installing": "Installing",
+    "updating": "Updating",
     "manage": "Manage {{name}}",
     "manageTitle": "Installed – open to manage",
     "setUp": "Set up",
@@ -96,7 +98,17 @@
   "search": {
     "noneTitle": "Nothing found",
     "none": "Nothing matches “{{query}}”.",
-    "failedTitle": "Couldn’t search the MCP Registry"
+    "failedTitle": "Couldn’t search the MCP Registry",
+    "bestMatches": "Best matches",
+    "registryNote": "From the official MCP Registry · published by individuals, not reviewed by Kettu",
+    "showAllCount": "Show all {{count}}",
+    "tailNote": "Not here? Add an MCP server by URL or command, or a Skill, plugin or workflow from a GitHub repo.",
+    "addFromGithub": "Add from GitHub",
+    "resultsTitle": "Results for “{{query}}”",
+    "resultsSubtitle": "{{total}} across the Marketplace",
+    "resultsSubtitleWithInstalled": "{{total}} across the Marketplace · {{installed}} already installed",
+    "installedOnlySubtitle": "{{installed}} already installed",
+    "installedHeading": "Installed"
   },
   "install": {
     "title": "Install {{name}}",
@@ -135,6 +147,7 @@
   },
   "listing": {
     "back": "Marketplace",
+    "breadcrumb": "Breadcrumb",
     "backToSession": "Back to the session",
     "kind": "MCP server",
     "official": "Official",
@@ -259,7 +272,7 @@
     },
     "uninstall": {
       "title": "Uninstall {{name}}?",
-      "body": "New sessions start without it, and its keys are deleted from this computer.",
+      "body": "New sessions won’t include it, and its keys will be deleted from this computer.",
       "confirm": "Uninstall"
     },
     "add": {
@@ -303,9 +316,9 @@
     },
     "failed": "It didn’t work: {{error}}",
     "removeSkill": {
-      "title": "Remove {{name}}?",
-      "body": "Agents’ new sessions start without it, and its files are deleted from this computer.",
-      "confirm": "Remove"
+      "title": "Uninstall {{name}}?",
+      "body": "New sessions won’t include it, and its files will be deleted from this computer.",
+      "confirm": "Uninstall"
     },
     "skill": {
       "title": "Add a skill from GitHub",
@@ -318,16 +331,115 @@
     },
     "remove": {
       "title": "Remove {{name}}?",
-      "body": "New sessions start without it, and Kettu signs out of it on this computer.",
+      "body": "New sessions won’t include it, and Kettu will sign out of it on this computer.",
       "confirm": "Remove"
     }
   },
   "kind": {
-    "mcp": "MCP",
+    "mcp": "MCP server",
     "plugin": "Plugin",
     "skill": "Skill",
     "workflow": "Workflow",
-    "theme": "Theme"
+    "theme": "Theme",
+    "avatarPack": "Bot avatar pack"
+  },
+  "toolbar": {
+    "search": "Search",
+    "filterInstalled": "Filter installed"
+  },
+  "discover": {
+    "communityLabel": "Community"
+  },
+  "addMenu": {
+    "githubTitle": "From a GitHub repo…",
+    "githubDesc": "A plugin, Skill, theme, workflow or MCP server",
+    "localTitle": "From a folder or file…",
+    "localDesc": "A folder, .zip or .mcpb on this computer",
+    "mcpTitle": "MCP server by URL or command…",
+    "mcpDesc": "Paste a URL, a command or mcpServers JSON",
+    "importTitle": "Import from your agents…",
+    "importFound": "{{count}} found",
+    "publishTitle": "Publish to the Marketplace…"
+  },
+  "accountMenu": {
+    "yourListings": "Your listings",
+    "needsYou": "{{count}} needs you",
+    "publicProfile": "Public profile",
+    "publish": "Publish…",
+    "signOut": "Sign out of Kettu"
+  },
+  "publishGate": {
+    "title": "Sign in to publish",
+    "subtitle": "Browsing and installing never need an account.",
+    "shareTitle": "Share with everyone",
+    "shareDesc": "Listed in Discover under your name. Kettu checks it first, usually within a day.",
+    "privateTitle": "Or keep it to yourself",
+    "privateDesc": "Private listings sync to your other computers; nobody else sees them.",
+    "statsTitle": "See it used",
+    "statsDesc": "Installs per day and per version — never who installed it.",
+    "notNow": "Not now",
+    "signIn": "Sign in"
+  },
+  "featuredWhy": {
+    "oauth": "One sign-in, every agent",
+    "mcpRemote": "Connects over HTTPS · no local setup",
+    "mcpLocal": "Runs on this computer for all your agents",
+    "workflowWithApproval": "{{steps}} steps · pauses for your approval",
+    "workflowSteps": "{{steps}} steps",
+    "workflowGeneric": "Runs as a guided workflow",
+    "pluginSandbox": "Sandboxed · runs with declared permissions",
+    "pluginLocal": "Runs on this computer",
+    "skill": "Works across all your agents",
+    "theme": "Light and dark variants included"
+  },
+  "skillsPage": {
+    "intro": "Instructions your agents read when a task calls for them. A Skill runs no code of its own and costs almost no context until it is used.",
+    "publisherLabel": "Publisher",
+    "sortLabel": "Sort",
+    "scenariosLabel": "Filter Skills by scenario",
+    "allSkillsHeading": "All Skills",
+    "showMore": "Show {{count}} more",
+    "sort": {
+      "popular": "Popular",
+      "official": "Official first",
+      "az": "A–Z"
+    },
+    "scenarios": {
+      "all": "All",
+      "docs": "Documents",
+      "frontend": "Design",
+      "backend": "Backend",
+      "mobile": "Mobile",
+      "dev": "Dev craft",
+      "security": "Security"
+    }
+  },
+  "pagination": {
+    "nav": "Pagination",
+    "summary": "{{start}}–{{end}} of {{total}}",
+    "summaryOpen": "{{start}}–{{end}} of {{total}}+",
+    "total": "{{total}} items",
+    "totalOpen": "{{total}}+ items",
+    "pageLabel": "Page {{page}}",
+    "previous": "Previous page",
+    "next": "Next page",
+    "loadError": "Could not load this page.",
+    "retry": "Retry"
+  },
+  "mcpPage": {
+    "categoriesLabel": "Filter MCP servers by category",
+    "categories": {
+      "development": "Development",
+      "design": "Design",
+      "data": "Docs and data",
+      "productivity": "Productivity",
+      "bots": "Bots and alerts"
+    }
+  },
+  "kindIntro": {
+    "plugins": "Extensions that add channels, tools, and integrations across all your agents.",
+    "mcp": "Tools, data and services for your agents. Kettu runs each server once, keeps its keys in the Keychain and shares it with every agent.",
+    "themes": "Themes and Bot avatar packs for customizing Kettu’s look."
   },
   "notes": {
     "agentPlugins": "Couldn’t read {{agent}}’s plugins: {{error}}",
@@ -423,9 +535,17 @@
         "name": "View screen and control mouse & keyboard",
         "description": "Capture displays and inject mouse, scroll, and keyboard input on this computer when remote desktop is explicitly enabled."
       },
+      "providersRead": {
+        "name": "See configured Model APIs",
+        "description": "Read sanitized summaries of your Model Providers (name, endpoints and enabled models), never API keys or custom headers."
+      },
       "usageRead": {
         "name": "Read subscription usage limits",
         "description": "Read cached subscription quota snapshots (account keys, plan labels, usage percentages and reset times), without email addresses, credentials or extra provider requests."
+      },
+      "projectsAdd": {
+        "name": "Ask to add projects",
+        "description": "Ask you in a confirmation card to add a local folder as a Kettu project. Nothing is added without your confirmation."
       },
       "network": {
         "name": "Network",
@@ -483,6 +603,8 @@
       "actionsNote": "Listed in Search",
       "syncBackend": "Cloud sync backend: {{title}}",
       "syncBackendNote": "Choose it as your encrypted storage backend in Settings › Cloud sync",
+      "quotaSource": "External quota source: {{title}}",
+      "quotaSourceNote": "Shows read-only plan quotas in Usage › Plan quota and the sidebar plan ring",
       "memoryBackend": "Memory provider: {{title}}",
       "memoryBackendNote": "Supports {{layers}} memory; choose it in Settings › Memory",
       "connects": "Where it connects",
@@ -500,6 +622,7 @@
       "noneNote": "It only adds its items; nothing of it runs on its own."
     },
     "risk": {
+      "caution": "Caution",
       "high": "High"
     },
     "note": {
@@ -534,7 +657,7 @@
       "urlHint": "A repository, or a folder in one, on github.com.",
       "urlInvalid": "Enter an address on github.com.",
       "urlPlaceholder": "https://github.com/owner/repo",
-      "githubSubmit": "Continue"
+      "githubSubmit": "Next"
     },
     "toast": {
       "inspectFailed": "Couldn’t read the plugin: {{error}}",
@@ -610,8 +733,8 @@
     },
     "remove": {
       "title": "Uninstall {{name}}?",
-      "body": "It leaves with everything it brought: its skills, MCP servers, commands, roles and Workflows.",
-      "memoryGuard": "Currently providing {{layers}} memory. Uninstalling will automatically switch those layers back to Kettu built-in (Markdown) without deleting your local files or remote data.",
+      "body": "Its skills, commands, roles, MCP servers, and Workflows will be deleted.",
+      "memoryGuard": "It’s currently providing {{layers}} memory. Uninstalling switches back to Kettu’s built-in Markdown without deleting your local files or remote data.",
       "confirm": "Uninstall"
     },
     "memoryLayer": {
@@ -644,6 +767,11 @@
       "settings": "Settings",
       "missing": "Set the {{what}} to start using it.",
       "notices": "Notices to send",
+      "noticesIndependent": "Only applies to this plugin channel. Configured separately from Settings › Notifications.",
+      "noticesMatchSystem": "Match system notifications",
+      "noticesMatchSystemHint": "Copy the kinds currently turned on in Settings › Notifications once; later changes stay independent.",
+      "noticesMatchesSystem": "Already matches Settings › Notifications",
+      "noticesMatched": "Copied from Settings › Notifications",
       "noticesHint": "Notices of the kinds you switch on are sent here. Nothing goes until you pick one.",
       "status": "Status",
       "where": "Where it shows up",
@@ -672,6 +800,9 @@
       "sync": "Settings › Cloud sync",
       "syncProvider": "Cloud sync backend",
       "openSync": "Settings › Cloud sync",
+      "quota": "Usage › Plan quota",
+      "quotaSource": "External quota source",
+      "openQuota": "Open Plan quota",
       "memory": "Settings › Memory",
       "memoryProvider": "Memory provider",
       "memoryProviderNote": "{{title}} · {{layers}}",
@@ -755,7 +886,38 @@
     "deviceWaiting": "Waiting for {{service}}…",
     "failed": "Couldn’t connect: {{error}}",
     "timedOut": "Signing in took longer than five minutes, so Kettu stopped waiting.",
-    "notConnected": "The sign-in did not finish."
+    "notConnected": "The sign-in did not finish.",
+    "stage": {
+      "readyTitle": "Connect your {{name}} account to enable tools",
+      "connectInBrowser": "Connect in browser",
+      "startDevice": "Start device sign-in",
+      "footerSummary": "Host: {{host}} · {{protocol}}",
+      "browserTitle": "Finish signing in to {{name}} in your browser",
+      "browserBody": "Kettu returns to the front automatically once approved. If the page did not open, reopen it or copy the link below.",
+      "preparing": "Preparing OAuth authorization for {{name}}…",
+      "headlessTitle": "Could not open a browser on {{host}}",
+      "stepsLabel": "Connection progress",
+      "stepStart": "Starting sign-in",
+      "stepOpened": "Browser opened",
+      "stepOpenedOnHost": "Opened on {{host}}",
+      "stepNoBrowser": "No browser on host",
+      "stepApprove": "Waiting for approval",
+      "stepApproveTimer": "Waiting for approval · {{time}}",
+      "stepExchange": "Exchange token & inspect tools",
+      "openAgainOnHost": "Open on {{host}} again",
+      "timeoutNote": "Loopback listener closes in {{time}}",
+      "deviceCodeLabel": "One-time device code",
+      "deviceBody": "Click below to copy the code and open {{url}}. Once confirmed, Kettu discovers available tools automatically.",
+      "copyAndOpen": "Copy code & open {{service}}",
+      "copiedOpening": "Copied · opening {{service}}…",
+      "expiresIn": "Expires in {{time}}",
+      "localStorageShort": "Token kept locally on {{host}}",
+      "expiredTitle": "{{name}} sign-in expired",
+      "expiredBody": "Automatic token renewal was refused. Sign in again to restore sessions and terminal CLIs — your agent and tool settings are preserved.",
+      "failedTitle": "Could not finish connecting {{name}}",
+      "failedBody": "No new credentials were saved. Review the detail below and try again.",
+      "copyDetail": "Copy detail"
+    }
   },
   "connection": {
     "connected": "Connected",
@@ -840,8 +1002,8 @@
     },
     "remove": {
       "menu": "Delete…",
-      "title": "Delete {{name}}?",
-      "body": "Its file and its pins are removed. Tasks already running through it carry on with their own copy.",
+      "title": "Delete “{{name}}”?",
+      "body": "Its file and pins will be deleted; tasks already running continue with their own copies.",
       "confirm": "Delete"
     },
     "approval": {
@@ -997,7 +1159,6 @@
   "community": {
     "skillNote": "Kettu downloads it from the Kettu Marketplace, checks every file, keeps it on this computer and hands it to these agents when a session starts.",
     "signedOut": "Sign in to Kettu to see what the community published.",
-    "servicesOff": "Turn on Kettu’s services to see what the community published.",
     "signIn": "Sign in",
     "openAgain": "Open again",
     "openAccount": "Account settings",
@@ -1145,7 +1306,7 @@
       "viewAsOthers": "View as others",
       "viewAsOthersLine": "Its page as other people see it",
       "viewAsOthersPrivate": "Only you can see it",
-      "unlist": "Unlist…",
+      "unlist": "Unlist",
       "unlistLine": "People who have it keep it",
       "listAgain": "List again",
       "delete": "Delete…",
@@ -1171,7 +1332,7 @@
     "toast": {
       "published": "Published {{name}} {{version}}",
       "held": "{{name}} {{version}} is waiting for review",
-      "unlisted": "Unlisted {{name}}",
+      "unlisted": "Unlisted “{{name}}”",
       "listed": "{{name}} is listed again",
       "deleted": "Deleted {{name}}",
       "withdrawn": "Withdrew {{version}} of {{name}}",
@@ -1213,23 +1374,24 @@
           "unlisted": "Out of the Marketplace. People who have it keep it and its updates."
         },
         "lineInvalid": "One line of at most {{count}} characters.",
-        "save": "Save"
+        "save": "Save",
+        "lineKept": "Longer than {{count}} characters; it stays until you edit it."
       },
       "unlist": {
-        "title": "Unlist {{name}}?",
-        "body_zero": "It leaves the Marketplace and gets no new installs. Nobody has installed it yet.",
-        "body_one": "It leaves the Marketplace and gets no new installs. The person who has it keeps it and its updates.",
-        "body_other": "It leaves the Marketplace and gets no new installs. The {{count}} people who have it keep it and its updates.",
+        "title": "Unlist “{{name}}”?",
+        "body_zero": "It leaves the Marketplace with no new installs; nobody has installed it yet.",
+        "body_one": "It leaves the Marketplace with no new installs; the 1 person who installed it keeps using it and receiving updates.",
+        "body_other": "It leaves the Marketplace with no new installs; the {{count}} people who installed it keep using it and receiving updates.",
         "confirm": "Unlist"
       },
       "delete": {
-        "title": "Delete {{name}}?",
-        "body": "It leaves the Marketplace for good and can’t be downloaded again; its files are deleted. Everyone who installed it keeps their copy.",
+        "title": "Delete “{{name}}”?",
+        "body": "It leaves the Marketplace permanently, its files are deleted, and it can’t be downloaded again; existing users keep their copies.",
         "confirm": "Delete"
       },
       "withdraw": {
-        "title": "Withdraw {{version}}?",
-        "body": "Its files are deleted, and people who have it move to {{current}} at their next update.",
+        "title": "Withdraw “{{name}}” {{version}}?",
+        "body": "This version’s files will be deleted, and existing users move to {{current}} on their next update.",
         "confirm": "Withdraw"
       },
       "files": {
@@ -1766,6 +1928,9 @@
       "searchCalls": "Search by tool",
       "noCalls": "No calls in this time.",
       "noFailed": "No failed calls in this time.",
+      "callsLoadFailed": "Couldn't load calls.",
+      "callsRefreshFailed": "Couldn't refresh calls. Showing the last loaded records, which may be out of date.",
+      "retry": "Try again",
       "col": {
         "time": "Time",
         "tool": "Tool",
@@ -1798,6 +1963,8 @@
       "openInSession": "Open in session",
       "callsKept": "Calls are kept for 30 days. What was sent and returned stays in the session.",
       "noLogs": "No logs yet. Each process keeps its last 1 MB here once it starts.",
+      "logsLoadFailed": "Couldn't load logs.",
+      "logsRefreshFailed": "Couldn't refresh logs. Showing the last loaded logs, which may be out of date.",
       "instance": "Process",
       "live": "running",
       "ended": "ended",
@@ -1974,7 +2141,39 @@
     "localPreview": {
       "title": "Add skill from folder",
       "checking": "Checking folder and SKILL.md…",
-      "files": "Files to copy ({{count}})"
+      "files": "Files to copy ({{count}})",
+      "batchTitle": "Add {{count}} skills from folders",
+      "batchSubtitle": "Review the selected local skills before copying them into Kettu.",
+      "checkingBatch": "Checking folders and SKILL.md ({{done}}/{{total}})…",
+      "batchSummary_one": "{{count}} skill ready · {{files}} files ({{size}})",
+      "batchSummary_other": "{{count}} skills ready · {{files}} files ({{size}})",
+      "batchPreviewErrors_one": "{{count}} folder could not be read and will be skipped.",
+      "batchPreviewErrors_other": "{{count}} folders could not be read and will be skipped.",
+      "itemFiles_one": "{{count}} file",
+      "itemFiles_other": "{{count}} files",
+      "duplicateNameTag": "Duplicate name",
+      "statusInstalling": "Installing…",
+      "statusInstalled": "Installed",
+      "statusRenamed": "Installed as {{name}}",
+      "statusReplaced": "Replaced",
+      "statusFailed": "Failed",
+      "batchConflictExisting_one": "{{count}} selected skill already exists in Kettu. Choose whether to keep both (rename) or replace existing skills.",
+      "batchConflictExisting_other": "{{count}} selected skills already exist in Kettu. Choose whether to keep both (rename) or replace existing skills.",
+      "batchConflictDuplicate_one": "{{count}} selected skill shares a name with another skill in this batch and will be renamed automatically so all are kept.",
+      "batchConflictDuplicate_other": "{{count}} selected skills share a name with other skills in this batch and will be renamed automatically so all are kept.",
+      "batchConflictBoth": "{{existing}} selected skills already exist in Kettu, and {{duplicates}} share a name within this batch (batch duplicates will be renamed automatically).",
+      "installBatch_one": "Install {{count}} skill",
+      "installBatch_other": "Install {{count}} skills",
+      "installingBatch": "Installing {{current}}/{{total}}…",
+      "retryFailed_one": "Retry failed ({{count}})",
+      "retryFailed_other": "Retry failed ({{count}})",
+      "batchInstalled_one": "Installed {{count}} skill",
+      "batchInstalled_other": "Installed {{count}} skills",
+      "batchPartial": "Installed {{installed}} skills, {{failed}} failed.",
+      "batchFailed_one": "Could not install {{count}} skill.",
+      "batchFailed_other": "Could not install {{count}} skills.",
+      "unexpectedConflict": "A skill named {{name}} already exists (from {{from}}).",
+      "installFailedGeneric": "Could not install this skill."
     },
     "conflict": {
       "title": "{{name}} already exists in Kettu",
@@ -2047,7 +2246,8 @@
       "missingBody": "The plugin files could not be found on disk. Reinstall to restore them; system notifications remain active.",
       "untrustedTitle": "Signature verification failed",
       "untrustedBody": "Kettu refused to run this plugin because its signature or integrity check could not be verified.",
-      "installErrorTitle": "Installation failed"
+      "installErrorTitle": "Installation failed",
+      "updateErrorTitle": "Update failed"
     },
     "permissionsFallbackTitle": "Runs with restricted access",
     "sections": {
@@ -2130,10 +2330,12 @@
     },
     "remove": {
       "title": "Uninstall {{name}}?",
-      "bodyIsland": "This stops Dynamic Island immediately, removes {{size}} of plugin files, and automatically restores macOS system notifications.",
-      "bodyRemoteDesktop": "This disconnects active viewers immediately, removes {{size}} of helper files including the isolated app bundle, and disables remote desktop access.",
-      "bodyGeneric": "This stops {{name}} immediately and removes {{size}} of plugin files.",
-      "confirm": "Uninstall"
+      "bodyIsland": "Dynamic Island stops immediately, {{size}} of plugin files are deleted, and system notifications are restored.",
+      "bodyRemoteDesktop": "Active remote connections disconnect immediately, and {{size}} of helper files and the isolated app bundle are deleted.",
+      "bodyGeneric": "It stops immediately, and {{size}} of plugin files are deleted.",
+      "confirm": "Uninstall",
+      "titleSpaced": "Uninstall {{name}}?",
+      "subRemoteDesktop": "The Remote Desktop toggle turns off automatically."
     },
     "toast": {
       "installed": "{{name}} installed and ready",
@@ -2164,10 +2366,10 @@
       "development": "Development",
       "design": "Design",
       "documents": "Documents and data",
-      "bots": "Bots and alerts",
+      "bots": "Bots and notifications",
       "botsSub": "Reach your Bots from the chat apps you already use",
       "community": "From the community",
-      "communitySub": "Published by people who use Kettu",
+      "communitySub": "Published by people who use Kettu · not reviewed by Kettu",
       "seeAll": "See all"
     },
     "workflows": {
@@ -2176,8 +2378,9 @@
       "fromCommunity": "From the community"
     },
     "toast": {
-      "installedAll": "{{name}} is installed · all your agents can use it",
-      "changeAgents": "Change agents"
+      "installedAll": "{{name}} is ready for all your agents",
+      "changeAgents": "Change agents",
+      "undo": "Undo"
     },
     "install": {
       "whoCanUse": "Who can use it",
@@ -2372,7 +2575,7 @@
       "keysCount": "{{set}} of {{total}} set",
       "changeKeys": "Change keys",
       "versionLabel": "Version {{version}}",
-      "fromRegistry": "From the official MCP Registry",
+      "fromRegistry": "From MCP Registry",
       "fromKettu": "From Kettu Marketplace",
       "viewInDiscover": "View in Discover",
       "uninstallDesc": "Removes it from every agent on {{computer}}",
@@ -2570,6 +2773,22 @@
   },
   "themes": {
     "inUse": "In use",
+    "gallery": {
+      "modeFilterLabel": "Filter themes by appearance mode",
+      "filterBoth": "Light and dark",
+      "filterLight": "Light",
+      "filterDark": "Dark",
+      "builtInFact": "built in",
+      "lightOnly": "light only",
+      "darkOnly": "dark only",
+      "lightAndDarkFact": "light and dark",
+      "makeTitle": "Make your own",
+      "makeDesc": "From a photo, a few colors or a sentence.",
+      "newTheme": "New theme",
+      "startsPrivate": "Starts private",
+      "makeAction": "Make a theme",
+      "makePrompt": "Help me create a new Kettu theme from scratch. Ask whether I want to start from a photo, a few colors, or a mood, then create a private theme package and install it so I can try it."
+    },
     "use": "Use",
     "installAndUse": "Install & use",
     "reinstall": "Reinstall",
@@ -2578,7 +2797,7 @@
     "customizeMix": "Mix & manage",
     "viewListing": "View listing",
     "openPlugin": "Open plugin",
-    "installFromFile": "Install from file...",
+    "installFromFile": "Install from file",
     "installFileOption": "Theme file (.zip, .json)...",
     "installFolderOption": "Theme folder...",
     "fromMarketplace": "Marketplace",
@@ -2589,7 +2808,7 @@
       "dark": "Dark only"
     },
     "whatItIncludes": "What it includes",
-    "cloudOffNote": "Kettu cloud services are off. Installed themes keep working, and you can install themes from files or folders.",
+    "cloudOffNote": "Kettu’s catalog is off in Local mode. Installed themes keep working, and you can install themes from files or folders.",
     "loadFailedMarker": "Theme failed to load",
     "loadFailedAttentionNote": "Kettu switched to its built-in theme. Open Themes to recover or reinstall.",
     "installFailed": "Could not install {{name}}: {{reason}}.",
@@ -3005,7 +3224,7 @@
     "checking": "Checking…",
     "check": "Check for updates",
     "checkUpdates": "Check updates",
-    "cloudOff": "Cloud services are turned off in Settings.",
+    "cloudOff": "Kettu’s catalog is off in Local mode.",
     "notFromMarketplace": "Installed locally — updates are managed outside Kettu Marketplace.",
     "upToDate": "{{name}} is up to date.",
     "found": "An update is available for {{name}}.",
@@ -3103,16 +3322,1105 @@
       "workflowInstalledOn": "Installed {{name}} on {{host}} · Ready to run",
       "workflowAddedOn": "Added {{name}} on {{host}}. Approve it to start tasks with it.",
       "themeInstalledOn": "Installed {{name}} on {{host}}",
-      "pluginInstalledOn": "Installed {{name}} on {{host}}",
-      "batchSuccess": "Installed {{name}} on {{hosts}} ({{count}} computers)",
-      "batchPartial": "Installed {{name}} on {{succeeded}}; couldn’t install on {{failed}}",
-      "batchFailed": "Couldn’t install {{name}} on {{failed}}"
+      "pluginInstalledOn": "Installed {{name}} on {{host}}"
     },
     "remoteThemes": {
       "empty": "No themes installed on this computer.",
       "remove": "Remove",
       "removed": "Removed {{name}} from {{host}}",
       "conflict": "A theme with this name already exists on {{host}}"
+    }
+  },
+  "itemPage": {
+    "allAgents": "All agents",
+    "agentsCount": "{{picked}} of {{total}}",
+    "verifiedPublisher": "Verified publisher",
+    "officialPublisher": "Official",
+    "tryAsking": "Try asking",
+    "tryIt": "Try it",
+    "worksOnceInstalled": "Works once it’s installed",
+    "copyPrompt": "Copy prompt",
+    "moreFor": "More for {{category}}",
+    "moreLikeThis": "More like this",
+    "moreSkills": "More skills",
+    "morePlugins": "More plugins",
+    "moreWorkflows": "More workflows",
+    "moreThemes": "More themes",
+    "facts": {
+      "signIn": "Sign-in",
+      "source": "Source",
+      "reaches": "Reaches",
+      "waitsForYou": "Waits for you",
+      "agents": "Agents",
+      "changes": "Changes",
+      "fonts": "Fonts"
+    },
+    "runs": {
+      "thisComputer": "On this computer",
+      "publisherServers": "On {{publisher}}’s servers",
+      "sandbox": "In Kettu’s sandbox",
+      "noScript": "No script"
+    },
+    "signIn": {
+      "device": "{{name}} · one-time code",
+      "browser": "{{name}} · browser",
+      "keyRequired": "API key",
+      "keyOptional": "API key · optional",
+      "values": "Setup values",
+      "none": "None"
+    },
+    "needs": {
+      "localHttpDetail": "Connects to {{host}} on this computer.",
+      "canChangeThings": "It can change things",
+      "canChangeAccountDetail": "Actions follow the permissions on your {{name}} account.",
+      "canChangeKeyDetail": "Actions follow what the key you provide to {{name}} allows.",
+      "canChangeLocalDetail": "Runs locally with access to what you give it on this computer."
+    },
+    "state": {
+      "signedInAs": "Signed in as {{account}}",
+      "onForAllAgents": "On for all agents",
+      "onForAgents": "On for {{count}} agents",
+      "onForOneAgent": "On for {{agent}}",
+      "off": "Off"
+    },
+    "skill": {
+      "moreFiles_one": "and 1 more file · {{size}}",
+      "moreFiles_other": "and {{count}} more files · {{size}}",
+      "fileSizeOnly": "{{size}}",
+      "newAgentsGetIt": "New agents you add get it too.",
+      "excludedAgentsNote": "{{agents}} can be enabled here anytime."
+    },
+    "plugin": {
+      "worksWithBots": "Your Bots",
+      "worksWithKettu": "Kettu",
+      "reachesNowhere": "Nowhere",
+      "whatItAdds": "What it adds to Kettu",
+      "setUpHeading": "Set it up in a minute",
+      "setUpStep1Title": "Install the plugin",
+      "setUpStep1Detail": "Kettu adds its capabilities in a sandboxed runtime.",
+      "setUpStep2Title": "Configure its settings",
+      "setUpStep2Detail": "Kettu asks for any token or options after install; secrets stay in the Keychain.",
+      "setUpStep3Title": "Connect it to your workspace",
+      "setUpStep3Detail": "Pick which Bots, sessions, or notices use it whenever you are ready."
+    },
+    "pluginNeeds": {
+      "botMessagesTitle": "Reads and sends Bot messages",
+      "botMessagesDetail": "Only in the chats you connect.",
+      "settingsTitle": "Needs configuration",
+      "settingsDetail": "Secrets are stored in the Keychain."
+    },
+    "workflow": {
+      "anyAgent": "Any you have",
+      "stepAnotherAgent": "Another agent",
+      "whenToUse": "When to use it",
+      "stopsOnceTitle": "Stops for you once",
+      "stopsOnceDetail": "Nothing moves past the review step until you approve.",
+      "stopsManyTitle": "Stops for you {{count}} times",
+      "stopsManyDetail": "Pauses at each review step so you can approve before continuing.",
+      "waitsAtStep": "Once, at {{step}}",
+      "waitsMany": "{{count}} times"
+    },
+    "theme": {
+      "previewHeading": "Preview",
+      "fontsKeepsYours": "Keeps yours",
+      "fontsCustom": "Custom fonts",
+      "colorsOnlyTitle": "Colors only",
+      "colorsOnlyDetail": "No scripts. Kettu checks every file before it applies one.",
+      "warningsTitle": "Warnings stay readable",
+      "warningsDetail": "Permission prompts and errors keep Kettu’s own contrast.",
+      "staysOnTitle": "Your theme stays on",
+      "staysOnDetail": "Installing doesn’t switch themes. Use it when you’re ready.",
+      "previewNote": "Accent and code colors follow the theme; switches and approvals keep Kettu’s colors.",
+      "previewSessions": "Sessions",
+      "previewSession1": "Design review",
+      "previewSession2": "Fix unit tests",
+      "previewSession3": "Release checklist",
+      "previewUserBubble": "Run the unit tests for the parser.",
+      "previewReplyBefore": "All 42 tests passed. The slowest one is ",
+      "previewReplyCode": "parse_large_file",
+      "previewReplyAfter": " at 310 ms.",
+      "previewCodeCmd": "pnpm test parser",
+      "previewCodeComment": "# 42 passed",
+      "previewComposer": "Ask anything",
+      "toastInstalledStaysOn": "{{name}} is installed · your theme stays on",
+      "toastUseNow": "Use now"
+    },
+    "prompts": {
+      "github": [
+        "List the pull requests waiting for my review",
+        "Open an issue for the flaky upload test and attach the last CI log",
+        "Why did the last Actions run on main fail?"
+      ],
+      "linear": [
+        "Show the high-priority issues assigned to me in this cycle",
+        "Create an issue for the checkout timeout bug and link the stack trace",
+        "Summarize what shipped in the last completed sprint"
+      ],
+      "sentry": [
+        "What are the top new errors in production over the last 24 hours?",
+        "Inspect the latest stack trace for the payment webhook failure",
+        "Find which release introduced the auth token regression"
+      ],
+      "stripe": [
+        "Show failed subscription invoices from the last 7 days",
+        "Inspect the webhook delivery logs for checkout.session.completed",
+        "List active prices and products in test mode"
+      ],
+      "context7": [
+        "Look up the latest React 19 docs for useActionState",
+        "Check the current Next.js App Router caching APIs before refactoring",
+        "Fetch official Vitest examples for mocking timers"
+      ],
+      "supabase": [
+        "List the tables and row-level security policies in the public schema",
+        "Inspect recent database migrations and check for missing indexes",
+        "Run a read-only query to count active users by plan"
+      ],
+      "notion": [
+        "Find the Q4 release checklist page and summarize open tasks",
+        "Draft release notes in Notion from the commits merged this week",
+        "Search our engineering RFCs for the caching architecture decision"
+      ],
+      "figma": [
+        "Read the spacing and color tokens from the selected Figma frame",
+        "Compare this component implementation against the Figma design",
+        "Extract copy and layout structure from the onboarding screen"
+      ],
+      "playwright": [
+        "Open the local dev server and verify the sign-in flow end to end",
+        "Check the settings page in light and dark modes at 1280px width",
+        "Reproduce the dropdown alignment bug and capture a screenshot"
+      ],
+      "chromeDevtools": [
+        "Inspect console errors and failed network requests on the open tab",
+        "Check why the page layout shifts during initial load",
+        "Profile slow paint frames while scrolling the list"
+      ],
+      "vercel": [
+        "Show the latest preview deployment status and build logs",
+        "Compare environment variables between preview and production",
+        "Check why the last deployment failed during build"
+      ],
+      "gitlab": [
+        "List merge requests waiting for my review",
+        "Inspect the failed job log from the latest pipeline on main",
+        "Create an issue for the flaky integration test"
+      ],
+      "neon": [
+        "List database branches and check the active connection string",
+        "Inspect slow queries and table sizes on the main branch",
+        "Create a temporary branch to test the upcoming schema migration"
+      ],
+      "prisma": [
+        "Inspect the current Prisma schema and pending migrations",
+        "Check which models reference the User table",
+        "Validate the schema before generating the client"
+      ],
+      "cloudflare": [
+        "Look up Cloudflare Workers Durable Objects storage limits",
+        "Check current R2 presigned URL examples in the official docs",
+        "Find the Wrangler configuration options for cron triggers"
+      ],
+      "jira": [
+        "Show my open tickets in the current sprint",
+        "Create a bug ticket with reproduction steps from this session",
+        "Summarize blockers across the mobile release board"
+      ],
+      "genericInspect": "Check my recent activity in {{name}} and summarize what needs attention",
+      "genericSummarize": "Use {{name}} to gather context before making changes in this project",
+      "genericSkill": "Apply {{name}} to the current task in this repository"
+    }
+  },
+  "installSheet": {
+    "whatHappensNext": "What happens next",
+    "deviceStepTitle": "Sign in to {{name}} with a one-time code",
+    "deviceStepDetail": "Kettu opens {{url}}. Takes about 30 seconds.",
+    "deviceStepDetailGeneric": "Kettu opens the sign-in page in your browser. Takes about 30 seconds.",
+    "browserStepTitle": "Sign in to {{name}} in your browser",
+    "browserStepDetail": "Kettu opens {{host}} in your browser so you can approve access.",
+    "browserStepDetailOnHost": "Kettu opens {{host}} on {{computer}} so you can approve access.",
+    "remoteThroughKettu": "Agents reach {{name}} through Kettu",
+    "remoteThroughKettuDetail": "Nothing runs on this computer. The token stays in the Keychain.",
+    "localThroughKettu": "Runs on this computer",
+    "connectsToHost": "Connects to {{host}}",
+    "nothingRunsHere": "Nothing runs on this computer.",
+    "nothingAddedUntilSignIn": "Nothing is added until you sign in.",
+    "kettuKeepsSignIn": "Kettu keeps the sign-in; agents never see the token.",
+    "keysGoToKeychain": "Keys go to the Keychain, never to agents.",
+    "optionalTag": "optional",
+    "placeholderSecret": "Paste your {{label}}",
+    "placeholderValue": "Enter your {{label}}",
+    "requiredError": "Enter {{label}} to install. {{service}} needs it to reach your account.",
+    "getKeyAt": "Get a key at {{host}}",
+    "createTokenAt": "Create a token at {{host}}",
+    "newAgentsGetIt": "New agents you add get it too.",
+    "excludedAgentsCanAdd": "{{agents}} can be added later from Installed.",
+    "enterCodeAt": "Enter this code at",
+    "waitingExpires": "Waiting for you on {{service}} · expires in {{time}}",
+    "waitingExpired": "Code expired · cancel and try again",
+    "signInFailedTitle": "Couldn’t sign in to {{name}}",
+    "installFailedTitle": "Couldn’t install {{name}}",
+    "readySignedInAll": "Signed in as {{account}}. All your agents can use it from their next message.",
+    "readySignedInSome": "Signed in as {{account}}. {{agents}} can use it from their next message.",
+    "readyInstalledAll": "All your agents can use it from their next message.",
+    "readyInstalledSome": "{{agents}} can use it from their next message.",
+    "plugin": {
+      "itAdds": "It adds",
+      "itsScriptCan": "Its script can",
+      "runsInSandbox": "Runs in Kettu’s sandbox.",
+      "noScriptRuns": "Runs no script on this computer.",
+      "connectDomainTitle": "Connect to {{domain}}",
+      "connectDomainDetail": "Over https, and nowhere else.",
+      "blockedTitle": "Cannot install {{name}}",
+      "failedTitle": "Couldn’t install {{name}}"
+    }
+  },
+  "installedView": {
+    "onThisComputer": "{{count}} installed on this computer",
+    "onComputer": "{{count}} installed on {{host}}",
+    "checkedAgo": "checked {{time}}",
+    "checkNow": "Check for updates",
+    "needsYou": "Needs you",
+    "signInAgain": "Sign in again",
+    "reviewAndImport": "Review and import",
+    "importHintPrefix": "{{agents}} have ",
+    "importHintGenericPrefix": "Your agents have ",
+    "importHintSuffix": " Kettu doesn’t manage yet.",
+    "importSkills_one": "{{count}} Skill",
+    "importSkills_other": "{{count}} Skills",
+    "importMcp_one": "{{count}} MCP server",
+    "importMcp_other": "{{count}} MCP servers",
+    "alsoInTerminalFor": "Also in the terminal for",
+    "onlyOneAgent": "{{name}} only",
+    "agentsCount_one": "{{count}} agent",
+    "agentsCount_other": "{{count}} agents",
+    "connectedTools_one": "Connected · {{count}} tool",
+    "connectedTools_other": "Connected · {{count}} tools",
+    "signedInTools_one": "Signed in as {{account}} · {{count}} tool",
+    "signedInTools_other": "Signed in as {{account}} · {{count}} tools",
+    "signedInAs": "Signed in as {{account}}",
+    "workflowSteps_one": "{{count}} step",
+    "workflowSteps_other": "{{count}} steps",
+    "updating": "updating",
+    "updatingTo": "updating to {{version}}",
+    "themeUpdateReady": "update ready",
+    "themeLightAndDark": "light & dark",
+    "themeLightOnly": "light",
+    "themeDarkOnly": "dark",
+    "off": "off",
+    "kettuToolsName": "Kettu tools",
+    "kettuToolsStatus": "{{tools}} tools · {{skills}} Skills · all agents",
+    "kettuToolsStatusSome": "{{tools}} tools · {{skills}} Skills · {{on}} of {{total}} agents",
+    "kettuToolsStatusNoSkills": "{{tools}} tools · all agents",
+    "kettuToolsStatusNoSkillsSome": "{{tools}} tools · {{on}} of {{total}} agents",
+    "kettuToolsOff": "Off for all agents",
+    "popularFirstInstalls": "Popular first installs",
+    "importFromAgentsAction": "Import from your agents",
+    "emptyBody": "What you install here works in every agent on this computer — your agents share one copy.",
+    "pluginAsksNewPermissions": "{{version}} asks for new permissions.",
+    "noMatchingItems": "No installed items match “{{query}}”.",
+    "onThisComputerShort": "{{count}} on this computer",
+    "onComputerShort": "{{count}} on {{host}}",
+    "tabsLabel": "Installed categories",
+    "tabs": {
+      "overview": "Overview",
+      "plugins": "Plugins",
+      "mcp": "MCP servers",
+      "skills": "Skills",
+      "workflows": "Workflows",
+      "appearance": "Appearance"
+    },
+    "byKind": "By kind",
+    "kindStatus": {
+      "onCount": "{{count}} on",
+      "allOn": "All on",
+      "allOff": "All off",
+      "bothOn": "Both on",
+      "noneInstalled": "None installed",
+      "unusedCount": "{{count}} unused",
+      "updateCount_one": "{{count}} update",
+      "updateCount_other": "{{count}} updates",
+      "needsReviewNamed": "{{name}} needs review",
+      "needsSignInNamed": "{{name}} needs sign-in",
+      "needsSetupNamed": "{{name}} needs setup",
+      "needsAttentionNamed": "{{name}} needs attention",
+      "needsAttentionCount_one": "{{count}} needs attention",
+      "needsAttentionCount_other": "{{count}} need attention",
+      "themeInUse": "{{name}} in use",
+      "avatarPacksCount_one": "{{count}} avatar pack",
+      "avatarPacksCount_other": "{{count}} avatar packs"
+    },
+    "importCard": {
+      "title": "In your agents",
+      "foundIn": "Found in {{agents}}.",
+      "foundGeneric": "Found in your agents on this computer."
+    },
+    "mcpTab": {
+      "searchPlaceholder": "Search your MCP servers",
+      "addServer": "Add a server",
+      "footerNote": "Kettu runs each server once and shares it with every agent. Keys stay in the Keychain.",
+      "emptyTitle": "No MCP servers installed",
+      "emptyBody": "Install an MCP server from Discover or add one by URL or command."
+    },
+    "pluginsTab": {
+      "searchPlaceholder": "Search your plugins",
+      "emptyTitle": "No plugins installed",
+      "emptyBody": "Install a plugin from Discover or add one from GitHub or a local folder."
+    },
+    "workflowsTab": {
+      "searchPlaceholder": "Search your workflows",
+      "emptyTitle": "No workflows installed",
+      "emptyBody": "Install a workflow from Discover or create one in your workspace."
+    },
+    "skillsTab": {
+      "searchPlaceholder": "Search your Skills",
+      "publisherLabel": "Publisher",
+      "groupByLabel": "Group by",
+      "groupBy": {
+        "use": "Use",
+        "publisher": "Publisher",
+        "none": "None"
+      },
+      "otherGroup": "Other",
+      "you": "You",
+      "publishedBadge": "Published",
+      "unusedHintLead_one": "{{count}} hasn’t been used in 30 days.",
+      "unusedHintLead_other": "{{count}} haven’t been used in 30 days.",
+      "unusedHintBody": "Turning them off keeps agents’ context small.",
+      "showThem": "Show them",
+      "notUsedIn30Days": "Not used in 30 days",
+      "turnAllOff": "Turn all {{count}} off",
+      "turnedAllOff_one": "Turned {{count}} Skill off",
+      "turnedAllOff_other": "Turned {{count}} Skills off",
+      "turnedAllOn_one": "Turned {{count}} Skill on",
+      "turnedAllOn_other": "Turned {{count}} Skills on",
+      "offNote": "A Skill that is off stays installed. Agents stop reading it until you turn it on again.",
+      "today": "Today",
+      "yesterday": "Yesterday",
+      "notUsedYet": "Not used yet",
+      "offSince": "Off since {{date}}",
+      "groupStatus": {
+        "updating": "{{count}} updating",
+        "offCount": "{{count}} off",
+        "allOn": "All on",
+        "allOff": "All off"
+      },
+      "emptyTitle": "No Skills installed",
+      "emptyBody": "Install a Skill from Discover or add one from GitHub or a local folder.",
+      "emptyUnused": "Every tracked Skill has been used in the last 30 days."
+    }
+  },
+  "builtinPage": {
+    "title": "Kettu tools",
+    "updatesWithKettu": "Updates with Kettu",
+    "summary": "Lets your agents work with Kettu itself: start and read sessions, make artifacts, and use the browser, terminals and phones.",
+    "onForAllAgents": "On for all agents",
+    "onForSomeAgents": "On for {{on}} of {{total}} agents",
+    "offForAllAgents": "Off for all agents",
+    "facts": {
+      "turnedOn": "Turned on",
+      "groupsOfTotal": "{{on}} of {{total}} groups",
+      "upFront": "Up front",
+      "aboutTokens": "About {{tokens}} tokens",
+      "insideKettu": "Inside Kettu",
+      "insideKettuOn": "Inside Kettu on {{host}}",
+      "kettuVersion": "Kettu {{version}}"
+    },
+    "whatAgentsCanDo": "What agents can do",
+    "presetLabel": "Preset",
+    "presets": {
+      "full": "All on",
+      "coding": "For coding",
+      "minimal": "Minimal",
+      "custom": "Custom"
+    },
+    "showMore": "Show {{count}} more",
+    "showFewer": "Show fewer",
+    "groupOffSaves": "Off · saves about {{tokens}} tokens a session",
+    "groupPartial": "{{on}} of {{total}} on",
+    "guideNote": "Each group brings its own guide, so agents know when to reach for it. Turning a group off removes both.",
+    "whoCanUse": "Who can use it",
+    "whoCanUseHelp": "Turned off for an agent, its sessions get none of these tools.",
+    "contextHeading": "Context",
+    "tokensPerSession": "tokens load with every session",
+    "upFrontKey": "Up front {{tokens}}",
+    "whenUsedKey": "When used {{tokens}}",
+    "contextHelp": "Agents see a short index first and load a group’s tools when a task needs them.",
+    "otherAppsHeading": "Other apps on this computer",
+    "letOtherApps": "Let other apps use these tools",
+    "letOtherAppsDesc": "Claude Desktop, Cursor and other MCP clients could then drive your sessions and artifacts.",
+    "connectionDetails": "Connection details",
+    "connectionDetailsTitle": "Other apps on this computer",
+    "turnAllOn": "Turn all groups on",
+    "openGuide": "View guide",
+    "groupNames": {
+      "sessions": "Sessions",
+      "artifacts": "Artifacts",
+      "browser": "Browser",
+      "terminal": "Terminals",
+      "routines": "Routines",
+      "bots": "Bots",
+      "devices": "Phones and simulators",
+      "marketplace": "Marketplace",
+      "memory": "Memory",
+      "workflows": "Workflows",
+      "genui": "Interactive cards",
+      "plan": "Task plans",
+      "mcp": "MCP servers",
+      "settings": "Settings",
+      "computer": "Computer control",
+      "ssh": "SSH servers",
+      "reports": "Problem reports",
+      "plugins": "Plugin tools"
+    },
+    "groupDescriptions": {
+      "sessions": "Start sessions, read their history and hand work to another agent",
+      "artifacts": "Make pages, drafts and documents you open beside the chat",
+      "browser": "Open and check web pages in Kettu’s browser while you watch",
+      "terminal": "Run dev servers and long commands in a terminal you can see",
+      "routines": "Set up prompts that run on a schedule, when you ask",
+      "bots": "Manage your background Bots and their chat channels",
+      "devices": "Launch and drive iOS simulators, Android emulators and connected phones",
+      "marketplace": "Find and install what you ask for · only while you’re signed in",
+      "memory": "Remember facts and preferences across sessions",
+      "workflows": "Start and coordinate multi-step workflows across agents",
+      "genui": "Show interactive cards and forms right inside the chat",
+      "plan": "Write and update a step-by-step plan while working",
+      "mcp": "Inspect and manage the MCP servers connected to Kettu",
+      "settings": "Read and adjust Kettu preferences when you ask",
+      "computer": "See the screen and control apps on this computer when asked",
+      "ssh": "Run commands and inspect files on your saved SSH servers",
+      "reports": "File bug reports and attach diagnostics when something breaks",
+      "plugins": "Tools added by your installed Kettu plugins"
+    }
+  },
+  "computers": {
+    "picker": {
+      "heading": "Install {{name}} on",
+      "allAgents": "All agents on each",
+      "installOn_one": "Install on {{count}}",
+      "installOn_other": "Install on {{count}}",
+      "switchComputer": "Switch computer",
+      "findByName": "Find a computer by name",
+      "addComputer": "Add computer…",
+      "noMatch": "No computer matches “{{query}}”.",
+      "matchFootnote": "{{matched}} of {{total}} computers match “{{query}}”"
+    },
+    "offline": {
+      "bar": "{{name}} went offline. Install when it is back.",
+      "barSince": "{{name}} went offline · since {{time}}. Install when it is back."
+    },
+    "discover": {
+      "subtitle": "Installs on {{name}}. Every agent there can use it. Change the computer at the bottom left.",
+      "footerNote": "“Installed” shows what is on {{name}}. Switch computers at the bottom left."
+    },
+    "kind": {
+      "installsOn": "Installs on {{name}}"
+    },
+    "notOnPlatform": "Not on {{system}}",
+    "installedItemsCount_one": "{{count}} item",
+    "installedItemsCount_other": "{{count}} items",
+    "needYouCount_one": "{{count}} needs you",
+    "needYouCount_other": "{{count}} need you",
+    "onComputerHeading_one": "{{count}} item on {{name}}",
+    "onComputerHeading_other": "{{count}} items on {{name}}",
+    "otherNotHere": {
+      "heading": "On your other computers, not on {{name}}",
+      "sub": "Install puts it on {{name}} only",
+      "installAll": "Install all {{count}}",
+      "installItself": "Install on {{name}} itself",
+      "onCount_one": "On 1 other computer",
+      "onCount_other": "On {{count}} other computers",
+      "signInAfter": "Sign in once on {{name}} after installing",
+      "ownTokenAfter": "{{name}} needs its own bot token",
+      "desktopOnlyNote": "Desktop app · install on {{name}} itself",
+      "addedOnComputer": "Added by you on {{computer}}",
+      "showMore": "Show {{count}} more"
+    },
+    "search": {
+      "subtitle": "{{total}} in the Marketplace · {{installed}} installed on {{name}}",
+      "subtitleInstallTail": "Install puts it on {{name}}",
+      "installedOn": "Installed on {{name}}",
+      "installedSub": "Includes items you added that aren’t in the Marketplace",
+      "onYourComputers": "on {{count}} of your computers",
+      "otherOnlyOne": "1 more match on another computer: {{item}} on {{computer}}.",
+      "otherOnlyMany": "{{count}} more matches on other computers, including {{item}} on {{computer}}.",
+      "switchToSee": "Switch to {{computer}} to see it."
+    },
+    "compare": {
+      "button": "Compare",
+      "title": "Compare computers",
+      "subtitle": "Pick 2 to 4 computers to compare side by side. Starts with {{name}}, this computer, and the online computer with the most differences.",
+      "subtitleLocal": "Pick 2 to 4 computers to compare side by side. Starts with {{name}} and the online computers with the most differences.",
+      "label": "Comparing",
+      "addComputer": "Add computer",
+      "remove": "Remove {{name}} from comparison",
+      "onlyDifferences": "Only differences",
+      "diffSummary": "{{shown}} differences · {{hidden}} identical hidden",
+      "allSame_one": "The {{count}} item is identical on these computers.",
+      "allSame_other": "All {{count}} items are identical on these computers.",
+      "footerNote": "“—” means an item can’t run on that computer or must be installed there directly. Up to 4 computers at a time; switch computers at the bottom left to view another."
+    },
+    "picked": "{{count}} picked",
+    "pickAllOnline": "Pick all online",
+    "onAll": "On all",
+    "ofTotal": "{{installed}} of {{total}}",
+    "installOnMore": "Install on more computers",
+    "onSome": "On {{installed}} of {{total}} computers",
+    "onAllCount_one": "On {{count}} computer",
+    "onAllCount_other": "On all {{count}} computers",
+    "why": {
+      "notYours": "Belongs to someone else",
+      "connecting": "Connecting",
+      "offline": "Offline",
+      "offlineAgo": "Offline · {{time}}",
+      "offlineThen": "Offline · {{reason}}",
+      "needsDesktop": "Needs the desktop app",
+      "platform": "{{systems}} only",
+      "fromThere": "Install it on that computer",
+      "installed": "Already installed"
+    },
+    "sub": {
+      "thisComputer": "This computer",
+      "server": "{{system}} · server"
+    },
+    "sheet": {
+      "installOn": "Install on",
+      "pickOne": "Pick a computer to install on.",
+      "noneInstalled": "Couldn’t install on {{hosts}}. {{error}}",
+      "keysEach": "Each computer keeps the key in its own keychain.",
+      "readyOn": "On {{hosts}}.",
+      "notOn": "Not set up on {{hosts}}.",
+      "packageChanged": "This computer’s copy asks for something different, so it wasn’t installed.",
+      "continueMany_one": "Continue · {{count}} computer",
+      "continueMany_other": "Continue · {{count}} computers",
+      "signInEachTitle": "You sign in to {{name}} once for each computer",
+      "signInEachDevice": "One short code each, here in this window. Each computer keeps its own sign-in, so you can sign one out alone.",
+      "signInEachBrowser": "One sign-in page each, opened in turn. Each computer keeps its own sign-in, so you can sign one out alone.",
+      "nothingRunsTitle": "Nothing runs on them",
+      "nothingRunsDetail": "Their agents reach {{name}} through Kettu.",
+      "runsOnEach": "Runs on each computer",
+      "nothingRunsThese": "Nothing runs on these computers.",
+      "allAgents": "All agents on each computer"
+    },
+    "step": {
+      "done": "Signed in",
+      "now": "Now",
+      "next": "Next",
+      "skipped": "Skipped",
+      "failed": "Couldn’t sign in"
+    },
+    "signIn": {
+      "each": "Each is ready once signed in.",
+      "skip": "Skip {{computer}}",
+      "finishLater": "Finish later",
+      "failedOn": "Couldn’t sign in to {{name}} on {{computer}}",
+      "progress_one": "Signing in for {{count}} computer · {{done}} of {{count}} done",
+      "progress_other": "Signing in for {{count}} computers · {{done}} of {{count}} done"
+    },
+    "toast": {
+      "ready": "{{name}} is ready on {{hosts}}.",
+      "readySome": "{{name}} is ready on {{ready}}. Couldn’t install on {{failed}}.",
+      "failed": "Couldn’t install {{name}} on {{failed}}."
+    },
+    "thing": {
+      "community": "Community",
+      "addedByYou": "Added by you",
+      "ownToken": "{{publisher}} · its own bot token on each",
+      "desktopApp": "Desktop app · {{system}}"
+    },
+    "title": {
+      "all": "All computers",
+      "online_one": "{{count}} online",
+      "online_other": "{{count}} online",
+      "on": "On {{name}}"
+    },
+    "matrix": {
+      "summary_one": "{{count}} thing on {{computers}} computers",
+      "summary_other": "{{count}} things on {{computers}} computers",
+      "sideBySide": "Side by side",
+      "onEach": "On each computer",
+      "offlineAgo": "Offline · {{time}}",
+      "update": "Update",
+      "updateOn": "Update {{name}} on {{computer}}",
+      "installOn": "Install {{name}} on {{computer}}",
+      "failed": "Failed",
+      "signIn": "Sign in",
+      "setUp": "Set up",
+      "has": "{{name}} is on {{computer}}",
+      "off": "{{name}} is turned off on {{computer}}",
+      "cannot": "{{name}} can’t run on {{computer}}",
+      "needsSignIn": "{{name}} needs you to sign in on {{computer}}",
+      "needsSetup": "{{name}} needs setting up on {{computer}}",
+      "notWorking": "{{name}} isn’t working on {{computer}}",
+      "failedOn": "Couldn’t install {{name}} on {{computer}}. {{cause}}",
+      "themesNote": "Themes follow your account to every computer, so they aren’t listed here. Each window picks its own.",
+      "empty": "Nothing is installed on these computers yet.",
+      "kind": {
+        "plugins": "Plugins",
+        "mcp": "MCP servers",
+        "skills": "Skills",
+        "workflows": "Workflows"
+      },
+      "review": "Review",
+      "needsReview": "{{name}} waits for your review on {{computer}}"
+    },
+    "needs": {
+      "couldntInstall": "Couldn’t install",
+      "noReason": "The install didn’t finish.",
+      "signInNote": "Agents there can’t use it until you sign in again.",
+      "reviewNote": "Open it to see what needs fixing.",
+      "signInEach": "You sign in on each computer",
+      "signInEachDevice": "With a one-time code at {{host}}. Each keeps its own sign-in.",
+      "signInEachBrowser": "In your browser at {{host}}. Each keeps its own sign-in.",
+      "keysEach": "Typed once. Each computer keeps it in its own keychain.",
+      "nothingRunsOnComputers": "Nothing runs on your computers"
+    },
+    "setup": {
+      "banner_one": "{{to}} is missing {{count}} thing {{from}} has.",
+      "banner_other": "{{to}} is missing {{count}} things {{from}} has.",
+      "action": "Set up like {{from}}",
+      "dismiss": "Dismiss",
+      "title": "Set up {{to}} like {{from}}",
+      "subtitle": "Put what {{to}} is missing on it, in one go.",
+      "fromLabel": "Copy from",
+      "toLabel": "Computer to set up",
+      "has_one": "Has {{count}}",
+      "has_other": "Has {{count}}",
+      "hasOfThem_one": "Has {{count}} of them",
+      "hasOfThem_other": "Has {{count}} of them",
+      "missingOn": "Missing on {{to}}",
+      "nothingMissing": "{{to}} already has everything {{from}} can give it.",
+      "neverCopied": "Keys and sign-ins never copy across. Kettu asks for each one on {{to}}.",
+      "sameAgents": "Same agents",
+      "install_one": "Install {{count}} on {{to}}",
+      "install_other": "Install {{count}} on {{to}}",
+      "sub": {
+        "pluginConfirm": "Plugin · you confirm it",
+        "pluginToken": "Plugin · its own bot token",
+        "mcpSignIn": "MCP server · you sign in",
+        "mcpKey": "MCP server · asks for a key"
+      },
+      "toast": {
+        "installed_one": "{{count}} installed",
+        "installed_other": "{{count}} installed",
+        "waiting_one": "{{count}} waiting for you",
+        "waiting_other": "{{count}} waiting for you",
+        "failed_one": "{{count}} couldn’t be installed",
+        "failed_other": "{{count}} couldn’t be installed",
+        "allDone_one": "{{computer}} now has {{count}} more thing.",
+        "allDone_other": "{{computer}} now has {{count}} more things.",
+        "some": "{{computer}}: {{what}}."
+      }
+    },
+    "rail": {
+      "heading": "On your computers",
+      "signedInAs": "Signed in as {{account}}",
+      "installed": "Installed",
+      "updateIsOut": "{{latest}} is out",
+      "notInstalled": "Not installed",
+      "notInstalledShort": "not installed",
+      "installedShort": "installed",
+      "manageOn": "Manage on {{computer}}",
+      "removeFrom": "Remove from {{computer}}…",
+      "uninstallFrom": "Uninstall from {{computer}}…",
+      "deleteFrom": "Delete from {{computer}}…",
+      "more": "More for {{computer}}",
+      "retry": "Try installing on {{computer}} again",
+      "confirm": {
+        "removeTitle": "Remove {{name}} from {{computer}}?",
+        "uninstallTitle": "Uninstall {{name}} from {{computer}}?",
+        "deleteTitle": "Delete {{name}} from {{computer}}?",
+        "skillBody": "Agents on {{computer}} will no longer use this skill. You can install it again anytime.",
+        "mcpBody": "New sessions on {{computer}} will stop using it, and any keys saved for it on {{computer}} will be removed.",
+        "mcpOauthBody": "New sessions on {{computer}} will stop using it, and Kettu will sign it out on {{computer}} and delete its token.",
+        "pluginBody": "Everything it added on {{computer}} will be removed with it: skills, MCP servers, commands, roles, and workflows.",
+        "workflowBody": "Removes it from {{computer}}’s workflow library; running tasks are not affected."
+      }
+    },
+    "fact": {
+      "signInEach": "Once per computer"
+    }
+  },
+  "publishFlow": {
+    "listings": {
+      "noHandle": "You choose your publisher name at your first publish.",
+      "ask": "Ask an agent to publish",
+      "installsTotal": "Installs",
+      "storage": "Private storage",
+      "storageOf": "of {{limit}}",
+      "weekBars": "Installs over the last 7 days",
+      "everyoneCaption": "Listed in the Marketplace",
+      "onlyMeCaption": "Not listed · installs on computers signed in to your account",
+      "unlistedCaption": "Not listed · people who have it keep updates",
+      "notApproved": "{{version}} wasn't approved",
+      "fixWithAgent": "Fix with an agent",
+      "asked": "{{agent}} asked to publish {{version}}",
+      "ready": "Version {{version}} is ready to publish",
+      "inSession": "In \"{{session}}\".",
+      "review": "Review",
+      "inReview": "{{version}} in review",
+      "listed": "{{version}} listed",
+      "noVersion": "No version yet",
+      "unlistedWord": "unlisted",
+      "installs_one": "1 install",
+      "installs_other": "{{count}} installs",
+      "onComputers_one": "on 1 computer",
+      "onComputers_other": "on your {{count}} computers",
+      "onNone": "not installed yet",
+      "foot": "Agents can publish too, with Kettu's Marketplace tools. Each publish waits for your OK in the session.",
+      "empty": {
+        "text": "Publish a Skill, plugin, workflow, theme or MCP server — for everyone, or only for your own computers.",
+        "who": "Everyone, or only you",
+        "whoLine": "Only you: on every computer signed in to your account, nowhere else.",
+        "checked": "Checked before it's listed",
+        "checkedLine": "Its manifest, secrets left in the files, and what it runs.",
+        "versions": "Versions",
+        "versionsLine": "A new version reaches the people who have it at their next update."
+      }
+    },
+    "sheet": {
+      "title": "Publish to the Marketplace",
+      "subtitle": "Pick what to publish. Kettu checks it before anything is uploaded.",
+      "here": "On this computer",
+      "found": "{{count}} found",
+      "newVersion": "New version",
+      "elsewhere": "From somewhere else",
+      "state": {
+        "public": "listed",
+        "private": "only me",
+        "unlisted": "unlisted"
+      },
+      "source": {
+        "folderOrZip": "A folder or .zip",
+        "folderOnly": "A folder",
+        "zipOnly": "A .zip archive",
+        "folderLine": "On this computer",
+        "folderRemoteLine": "On that computer",
+        "zipLine": "From your computer",
+        "github": "A GitHub repo",
+        "githubLine": "Repo, folder or tag",
+        "agent": "Ask an agent",
+        "agentLine": "Checks and fixes first"
+      },
+      "menu": {
+        "folder": "Choose a folder",
+        "zip": "Choose a .zip file"
+      },
+      "githubPlaceholder": "Paste a GitHub repository, folder or tag address",
+      "fetch": "Fetch and check",
+      "foundIn_one": "Found 1 package in {{source}}",
+      "foundIn_other": "Found {{count}} packages in {{source}}",
+      "pickOne": "Pick one",
+      "manifests": "Kettu reads the kind from its manifest: SKILL.md, plugin.json, theme.json, workflow.yaml or server.json.",
+      "formatGuide": "Format guide",
+      "noUpload": "Nothing is uploaded until you publish.",
+      "error": {
+        "fetch": "Couldn't fetch that repository",
+        "zip": "Couldn't read that archive",
+        "nothing": "Nothing publishable was found",
+        "nothingText": "Check that the repository or folder contains a valid manifest.",
+        "again": "Try again"
+      }
+    },
+    "review": {
+      "back": "Your listings",
+      "crumb": "Publish",
+      "closedTitle": "This publish is no longer open",
+      "closedText": "Start again from Your listings or the Publish menu to review and publish it.",
+      "installs_one": "1 install",
+      "installs_other": "{{count}} installs",
+      "asked": "{{agent}} asked to publish this",
+      "askedIn": "In \"{{session}}\".",
+      "askedAnywhere": "Prepared in a session.",
+      "waits": "It waits for your OK here.",
+      "checkFailed": "Couldn't check {{source}}",
+      "refused": "Version {{version}} wasn't approved",
+      "problemsTitle_one": "1 thing to fix before it can be published",
+      "problemsTitle_other": "{{count}} things to fix before it can be published",
+      "problemsText_one": "Kettu checked the package and found an issue in {{where}}. Nothing was uploaded.",
+      "problemsText_other": "Kettu checked the package and found issues in {{where}}. Nothing was uploaded.",
+      "publishFailed": "Couldn't publish {{name}}",
+      "fixWithAgent": "Fix with an agent",
+      "checkAgain": "Check again",
+      "look": "How it will look",
+      "lookWhere": "In Discover and search",
+      "listing": "Listing",
+      "name": "Name",
+      "line": "One line",
+      "lineHint": "Shown in lists. It fits on one line, so nothing is cut.",
+      "lineEmpty": "Write a short one-line summary.",
+      "lineMulti": "Keep the summary on a single line.",
+      "lineLong": "Keep it within {{count}} characters so it fits on one line.",
+      "about": "About",
+      "optional": "optional",
+      "who": "Who can see it",
+      "visibilityLine": {
+        "public": "Listed for anyone signed in to Kettu",
+        "private": "On your own computers, nowhere else"
+      },
+      "scanPublic": "A safety scan runs when you publish; a version it flags waits for a review, usually within a day.",
+      "whatsNew": "What's new",
+      "writtenBy": "Written by {{agent}} · you can edit it",
+      "changes": "Changes",
+      "changedFiles_one": "1 file",
+      "changedFiles_other": "{{count}} files",
+      "noChanges": "No files changed from the current version.",
+      "lines": "+{{added}} −{{removed}} lines",
+      "changed": "changed",
+      "whoGets": "Who gets it",
+      "peopleHave_one": "1 person has it",
+      "peopleHave_other": "{{count}} people have it",
+      "nobodyYet": "Nobody has it yet",
+      "nextUpdate": "They get {{version}} at their next update.",
+      "whoInstalls": "Anyone who installs it gets {{version}}.",
+      "visible": {
+        "public": "Visible to everyone",
+        "private": "Visible only to you",
+        "unlisted": "Unlisted"
+      },
+      "asBefore": "As before. Change it in Edit details.",
+      "checks": "Checks",
+      "checking": "Checking",
+      "allPassed": "All passed",
+      "toFix": "{{count}} to fix",
+      "uploads": "Uploads",
+      "viewFiles": "View",
+      "hideFiles": "Hide",
+      "steps": "Steps",
+      "details": "What it includes",
+      "themeChecks": "Theme checks",
+      "check": {
+        "manifest": "Manifest",
+        "manifestOk": "Name and description present",
+        "secrets": "No secrets",
+        "secretsOk_one": "No keys or tokens in its 1 file",
+        "secretsOk_other": "No keys or tokens in its {{count}} files",
+        "paths": "File paths",
+        "pathsOk": "Relative, no .git folder",
+        "runsNothing": "Runs nothing on install",
+        "runs": "Runs on install",
+        "limits": "Within the limits",
+        "limitsOk_one": "1 file, {{size}}",
+        "limitsOk_other": "{{count}} files, {{size}}",
+        "other": "Other checks",
+        "scan": "Safety scan",
+        "scanWait": "Runs when you publish"
+      }
+    },
+    "live": {
+      "title": "{{name}} is live",
+      "body": "Version {{version}} is in the Marketplace under {{section}}. Anyone signed in to Kettu can install it.",
+      "privateBody": "Version {{version}} is ready on computers signed in to your account.",
+      "heldTitle": "{{name}} is in review",
+      "heldBody": "Version {{version}} was flagged by the safety scan and waits for review, usually within a day."
+    }
+  },
+  "appearance": {
+    "subFilterLabel": "Appearance type",
+    "subThemes": "Themes",
+    "subAvatars": "Bot avatars",
+    "subNote": "Themes switch the app look; avatar packs stack in your Bot picker.",
+    "avatarPacksHeading": "Bot avatar packs",
+    "avatarPacksSub": "Stack multiple packs and switch 5 live expressions",
+    "previewStates": "Preview expression states",
+    "states": {
+      "idle": "Idle",
+      "working": "Working",
+      "needs": "Needs you",
+      "needsShort": "Needs",
+      "paused": "Paused",
+      "done": "Done"
+    },
+    "packFacts": "{{avatars}} avatars · {{states}} states",
+    "usedByBots": "Used by {{count}} Bots · {{avatars}} avatars",
+    "unusedPack": "{{avatars}} avatars · {{states}} states · Unused",
+    "apply": "Apply",
+    "applyNamed": "Apply to Bot",
+    "applyTitle": "Apply {{name}} to a Bot",
+    "applyDesc": "Copies {{count}} expression states from {{pack}} into the chosen Bot.",
+    "applyToBot": "Apply to “{{bot}}”",
+    "useInBots": "Use in Bots",
+    "chooseBot": "Choose an existing Bot",
+    "onePicked": "1 picked",
+    "createNewBot": "Create a new Bot",
+    "createNewBotDesc": "Opens New Bot with installed packs ready",
+    "clickToInspect": "Click any character to inspect sizes",
+    "selectedChar": "Selected:",
+    "installFromFolder": "Install pack from folder",
+    "removePack": "Remove avatar pack",
+    "removeSafeNote": "Removing an avatar pack keeps existing Bots intact because picked avatars are copied into each Bot.",
+    "installedToast": "Installed {{name}} avatar pack.",
+    "removedToast": "Removed {{name}} avatar pack.",
+    "appliedToast": "Applied {{avatar}} to {{bot}}.",
+    "installFailed": "Could not install avatar pack.",
+    "emptyInstalled": "No Bot avatar packs installed yet. Browse Discover > Appearance or install one from a local folder.",
+    "emptyDiscover": "No Marketplace Bot avatar packs published yet. You can still install a local pack in Installed > Appearance."
+  },
+  "rail": {
+    "updates": "Updates",
+    "searchPlaceholder": "Search",
+    "openSections": "Show Marketplace sections",
+    "closeSections": "Close Marketplace sections",
+    "discoverSubtitle": "Install once, and every agent on this computer can use it.",
+    "clearKindFilter": "Show all installed items"
+  },
+  "updatesPage": {
+    "readyHeading": "Ready",
+    "readyCount": "{{count}} ready",
+    "readyAndChecked": "{{count}} ready · checked {{time}}",
+    "upToDateTitle": "Everything is up to date",
+    "upToDateSubtitle": "All your installed plugins, Skills, MCP servers, workflows and themes are current.",
+    "upToDateChecked": "Everything is up to date · checked {{time}}",
+    "asksForMore": "Asks for more",
+    "autoUpdateNote": "Updates that change nothing you approved install on their own. Change this in",
+    "settingsUpdatesLink": "Settings › Updates",
+    "recentHeading": "Updated in the last 7 days",
+    "rollBack": "Roll back",
+    "rolledBack": "Rolled back {{name}} to {{version}}",
+    "rolledBackSimple": "Rolled back {{name}}",
+    "onItsOwnWhen": "on its own, {{when}}",
+    "today": "today",
+    "yesterday": "yesterday"
+  },
+  "localCatalog": {
+    "title": "Kettu’s catalog is off in Local mode",
+    "body": "Workflows, Bot avatar packs and anything else published on Kettu come from Kettu’s catalog.",
+    "bodyDiscover": "Workflows, Bot avatar packs and anything else published on Kettu come from Kettu’s catalog. Skills from GitHub and MCP servers from the MCP Registry are below as usual.",
+    "privacy": "Read-only. It needs no account and sends nothing that identifies you or this computer.",
+    "turnOn": "Turn on"
+  },
+  "yourListings": {
+    "signedOutSubtitle": "Share a Skill, plugin, workflow, theme or avatar pack under your own name.",
+    "accountCardTitle": "Publishing uses your Kettu account",
+    "accountCardBody": "The same account as at the bottom of the sidebar. Browsing and installing never need it.",
+    "signingInTitle": "Continue in your browser",
+    "signingInBody": "kettu.sh is open there. When you’re signed in, the sidebar and this page update together.",
+    "howTitle": "How publishing works",
+    "step1Title": "Pick what to share",
+    "step1Body": "A folder, a .zip, a GitHub repo, or a Skill or theme you made on this computer.",
+    "step2Title": "Kettu checks it first",
+    "step2Body": "You see what it contains and what it asks for before anything uploads.",
+    "step3Title": "Choose who gets it",
+    "step3Body": "Everyone, after a short review, or only you, on your own computers.",
+    "signedInJustNow": "signed in just now",
+    "madeOnThisComputer": "Made on this computer",
+    "notPublishedYet": "Not published yet",
+    "anythingElseNote": "Anything else: Publish takes a folder, a .zip or a GitHub repo.",
+    "kindSkill": "Skill",
+    "kindTheme": "Theme",
+    "kindWorkflow": "Workflow",
+    "kindPlugin": "Plugin",
+    "youMadeIt": "you made it",
+    "madeInThemeHome": "made in Theme Home",
+    "usedAt": "used {{when}}",
+    "todayLower": "today",
+    "yesterdayLower": "yesterday"
+  },
+  "inbox": {
+    "title": "Needs you",
+    "viewLabel": "Group by",
+    "justNow": "Just now",
+    "onlyHost": "Only {{host}}",
+    "computersCount_one": "{{count}} computer",
+    "computersCount_other": "{{count}} computers",
+    "itemsCount_one": "{{count}} item",
+    "itemsCount_other": "{{count}} items",
+    "hostsAndMore": "{{hosts}} and {{count}} more",
+    "showMore": "Show {{count}} more",
+    "moreOnOthers_one": "{{count}} more on other computers · See all",
+    "moreOnOthers_other": "{{count}} more on other computers · See all",
+    "moreComputers_one": "{{count}} more computer",
+    "moreComputers_other": "{{count}} more computers",
+    "emptyTitle": "All handled",
+    "emptyHostTitle": "All handled on {{host}}",
+    "emptyBodyMany": "Nothing waits on your {{count}} computers. New items show up here; anything that blocks agents will remind you once at the bottom of the screen.",
+    "emptyBodyOne": "Nothing waits for you. New items show up here; anything that blocks agents will remind you once at the bottom of the screen.",
+    "mode": {
+      "byThing": "By thing",
+      "byComputer": "By computer"
+    },
+    "filter": {
+      "all": "All",
+      "sign-in": "Sign in",
+      "not-installed": "Not installed",
+      "review": "Review",
+      "setup": "Set up"
+    },
+    "group": {
+      "blocking": "Agents can’t use these now",
+      "waiting": "Waiting for you"
+    },
+    "action": {
+      "signInEach": "Sign in on each",
+      "goThrough": "Go through them",
+      "reviewAll": "Review all"
+    },
+    "sub": {
+      "fromToast": "Opened from the notice, focused on what just came up",
+      "onlyComputer": "Showing only {{host}}",
+      "byComputer": "{{items}} across {{computers}} · most first",
+      "byThingMany": "{{computers}} computers · blocking agents first · handled items move out",
+      "byThingOne": "Blocking agents first · handled items move out"
+    },
+    "foot": {
+      "onlyComputer": "Click × on the filter chip to see every computer.",
+      "byComputer": "“Go through them” walks through that computer’s items one after another in one panel.",
+      "byThingMany": "The same thing across several computers counts once. Sign-ins are handled on each computer.",
+      "byThingOne": "Handled items clear automatically and stay in Handled for 7 days."
+    },
+    "hover": {
+      "blocking_one": "{{count}} blocks agents:",
+      "blocking_other": "{{count}} block agents:",
+      "waiting_one": "{{count}} waiting for you:",
+      "waiting_other": "{{count}} waiting for you:",
+      "more": "+{{count}} more",
+      "clickToSeeAll": "Click to see all"
+    },
+    "later": {
+      "button": "Later",
+      "buttonNamed": "Remind later about {{name}}",
+      "title": "Remind later about {{name}}",
+      "inOneHour": "In 1 hour",
+      "tomorrowMorning": "Tomorrow morning",
+      "nextCheck": "At the next check"
+    },
+    "snooze": {
+      "inMinutes_one": "Back in {{count}} min",
+      "inMinutes_other": "Back in {{count}} min",
+      "untilTomorrow": "Back tomorrow at {{time}}",
+      "untilNextCheck": "Back at the next check"
+    },
+    "snoozed": {
+      "heading": "Snoozed",
+      "bringBack": "Bring back"
+    },
+    "handled": {
+      "heading": "Handled · last 7 days"
+    },
+    "toast": {
+      "goToIt": "Go to it",
+      "signInMany": "{{name}} sign-in expired on {{count}} computers",
+      "signInOneHost": "{{name}} sign-in expired on {{host}}",
+      "signInOne": "{{name}} sign-in expired",
+      "installFailedMany": "{{name}} didn’t install on {{count}} computers",
+      "installFailedOneHost": "{{name}} didn’t install on {{host}}",
+      "installFailedOne": "{{name}} didn’t install",
+      "cantConnectMany": "{{name}} can’t connect on {{count}} computers",
+      "cantConnectOneHost": "{{name}} can’t connect on {{host}}",
+      "cantConnectOne": "{{name}} can’t connect",
+      "agentsCantUseMany": "Agents on those computers can’t use it for now",
+      "agentsCantUseHost": "Agents on that computer can’t use it for now",
+      "agentsCantUse": "Agents can’t use it for now"
+    },
+    "step": {
+      "signInEachTitle": "Sign in to {{name}}",
+      "progress": "{{current}} of {{total}} · {{done}} done",
+      "skip": "Skip",
+      "openPage": "Open details",
+      "resolvedItem": "{{name}} is handled",
+      "finishedTitle": "Done going through this list",
+      "finishedBody": "{{done}} of {{total}} handled."
     }
   }
 }

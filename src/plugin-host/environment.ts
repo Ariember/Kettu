@@ -7,6 +7,7 @@
 import type { QuickJSContext, QuickJSHandle, QuickJSRuntime } from 'quickjs-emscripten-core'
 import type { LogLevel } from '@shared/log/process-log'
 import {
+  PLUGIN_ACTION_TIMEOUT_MS,
   PLUGIN_ANSWER_TIMEOUT_MS,
   PLUGIN_BEFORE_SEND_DEADLINE_MS,
   PLUGIN_CALL_DEADLINE_MS,
@@ -28,6 +29,7 @@ export interface EnvironmentLimits {
   callMs: number
   beforeSendMs: number
   answerMs: number
+  actionMs: number
   memoryBytes: number
   stackBytes: number
   messageChars: number
@@ -38,6 +40,7 @@ export const DEFAULT_LIMITS: EnvironmentLimits = {
   callMs: PLUGIN_CALL_DEADLINE_MS,
   beforeSendMs: PLUGIN_BEFORE_SEND_DEADLINE_MS,
   answerMs: PLUGIN_ANSWER_TIMEOUT_MS,
+  actionMs: PLUGIN_ACTION_TIMEOUT_MS,
   memoryBytes: PLUGIN_MEMORY_LIMIT_BYTES,
   stackBytes: PLUGIN_STACK_LIMIT_BYTES,
   messageChars: PLUGIN_MESSAGE_LIMIT_CHARS,
@@ -51,6 +54,8 @@ export interface EnvironmentOptions {
   log(level: LogLevel, text: string, source?: PluginLogSource): void
   /** The script passed a limit; the environment is already disposed. */
   onCrash(reason: PluginCrashReason): void
+  /** Whether the plugin declares `syncBackend`, expanding `network.fetch` host-call payloads. */
+  syncBackend?: boolean
   limits?: Partial<EnvironmentLimits>
 }
 
@@ -315,32 +320,27 @@ export class PluginEnvironment {
 
   /** Calls a function the script exported, with the answer it returns or resolves to. */
   call(name: string, args: unknown[], deadline: PluginDeadline): Promise<unknown> {
-    return this.request('call', name, args, deadline === 'before-send')
+    return this.request('call', name, args, deadline)
   }
 
   /**
    * Asks the listeners the script registered for an event, within the hook deadline unless
-   * `deadline` is `call`: what each returned or resolved to, in the order they were added. A
-   * listener that throws is left out of the answers and its message is kept beside them.
+   * `deadline` is `call` or `action`: what each returned or resolved to, in the order they were
+   * added. A listener that throws is left out of the answers and its message is kept beside them.
    */
   hook(
     name: string,
     payload: unknown,
     deadline: PluginDeadline = 'before-send',
   ): Promise<PluginHookReply> {
-    return this.request(
-      'hook',
-      name,
-      payload ?? null,
-      deadline === 'before-send',
-    ) as Promise<PluginHookReply>
+    return this.request('hook', name, payload ?? null, deadline) as Promise<PluginHookReply>
   }
 
   private request(
     kind: 'call' | 'hook',
     name: string,
     value: unknown,
-    quick: boolean,
+    deadline: PluginDeadline,
   ): Promise<unknown> {
     if (this.disposed) return Promise.reject(failure('crashed', 'The plugin has stopped'))
     // `sync.*` 同步后端钩子需支持传输最大 2 MiB 的密文 Base64 载荷，其他调用保持默认 1 MiB 限制。
@@ -354,7 +354,12 @@ export class PluginEnvironment {
     } catch (error) {
       return Promise.reject(error as Error)
     }
-    const answerMs = quick ? this.limits.beforeSendMs : this.limits.answerMs
+    const quick = deadline === 'before-send'
+    const answerMs = quick
+      ? this.limits.beforeSendMs
+      : deadline === 'action'
+        ? this.limits.actionMs
+        : this.limits.answerMs
     return new Promise((resolve, reject) => {
       const id = this.nextCall++
       const timer = setTimeout(() => {
@@ -502,9 +507,17 @@ export class PluginEnvironment {
   // The host functions. Each is called from inside the script, so it never enters the script
   // itself, and throws only what the script may see.
 
+  private hostCallMaxChars(name: string): number {
+    if (this.options.syncBackend === true && name === 'network.fetch') {
+      return Math.max(this.limits.messageChars, PLUGIN_SYNC_MESSAGE_LIMIT_CHARS)
+    }
+    return this.limits.messageChars
+  }
+
   private hostCall(id: number, name: string, json: string): void {
     if (this.hostCalls >= this.limits.pending) throw new Error('Too many calls wait for an answer')
-    if (json.length > this.limits.messageChars) throw new Error('The arguments are too large')
+    const maxChars = this.hostCallMaxChars(name)
+    if (json.length > maxChars) throw new Error('The arguments are too large')
     const args: unknown = JSON.parse(json)
     if (!Array.isArray(args)) throw new Error('The arguments must be a list')
     this.hostCalls++
@@ -516,7 +529,7 @@ export class PluginEnvironment {
     }
     Promise.resolve()
       .then(() => this.options.callHost(name, args))
-      .then((value) => this.encode(value ?? null))
+      .then((value) => this.encode(value ?? null, maxChars))
       .then(
         (text) => answer(true, text),
         (error: unknown) => answer(false, errorText(error)),

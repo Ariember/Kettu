@@ -18,7 +18,12 @@ import {
   type TerminalCallErrorCode,
   type TerminalWaitReason,
 } from '@shared/terminal-agent'
-import type { TerminalCommand, TerminalInfo, TerminalParams } from '@shared/terminal-host'
+import type {
+  TerminalCommand,
+  TerminalInfo,
+  TerminalParams,
+  TerminalWaitingSource,
+} from '@shared/terminal-host'
 import { MAX_TERMINAL_NAME, TERMINAL_FLOW, terminalName } from '@shared/terminal-host'
 import { commandTitle, typedTitle } from './command-title'
 import { TerminalDsrResponder } from './dsr'
@@ -121,6 +126,8 @@ export interface TerminalManagerOptions {
   windowsBusyStartTimeoutMs?: number
   /** Terminates a Windows shell and its descendant processes before closing its ConPTY handle. */
   killWindowsTree?: (pid: number) => Promise<void>
+  /** Maximum time (ms) `dispose()` waits for Windows process-tree kills before forcing `pty.kill()`. */
+  windowsDisposeTimeoutMs?: number
   /** Whether a port serves a paired device, which never pauses the pty; none do when absent. */
   isDevicePort?: (port: string) => boolean
   /** Whether a port is still connected; when absent, port lifetime is tracked via `detach`. */
@@ -144,6 +151,9 @@ const READY_LIMIT_MS = 3000
 const WINDOWS_BUSY_INITIAL_DELAY_MS = 200
 const WINDOWS_BUSY_POLL_MS = 500
 const WINDOWS_BUSY_START_TIMEOUT_MS = 10_000
+// Stay safely inside the 6000 ms host shutdown window (`stopMs` in UtilityHost / ForkedHost)
+// so a wedged `taskkill` cannot stall shutdown past the parent's force-kill deadline.
+export const WINDOWS_DISPOSE_TIMEOUT_MS = 4500
 const BRACKETED_PASTE_START = '\x1b[200~'
 const BRACKETED_PASTE_END = '\x1b[201~'
 const CTRL_C = '\x03'
@@ -163,6 +173,16 @@ const PASSWORD_END_INPUT = /[\r\n\x03\x04]/
 // An agent's command and text are typed as they are; a control character could act as a key.
 // eslint-disable-next-line no-control-regex
 const AGENT_CONTROL = /[\x00-\x08\x0a-\x1f\x7f]/
+// Terminal protocol replies emitted by xterm.js (focus, DSR/CPR, DA, window/OSC/DCS queries),
+// which must not be treated as a user typing a new command.
+/* eslint-disable no-control-regex */
+const TERMINAL_REPORT_SEQ =
+  /\x1b\[(?:[IO]|\??\d+(?:;\d+)*[Rn]|[?>=][\d;]*c|[1-9]\d*(?:;\d+)*t)|\x1b\]\d+;[^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\/g
+/* eslint-enable no-control-regex */
+
+function hasUserKeystroke(data: string): boolean {
+  return data.replace(TERMINAL_REPORT_SEQ, '').length > 0
+}
 
 interface Terminal {
   info: TerminalInfo
@@ -190,6 +210,8 @@ interface Terminal {
   program: string | null // the foreground program the title names, while it runs
   command: TerminalCommand | null // typed once the shell is ready
   agentCommand: boolean // the command is an agent's, which runs: Enter follows it
+  /** Who initiated or currently awaits the active command in this terminal. */
+  commandSource: TerminalWaitingSource
   /** 是否经由受控主通道下发并允许自动回车执行（Agent 工具、回复代码块或已持久化项目脚本）。 */
   autoRun: boolean
   /** 是否为 Kettu 发起的 Agent 登录命令终端（用于代理透传与 Windows 登录结束追踪）。 */
@@ -247,10 +269,19 @@ interface PendingCreate {
   terminal: Terminal | null
 }
 
+interface PendingPtyTeardown {
+  /** Resolves once `killWindowsTree` settles and `pty.kill()` has run (never rejects). */
+  done: Promise<void>
+  /** Forces `pty.kill()` immediately (idempotent) when shutdown timeout budget expires. */
+  forceKillPty(): void
+}
+
 /** Owns every pty: spawning, output batching, flow control, replay, titles and exit. */
 export class TerminalManager {
   private readonly terminals = new Map<string, Terminal>()
   private readonly pendingCreates = new Map<string, Set<PendingCreate>>()
+  private readonly opening = new Set<Terminal>()
+  private readonly pendingTeardowns = new Set<PendingPtyTeardown>()
   private shellPath: string | null = null
   /** 按当前 shellPath 缓存已解析的 Shell 规格，避免重复扫 PATH 与 Windows 别名探测。 */
   private resolvedShell: Promise<ShellSpec> | null = null
@@ -262,6 +293,7 @@ export class TerminalManager {
   private windowsBusyInFlight = false
   private spawnPty: Promise<PtySpawn> | null = null
   private disposed = false
+  private disposePromise: Promise<void> | null = null
   private readonly findOnPath: FindOnPath
   // Who uses each terminal an agent started, by terminal id, for the owner's running turn.
   private readonly controls: SurfaceControls
@@ -359,6 +391,7 @@ export class TerminalManager {
     } = {},
   ): Promise<TerminalInfo> {
     let pending: PendingCreate | null = null
+    let openingTerminal: Terminal | null = null
     if (port !== null) {
       pending = {
         detached: this.options.isPortOpen ? !this.options.isPortOpen(port) : false,
@@ -406,6 +439,7 @@ export class TerminalManager {
           agentAllowed: false,
           control: { kind: 'idle' },
           waiting: null,
+          waitingSource: null,
           localUrl: null,
         },
         cwd,
@@ -431,6 +465,7 @@ export class TerminalManager {
         program: null,
         command: params.command ?? null,
         agentCommand: owner !== null && params.command !== undefined,
+        commandSource: owner !== null && !owner.fromReply ? 'agent' : 'user',
         autoRun: (owner !== null || naming.autoRun === true) && params.command !== undefined,
         authCommand,
         watchWindowsBusy: false,
@@ -451,18 +486,22 @@ export class TerminalManager {
         quietSeq: 0,
       }
       if (pending) pending.terminal = terminal
+      openingTerminal = terminal
+      this.opening.add(terminal)
       await this.spawn(terminal)
       if (this.disposed || terminal.closed) {
-        this.stopPty(terminal, true)
+        this.stopPty(terminal)
         throw new TerminalError('not_found', t('terminal.terminalGone', { id: terminal.info.id }))
       }
       if (port !== null && !this.isPortAlive(port, pending)) {
         this.removePortFromTerminal(terminal, port)
       }
+      this.opening.delete(terminal)
       this.terminals.set(terminal.info.id, terminal)
       this.options.sink.info(this.view(terminal))
       return this.view(terminal)
     } finally {
+      if (openingTerminal) this.opening.delete(openingTerminal)
       if (port !== null && pending !== null) {
         const set = this.pendingCreates.get(port)
         if (set) {
@@ -503,16 +542,22 @@ export class TerminalManager {
     }
   }
 
-  /** The output so far, and from now on the terminal's data events, for `port`. */
-  attach(port: string, id: string): { replay: string } {
+  /** The output so far, current PTY size, and subsequent data events, for `port`. */
+  attach(port: string, id: string): { replay: string; cols: number; rows: number } {
     const terminal = this.get(id)
     terminal.lastUsedAt = this.now()
-    this.flush(terminal)
+    // Exclude `port` while flushing pending bytes into `replay` so a port already subscribed at
+    // `create()` does not receive the same chunk both as `terminal.data` and in `replay`.
+    this.flush(terminal, port)
     if (!this.options.isPortOpen || this.options.isPortOpen(port)) {
       terminal.ports.add(port)
       if (this.isDevice(port)) terminal.devices.reset(port)
     }
-    return { replay: terminal.replay.snapshot() }
+    return {
+      replay: terminal.replay.snapshot(),
+      cols: terminal.cols,
+      rows: terminal.rows,
+    }
   }
 
   /** 取消指定端口对单个终端的订阅并释放流控水位，供前端离屏 xterm 回收时调用。 */
@@ -540,6 +585,9 @@ export class TerminalManager {
       terminal.info.waiting === 'password' || this.endsWithPasswordPrompt(terminal)
     if (inTakeover || isPasswordPrompt) {
       terminal.sensitive.recordUserInput(data, { inTakeover, isPasswordPrompt, now })
+    }
+    if (!isPasswordPrompt && data !== CTRL_C && hasUserKeystroke(data)) {
+      terminal.commandSource = 'user'
     }
     // User input may trigger a fresh password prompt with identical text (e.g. wrong password retry).
     terminal.lastPasswordCheckKey = null
@@ -600,7 +648,12 @@ export class TerminalManager {
         case 'read': {
           const terminal = this.owned(call.sessionId, call.terminalId)
           if (this.controls.state(terminal.info.id).kind === 'you') {
-            return { result: { kind: 'held' } }
+            return {
+              result: {
+                kind: 'held',
+                ...(terminal.info.waiting === 'password' ? { waiting: 'password' as const } : {}),
+              },
+            }
           }
           terminal.lastUsedAt = this.now()
           const output = this.agentOutput(terminal, call.lines)
@@ -614,6 +667,8 @@ export class TerminalManager {
           return await this.agentAct(call, (terminal) => {
             if (!terminal.pty) throw new TerminalError('internal', t('terminal.shellExited'))
             terminal.lastUsedAt = this.now()
+            terminal.commandSource = 'agent'
+            terminal.lastPasswordCheckKey = null
             if (call.enter) {
               terminal.commandTypedAt = this.now()
               terminal.commandCompleted = false
@@ -671,7 +726,11 @@ export class TerminalManager {
       info.agentAllowed = call.allowed
       delete info.agentAsks
       // Taken back while the agent's turn uses it: the user has it again at once.
-      if (!call.allowed) this.controls.turnEnded(info.id)
+      if (!call.allowed) {
+        terminal.commandSource = 'user'
+        if (info.waiting === 'password') info.waitingSource = 'user'
+        this.controls.turnEnded(info.id)
+      }
       this.options.sink.info(this.view(terminal))
     }
     return agentView(terminal)
@@ -936,6 +995,7 @@ export class TerminalManager {
   ): Extract<TerminalCallAnswer, { result: unknown }>['result'] {
     const now = this.now()
     terminal.lastUsedAt = now
+    terminal.commandSource = 'agent'
     terminal.commandTypedAt = now
     terminal.commandCompleted = false
     terminal.lastPasswordCheckKey = null
@@ -1167,7 +1227,14 @@ export class TerminalManager {
         sawBusy ||= info.busy
         if (this.controls.state(terminal.info.id).kind === 'you') {
           wasHeld = true
-          if (now >= deadline) return { result: { kind: 'held' } }
+          if (now >= deadline) {
+            return {
+              result: {
+                kind: 'held',
+                ...(info.waiting === 'password' ? { waiting: 'password' as const } : {}),
+              },
+            }
+          }
           await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS))
           continue
         }
@@ -1195,6 +1262,13 @@ export class TerminalManager {
         else {
           await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS))
           continue
+        }
+        if (reason === 'password') {
+          terminal.commandSource = 'agent'
+          if (info.waiting === 'password' && info.waitingSource !== 'agent') {
+            info.waitingSource = 'agent'
+            this.options.sink.info(this.view(terminal))
+          }
         }
         if (reason === 'ended' || reason === 'idle') {
           terminal.commandCompleted = true
@@ -1256,7 +1330,16 @@ export class TerminalManager {
       end = await this.controls.begin(id, { deadline })
     } catch (error) {
       if (!(error instanceof ControlWait)) throw error
-      if (error.reason === 'held' || error.reason === 'asking') return { result: { kind: 'held' } }
+      if (error.reason === 'held' || error.reason === 'asking') {
+        return {
+          result: {
+            kind: 'held',
+            ...(this.terminals.get(id)?.info.waiting === 'password'
+              ? { waiting: 'password' as const }
+              : {}),
+          },
+        }
+      }
       return failure('stopped', 'The turn ended before the user handed the terminal back')
     }
     try {
@@ -1351,6 +1434,8 @@ export class TerminalManager {
           terminal.info.exitCode = 1
           terminal.info.busy = false
           terminal.info.waiting = null
+          terminal.info.waitingSource = null
+          terminal.commandSource = 'user'
           terminal.info.title = terminal.shell.name
           terminal.lastResizeAt = null
           terminal.commandCompleted = true
@@ -1363,7 +1448,7 @@ export class TerminalManager {
         throw error
       }
       if (this.disposed || terminal.closed || this.terminals.get(id) !== terminal) {
-        this.killSpawnedPty(pty)
+        this.teardownPty(pty)
         throw new TerminalError('not_found', t('terminal.terminalGone', { id }))
       }
       terminal.shell = shell
@@ -1376,6 +1461,7 @@ export class TerminalManager {
         owner: null,
         agentAllowed: false,
         waiting: null,
+        waitingSource: null,
         localUrl: null,
       })
       delete terminal.info.agentAsks
@@ -1383,6 +1469,7 @@ export class TerminalManager {
       this.controls.forget(id)
       terminal.command = null
       terminal.agentCommand = false
+      terminal.commandSource = 'user'
       terminal.autoRun = false
       terminal.authCommand = false
       terminal.shellProcess = null
@@ -1460,7 +1547,8 @@ export class TerminalManager {
       .map(({ info }) => ({ id: info.id, projectPath: info.projectPath, title: info.title }))
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise
     this.disposed = true
     if (this.windowsBusyTimer) {
       clearTimeout(this.windowsBusyTimer)
@@ -1470,13 +1558,22 @@ export class TerminalManager {
       for (const entry of entries) entry.detached = true
     }
     this.pendingCreates.clear()
+    for (const terminal of this.opening) {
+      terminal.closed = true
+      terminal.watchWindowsBusy = false
+      terminal.sensitive.reset()
+      this.stopPty(terminal)
+    }
+    this.opening.clear()
     for (const terminal of this.terminals.values()) {
       terminal.closed = true
       terminal.watchWindowsBusy = false
       terminal.sensitive.reset()
-      this.stopPty(terminal, true)
+      this.stopPty(terminal)
     }
     this.terminals.clear()
+    this.disposePromise = this.awaitPendingTeardowns()
+    return this.disposePromise
   }
 
   private isPortAlive(port: string, pending: PendingCreate | null): boolean {
@@ -1516,14 +1613,6 @@ export class TerminalManager {
   private ensureOpen(terminal: Terminal): void {
     if (this.disposed || terminal.closed || this.terminals.get(terminal.info.id) !== terminal) {
       throw new TerminalError('not_found', t('terminal.terminalGone', { id: terminal.info.id }))
-    }
-  }
-
-  private killSpawnedPty(pty: PtyProcess): void {
-    try {
-      pty.kill()
-    } catch (error) {
-      this.options.warn?.(`Could not kill a shell: ${(error as Error).message}`)
     }
   }
 
@@ -1588,7 +1677,7 @@ export class TerminalManager {
     }
     const pty = this.spawnPtyProcess(terminal, spawnPty, terminal.shell, terminal.authCommand)
     if (this.disposed || terminal.closed) {
-      this.killSpawnedPty(pty)
+      this.teardownPty(pty)
       throw new TerminalError('not_found', t('terminal.terminalGone', { id: terminal.info.id }))
     }
     this.attachPty(terminal, pty)
@@ -1615,7 +1704,7 @@ export class TerminalManager {
     }
   }
 
-  private flush(terminal: Terminal): void {
+  private flush(terminal: Terminal, excludePort?: string): void {
     if (terminal.batchTimer) clearTimeout(terminal.batchTimer)
     terminal.batchTimer = null
     const data = terminal.pending
@@ -1649,7 +1738,10 @@ export class TerminalManager {
     if (terminal.ports.size > 0) {
       const windows: string[] = []
       const devices: string[] = []
-      for (const port of terminal.ports) (this.isDevice(port) ? devices : windows).push(port)
+      for (const port of terminal.ports) {
+        if (port === excludePort) continue
+        ;(this.isDevice(port) ? devices : windows).push(port)
+      }
       const receiving = [...windows, ...terminal.devices.sent(devices, data.length)]
       if (receiving.length > 0) this.options.sink.data(terminal.info.id, data, receiving)
       this.applyFlow(terminal, terminal.flow.sent(windows, data.length))
@@ -1681,6 +1773,7 @@ export class TerminalManager {
     }
     terminal.quietSeq++
     terminal.info.waiting = null
+    terminal.info.waitingSource = null
     this.options.sink.info(this.view(terminal))
   }
 
@@ -1700,6 +1793,7 @@ export class TerminalManager {
       // checkPassword can verify whether the screen still ends on a password prompt.
       if (!(terminal.info.waiting === 'password' && inResizeRedraw)) {
         terminal.info.waiting = null
+        terminal.info.waitingSource = null
         this.options.sink.info(this.view(terminal))
       }
     }
@@ -1744,7 +1838,11 @@ export class TerminalManager {
       if (terminal.lastPasswordCheckKey === key) return
       terminal.lastPasswordCheckKey = key
       const modes = await this.options.ttyModes(pty)
-      waits = modes !== null && readsPassword(modes)
+      // Local prompts disable echo with canonical input on; remote TTY forwarders (`ssh -t`,
+      // `docker exec -it`, Python PTY wrappers) put the local PTY into raw mode (`!echo && !icanon`),
+      // so fall back to matching the settled prompt line when echo is off.
+      waits =
+        modes !== null && (readsPassword(modes) || (!modes.echo && looksLikePasswordPrompt(line)))
     }
     if (terminal.quietSeq !== seq || terminal.pty !== pty) return
     if (rechecking) {
@@ -1752,7 +1850,15 @@ export class TerminalManager {
       return
     }
     if (!waits) return
+    const control = this.controls.state(terminal.info.id)
+    const waitingSource: TerminalWaitingSource =
+      control.kind === 'you'
+        ? 'user'
+        : terminal.commandSource === 'agent' || terminal.waiters > 0
+          ? 'agent'
+          : 'user'
     terminal.info.waiting = 'password'
+    terminal.info.waitingSource = waitingSource
     this.options.sink.info(this.view(terminal))
   }
 
@@ -1889,6 +1995,8 @@ export class TerminalManager {
     terminal.info.exitCode = signal ? 128 + signal : exitCode
     terminal.info.busy = false
     terminal.info.waiting = null
+    terminal.info.waitingSource = null
+    terminal.commandSource = 'user'
     terminal.lastResizeAt = null
     terminal.info.title = terminal.shell.name
     terminal.commandCompleted = true
@@ -1993,14 +2101,21 @@ export class TerminalManager {
     terminal.typed = null
   }
 
-  private stopPty(terminal: Terminal, immediate = false): void {
+  private stopPty(terminal: Terminal): void {
     terminal.generation++
     this.clearTimers(terminal)
     terminal.pending = ''
     const { pty } = terminal
     terminal.pty = null
     if (!pty) return
+    this.teardownPty(pty)
+  }
+
+  private teardownPty(pty: PtyProcess): void {
+    let killed = false
     const killPty = (): void => {
+      if (killed) return
+      killed = true
       try {
         pty.kill()
       } catch (error) {
@@ -2019,15 +2134,54 @@ export class TerminalManager {
           `Could not kill a Windows terminal process tree: ${(error as Error).message}`,
         )
       })
-      if (immediate) {
-        killPty()
-        void treeKill
-        return
+      const teardown: PendingPtyTeardown = {
+        done: Promise.resolve(),
+        forceKillPty: killPty,
       }
-      void treeKill.finally(killPty)
+      teardown.done = treeKill.finally(() => {
+        killPty()
+        this.pendingTeardowns.delete(teardown)
+      })
+      this.pendingTeardowns.add(teardown)
       return
     }
     killPty()
+  }
+
+  private async awaitPendingTeardowns(): Promise<void> {
+    if (this.pendingTeardowns.size === 0) return
+    const timeoutMs = Math.max(
+      0,
+      this.options.windowsDisposeTimeoutMs ?? WINDOWS_DISPOSE_TIMEOUT_MS,
+    )
+    let timedOut = false
+    let timer: NodeJS.Timeout | null = null
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        resolve()
+      }, timeoutMs)
+      timer.unref?.()
+    })
+    try {
+      while (!timedOut && this.pendingTeardowns.size > 0) {
+        const snapshot = [...this.pendingTeardowns]
+        const allDone = Promise.all(snapshot.map((entry) => entry.done)).then(() => undefined)
+        await Promise.race([allDone, timeoutPromise])
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (timedOut && this.pendingTeardowns.size > 0) {
+      const remaining = [...this.pendingTeardowns]
+      this.pendingTeardowns.clear()
+      this.options.warn?.(
+        `Timed out waiting ${timeoutMs} ms for ${remaining.length} Windows process tree teardown(s); forcing pty.kill()`,
+      )
+      for (const entry of remaining) {
+        entry.forceKillPty()
+      }
+    }
   }
 }
 

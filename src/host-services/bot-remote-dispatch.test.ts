@@ -11,7 +11,12 @@ import {
 } from '@shared/bots'
 import { PortRequestError } from '@shared/port-rpc'
 import type { HostStatus } from '@shared/remote/hosts'
-import { LOAD_FEATURE, SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'
+import {
+  ARCHIVED_SESSIONS_LAZY_FEATURE,
+  LOAD_FEATURE,
+  SESSION_AUTHORIZED_ROOT_FEATURE,
+  SESSION_SCOPE_FEATURE,
+} from '@shared/remote/protocol'
 import {
   botRemoteErrorAnswer,
   botRemoteSessionUpdateEvent,
@@ -358,6 +363,95 @@ describe('dispatchRemoteBotSession', () => {
     expect(callHost).not.toHaveBeenCalled()
   })
 
+  it('narrows permissionMode, scope, and worktree for explicit non-read-only and plan/default modes (#7424)', async () => {
+    const callHost = vi.fn<
+      (
+        hostId: string,
+        method: string,
+        payload: unknown,
+      ) => Promise<{ id: string; branch: string | null }>
+    >(async () => ({ id: 'remote-narrow-1', branch: 'feat/narrow' }))
+
+    // Explicit mode="auto" narrows full-access to auto and keeps worktree isolation.
+    const autoRes = await dispatchRemoteBotSession({
+      call: makeCall({
+        agentId: 'antigravity',
+        scope: { level: 'commands', web: true },
+        permissionMode: 'full-access',
+        mode: 'auto',
+        worktree: true,
+      }),
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+      callHost,
+    })
+    expect(autoRes.ok).toBe(true)
+    expect(callHost.mock.calls[0]?.[2]).toMatchObject({
+      permissionMode: 'auto',
+      scope: { level: 'commands', web: true },
+      worktree: { base: 'HEAD' },
+      options: { model: 'o3', mode: 'auto' },
+    })
+
+    // Explicit mode="auto" fails closed on older remote hosts lacking SESSION_SCOPE_FEATURE.
+    callHost.mockClear()
+    const oldAuto = await dispatchRemoteBotSession({
+      call: makeCall({
+        agentId: 'antigravity',
+        scope: { level: 'commands', web: true },
+        permissionMode: 'full-access',
+        mode: 'auto',
+        worktree: true,
+      }),
+      host: makeHost([LOAD_FEATURE]),
+      callHost,
+    })
+    expect(oldAuto.ok).toBe(false)
+    expect(callHost).not.toHaveBeenCalled()
+
+    // Explicit mode="accept-edits" narrows to accept-edits + edit scope + worktree.
+    callHost.mockClear()
+    const editRes = await dispatchRemoteBotSession({
+      call: makeCall({
+        agentId: 'claude-code',
+        scope: { level: 'commands', web: true },
+        permissionMode: 'full-access',
+        mode: 'accept-edits',
+        worktree: true,
+      }),
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+      callHost,
+    })
+    expect(editRes.ok).toBe(true)
+    expect(callHost.mock.calls[0]?.[2]).toMatchObject({
+      permissionMode: 'accept-edits',
+      scope: { level: 'edit', web: true },
+      worktree: { base: 'HEAD' },
+      options: { model: 'o3', mode: 'accept-edits' },
+    })
+
+    // Explicit mode="plan" and mode="default" narrow to read scope without worktree.
+    for (const mode of ['plan', 'default'] as const) {
+      callHost.mockClear()
+      const res = await dispatchRemoteBotSession({
+        call: makeCall({
+          agentId: 'antigravity',
+          scope: { level: 'commands', web: true },
+          permissionMode: 'full-access',
+          mode,
+          worktree: true,
+        }),
+        host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+        callHost,
+      })
+      expect(res.ok).toBe(true)
+      const payload = callHost.mock.calls[0]?.[2] as Record<string, unknown> | undefined
+      expect(payload?.permissionMode).toBeUndefined()
+      expect(payload?.scope).toEqual({ level: 'read', web: true })
+      expect(payload?.worktree).toBeUndefined()
+      expect(payload?.options).toEqual({ model: 'o3', mode })
+    }
+  })
+
   it('forwards registerProject: false when dispatching to an extra authorized folder (#3472)', async () => {
     const callHost = vi.fn<
       (
@@ -448,6 +542,67 @@ describe('dispatchRemoteBotSession', () => {
     if (!errRes.ok) {
       expect(errRes.message).toContain('repositories')
       expect(errRes.message).not.toContain('Upgrade Kettu')
+    }
+  })
+
+  it('forwards explicit baseBranch, returns normalized worktree baseBranch, and preserves remote base errors (#7492)', async () => {
+    const callHost = vi.fn(async () => ({
+      id: 'remote-dev-1',
+      branch: 'kettu/dev-fix',
+      worktree: {
+        path: '/srv/Projects-worktrees/dev-fix',
+        branch: 'kettu/dev-fix',
+        base: 'origin/dev',
+        baseOid: 'a'.repeat(40),
+        state: 'ready',
+      },
+    }))
+
+    const okRes = await dispatchRemoteBotSession({
+      call: makeCall({
+        projectPath: '/srv/api',
+        scope: { level: 'edit', web: true },
+        worktree: true,
+        baseBranch: 'dev',
+      }),
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+      callHost,
+    })
+    expect(okRes).toEqual({
+      ok: true,
+      data: {
+        sessionId: 'remote-dev-1',
+        branch: 'kettu/dev-fix',
+        worktree: true,
+        baseBranch: 'dev',
+      },
+    })
+    expect(callHost).toHaveBeenCalledWith(
+      expect.any(String),
+      'sessions.create',
+      expect.objectContaining({
+        worktree: { base: 'dev' },
+      }),
+    )
+
+    // Remote invalid baseBranch errors must stay verbatim rather than being wrapped as Upgrade Kettu.
+    const badBaseHost = vi.fn(async () => {
+      throw { code: 'invalid_params', message: 'Base branch "nope" not found in repository.' }
+    })
+    const badBaseRes = await dispatchRemoteBotSession({
+      call: makeCall({
+        projectPath: '/srv/api',
+        scope: { level: 'edit', web: true },
+        worktree: true,
+        baseBranch: 'nope',
+      }),
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+      callHost: badBaseHost,
+    })
+    expect(badBaseRes.ok).toBe(false)
+    if (!badBaseRes.ok) {
+      expect(badBaseRes.message).toContain('nope')
+      expect(badBaseRes.message).not.toContain('Upgrade Kettu')
     }
   })
 })
@@ -1132,12 +1287,18 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
       },
       copy_work_session: { kind: 'copy_work_session', hostId: HOST_ID, sessionId: 'work-1' },
       session_state: { kind: 'session_state', hostId: HOST_ID, sessionId: 'work-1' },
+      find_request_session: {
+        kind: 'find_request_session',
+        hostId: HOST_ID,
+        botId: 'bot-1',
+        requestId: 'req-1',
+      },
       move_bot: { kind: 'move_bot', hostId: HOST_ID, bundle: sampleMoveBundle },
       work_delivery: { kind: 'work_delivery', hostId: HOST_ID, sessionId: 'work-1', op: 'read' },
     }
 
     const kinds = Object.keys(allCalls) as BotRemoteCall['kind'][]
-    expect(kinds).toHaveLength(16)
+    expect(kinds).toHaveLength(17)
 
     const results = {} as Record<BotRemoteCall['kind'], Awaited<ReturnType<typeof run>>>
     for (const kind of kinds) {
@@ -1394,5 +1555,666 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
     expect(legacyPayloads).toHaveLength(2)
     expect(legacyPayloads[0]?.from).toEqual(from)
     expect(legacyPayloads[1]?.from).toBeUndefined()
+  })
+
+  it('reports real worktree status from remote SessionSummary for non-Git and Git projects (#6622)', async () => {
+    const plainCallHost = vi.fn(async () => ({
+      id: 'remote-plain-1',
+      origin: 'bot_work',
+      branch: null,
+    }))
+    const plainRes = await dispatchRemoteBotSession({
+      call: makeCall(),
+      host: makeHost([SESSION_SCOPE_FEATURE]),
+      callHost: plainCallHost,
+    })
+    expect(plainRes).toEqual({
+      ok: true,
+      data: { sessionId: 'remote-plain-1', branch: null, worktree: false },
+    })
+
+    const gitCallHost = vi.fn(async () => ({
+      id: 'remote-git-1',
+      origin: 'bot_work',
+      branch: 'kettu/remote-fix',
+      worktree: {
+        path: '/tmp/wt-1',
+        branch: 'kettu/remote-fix',
+        base: 'dev',
+        baseOid: 'a'.repeat(40),
+        state: 'copying',
+      },
+    }))
+    const gitRes = await dispatchRemoteBotSession({
+      call: makeCall(),
+      host: makeHost([SESSION_SCOPE_FEATURE]),
+      callHost: gitCallHost,
+    })
+    expect(gitRes).toEqual({
+      ok: true,
+      data: {
+        sessionId: 'remote-git-1',
+        branch: 'kettu/remote-fix',
+        worktree: true,
+        baseBranch: 'dev',
+      },
+    })
+  })
+
+  it('exposes multi-repo metadata and default worktree hints in listRemoteBotTargets (#7726)', async () => {
+    const repoNames = Array.from({ length: 12 }, (_, i) => `svc-${String(i + 1).padStart(2, '0')}`)
+    const host: HostStatus = { ...makeHost(), id: 'host-mono', name: 'Mono Box' }
+    const callHost = vi.fn(async (_hostId: string, method: string, payload: unknown) => {
+      if (method === 'projects.list') {
+        return [
+          {
+            path: '/srv/mono',
+            name: 'mono',
+            missing: false,
+            repositories: [
+              { path: '/srv/mono', name: 'mono', source: 'root', git: false },
+              ...repoNames.map((name) => ({
+                path: `/srv/mono/${name}`,
+                name,
+                source: 'discovered',
+                git: true,
+              })),
+            ],
+          },
+          {
+            path: '/srv/mono-all',
+            name: 'mono-all',
+            missing: false,
+            repositories: [
+              { path: '/srv/mono-all', name: 'mono-all', source: 'root', git: false },
+              ...repoNames.map((name) => ({
+                path: `/srv/mono-all/${name}`,
+                name,
+                source: 'discovered',
+                git: true,
+              })),
+            ],
+            worktreeRepositories: 'all',
+          },
+        ]
+      }
+      if (method === 'projects.worktreeSettings') {
+        expect(payload).toEqual({ path: '/srv/mono' })
+        return { branchTemplate: 'kettu/{slug}', copy: [], setup: null, waitForSetup: true }
+      }
+      return []
+    })
+
+    const targets = await listRemoteBotTargets({
+      hosts: [host],
+      openHostIds: new Set([host.id]),
+      callHost,
+    })
+    expect(targets[0]?.projects).toEqual([
+      {
+        path: '/srv/mono',
+        name: 'mono',
+        multiRepo: true,
+        repositories: repoNames,
+        defaultWorktreeRepositories: 'explicit_required',
+      },
+      {
+        path: '/srv/mono-all',
+        name: 'mono-all',
+        multiRepo: true,
+        repositories: repoNames,
+        defaultWorktreeRepositories: 'all',
+      },
+    ])
+    // Only /srv/mono (which omitted worktreeRepositories) triggers the fallback settings probe.
+    expect(callHost.mock.calls.filter(([, m]) => m === 'projects.worktreeSettings')).toHaveLength(1)
+  })
+
+  it('finds existing remote Bot work sessions by (botId, requestId), excludes prior attempts, and preserves bot metadata on session_update (#7705)', async () => {
+    const onlineHost = makeHost([SESSION_SCOPE_FEATURE])
+    const callHost = vi.fn(async (_hostId: string, method: string) => {
+      expect(method).toBe('sessions.list')
+      return [
+        {
+          id: 'remote-old-failed',
+          origin: 'bot_work',
+          status: 'failed',
+          permissionCount: 0,
+          branch: 'kettu/old-attempt',
+          createdAt: 1000,
+          updatedAt: 1100,
+          archivedAt: null,
+          error: 'Old failure',
+          bot: { botId: 'bot-1', role: 'work', requestId: 'req-7705', homeHostId: 'home-1' },
+        },
+        {
+          id: 'remote-newest-closed',
+          origin: 'bot_work',
+          status: 'closed',
+          permissionCount: 0,
+          branch: 'kettu/new-attempt',
+          createdAt: 2000,
+          updatedAt: 2500,
+          archivedAt: null,
+          lastTurn: { endedAt: 2450, reason: 'end_turn', error: null },
+          botDeliveryAt: 2400,
+          worktree: { path: 'C:\\worktrees\\new-attempt', base: 'dev', state: 'active' },
+          bot: { botId: 'bot-1', role: 'work', requestId: 'req-7705', homeHostId: 'home-1' },
+        },
+        {
+          id: 'remote-other-bot',
+          origin: 'bot_work',
+          status: 'running',
+          permissionCount: 0,
+          branch: 'kettu/other',
+          createdAt: 3000,
+          updatedAt: 3000,
+          archivedAt: null,
+          bot: { botId: 'bot-2', role: 'work', requestId: 'req-7705', homeHostId: 'home-1' },
+        },
+      ] as unknown as SessionSummary[]
+    })
+
+    const matched = await handleBotRemoteCall({
+      call: {
+        kind: 'find_request_session',
+        hostId: HOST_ID,
+        botId: 'bot-1',
+        requestId: 'req-7705',
+      },
+      hosts: [onlineHost],
+      openHostIds: new Set([HOST_ID]),
+      getAccountContext: async () => ({ hostId: 'home', accessToken: null }),
+      callHost,
+    })
+    expect(matched).toEqual({
+      ok: true,
+      data: {
+        sessionId: 'remote-newest-closed',
+        branch: 'kettu/new-attempt',
+        worktree: true,
+        baseBranch: 'dev',
+        createdAt: 2000,
+        deliveryAt: 2400,
+        state: {
+          status: 'closed',
+          permissionCount: 0,
+          error: null,
+          lastTurnEndedAt: 2450,
+          lastTurnReason: 'end_turn',
+          workPending: false,
+        },
+      },
+    })
+
+    // Excluding both prior session ids reports `{ ok: true, data: null }` while host stays online.
+    const noneLeft = await handleBotRemoteCall({
+      call: {
+        kind: 'find_request_session',
+        hostId: HOST_ID,
+        botId: 'bot-1',
+        requestId: 'req-7705',
+        excludeSessionIds: ['remote-old-failed', 'remote-newest-closed'],
+      },
+      hosts: [onlineHost],
+      openHostIds: new Set([HOST_ID]),
+      getAccountContext: async () => ({ hostId: 'home', accessToken: null }),
+      callHost,
+    })
+    expect(noneLeft).toEqual({ ok: true, data: null })
+
+    // botRemoteSessionUpdateEvent preserves botId, botRequestId, createdAt, worktree, and baseBranch.
+    const event = botRemoteSessionUpdateEvent(HOST_ID, {
+      id: 'remote-newest-closed',
+      status: 'running',
+      permissionCount: 0,
+      title: 'Fix multi-repo',
+      branch: 'kettu/new-attempt',
+      archivedAt: null,
+      createdAt: 2000,
+      worktree: { path: 'C:\\worktrees\\new-attempt', base: 'dev', state: 'active' },
+      bot: { botId: 'bot-1', role: 'work', requestId: 'req-7705', homeHostId: 'home-1' },
+    } as unknown as SessionSummary)
+    expect(event).toMatchObject({
+      kind: 'session_update',
+      hostId: HOST_ID,
+      sessionId: 'remote-newest-closed',
+      botId: 'bot-1',
+      botRequestId: 'req-7705',
+      createdAt: 2000,
+      worktree: true,
+      baseBranch: 'dev',
+    })
+
+    // Timeout PortErrors map to `timeout` (not `offline`), and explicit application errors stay `failed`.
+    expect(botRemoteErrorAnswer({ code: 'timeout', message: 'Request timed out' })).toEqual({
+      ok: false,
+      code: 'timeout',
+      message: 'Request timed out',
+    })
+    expect(
+      botRemoteErrorAnswer({
+        code: 'invalid_params',
+        message: 'Target repository unavailable or closed',
+      }),
+    ).toEqual({
+      ok: false,
+      code: 'failed',
+      message: 'Target repository unavailable or closed',
+    })
+  })
+
+  it('forwards authorizedRoots when supported and fails closed on older hosts lacking SESSION_AUTHORIZED_ROOT_FEATURE (#8109)', async () => {
+    const callHost = vi.fn(async () => ({ id: 'remote-sub-1', branch: null }))
+    const subCall = makeCall({
+      projectPath: '/srv/app/packages/core',
+      extraFolder: true,
+      authorizedRoots: ['/srv/app'],
+      scope: { level: 'commands', web: true },
+      permissionMode: 'full-access',
+    })
+
+    // 1. Upgraded remote host advertising SESSION_AUTHORIZED_ROOT_FEATURE receives authorizedRoots.
+    const ok = await dispatchRemoteBotSession({
+      call: subCall,
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE, SESSION_AUTHORIZED_ROOT_FEATURE]),
+      callHost,
+    })
+    expect(ok).toEqual({ ok: true, data: { sessionId: 'remote-sub-1', branch: null } })
+    expect(callHost).toHaveBeenCalledWith(
+      subCall.hostId,
+      'sessions.create',
+      expect.objectContaining({
+        projectPath: '/srv/app/packages/core',
+        registerProject: false,
+        authorizedRoots: ['/srv/app'],
+      }),
+    )
+
+    // 2. Older remote host lacking SESSION_AUTHORIZED_ROOT_FEATURE fails closed WITHOUT calling
+    //    sessions.create, even when it has SESSION_SCOPE_FEATURE and owner permissionMode is full-access.
+    callHost.mockClear()
+    const olderHost = await dispatchRemoteBotSession({
+      call: subCall,
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+      callHost,
+    })
+    expect(olderHost.ok).toBe(false)
+    if (!olderHost.ok) {
+      expect(olderHost.code).toBe('failed')
+      expect(olderHost.message).toMatch(/upgrade kettu/i)
+      expect(olderHost.message).toContain('Linux Build Box')
+    }
+    expect(callHost).not.toHaveBeenCalled()
+
+    // 3. Empty authorizedRoots array fails closed immediately without calling sessions.create.
+    const emptyRoots = await dispatchRemoteBotSession({
+      call: makeCall({
+        projectPath: '/srv/app/sub',
+        extraFolder: true,
+        authorizedRoots: [],
+      }),
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE, SESSION_AUTHORIZED_ROOT_FEATURE]),
+      callHost,
+    })
+    expect(emptyRoots.ok).toBe(false)
+    expect(callHost).not.toHaveBeenCalled()
+
+    // 4. Remote host rejecting symlink escape with `forbidden` surfaces the authorization error
+    //    verbatim without misclassifying as offline or scope mismatch.
+    const rejectEscape = vi.fn(async () => {
+      throw new PortRequestError({
+        code: 'forbidden',
+        message: 'Path "/srv/app/escape" resolves outside the authorized root.',
+      })
+    })
+    const escaped = await dispatchRemoteBotSession({
+      call: makeCall({
+        projectPath: '/srv/app/escape',
+        extraFolder: true,
+        authorizedRoots: ['/srv/app'],
+      }),
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE, SESSION_AUTHORIZED_ROOT_FEATURE]),
+      callHost: rejectEscape,
+    })
+    expect(escaped).toEqual({
+      ok: false,
+      code: 'failed',
+      message: 'Path "/srv/app/escape" resolves outside the authorized root.',
+    })
+
+    // 5. Never strips authorizedRoots when retrying without `from`, and reports upgrade-required
+    //    if a remote host rejects authorizedRoots with invalid_params.
+    const rejectRoots = vi.fn(async () => {
+      throw new PortRequestError({
+        code: 'invalid_params',
+        message: 'authorizedRoots is not supported',
+      })
+    })
+    const rejectedParam = await dispatchRemoteBotSession({
+      call: subCall,
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE, SESSION_AUTHORIZED_ROOT_FEATURE]),
+      callHost: rejectRoots,
+    })
+    expect(rejectRoots).toHaveBeenCalledTimes(1)
+    expect(rejectedParam.ok).toBe(false)
+    if (!rejectedParam.ok) {
+      expect(rejectedParam.code).toBe('failed')
+      expect(rejectedParam.message).toMatch(/upgrade kettu/i)
+    }
+
+    const retryFrom = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new PortRequestError({ code: 'invalid_params', message: 'from is invalid' }),
+      )
+      .mockResolvedValueOnce({ id: 'remote-sub-2', branch: null })
+    const retried = await dispatchRemoteBotSession({
+      call: {
+        ...subCall,
+        from: { sessionId: 'main-1', title: 'Ops' },
+      },
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE, SESSION_AUTHORIZED_ROOT_FEATURE]),
+      callHost: retryFrom,
+    })
+    expect(retried).toEqual({ ok: true, data: { sessionId: 'remote-sub-2', branch: null } })
+    expect(retryFrom).toHaveBeenCalledTimes(2)
+    expect(retryFrom.mock.calls[1]?.[2]).toMatchObject({
+      authorizedRoots: ['/srv/app'],
+    })
+  })
+
+  it('uses lazy archived RPCs for find_request_session, session_state, and list_targets when supported and fails closed on malformed or truncated probes (#8130)', async () => {
+    const lazyHost = makeHost([SESSION_SCOPE_FEATURE, ARCHIVED_SESSIONS_LAZY_FEATURE])
+    const legacyHost = makeHost([SESSION_SCOPE_FEATURE])
+    const accountContext = async (): Promise<BotAccountContextData> => ({
+      hostId: 'home',
+      accessToken: null,
+    })
+
+    // 1. listRemoteBotTargets passes excludeArchived: true for hosts advertising lazy archived support.
+    const discoveryCalls: Array<{ method: string; payload: unknown }> = []
+    await listRemoteBotTargets({
+      hosts: [lazyHost],
+      openHostIds: new Set([HOST_ID]),
+      callHost: async (_hostId, method, payload) => {
+        discoveryCalls.push({ method, payload })
+        if (method === 'projects.list') return []
+        if (method === 'agents.list') return []
+        if (method === 'sessions.list') return []
+        return null
+      },
+    })
+    expect(discoveryCalls.find((c) => c.method === 'sessions.list')?.payload).toEqual({
+      excludeArchived: true,
+    })
+
+    // 2. find_request_session matches active sessions via excludeArchived: true without touching archives.
+    const activeOnlyCalls: string[] = []
+    const activeRes = await handleBotRemoteCall({
+      call: {
+        kind: 'find_request_session',
+        hostId: HOST_ID,
+        botId: 'bot-1',
+        requestId: 'req-active',
+      },
+      hosts: [lazyHost],
+      openHostIds: new Set([HOST_ID]),
+      getAccountContext: accountContext,
+      callHost: async (_hostId, method, payload) => {
+        activeOnlyCalls.push(method)
+        expect(method).toBe('sessions.list')
+        expect(payload).toEqual({ excludeArchived: true })
+        return [
+          {
+            id: 'remote-active-1',
+            origin: 'bot_work',
+            status: 'running',
+            permissionCount: 0,
+            branch: 'kettu/active',
+            createdAt: 1000,
+            updatedAt: 1100,
+            archivedAt: null,
+            bot: { botId: 'bot-1', role: 'work', requestId: 'req-active', homeHostId: 'home' },
+          },
+        ] as unknown as SessionSummary[]
+      },
+    })
+    expect(activeRes).toMatchObject({
+      ok: true,
+      data: { sessionId: 'remote-active-1', branch: 'kettu/active' },
+    })
+    expect(activeOnlyCalls).toEqual(['sessions.list'])
+
+    // 3. When no active match exists and archivedStats shows 0 archived work sessions for this Bot,
+    //    returns { ok: true, data: null } without paginating sessions.listArchived.
+    const zeroArchiveCalls: string[] = []
+    const zeroArchiveRes = await handleBotRemoteCall({
+      call: {
+        kind: 'find_request_session',
+        hostId: HOST_ID,
+        botId: 'bot-1',
+        requestId: 'req-none',
+      },
+      hosts: [lazyHost],
+      openHostIds: new Set([HOST_ID]),
+      getAccountContext: accountContext,
+      callHost: async (_hostId, method) => {
+        zeroArchiveCalls.push(method)
+        if (method === 'sessions.list') return []
+        if (method === 'sessions.archivedStats') {
+          return {
+            total: 5000,
+            topLevel: 4900,
+            lastUserStartedAt: 100,
+            byProject: {},
+            byProjectTopLevel: {},
+            byBot: { 'other-bot': { mainChats: 1, workSessions: 20 } },
+          }
+        }
+        throw new Error(`Unexpected RPC ${method}`)
+      },
+    })
+    expect(zeroArchiveRes).toEqual({ ok: true, data: null })
+    expect(zeroArchiveCalls).toEqual(['sessions.list', 'sessions.archivedStats'])
+
+    // 4. When archivedStats reports archived work for this Bot, paginates sessions.listArchived
+    //    and locates an archived match while honoring excludeSessionIds.
+    const pagedCalls: Array<{ method: string; payload: unknown }> = []
+    const archivedMatchRes = await handleBotRemoteCall({
+      call: {
+        kind: 'find_request_session',
+        hostId: HOST_ID,
+        botId: 'bot-1',
+        requestId: 'req-archived',
+        excludeSessionIds: ['remote-excluded'],
+      },
+      hosts: [lazyHost],
+      openHostIds: new Set([HOST_ID]),
+      getAccountContext: accountContext,
+      callHost: async (_hostId, method, payload) => {
+        pagedCalls.push({ method, payload })
+        if (method === 'sessions.list') return []
+        if (method === 'sessions.archivedStats') {
+          return {
+            total: 3,
+            topLevel: 3,
+            lastUserStartedAt: null,
+            byProject: {},
+            byProjectTopLevel: {},
+            byBot: { 'bot-1': { mainChats: 0, workSessions: 2 } },
+          }
+        }
+        if (method === 'sessions.listArchived') {
+          const cursor = (payload as { cursor?: string }).cursor
+          if (!cursor) {
+            return {
+              items: [
+                {
+                  summary: {
+                    id: 'remote-excluded',
+                    origin: 'bot_work',
+                    status: 'failed',
+                    permissionCount: 0,
+                    branch: 'kettu/old',
+                    createdAt: 1000,
+                    updatedAt: 1500,
+                    archivedAt: 1600,
+                    bot: {
+                      botId: 'bot-1',
+                      role: 'work',
+                      requestId: 'req-archived',
+                      homeHostId: 'home',
+                    },
+                  },
+                  parentTitle: null,
+                  subSessionCount: 0,
+                },
+              ],
+              nextCursor: '1500:remote-excluded',
+              total: 2,
+              totalArchived: 2,
+              projectFacets: [],
+              agentFacets: [],
+            }
+          }
+          return {
+            items: [
+              {
+                summary: {
+                  id: 'remote-archived-2',
+                  origin: 'bot_work',
+                  status: 'closed',
+                  permissionCount: 0,
+                  branch: 'kettu/archived-2',
+                  createdAt: 2000,
+                  updatedAt: 2100,
+                  archivedAt: 2200,
+                  lastTurn: { endedAt: 2050, reason: 'end_turn', error: null },
+                  bot: {
+                    botId: 'bot-1',
+                    role: 'work',
+                    requestId: 'req-archived',
+                    homeHostId: 'home',
+                  },
+                },
+                parentTitle: null,
+                subSessionCount: 0,
+              },
+            ],
+            nextCursor: null,
+            total: 2,
+            totalArchived: 2,
+            projectFacets: [],
+            agentFacets: [],
+          }
+        }
+        throw new Error(`Unexpected RPC ${method}`)
+      },
+    })
+    expect(archivedMatchRes).toMatchObject({
+      ok: true,
+      data: {
+        sessionId: 'remote-archived-2',
+        branch: 'kettu/archived-2',
+        state: { status: 'closed', archivedAt: 2200 },
+      },
+    })
+    expect(pagedCalls.filter((c) => c.method === 'sessions.listArchived')).toHaveLength(2)
+
+    // 5. Looping cursor or malformed sessions.list response fails closed (code: 'failed'), never not_found.
+    const loopingRes = await handleBotRemoteCall({
+      call: {
+        kind: 'find_request_session',
+        hostId: HOST_ID,
+        botId: 'bot-1',
+        requestId: 'req-loop',
+      },
+      hosts: [lazyHost],
+      openHostIds: new Set([HOST_ID]),
+      getAccountContext: accountContext,
+      callHost: async (_hostId, method) => {
+        if (method === 'sessions.list') return []
+        if (method === 'sessions.archivedStats') {
+          return {
+            total: 2,
+            topLevel: 2,
+            lastUserStartedAt: null,
+            byProject: {},
+            byProjectTopLevel: {},
+            byBot: { 'bot-1': { mainChats: 0, workSessions: 2 } },
+          }
+        }
+        return {
+          items: [],
+          nextCursor: '100:stuck',
+          total: 2,
+          totalArchived: 2,
+          projectFacets: [],
+          agentFacets: [],
+        }
+      },
+    })
+    expect(loopingRes).toMatchObject({
+      ok: false,
+      code: 'failed',
+      message: expect.stringContaining('cursor'),
+    })
+
+    const malformedLegacy = await handleBotRemoteCall({
+      call: {
+        kind: 'find_request_session',
+        hostId: HOST_ID,
+        botId: 'bot-1',
+        requestId: 'req-bad',
+      },
+      hosts: [legacyHost],
+      openHostIds: new Set([HOST_ID]),
+      getAccountContext: accountContext,
+      callHost: async () => ({ notAnArray: true }),
+    })
+    expect(malformedLegacy).toMatchObject({
+      ok: false,
+      code: 'failed',
+      message: expect.stringContaining('Invalid sessions.list'),
+    })
+
+    // 6. session_state uses single-session sessions.summary on hosts advertising lazy archived support.
+    const summaryCall = vi.fn(async (_hostId: string, method: string, payload: unknown) => {
+      expect(method).toBe('sessions.summary')
+      expect(payload).toEqual({ sessionId: 'remote-work-9' })
+      return {
+        summary: {
+          id: 'remote-work-9',
+          status: 'running',
+          permissionCount: 0,
+          archivedAt: null,
+          workPending: false,
+          lastTurn: null,
+        },
+      }
+    })
+    const stateRes = await handleBotRemoteCall({
+      call: {
+        kind: 'session_state',
+        hostId: HOST_ID,
+        sessionId: 'remote-work-9',
+      },
+      hosts: [lazyHost],
+      openHostIds: new Set([HOST_ID]),
+      getAccountContext: accountContext,
+      callHost: summaryCall,
+    })
+    expect(stateRes).toEqual({
+      ok: true,
+      data: {
+        status: 'running',
+        permissionCount: 0,
+        error: null,
+        lastTurnEndedAt: null,
+        lastTurnReason: null,
+        workPending: false,
+      },
+    })
   })
 })

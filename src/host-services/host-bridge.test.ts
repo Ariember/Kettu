@@ -607,6 +607,7 @@ describe('main host-bridge', () => {
       for (const reject of lateRejectors) reject(new Error('late timeout rejection'))
       await Promise.resolve()
     } finally {
+      vi.clearAllTimers()
       vi.useRealTimers()
     }
   })
@@ -651,6 +652,7 @@ describe('main host-bridge', () => {
         load: null,
       })
     } finally {
+      vi.clearAllTimers()
       vi.useRealTimers()
     }
   })
@@ -1008,5 +1010,309 @@ describe('main host-bridge', () => {
       method: 'sessions.botSend',
       payload: { sessionId: 'remote-user-1', text: 'Check status', from },
     })
+  })
+
+  it('aligns remote Pi readiness with officialDisabled and hasUsableProvider flags (#6793)', async () => {
+    const hosts = [makeHost({ id: 'win-box', name: 'Win Desktop', platform: 'win32' })]
+    const openHostIds = new Set(['win-box'])
+    const callHost = vi.fn(async (_hostId: string, method: string) => {
+      if (method === 'projects.list') return []
+      if (method === 'sessions.list') return []
+      if (method === 'agents.list') {
+        return [
+          {
+            id: 'pi',
+            name: 'Pi',
+            harnessId: 'pi',
+            harnessName: 'Pi',
+            state: 'available',
+            signIn: 'required',
+            officialDisabled: true,
+            hasUsableProvider: true,
+          },
+          {
+            id: 'codex',
+            name: 'Codex',
+            harnessId: 'codex',
+            harnessName: 'Codex',
+            state: 'available',
+            signIn: 'signed-in',
+            officialDisabled: true,
+          },
+        ]
+      }
+      throw new Error('unknown method')
+    })
+
+    const targets = await listBridgeTargets({ hosts, openHostIds, callHost })
+    expect(targets[0]!.agents).toEqual([
+      expect.objectContaining({ id: 'pi', ready: true, status: 'ready' }),
+      expect.objectContaining({ id: 'codex', ready: false, status: 'needs_sign_in' }),
+    ])
+
+    const legacyCatalog = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: { kind: 'list_agents', hostId: 'win-box' },
+    })
+    expect(legacyCatalog.ok).toBe(true)
+    if (legacyCatalog.ok) {
+      expect(legacyCatalog.data).toMatchObject({
+        agents: [
+          expect.objectContaining({ id: 'pi', status: 'ready' }),
+          expect.objectContaining({ id: 'codex', status: 'needs_sign_in' }),
+        ],
+      })
+    }
+  })
+
+  it('exposes multi-repo project metadata and probes worktreeSettings for >8-repo legacy remote projects (#7726)', async () => {
+    const hosts = [makeHost({ id: 'linux-box', name: 'Linux Box', platform: 'linux' })]
+    const openHostIds = new Set(['linux-box'])
+    const repoNames = Array.from({ length: 10 }, (_, i) => `repo-${String(i + 1).padStart(2, '0')}`)
+    const makeRepos = (root: string) => [
+      { path: root, name: 'mono', source: 'root', git: false },
+      ...repoNames.map((name) => ({
+        path: `${root}/${name}`,
+        name,
+        source: 'discovered',
+        git: true,
+      })),
+    ]
+
+    const callHost = vi.fn(async (_hostId: string, method: string, payload: unknown) => {
+      if (method === 'projects.list') {
+        return [
+          {
+            path: '/srv/single',
+            name: 'single',
+            missing: false,
+            repositories: [{ path: '/srv/single', name: 'single', source: 'root', git: true }],
+          },
+          {
+            path: '/srv/mono-unconfigured',
+            name: 'mono-unconfigured',
+            missing: false,
+            repositories: makeRepos('/srv/mono-unconfigured'),
+          },
+          {
+            path: '/srv/mono-legacy-default',
+            name: 'mono-legacy-default',
+            missing: false,
+            repositories: makeRepos('/srv/mono-legacy-default'),
+          },
+        ]
+      }
+      if (method === 'projects.worktreeSettings') {
+        const { path } = payload as { path: string }
+        if (path === '/srv/mono-legacy-default') {
+          return { repositories: ['/srv/mono-legacy-default/repo-01'] }
+        }
+        return { branchTemplate: 'kettu/{slug}', copy: [], setup: null, waitForSetup: true }
+      }
+      return []
+    })
+
+    const targets = await listBridgeTargets({ hosts, openHostIds, callHost })
+    expect(targets[0]!.projects).toEqual([
+      { path: '/srv/single', name: 'single' },
+      {
+        path: '/srv/mono-unconfigured',
+        name: 'mono-unconfigured',
+        multiRepo: true,
+        repositories: repoNames,
+        defaultWorktreeRepositories: 'explicit_required',
+      },
+      {
+        path: '/srv/mono-legacy-default',
+        name: 'mono-legacy-default',
+        multiRepo: true,
+        repositories: repoNames,
+        defaultWorktreeRepositories: ['repo-01'],
+      },
+    ])
+  })
+
+  it('routes switch_session_agent to sessions.toolSwitchAgent, preserves session not_found, and fails closed on older hosts (#7573)', async () => {
+    const hosts = [
+      makeHost({ id: 'new-host', name: 'New Host' }),
+      makeHost({ id: 'old-host', name: 'Old Host' }),
+    ]
+    const openHostIds = new Set(['new-host', 'old-host'])
+    const callHost = vi.fn(async (hostId: string, method: string, payload: unknown) => {
+      if (hostId === 'new-host' && method === 'sessions.toolSwitchAgent') {
+        const req = payload as { sessionId: string; agentId: string }
+        if (req.sessionId === 'missing-1') {
+          throw new PortRequestError({
+            code: 'not_found',
+            message: 'Session missing-1 was not found.',
+          })
+        }
+        return {
+          summary: { id: req.sessionId, agentId: req.agentId, status: 'closed' },
+          previousAgentId: 'claude-code',
+          switched: true,
+          mode: { id: 'workspace-write', name: 'Workspace write' },
+          choices: { model: { id: 'gpt-5', name: 'GPT-5' }, effort: null },
+        }
+      }
+      if (hostId === 'old-host' && method === 'sessions.toolSwitchAgent') {
+        throw new PortRequestError({
+          code: 'unknown_method',
+          message: 'Unknown method sessions.toolSwitchAgent',
+        })
+      }
+      throw new Error(`unexpected ${hostId} ${method}`)
+    })
+
+    const ok = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'switch_session_agent',
+        hostId: 'new-host',
+        sessionId: 'sess-1',
+        agentId: 'codex',
+        options: { model: 'gpt-5' },
+        mode: 'workspace-write',
+        maxRank: 2,
+        summarize: true,
+        text: 'Continue here',
+      },
+    })
+    expect(ok).toEqual({
+      ok: true,
+      data: expect.objectContaining({
+        previousAgentId: 'claude-code',
+        switched: true,
+      }),
+    })
+    expect(callHost).toHaveBeenCalledWith('new-host', 'sessions.toolSwitchAgent', {
+      sessionId: 'sess-1',
+      agentId: 'codex',
+      options: { model: 'gpt-5' },
+      mode: 'workspace-write',
+      maxRank: 2,
+      summarize: true,
+      text: 'Continue here',
+    })
+
+    // Missing session on a modern host must remain not_found (enabling acpSessionId fallback).
+    const missing = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'switch_session_agent',
+        hostId: 'new-host',
+        sessionId: 'missing-1',
+        agentId: 'codex',
+      },
+    })
+    expect(missing).toMatchObject({
+      ok: false,
+      code: 'not_found',
+      remoteCode: 'not_found',
+    })
+
+    // Older remote host without sessions.toolSwitchAgent fails closed cleanly.
+    const legacy = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'switch_session_agent',
+        hostId: 'old-host',
+        sessionId: 'sess-1',
+        agentId: 'codex',
+      },
+    })
+    expect(legacy.ok).toBe(false)
+    if (!legacy.ok) {
+      expect(legacy.code).toBe('failed')
+      expect(legacy.message).toContain('too old')
+    }
+  })
+
+  it('forwards allowedPaths on create_session and never strips restrictions on invalid_params (#8064)', async () => {
+    const hosts: HostStatus[] = [
+      makeHost({ id: 'new-host', name: 'New Host', platform: 'linux' }),
+      makeHost({ id: 'strict-host', name: 'Strict Host', platform: 'linux' }),
+    ]
+    const openHostIds = new Set(['new-host', 'strict-host'])
+    const payloads: Array<{ hostId: string; payload: unknown }> = []
+
+    const callHost = vi.fn(async (hostId: string, method: string, payload: unknown) => {
+      if (method === 'sessions.create') {
+        payloads.push({ hostId, payload })
+        if (hostId === 'strict-host') {
+          throw new PortRequestError({
+            code: 'invalid_params',
+            message: 'allowedPaths[0] must be a relative path',
+          })
+        }
+        return { id: 'remote-allowed-1', agentId: 'opencode', projectPath: '/srv/app' }
+      }
+      throw new Error(`unexpected ${method}`)
+    })
+
+    const ok = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'create_session',
+        hostId: 'new-host',
+        params: {
+          agentId: 'opencode',
+          projectPath: '/srv/app',
+          permissionMode: 'auto',
+          allowedPaths: ['docs/guide.md', 'README.md'],
+          prompt: [{ type: 'text', text: 'Edit docs only' }],
+          remoteStartedBy: { hostId: 'local-1', hostName: 'Mac', sessionId: 'task-1' },
+        },
+      },
+    })
+    expect(ok).toEqual({
+      ok: true,
+      data: { id: 'remote-allowed-1', agentId: 'opencode', projectPath: '/srv/app' },
+    })
+    expect(payloads[0]).toEqual({
+      hostId: 'new-host',
+      payload: expect.objectContaining({
+        agentId: 'opencode',
+        projectPath: '/srv/app',
+        permissionMode: 'auto',
+        allowedPaths: ['docs/guide.md', 'README.md'],
+        remoteStartedBy: { hostId: 'local-1', hostName: 'Mac', sessionId: 'task-1' },
+      }),
+    })
+
+    // When allowedPaths is set, invalid_params must fail closed without stripping fields and retrying.
+    const rejected = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'create_session',
+        hostId: 'strict-host',
+        params: {
+          agentId: 'opencode',
+          projectPath: '/srv/app',
+          permissionMode: 'auto',
+          allowedPaths: ['../outside.ts'],
+          prompt: [{ type: 'text', text: 'Should fail closed' }],
+          remoteStartedBy: { hostId: 'local-1', hostName: 'Mac', sessionId: 'task-1' },
+        },
+      },
+    })
+    expect(rejected).toMatchObject({
+      ok: false,
+      code: 'invalid',
+      remoteCode: 'invalid_params',
+    })
+    expect(payloads.filter((item) => item.hostId === 'strict-host')).toHaveLength(1)
   })
 })

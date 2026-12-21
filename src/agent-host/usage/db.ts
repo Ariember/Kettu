@@ -476,8 +476,9 @@ function fillPrices(db: DatabaseSync): Set<string> {
   const insert = db.prepare(`
     INSERT OR REPLACE INTO temp.prices (model, input, output, cache_read, cache_write, cache_write_1h)
     VALUES (?, ?, ?, ?, ?, ?)`)
-  const checked = new Set<string>()
+  const known = new Set<string>()
   for (const [model, price] of Object.entries(PRICES.models)) {
+    known.add(model)
     insert.run(
       model,
       price.input,
@@ -486,27 +487,25 @@ function fillPrices(db: DatabaseSync): Set<string> {
       price.cacheWrite,
       price.cacheWrite1h ?? null,
     )
-    checked.add(model)
   }
-  // Resolve stored variant model names (effort/routing/preview suffixes) with `priceFor` so SQL
-  // aggregations match per-turn pricing without duplicating suffix rules in SQLite.
-  for (const row of db.prepare('SELECT DISTINCT model FROM buckets').all()) {
+  // Resolve stored variant model names (e.g. -medium, -high, -tiered-high, -preview) via priceFor.
+  const storedModels = db.prepare('SELECT DISTINCT model FROM buckets').all() as Row[]
+  for (const row of storedModels) {
     const model = String(row.model)
-    if (!model || checked.has(model)) continue
-    const price = priceFor(model)
-    if (price) {
-      insert.run(
-        model,
-        price.input,
-        price.output,
-        price.cacheRead,
-        price.cacheWrite,
-        price.cacheWrite1h ?? null,
-      )
-    }
-    checked.add(model)
+    if (!model || known.has(model)) continue
+    known.add(model)
+    const resolved = priceFor(model)
+    if (!resolved) continue
+    insert.run(
+      model,
+      resolved.input,
+      resolved.output,
+      resolved.cacheRead,
+      resolved.cacheWrite,
+      resolved.cacheWrite1h ?? null,
+    )
   }
-  return checked
+  return known
 }
 
 // SQLite's primary result codes, the low byte of node:sqlite's `errcode`.
@@ -661,6 +660,9 @@ function prepareAll(db: DatabaseSync) {
       WHERE quarter = ? AND source = ? AND agent_id = ? AND model = ? AND project = ? AND reported = ?
         AND rows <= 0`,
     ),
+    putPrice: sql(`
+      INSERT OR REPLACE INTO temp.prices (model, input, output, cache_read, cache_write, cache_write_1h)
+      VALUES (?, ?, ?, ?, ?, ?)`),
     putCursor: sql(`
       INSERT INTO cursors (id, agent_id, size, mtime_ns, offset, tail, state, seen_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -739,9 +741,6 @@ function prepareAll(db: DatabaseSync) {
     deleteCursorsLike: sql('DELETE FROM cursors WHERE agent_id LIKE ?'),
     deleteSourceRows: sql('DELETE FROM usage WHERE source = ?'),
     deleteSourceBuckets: sql('DELETE FROM buckets WHERE source = ?'),
-    insertPrice: sql(`
-      INSERT OR REPLACE INTO temp.prices (model, input, output, cache_read, cache_write, cache_write_1h)
-      VALUES (?, ?, ?, ?, ?, ?)`),
   }
 }
 
@@ -750,7 +749,7 @@ type Statements = ReturnType<typeof prepareAll>
 export class UsageDb {
   private db: DatabaseSync | null = null
   private sql: Statements | null = null
-  private pricedModels = new Set<string>()
+  private knownModels = new Set<string>()
   private writesSinceReclaim = 0
   status: UsageDbStatus = 'ok'
 
@@ -801,7 +800,7 @@ export class UsageDb {
         this.reclaimDb(db)
       }
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;')
-      this.pricedModels = fillPrices(db)
+      this.knownModels = fillPrices(db)
       this.sql = prepareAll(db)
       this.db = db
     } catch (error) {
@@ -898,23 +897,19 @@ export class UsageDb {
     }
   }
 
-  private ensureModelPrices(sql: Statements, rows: readonly UsageRow[]): void {
-    for (const row of rows) {
-      const { model } = row
-      if (!model || this.pricedModels.has(model)) continue
-      const price = priceFor(model)
-      if (price) {
-        sql.insertPrice.run(
-          model,
-          price.input,
-          price.output,
-          price.cacheRead,
-          price.cacheWrite,
-          price.cacheWrite1h ?? null,
-        )
-      }
-      this.pricedModels.add(model)
-    }
+  private ensureModelPrice(sql: Statements, model: string): void {
+    if (!model || this.knownModels.has(model)) return
+    this.knownModels.add(model)
+    const resolved = priceFor(model)
+    if (!resolved) return
+    sql.putPrice.run(
+      model,
+      resolved.input,
+      resolved.output,
+      resolved.cacheRead,
+      resolved.cacheWrite,
+      resolved.cacheWrite1h ?? null,
+    )
   }
 
   /**
@@ -923,10 +918,10 @@ export class UsageDb {
    */
   write(rows: readonly UsageRow[], cursor: FileCursor | null = null): number {
     return this.guard((sql, db) => {
-      this.ensureModelPrices(sql, rows)
       let changed = 0
       this.transaction(db, () => {
         for (const row of rows) {
+          this.ensureModelPrice(sql, row.model)
           const cost = rowCost(row.cost)
           const stored = sql.row.get(row.key)
           if (!stored) {
@@ -1239,6 +1234,33 @@ export class UsageDb {
     }, {})
   }
 
+  /**
+   * Returns aggregated Kettu-recorded usage for an Antigravity subagent stored under
+   * `ob-sub:<agentId>:<acpSessionId>:` keys, enabling cost estimation in `sessions.usages()`.
+   */
+  subagentTurnUsage(agentId: AgentId, acpSessionId: string): TurnUsage | null {
+    const norm = acpSessionId.trim().toLowerCase()
+    if (!agentId || !norm) return null
+    return this.guard((sql) => {
+      const from = `ob-sub:${agentId}:${norm}:`
+      const to = `ob-sub:${agentId}:${norm};`
+      const rows = sql.sessionKettuRows.all(from, to)
+      if (rows.length === 0) return null
+      return buildTurnUsage(
+        rows.map((row) => ({
+          model: String(row.model),
+          input: num(row.input),
+          output: num(row.output),
+          reasoning: row.reasoning === null ? null : num(row.reasoning),
+          cacheRead: num(row.cache_read),
+          cacheWrite: num(row.cache_write),
+          cacheWrite1h: num(row.cache_write_1h),
+          cost: row.cost === null || row.cost === undefined ? null : num(row.cost),
+        })),
+      )
+    }, null)
+  }
+
   /** Forgets an agent's imported rows and cursors, so the next scan reads its logs afresh. */
   removeLogs(agentId: AgentId, includeAdded = !agentId.includes('~')): void {
     this.guard((sql, db) => {
@@ -1315,7 +1337,6 @@ export class UsageDb {
     const db = this.db
     this.db = null
     this.sql = null
-    this.pricedModels.clear()
     if (!db) return
     try {
       if (checkpoint) {

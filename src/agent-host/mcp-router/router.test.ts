@@ -1,5 +1,5 @@
 import http from 'node:http'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -20,7 +20,14 @@ import type { Platform } from '@shared/platform'
 import { ArtifactService, type ArtifactServiceDeps } from '../artifacts/service'
 import { createPublicFetch } from '../marketplace/mcp-fetch'
 import { publicLookup } from '../plugin-runtime/network'
-import { Answers } from './answers'
+import { Answers, specDigest } from './answers'
+import {
+  LEGACY_VERSION,
+  META_SERVER,
+  META_VERSION,
+  MODERN_VERSION,
+  UNSUPPORTED_PROTOCOL_VERSION,
+} from './jsonrpc'
 import { ToolChanges } from './tool-changes'
 import {
   BRIDGE_UPGRADE,
@@ -154,6 +161,7 @@ async function setup(
   tokens: { token?: string; renewed?: string } = {},
   given: readonly MarketServer[] = servers,
   tools?: ToolChanges,
+  answers: Answers = new Answers(null),
 ) {
   const dir = await mkdtemp(path.join(tmpdir(), 'kettu-router-'))
   closers.push(() => rm(dir, { recursive: true, force: true }))
@@ -179,7 +187,7 @@ async function setup(
       args: [script],
       env: { PATH: process.env.PATH ?? '', ECHO_KEY: 'k-secret' },
     }),
-    answers: new Answers(null),
+    answers,
     ...(tools ? { tools } : {}),
     appVersion: '0.0.0',
     home: dir,
@@ -988,6 +996,10 @@ describe('remoteFetch SSRF, redirect, and secret-header isolation (#6382)', () =
       'https://169.254.169.254/latest/meta-data',
       'https://10.0.0.5/mcp',
       'https://service.local/mcp',
+      'https://service.test/mcp',
+      'https://SERVICE.TEST./mcp',
+      'https://router.lan/mcp',
+      'https://service.invalid/mcp',
       'http://mcp.example.com/mcp',
     ]) {
       const server = httpServer(badUrl, { source: 'registry' })
@@ -1028,5 +1040,429 @@ describe('remoteFetch SSRF, redirect, and secret-header isolation (#6382)', () =
     expect(res.status).toBe(200)
     expect(seen).toEqual([{ url: FIGMA_LOCAL_MCP_URL, redirect: 'manual' }])
     await expect(fetcher('http://127.0.0.1:9999/mcp')).rejects.toThrow(/changed origin/i)
+  })
+})
+
+describe('2026-07-28 HTTP proxy and bridge conformance (#6820)', () => {
+  const modernMeta = {
+    [META_VERSION]: MODERN_VERSION,
+    'io.modelcontextprotocol/clientCapabilities': {},
+    'io.modelcontextprotocol/clientInfo': { name: 'qoder', version: '1.1.114' },
+  }
+
+  async function postMcp(url: string, token: string, body: Record<string, unknown>) {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'MCP-Protocol-Version': MODERN_VERSION,
+      },
+      body: JSON.stringify(body),
+    })
+    return { status: res.status, json: (await res.json()) as Record<string, unknown> }
+  }
+
+  it('serves 2026-07-28-conformant server/discover and tools/list over Streamable HTTP for live, cached and session-off states', async () => {
+    const { access, router } = await setup([echo])
+    const url = `${access.origin}${serverPath(echo.id)}`
+
+    const discover = await postMcp(url, access.token, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'server/discover',
+      params: { _meta: modernMeta },
+    })
+    expect(discover.status).toBe(200)
+    expect(discover.json).toMatchObject({
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        resultType: 'complete',
+        supportedVersions: [MODERN_VERSION],
+        ttlMs: 0,
+        cacheScope: 'private',
+        _meta: { [META_SERVER]: { name: 'echo', version: '1.0.0' } },
+      },
+    })
+
+    const liveList = await postMcp(url, access.token, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/list',
+      params: { _meta: modernMeta },
+    })
+    expect(liveList.status).toBe(200)
+    expect(liveList.json).toMatchObject({
+      jsonrpc: '2.0',
+      id: 2,
+      result: {
+        resultType: 'complete',
+        ttlMs: 0,
+        cacheScope: 'private',
+        tools: [
+          { name: 'where', inputSchema: { type: 'object' } },
+          { name: 'erase', inputSchema: { type: 'object' } },
+        ],
+        _meta: { [META_SERVER]: { name: 'echo', version: '1.0.0' } },
+      },
+    })
+
+    router.setSessionOff('s1', echo.id, true)
+    const offList = await postMcp(url, access.token, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/list',
+      params: { _meta: modernMeta },
+    })
+    expect(offList.status).toBe(200)
+    expect(offList.json).toMatchObject({
+      result: {
+        resultType: 'complete',
+        ttlMs: 0,
+        cacheScope: 'private',
+        tools: [],
+      },
+    })
+
+    const unsupported = await postMcp(url, access.token, {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'server/discover',
+      params: { _meta: { [META_VERSION]: '2027-01-01' } },
+    })
+    expect(unsupported.status).toBe(400)
+    expect(unsupported.json).toEqual({
+      jsonrpc: '2.0',
+      id: 4,
+      error: {
+        code: UNSUPPORTED_PROTOCOL_VERSION,
+        message: 'Unsupported protocol version',
+        data: { supported: [MODERN_VERSION, LEGACY_VERSION], requested: '2027-01-01' },
+      },
+    })
+  })
+
+  it('serves 2026-07-28-conformant tools/list from a pre-populated legacy lazy cache over Streamable HTTP', async () => {
+    const answers = new Answers(null)
+    const digest = specDigest(echo.spec)
+    answers.opened(echo.id, digest, 'legacy', {
+      protocolVersion: LEGACY_VERSION,
+      capabilities: { tools: {} },
+      serverInfo: { name: 'echo', version: '1.0.0' },
+    })
+    answers.listed(echo.id, digest, 'tools/list', {
+      tools: [{ name: 'cached_tool', inputSchema: { type: 'object' } }],
+    })
+    const { access } = await setup([echo], {}, [echo], undefined, answers)
+    const url = `${access.origin}${serverPath(echo.id)}`
+
+    const discover = await postMcp(url, access.token, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'server/discover',
+      params: { _meta: modernMeta },
+    })
+    expect(discover.status).toBe(200)
+    expect(discover.json).toMatchObject({
+      result: {
+        resultType: 'complete',
+        supportedVersions: [MODERN_VERSION],
+        ttlMs: 0,
+        cacheScope: 'private',
+      },
+    })
+
+    const cachedList = await postMcp(url, access.token, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/list',
+      params: { _meta: modernMeta },
+    })
+    expect(cachedList.status).toBe(200)
+    expect(cachedList.json).toMatchObject({
+      result: {
+        resultType: 'complete',
+        ttlMs: 0,
+        cacheScope: 'private',
+        tools: [{ name: 'cached_tool', inputSchema: { type: 'object' } }],
+        _meta: { [META_SERVER]: { name: 'echo', version: '1.0.0' } },
+      },
+    })
+  })
+
+  it('caps upgradeEmpty initialize to LEGACY_VERSION and answers modern requests with 2026-07-28 fields', async () => {
+    const { router } = await setup([echo])
+    const service = new ArtifactService({
+      log: () => {},
+      plan: {},
+      sessions: {},
+      router,
+      terminal: { key: () => 'empty-key-0123456789', caller: () => null },
+    } as unknown as ArtifactServiceDeps)
+    await service.start()
+    closers.push(() => service.stop())
+    const origin = new URL(service.url!).origin
+
+    const legacyBridge = bridge(origin, 'echo', {
+      Authorization: 'Bearer empty-key-0123456789',
+      'Kettu-Agent': 'claude-code',
+    })
+    expect(await legacyBridge.head).toMatch(/^HTTP\/1\.1 101 /)
+    legacyBridge.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { ...INIT, protocolVersion: MODERN_VERSION },
+    })
+    expect((await legacyBridge.answer(1)).result).toMatchObject({
+      protocolVersion: LEGACY_VERSION,
+    })
+
+    const modernBridge = bridge(origin, 'echo', {
+      Authorization: 'Bearer empty-key-0123456789',
+      'Kettu-Agent': 'qoder',
+    })
+    expect(await modernBridge.head).toMatch(/^HTTP\/1\.1 101 /)
+    modernBridge.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'server/discover',
+      params: { _meta: modernMeta },
+    })
+    expect((await modernBridge.answer(1)).result).toMatchObject({
+      resultType: 'complete',
+      supportedVersions: [MODERN_VERSION],
+      ttlMs: 0,
+      cacheScope: 'private',
+    })
+    modernBridge.send({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/list',
+      params: { _meta: modernMeta },
+    })
+    expect((await modernBridge.answer(2)).result).toMatchObject({
+      resultType: 'complete',
+      ttlMs: 0,
+      cacheScope: 'private',
+      tools: [],
+    })
+  })
+})
+
+describe('startup and shutdown race cleanup (#7546)', () => {
+  async function waitForPid(pidFile: string): Promise<number> {
+    for (let wait = 0; wait < 200; wait++) {
+      const raw = await readFile(pidFile, 'utf8').catch(() => '')
+      const parsed = Number.parseInt(raw.trim(), 10)
+      if (Number.isInteger(parsed) && parsed > 0) return parsed
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    throw new Error(`Timed out waiting for pid file ${pidFile}`)
+  }
+
+  async function waitForExit(pid: number): Promise<boolean> {
+    for (let wait = 0; wait < 40; wait++) {
+      try {
+        process.kill(pid, 0)
+      } catch {
+        return true
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    return false
+  }
+
+  it('terminates a slow-starting stdio MCP process and leaves no orphan instance when removed during startup', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-router-race-'))
+    closers.push(() => rm(dir, { recursive: true, force: true }))
+    const pidFile = path.join(dir, 'slow.pid')
+    const script = path.join(dir, 'slow.cjs')
+    await writeFile(
+      script,
+      `
+const fs = require('node:fs')
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+setInterval(() => {}, 60_000)
+`,
+    )
+    const slow: MarketServer = {
+      ...echo,
+      id: 'manual:slow',
+      name: 'slow',
+      title: 'Slow',
+    }
+    let servers: MarketServer[] = [slow]
+    const router = new McpRouter({
+      servers: () => servers,
+      command: (): ServerCommand => ({
+        command: process.execPath,
+        args: [script],
+        env: { PATH: process.env.PATH ?? '' },
+      }),
+      headers: () => ({}),
+      signsIn: () => false,
+      token: async () => null,
+      refused: async () => null,
+      answers: new Answers(null),
+      appVersion: '0.0.0',
+      home: dir,
+      log: () => {},
+      processes: { platform: process.platform as Platform, timings: { eofMs: 100, termMs: 300 } },
+    })
+    closers.push(() => router.close())
+
+    const caller = {
+      key: 'caller-slow',
+      sessionId: 's-slow',
+      folder: dir,
+      servers: new Set([slow.id]),
+    }
+    const clientPromise = router.client(slow, caller)
+    const pid = await waitForPid(pidFile)
+
+    // Remove the server while the slow stdio process is still mid-startup, then close the router.
+    servers = []
+    router.serversChanged(new Set([slow.id]))
+    await expect(clientPromise).rejects.toThrow()
+    await router.close()
+
+    expect(router.instancesOf(slow.id)).toEqual([])
+    expect(router.running().size).toBe(0)
+    expect(router.state(slow)).toEqual({ state: 'idle' })
+    expect(await waitForExit(pid)).toBe(true)
+  })
+
+  it('terminates a slow-starting stdio MCP process when router.close() runs during startup', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-router-close-race-'))
+    closers.push(() => rm(dir, { recursive: true, force: true }))
+    const pidFile = path.join(dir, 'close-slow.pid')
+    const script = path.join(dir, 'close-slow.cjs')
+    await writeFile(
+      script,
+      `
+const fs = require('node:fs')
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+setInterval(() => {}, 60_000)
+`,
+    )
+    const slow: MarketServer = {
+      ...echo,
+      id: 'manual:close-slow',
+      name: 'close-slow',
+      title: 'Close Slow',
+    }
+    const router = new McpRouter({
+      servers: () => [slow],
+      command: (): ServerCommand => ({
+        command: process.execPath,
+        args: [script],
+        env: { PATH: process.env.PATH ?? '' },
+      }),
+      headers: () => ({}),
+      signsIn: () => false,
+      token: async () => null,
+      refused: async () => null,
+      answers: new Answers(null),
+      appVersion: '0.0.0',
+      home: dir,
+      log: () => {},
+      processes: { platform: process.platform as Platform, timings: { eofMs: 100, termMs: 300 } },
+    })
+    closers.push(() => router.close())
+
+    const caller = {
+      key: 'caller-close-slow',
+      sessionId: 's-close-slow',
+      folder: dir,
+      servers: new Set([slow.id]),
+    }
+    const clientPromise = router.client(slow, caller)
+    const pid = await waitForPid(pidFile)
+
+    await router.close()
+    await expect(clientPromise).rejects.toThrow()
+
+    expect(router.instancesOf(slow.id)).toEqual([])
+    expect(router.running().size).toBe(0)
+    expect(await waitForExit(pid)).toBe(true)
+  })
+
+  it('awaits detached running stdio process teardown inside router.close()', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-router-drain-'))
+    closers.push(() => rm(dir, { recursive: true, force: true }))
+    const pidFile = path.join(dir, 'running.pid')
+    const script = path.join(dir, 'running.cjs')
+    await writeFile(
+      script,
+      `
+const fs = require('node:fs')
+const readline = require('node:readline')
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n')
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.id === undefined) return
+  if (message.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: {
+        protocolVersion: message.params.protocolVersion,
+        capabilities: { tools: {} },
+        serverInfo: { name: 'running', version: '1.0.0' },
+      },
+    })
+  }
+})
+setInterval(() => {}, 60_000)
+`,
+    )
+    const server: MarketServer = {
+      ...echo,
+      id: 'manual:running',
+      name: 'running',
+      title: 'Running',
+    }
+    let servers: MarketServer[] = [server]
+    const router = new McpRouter({
+      servers: () => servers,
+      command: (): ServerCommand => ({
+        command: process.execPath,
+        args: [script],
+        env: { PATH: process.env.PATH ?? '' },
+      }),
+      headers: () => ({}),
+      signsIn: () => false,
+      token: async () => null,
+      refused: async () => null,
+      answers: new Answers(null),
+      appVersion: '0.0.0',
+      home: dir,
+      log: () => {},
+      processes: { platform: process.platform as Platform, timings: { eofMs: 150, termMs: 300 } },
+    })
+    closers.push(() => router.close())
+
+    const caller = {
+      key: 'caller-running',
+      sessionId: 's-running',
+      folder: dir,
+      servers: new Set([server.id]),
+    }
+    await router.client(server, caller)
+    const pid = await waitForPid(pidFile)
+    expect(router.running().get(server.id)).toBe(1)
+
+    // Detach while running, then immediately close the router: close() must wait for teardown.
+    servers = []
+    router.serversChanged(new Set([server.id]))
+    await router.close()
+
+    expect(router.instancesOf(server.id)).toEqual([])
+    expect(router.running().size).toBe(0)
+    expect(await waitForExit(pid)).toBe(true)
   })
 })

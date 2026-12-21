@@ -527,8 +527,11 @@ function projectAvatar(avatar: BotAvatar | undefined, fallbackName: string): Wir
   return {
     kind: 'monogram',
     text: initial,
-    palette: 'fox',
-    ...(avatar?.kind === 'image' ? { isImage: true as const } : {}),
+    palette:
+      avatar?.kind === 'pack' && avatar.palette && PALETTE_SET.has(avatar.palette)
+        ? avatar.palette
+        : 'fox',
+    ...(avatar?.kind === 'image' || avatar?.kind === 'pack' ? { isImage: true as const } : {}),
   }
 }
 
@@ -1219,7 +1222,9 @@ export class BotsService {
     if (req.description !== undefined) changes.description = req.description
     if (req.palette !== undefined || req.preset !== undefined) {
       const prevPalette: BotAvatarPalette =
-        current.avatar.kind !== 'image' && PALETTE_SET.has(current.avatar.palette)
+        current.avatar.kind !== 'image' &&
+        current.avatar.palette !== undefined &&
+        PALETTE_SET.has(current.avatar.palette)
           ? current.avatar.palette
           : 'fox'
       const prevPreset: BotAvatarPreset =

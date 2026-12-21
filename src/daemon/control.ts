@@ -3,6 +3,7 @@
 // ports, framed as their sockets frame it.
 
 import type { Server } from 'node:net'
+import type { CliAgentsSettings } from '@shared/cli-agents'
 import {
   CONFIG_SYNC_CORE_DOMAINS,
   CONFIG_SYNC_OPTIONAL_KEYS,
@@ -127,6 +128,10 @@ export interface DaemonBusyWorkReport {
   terminals: BusyTerminal[]
   /** Linux systemd `kettu.service`（KillMode=mixed）环境下为 true。 */
   systemdCgroupKill: boolean
+  /** agent-host 活跃会话探测是否完整确认（超时或过渡态时为 false）。 */
+  sessionsCovered?: boolean
+  /** terminal-host 活跃终端探测是否完整确认（超时或过渡态时为 false）。 */
+  terminalsCovered?: boolean
 }
 
 export interface ControlCalls {
@@ -231,6 +236,10 @@ export interface ControlCalls {
   'mcp.external.set': { params: Partial<ExternalMcpSettings>; result: ExternalMcpStatus }
   /** 轮换对外开放 Kettu 内置 MCP 本地 HTTP 端点的 Bearer Token。 */
   'mcp.external.rotateToken': { params: undefined; result: ExternalMcpStatus }
+  /** Read local `kettu agents` CLI opt-in state. */
+  'agents.cli.get': { params: undefined; result: CliAgentsSettings }
+  /** Enable or disable local `kettu agents` CLI control on this daemon. */
+  'agents.cli.set': { params: { enabled: boolean }; result: CliAgentsSettings }
   /** 查询本 daemon 的 E2EE 配置云同步实时状态。 */
   'sync.status': { params: undefined; result: ConfigSyncState }
   /** 生成全新 256-bit E2EE 同步主密钥并完成首次同步，返回一次性恢复码。 */
@@ -619,6 +628,14 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
     return patch
   },
   'mcp.external.rotateToken': none,
+  'agents.cli.get': none,
+  'agents.cli.set': (raw) => {
+    const { enabled } = record(raw)
+    if (typeof enabled !== 'boolean') {
+      throw new ControlError('invalid_params', 'enabled must be true or false')
+    }
+    return { enabled }
+  },
   'sync.status': none,
   'sync.init': none,
   'sync.restore': (raw) => {

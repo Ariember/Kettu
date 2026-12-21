@@ -1,6 +1,7 @@
 // The host's JSON files: versioned, migrated at load, written atomically and debounced.
 
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { link, mkdir, open, readFile, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
 import {
   isPinnedSessionSortMode,
@@ -12,6 +13,7 @@ import {
   type LastTurn,
   type PinnedSessionSortMode,
   type PlanLimit,
+  type ProviderBalance,
   type SessionPinScope,
   type SessionSortMode,
   type VersionMoveReason,
@@ -23,11 +25,18 @@ import {
   type WorktreeRepositoryRecord,
 } from '@shared/git'
 import { parseBotDelivery, type BotDelivery } from '@shared/bot-delivery'
-import { isBotRequestSourceKind, isBotWorkVisibility, type BotSessionRef } from '@shared/bots'
+import {
+  isBotGrantLevel,
+  isBotRequestSourceKind,
+  isBotWorkVisibility,
+  type BotGrantLevel,
+  type BotSessionRef,
+} from '@shared/bots'
 import type { RemoteStarterRef } from '@shared/host-dispatch'
 import {
   isTaskPermissionPolicy,
   isWorkflowPermissionMode,
+  type ModeRank,
   type TaskPermissionPolicy,
 } from '@shared/permission-modes'
 import type {
@@ -44,7 +53,8 @@ import {
 } from '@shared/project-groups'
 import { parseProjectIcon, type ProjectIcon } from '@shared/project-icon'
 import { parseProjectScripts, type ProjectScript } from '@shared/project-scripts'
-import { isStepMode, type SessionTaskRef } from '@shared/workflow'
+import { isSessionFailureReason, sanitizeRetryAt } from '@shared/session-failure'
+import { isStepMode, parseStepAllowedPaths, type SessionTaskRef } from '@shared/workflow'
 import {
   isAgentId,
   isQueuedComments,
@@ -52,6 +62,7 @@ import {
   parseFromChannel,
   parseFromSession,
   type AgentId,
+  type InterSessionKind,
   type PromptCache,
   type QueuedPrompt,
   type SessionInterrupted,
@@ -61,11 +72,13 @@ import {
 } from '@shared/thread'
 import {
   isPermissionScope,
+  isRoutineReportPolicy,
   isRunTrigger,
   isSchedule,
   isTimeLimit,
   isKeptRunSessions,
   DEFAULT_KEPT_RUN_SESSIONS,
+  DEFAULT_ROUTINE_REPORT_POLICY,
   ROUTINE_ID,
   ROUTINE_NAME_CHARS,
   ROUTINE_OPTION_CHARS,
@@ -114,6 +127,14 @@ export function migrate(
 }
 
 const RETRYABLE = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const HARDLINK_UNSUPPORTED = new Set([
+  'EPERM',
+  'EOPNOTSUPP',
+  'ENOTSUP',
+  'ENOSYS',
+  'EXDEV',
+  'EINVAL',
+])
 
 interface StorageWriteObserver {
   root: string
@@ -183,6 +204,74 @@ export async function writeFileAtomic(file: string, contents: string): Promise<v
     notifyStorageWrite(file, true)
   } catch (error) {
     await rm(tmp, { force: true }).catch(() => {})
+    notifyStorageWrite(file, false, error)
+    throw error
+  }
+}
+
+/**
+ * Atomically creates `file` with `contents`, refusing to overwrite any existing target (throwing
+ * `EEXIST` when `file` already exists as a file, symlink, or directory).
+ *
+ * Writes and syncs a unique sibling temp file first, then publishes it with `link(tmp, file)` so
+ * the target appears complete without replacing an existing entry. On filesystems that disallow
+ * hard links, falls back to `open(file, 'wx')` (`O_CREAT | O_EXCL`), which still prevents
+ * replacing an existing target at the kernel level.
+ */
+export async function writeFileAtomicExclusive(file: string, contents: string): Promise<void> {
+  const tmp = `${file}.${randomBytes(6).toString('hex')}.tmp`
+  let createdTmp = false
+  try {
+    await mkdir(path.dirname(file), { recursive: true })
+    const handle = await open(tmp, 'wx')
+    createdTmp = true
+    let closeErr: unknown = null
+    try {
+      await handle.writeFile(contents, 'utf8')
+      await handle.sync()
+    } finally {
+      await handle.close().catch((err: unknown) => {
+        closeErr = err
+      })
+    }
+    if (closeErr) throw closeErr
+    try {
+      await link(tmp, file)
+      await rm(tmp, { force: true }).catch(() => {})
+      createdTmp = false
+      notifyStorageWrite(file, true)
+      return
+    } catch (linkError) {
+      const code = (linkError as NodeJS.ErrnoException).code ?? ''
+      await rm(tmp, { force: true }).catch(() => {})
+      createdTmp = false
+      if (!HARDLINK_UNSUPPORTED.has(code)) {
+        throw linkError
+      }
+    }
+
+    // Fallback for filesystems without hard-link support: O_CREAT | O_EXCL never overwrites.
+    const excl = await open(file, 'wx')
+    let wroteExcl = false
+    let exclCloseErr: unknown = null
+    try {
+      await excl.writeFile(contents, 'utf8')
+      await excl.sync()
+      wroteExcl = true
+    } finally {
+      await excl.close().catch((err: unknown) => {
+        exclCloseErr = err
+      })
+      if (!wroteExcl || exclCloseErr) {
+        await rm(file, { force: true }).catch(() => {})
+      }
+    }
+    if (exclCloseErr) throw exclCloseErr
+    notifyStorageWrite(file, true)
+  } catch (error) {
+    if (createdTmp) {
+      await rm(tmp, { force: true }).catch(() => {})
+    }
     notifyStorageWrite(file, false, error)
     throw error
   }
@@ -505,6 +594,12 @@ export interface ProjectsFile {
 export const MAX_SESSION_PULL_REQUESTS = 20
 export const MAX_DISMISSED_REFERENCES = 200
 
+/** Enforced Bot work permission ceiling persisted on `bot_work` sessions. */
+export interface BotWorkPermissionRecord {
+  level: BotGrantLevel
+  requestedMode?: string
+}
+
 /** A role a session started as; `name` is the role's own name, `title` what the user sees. */
 export interface SessionRole {
   name: string
@@ -543,9 +638,13 @@ export interface SessionRecord {
    * session inherit the right ceiling even after an idle release or host restart.
    */
   permissionPolicy?: TaskPermissionPolicy
+  /** Persisted relative file/folder allowlist constraining auto-approved edits in a workflow step session. */
+  stepAllowedPaths?: string[]
   /** Whether a routine session is allowed to spawn sub-sessions via `start_session`. */
   routineAllowSubsessions?: boolean
   bot?: BotSessionRef // Owning Bot metadata for bot_main and bot_work sessions
+  /** Effective Bot work permission ceiling captured at dispatch time; cleared if user switches native mode. */
+  botWorkPermission?: BotWorkPermissionRecord
   /** A Bot work session from another computer: what its home told it about delivering. */
   botContext?: string
   /** That session's change as last reported, with the user's answers its home sent back. */
@@ -609,10 +708,10 @@ export interface SessionRecord {
    */
   promptPrefixSnapshot?: PromptPrefixSnapshot
   /**
-   * The next-message suggestion route pinned when this Antigravity session received its prompt
-   * instructions, so resumed sessions stay aligned with what the agent was told at start.
+   * The next-message suggestion route pinned when this session received its prompt instructions
+   * (Antigravity / Codex), so resumed sessions stay aligned with what the agent was told at start.
    */
-  suggestRoute?: 'marker' | 'tool' | 'off'
+  suggestRoute?: 'marker' | 'tool' | 'fork' | 'off'
   /**
    * How its agent's own session last ran outside Kettu, as in a terminal: its first attach here
    * takes the same values, so the prompt cache that run left still matches; cleared once taken.
@@ -650,6 +749,8 @@ export interface SessionRecord {
   memorySentAt?: string
   /** Its agent said the conversation cannot be cut, as for an older Codex thread. */
   noRewind?: true
+  /** Its agent cannot fork this conversation to rewind past its first prompt (e.g. agy subagents). */
+  noForkRewind?: true
   /** Native branch leaf id selected inside the session (Pi), kept across reopen/reconnect. */
   branchLeafId?: string | null
   /** Brought into Kettu via `sessions.import`, so its history comes from the agent on first open. */
@@ -723,6 +824,8 @@ export interface PendingCarry {
   summarize?: boolean
   /** The values chosen for it, set once its session opens. */
   values?: Record<string, string | boolean>
+  /** Server-authoritative permission ceiling enforced when the takeover opens (from tool switches). */
+  maxRank?: ModeRank
 }
 
 /** An agent that had a session before another took it over, and its own session for it. */
@@ -731,6 +834,11 @@ export interface EarlierAgent {
   /** Its own session id; empty once it no longer resumes, as in a fork. */
   acpSessionId: string
   configDir?: string
+  /**
+   * Model API provider the native session ran under; `null` for the agent's official/native
+   * provider, and omitted on legacy records written before this field existed.
+   */
+  provider?: SessionProviderView | null
   /** The takeover entry that ended its turns, so it has seen every entry before it. */
   endedAt: string
 }
@@ -757,6 +865,7 @@ export interface AgentsFile {
       {
         account: AgentAccount | null
         limits: PlanLimit[]
+        balances?: ProviderBalance[]
         init?: RememberedInit
         apiKey?: true
         signIn?: string
@@ -903,6 +1012,9 @@ function routineOf(value: unknown): Routine | null {
   if (value.allowSubsessions !== undefined && typeof value.allowSubsessions !== 'boolean') {
     return null
   }
+  if (value.reportPolicy !== undefined && !isRoutineReportPolicy(value.reportPolicy)) {
+    return null
+  }
   let readRoots: string[] | undefined
   if (value.readRoots !== undefined) {
     if (
@@ -939,6 +1051,9 @@ function routineOf(value: unknown): Routine | null {
     scope: value.scope,
     ...(value.permissionMode !== undefined ? { permissionMode: value.permissionMode } : {}),
     ...(value.allowSubsessions !== undefined ? { allowSubsessions: value.allowSubsessions } : {}),
+    ...(value.reportPolicy !== undefined && value.reportPolicy !== DEFAULT_ROUTINE_REPORT_POLICY
+      ? { reportPolicy: value.reportPolicy }
+      : {}),
     timeLimitMinutes: value.timeLimitMinutes,
     keptRunSessions,
     enabled: value.enabled,
@@ -966,7 +1081,7 @@ export interface ReturnedFile {
   messages: { sessionId: string | null; content: UserContent[]; at: number }[]
 }
 
-/** One recoverable session actively executing or waiting on background work when snapshotted. */
+/** One live session actively executing or waiting on background work when snapshotted. */
 export interface RunningSessionSnapshot {
   sessionId: string
   /** Epoch ms when the turn started, or when it was last recorded active. */
@@ -975,11 +1090,16 @@ export interface RunningSessionSnapshot {
   waitingForUser: boolean
   /** True when the session was waiting on background tasks, timers, or subagents. */
   waitingBackground?: boolean
+  /** Session origin when recorded (`user`, `task`, `routine`, `bot_main`, `bot_work`, `subagent`). */
+  origin?: SessionRecord['origin']
+  /** Parent session id for child sessions or native subagents when present. */
+  parentId?: string
 }
 
 /**
- * Persisted live snapshot of actively running user sessions so a subsequent launch can identify
- * turns interrupted by a graceful quit/restart, update relaunch, or unexpected crash.
+ * Persisted live snapshot of all actively running sessions (including workflow steps, routines,
+ * Bot sessions, and child/subagent sessions) so a subsequent launch can reconcile turns
+ * interrupted by a graceful quit/restart, update relaunch, or unexpected crash.
  */
 export interface RunningSessionsFile {
   version: 1
@@ -992,8 +1112,8 @@ export interface RunningSessionsFile {
 /** Agent processes, and what they left behind, not yet seen gone; the next host stops them. */
 export interface AgentProcessesFile {
   version: 1
-  /** `seenAt`: when each was last known to run. */
-  processes: { pid: number; startedAt: number; seenAt?: number }[]
+  /** `seenAt`: when each was last known to run; `pgid`: POSIX process group when noted. */
+  processes: { pid: number; startedAt: number; seenAt?: number; pgid?: number }[]
 }
 
 /**
@@ -1264,14 +1384,19 @@ function pendingInterSessionOf(value: unknown): { pendingInterSession?: QueuedPr
  * from comments keeps their summary, for its row.
  */
 function withFrom(item: QueuedPrompt): QueuedPrompt[] {
-  const { from, comments, channel, ...kept } = item as QueuedPrompt & {
+  const { from, comments, channel, interSessionKind, ...kept } = item as QueuedPrompt & {
     from?: unknown
     comments?: unknown
     channel?: unknown
+    interSessionKind?: unknown
   }
   const withComments = isQueuedComments(comments) ? { ...kept, comments } : kept
   const parsedChannel = parseFromChannel(channel)
-  const rest = parsedChannel ? { ...withComments, channel: parsedChannel } : withComments
+  const withChannel = parsedChannel ? { ...withComments, channel: parsedChannel } : withComments
+  const rest: QueuedPrompt =
+    interSessionKind === 'notification' || interSessionKind === 'directive'
+      ? { ...withChannel, interSessionKind: interSessionKind as InterSessionKind }
+      : withChannel
   const parsedFrom = parseFromSession(from)
   // A Bot's message that lost its level would run without it; it is dropped instead.
   if (!parsedFrom && isRecord(from) && from.bot !== undefined) return []
@@ -1326,6 +1451,11 @@ const LAST_TURN_REASONS: ReadonlySet<unknown> = new Set<LastTurn['reason']>([
 function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
   if (!isRecord(value) || !LAST_TURN_REASONS.has(value.reason) || !isTime(value.endedAt)) return {}
   const limit = value.limit
+  const isFailure = value.reason === 'failed' || value.reason === 'limit'
+  const failureReason =
+    isFailure && isSessionFailureReason(value.failureReason) ? value.failureReason : undefined
+  const retryAt =
+    failureReason !== undefined ? sanitizeRetryAt(value.retryAt, value.endedAt) : undefined
   return {
     lastTurn: {
       reason: value.reason as LastTurn['reason'],
@@ -1345,6 +1475,8 @@ function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
         ? { exitCode: value.exitCode }
         : {}),
       ...(isString(value.error) ? { error: value.error } : {}),
+      ...(failureReason !== undefined ? { failureReason } : {}),
+      ...(retryAt !== undefined ? { retryAt } : {}),
       ...(isNullable(isTime)(value.continuesAt) ? { continuesAt: value.continuesAt } : {}),
       ...(isRecord(limit) &&
       isString(limit.window) &&
@@ -1394,6 +1526,7 @@ function taskRefOf(value: unknown): { task?: SessionTaskRef } {
     value.stepIndex >= 1
       ? { stepIndex: value.stepIndex }
       : {}),
+    ...(isString(value.stepName) && value.stepName.trim() ? { stepName: value.stepName } : {}),
     ...(isString(value.stepPrefix) && value.stepPrefix.trim()
       ? { stepPrefix: value.stepPrefix }
       : {}),
@@ -1433,6 +1566,20 @@ function routineRefOf(value: unknown): { routine?: RoutineRef } {
   }
 }
 
+function botWorkPermissionOf(value: unknown): { botWorkPermission?: BotWorkPermissionRecord } {
+  if (!isRecord(value) || !isBotGrantLevel(value.level)) return {}
+  const requestedMode =
+    isString(value.requestedMode) && value.requestedMode.trim() !== ''
+      ? value.requestedMode.trim()
+      : undefined
+  return {
+    botWorkPermission: {
+      level: value.level,
+      ...(requestedMode ? { requestedMode } : {}),
+    },
+  }
+}
+
 function botRefOf(value: unknown): { bot?: BotSessionRef } {
   if (
     !isRecord(value) ||
@@ -1457,6 +1604,11 @@ function botRefOf(value: unknown): { bot?: BotSessionRef } {
   }
 }
 
+function earlierProviderOf(value: unknown): { provider?: SessionProviderView | null } {
+  if (value === null) return { provider: null }
+  return sessionProviderOf(value)
+}
+
 /** The earlier agents a session lists; one that does not read is dropped, not the session. */
 function earlierOf(value: unknown): { earlier?: EarlierAgent[] } {
   if (!Array.isArray(value)) return {}
@@ -1473,6 +1625,7 @@ function earlierOf(value: unknown): { earlier?: EarlierAgent[] } {
             ...(isString(item.configDir) && item.configDir !== ''
               ? { configDir: item.configDir }
               : {}),
+            ...earlierProviderOf(item.provider),
             endedAt: item.endedAt,
           },
         ]
@@ -1650,12 +1803,17 @@ function carryOf(value: unknown): { carry?: PendingCarry } {
         ),
       )
     : null
+  const maxRank =
+    value.maxRank === 1 || value.maxRank === 2 || value.maxRank === 3 || value.maxRank === 4
+      ? (value.maxRank as ModeRank)
+      : undefined
   return {
     carry: {
       entryId: value.entryId,
       fromTurn: value.fromTurn,
       ...(value.summarize === true ? { summarize: true } : {}),
       ...(values && Object.keys(values).length > 0 ? { values } : {}),
+      ...(maxRank !== undefined ? { maxRank } : {}),
     },
   }
 }
@@ -1800,6 +1958,17 @@ function parseRemoteStarter(value: unknown): RemoteStarterRef | null {
   }
 }
 
+function isSessionOrigin(value: unknown): value is SessionRecord['origin'] {
+  return (
+    value === 'user' ||
+    value === 'subagent' ||
+    value === 'routine' ||
+    value === 'task' ||
+    value === 'bot_main' ||
+    value === 'bot_work'
+  )
+}
+
 export function parseSessionsFile(data: Record<string, unknown>): SessionsFile | string {
   if (!Array.isArray(data.sessions)) return 'sessions is not a list'
   const sessions: SessionRecord[] = []
@@ -1816,12 +1985,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       !isTime(item.updatedAt) ||
       !isNullable(isTime)(item.lastViewedAt) ||
       !nullableString(item.parentId) ||
-      (item.origin !== 'user' &&
-        item.origin !== 'subagent' &&
-        item.origin !== 'routine' &&
-        item.origin !== 'task' &&
-        item.origin !== 'bot_main' &&
-        item.origin !== 'bot_work') ||
+      !isSessionOrigin(item.origin) ||
       !nullableString(item.description) ||
       !nullableString(item.branch)
     ) {
@@ -1860,10 +2024,14 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isTaskPermissionPolicy(item.permissionPolicy)
         ? { permissionPolicy: item.permissionPolicy }
         : {}),
+      ...(parseStepAllowedPaths(item.stepAllowedPaths)
+        ? { stepAllowedPaths: parseStepAllowedPaths(item.stepAllowedPaths)! }
+        : {}),
       ...(typeof item.routineAllowSubsessions === 'boolean'
         ? { routineAllowSubsessions: item.routineAllowSubsessions }
         : {}),
       ...botRefOf(item.bot),
+      ...botWorkPermissionOf(item.botWorkPermission),
       ...(isString(item.botContext) ? { botContext: item.botContext } : {}),
       ...(parseBotDelivery(item.botDelivery)
         ? { botDelivery: parseBotDelivery(item.botDelivery)! }
@@ -1909,6 +2077,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...promptPrefixSnapshotOf(item.promptPrefixSnapshot),
       ...(item.suggestRoute === 'marker' ||
       item.suggestRoute === 'tool' ||
+      item.suggestRoute === 'fork' ||
       item.suggestRoute === 'off'
         ? { suggestRoute: item.suggestRoute }
         : {}),
@@ -1927,6 +2096,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
         ? { memorySentAt: item.memorySentAt }
         : {}),
       ...(item.noRewind === true ? { noRewind: true as const } : {}),
+      ...(item.noForkRewind === true ? { noForkRewind: true as const } : {}),
       ...(item.branchLeafId === null || (isString(item.branchLeafId) && item.branchLeafId !== '')
         ? { branchLeafId: item.branchLeafId }
         : {}),
@@ -2063,6 +2233,33 @@ function limitOf(value: unknown): PlanLimit | null {
   }
 }
 
+function balanceOf(value: unknown): ProviderBalance | null {
+  if (
+    !isRecord(value) ||
+    !isString(value.label) ||
+    !value.label.trim() ||
+    typeof value.amount !== 'number' ||
+    !Number.isFinite(value.amount) ||
+    !isString(value.currency) ||
+    !value.currency.trim()
+  ) {
+    return null
+  }
+  const expiresAt =
+    value.expiresAt === undefined || value.expiresAt === null
+      ? undefined
+      : isTime(value.expiresAt)
+        ? value.expiresAt
+        : null
+  if (expiresAt === null) return null
+  return {
+    label: value.label,
+    amount: value.amount,
+    currency: value.currency,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+  }
+}
+
 // A cache of what the agents report: an entry that does not parse is dropped, not the file.
 export function parseAgentsFile(data: Record<string, unknown>): AgentsFile | string {
   if (!isRecord(data.agents)) return 'agents is not an object'
@@ -2073,6 +2270,9 @@ export function parseAgentsFile(data: Record<string, unknown>): AgentsFile | str
     const limits = Array.isArray(entry.limits)
       ? entry.limits.map(limitOf).filter((l): l is PlanLimit => l !== null)
       : []
+    const balances = Array.isArray(entry.balances)
+      ? entry.balances.map(balanceOf).filter((b): b is ProviderBalance => b !== null)
+      : []
     const account = accountOf(entry.account)
     const init = initOf(entry.init)
     const apiKey = entry.apiKey === true
@@ -2080,10 +2280,11 @@ export function parseAgentsFile(data: Record<string, unknown>): AgentsFile | str
       typeof entry.signIn === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(entry.signIn)
         ? entry.signIn
         : null
-    if (account || limits.length > 0 || init || apiKey || signIn) {
+    if (account || limits.length > 0 || balances.length > 0 || init || apiKey || signIn) {
       agents[id] = {
         account,
         limits,
+        ...(balances.length > 0 ? { balances } : {}),
         ...(init ? { init } : {}),
         ...(apiKey ? { apiKey } : {}),
         ...(signIn ? { signIn } : {}),
@@ -2243,12 +2444,18 @@ export function parseAgentProcessesFile(
   for (const entry of data.processes.slice(0, MAX_AGENT_PROCESSES)) {
     if (!isRecord(entry) || !Number.isSafeInteger(entry.pid) || (entry.pid as number) <= 1) continue
     if (typeof entry.startedAt !== 'number' || !Number.isFinite(entry.startedAt)) continue
-    const { pid, startedAt, seenAt } = entry as { pid: number; startedAt: number; seenAt?: unknown }
-    processes.push(
-      typeof seenAt === 'number' && Number.isFinite(seenAt)
-        ? { pid, startedAt, seenAt }
-        : { pid, startedAt },
-    )
+    const { pid, startedAt, seenAt, pgid } = entry as {
+      pid: number
+      startedAt: number
+      seenAt?: unknown
+      pgid?: unknown
+    }
+    processes.push({
+      pid,
+      startedAt,
+      ...(typeof seenAt === 'number' && Number.isFinite(seenAt) ? { seenAt } : {}),
+      ...(Number.isSafeInteger(pgid) && (pgid as number) > 0 ? { pgid: pgid as number } : {}),
+    })
   }
   return { version: 1, processes }
 }
@@ -2355,17 +2562,26 @@ export function parseRunningSessionsFile(
     }
     const startedAt = isTime(item.startedAt) ? item.startedAt : updatedAt
     const waitingBackground = item.waitingBackground === true ? true : undefined
+    const origin = isSessionOrigin(item.origin) ? item.origin : undefined
+    const parentId =
+      isString(item.parentId) && item.parentId !== '' && item.parentId.length <= 256
+        ? item.parentId
+        : undefined
     const existing = byId.get(item.sessionId)
     if (existing) {
       if (item.waitingForUser) existing.waitingForUser = true
       if (waitingBackground) existing.waitingBackground = true
       if (startedAt > existing.startedAt) existing.startedAt = startedAt
+      if (origin && !existing.origin) existing.origin = origin
+      if (parentId && !existing.parentId) existing.parentId = parentId
     } else if (byId.size < RUNNING_SESSIONS_MAX) {
       byId.set(item.sessionId, {
         sessionId: item.sessionId,
         startedAt,
         waitingForUser: item.waitingForUser,
         ...(waitingBackground ? { waitingBackground: true } : {}),
+        ...(origin ? { origin } : {}),
+        ...(parentId ? { parentId } : {}),
       })
     }
   }

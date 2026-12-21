@@ -10,9 +10,11 @@
 import dns from 'node:dns'
 import http from 'node:http'
 import https from 'node:https'
-import { BlockList, isIP, type LookupFunction } from 'node:net'
+import { isIP, type LookupFunction } from 'node:net'
+import { classifyHost, isPublicIpAddress, type ClassifiedHost } from '@shared/network-host'
 import type { Platform } from '@shared/platform'
 import { PLUGIN_DOWNLOAD_TIMEOUT_MS } from '@shared/plugin-host'
+import { PLUGIN_SYNC_LIMITS } from '@shared/plugin-sync'
 import { customUrlOrigin } from '@shared/plugin-bot-channels'
 import { domainCovers } from '@shared/plugins'
 import type { Env } from '../find-command'
@@ -31,6 +33,13 @@ import { PLUGIN_FILE_MAX_BYTES, type PluginFiles } from './files'
 export const FETCH_URL_CHARS = 2048
 export const FETCH_REQUEST_BYTES = 256 * 1024
 export const FETCH_RESPONSE_BYTES = 256 * 1024
+/**
+ * Expanded `network.fetch` body caps for plugins that declare `syncBackend`.
+ * Adds 512 KiB of envelope headroom above `PLUGIN_SYNC_LIMITS.maxCiphertextBase64Bytes` (2 MiB)
+ * while staying within `PLUGIN_SYNC_MESSAGE_LIMIT_CHARS` (3 MiB) after `hostCall` JSON framing.
+ */
+export const FETCH_SYNC_REQUEST_BYTES = PLUGIN_SYNC_LIMITS.maxCiphertextBase64Bytes + 512 * 1024
+export const FETCH_SYNC_RESPONSE_BYTES = PLUGIN_SYNC_LIMITS.maxCiphertextBase64Bytes + 512 * 1024
 export const FETCH_TIMEOUT_MS = 20_000
 export const FETCH_MIN_TIMEOUT_MS = 1_000
 export const FETCH_MAX_TIMEOUT_MS = 60_000
@@ -56,17 +65,6 @@ const FORBIDDEN_HEADERS = new Set([
 ])
 // As the manifest writes a domain: lowercase labels and a letters-only last one.
 const HOST_NAME = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
-// Reserved and local-only host suffixes that never name a public internet service, so a plugin
-// cannot reach local or internal hosts even when a proxy resolves names for it.
-const PRIVATE_HOST_SUFFIXES = [
-  'localhost',
-  'local',
-  'internal',
-  'localdomain',
-  'home.arpa',
-  'in-addr.arpa',
-  'ip6.arpa',
-] as const
 
 const DIRECT_UNREACHABLE_CODES = new Set([
   'ENOTFOUND',
@@ -83,6 +81,8 @@ export interface HttpRequest {
   method: string
   headers: Record<string, string>
   body: string | null
+  /** Optional response body cap in bytes; defaults to `FETCH_RESPONSE_BYTES`. */
+  maxResponseBytes?: number
   signal: AbortSignal
 }
 
@@ -129,58 +129,27 @@ export interface HttpsTransportOptions {
   allowHttp?: boolean
 }
 
-// 198.18/15 is left out: proxy tools in fake-IP mode answer every name from it and route what
-// follows, so blocking it would cut off every user of one.
-const PRIVATE = new BlockList()
-for (const [network, bits] of [
-  ['0.0.0.0', 8],
-  ['10.0.0.0', 8],
-  ['100.64.0.0', 10],
-  ['127.0.0.0', 8],
-  ['169.254.0.0', 16],
-  ['172.16.0.0', 12],
-  ['192.0.0.0', 24],
-  ['192.168.0.0', 16],
-  ['224.0.0.0', 4],
-  ['240.0.0.0', 4],
-] as const) {
-  PRIVATE.addSubnet(network, bits, 'ipv4')
-}
-for (const [network, bits] of [
-  ['::', 96],
-  ['64:ff9b::', 96],
-  ['fc00::', 7],
-  ['fe80::', 10],
-  ['ff00::', 8],
-] as const) {
-  PRIVATE.addSubnet(network, bits, 'ipv6')
-}
-
+// 198.18/15 stays public in `isPublicIpAddress`: proxy tools in fake-IP mode answer every name
+// from it and route what follows, so blocking it would cut off every user of one.
 /** Whether an address is outside this computer and its private networks, so a plugin may reach it. */
 export function isPublicAddress(address: string): boolean {
-  const family = isIP(address)
-  if (family === 0) return false
-  return !PRIVATE.check(address, family === 4 ? 'ipv4' : 'ipv6')
+  return isIP(address) !== 0 && isPublicIpAddress(address)
 }
 
-function normalizeHost(hostname: string): string {
-  return hostname
-    .replace(/^\[|\]$/g, '')
-    .replace(/\.$/, '')
-    .toLowerCase()
+function isPublicClassifiedHost(classified: ClassifiedHost): boolean {
+  if (classified.hasZone || classified.nonStandardIpv4Embedding) return false
+  return classified.kind === 'public' || classified.kind === 'hostname'
 }
 
 /**
- * Whether a host name itself may be reached by a plugin: neither a loopback/private IP literal
- * nor a reserved local/internal name. Direct connections also filter resolved addresses through
- * `publicLookup`; proxied connections rely on this check because the proxy resolves the name.
+ * Whether a host name itself may be reached by a plugin or public fetch: neither a loopback,
+ * private, or special-use IP literal nor a reserved, local, or internal DNS name (such as
+ * `.test`, `.local`, `.internal`, `.home.arpa`, `.invalid`, or single-label intranet hosts).
+ * Direct connections also filter resolved addresses through `publicLookup`; proxied connections
+ * rely on this check because the proxy resolves the name.
  */
 export function isPublicHost(hostname: string): boolean {
-  const host = normalizeHost(hostname)
-  if (host === '') return false
-  const address = host.split('%', 1)[0]!
-  if (isIP(address) !== 0) return isPublicAddress(address)
-  return !PRIVATE_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))
+  return isPublicClassifiedHost(classifyHost(hostname))
 }
 
 type Resolve = (
@@ -192,6 +161,13 @@ type Resolve = (
 /** A lookup that resolves as usual and then keeps only the public addresses, or fails. */
 export function publicLookup(resolve: Resolve = dns.lookup): LookupFunction {
   return (hostname, options, callback) => {
+    if (!isPublicHost(hostname)) {
+      const refused = new Error(
+        `${hostname} resolves to an address on this computer or a private network`,
+      ) as NodeJS.ErrnoException
+      refused.code = 'EACCES'
+      return callback(refused, '', 0)
+    }
     resolve(hostname, { ...options, all: true }, (error, addresses) => {
       if (error) return callback(error, '', 0)
       const allowed = addresses.filter((item) => isPublicAddress(item.address))
@@ -294,25 +270,36 @@ async function resolveTransportProxy(
   return resolveProxyForUrl(url, env, platform, options.resolveSystemProxy)
 }
 
+function resolveResponseLimitBytes(limit: number | undefined): number {
+  if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0) {
+    return Math.floor(limit)
+  }
+  return FETCH_RESPONSE_BYTES
+}
+
 /**
  * Sends the request over https, through the agents' proxy or OS system proxy when one applies
- * and directly to a public address otherwise, reading at most `FETCH_RESPONSE_BYTES`.
+ * and directly to a public address otherwise, reading at most `request.maxResponseBytes`
+ * (defaulting to `FETCH_RESPONSE_BYTES`).
  */
 export function createHttpsTransport(options: HttpsTransportOptions = {}): HttpTransport {
   const platform = options.platform ?? (process.platform as Platform)
   const lookup = options.lookup ?? publicLookup()
   return async (request) => {
-    // Node.js skips `lookup` when connecting directly to an IP literal, so reject non-public IP
-    // literals up front regardless of proxy settings.
-    const hostAddress = normalizeHost(request.url.hostname).split('%', 1)[0]!
-    if (isIP(hostAddress) !== 0 && !isPublicAddress(hostAddress)) {
+    // Node.js skips `lookup` when connecting directly to an IP literal, and private/reserved DNS
+    // names never belong on public fetches regardless of proxy settings.
+    const classifiedHost = classifyHost(request.url.hostname)
+    if (
+      (classifiedHost.canonicalIp !== null || classifiedHost.kind !== 'loopback') &&
+      !isPublicClassifiedHost(classifiedHost)
+    ) {
       throw new Error(`${request.url.hostname} is on this computer or a private network`)
     }
     if (request.signal.aborted) {
       throw abortReasonToError(request.signal.reason, request.url, { url: null, source: 'direct' })
     }
     const resolvedProxy = await resolveTransportProxy(request.url, options, platform)
-    if (resolvedProxy.url && !isPublicHost(request.url.hostname)) {
+    if (resolvedProxy.url && !isPublicClassifiedHost(classifiedHost)) {
       throw new Error(`${request.url.hostname} is on this computer or a private network`)
     }
     if (request.signal.aborted) {
@@ -348,15 +335,18 @@ export function createHttpsTransport(options: HttpsTransportOptions = {}): HttpT
           ...(options.ca !== undefined ? { ca: options.ca } : {}),
         },
         (response) => {
+          const maxResponseBytes = resolveResponseLimitBytes(request.maxResponseBytes)
           const chunks: Buffer[] = []
           let size = 0
           const tooLarge = (): void => {
             response.destroy()
             finish(() =>
-              reject(new Error(`The response is larger than ${FETCH_RESPONSE_BYTES / 1024} KB`)),
+              reject(
+                new Error(`The response is larger than ${Math.ceil(maxResponseBytes / 1024)} KB`),
+              ),
             )
           }
-          if (Number(response.headers['content-length']) > FETCH_RESPONSE_BYTES) return tooLarge()
+          if (Number(response.headers['content-length']) > maxResponseBytes) return tooLarge()
           const encoding = response.headers['content-encoding']
           if (typeof encoding === 'string' && encoding.toLowerCase() !== 'identity') {
             response.destroy()
@@ -366,7 +356,7 @@ export function createHttpsTransport(options: HttpsTransportOptions = {}): HttpT
           }
           response.on('data', (chunk: Buffer) => {
             size += chunk.length
-            if (size > FETCH_RESPONSE_BYTES) return tooLarge()
+            if (size > maxResponseBytes) return tooLarge()
             chunks.push(chunk)
           })
           response.on('error', (error) =>
@@ -441,15 +431,18 @@ export function createCustomHttpTransport(options: HttpsTransportOptions = {}): 
         finish(() => reject(abortReasonToError(reason, request.url, resolvedProxy)))
       }
       const handleResponse = (response: http.IncomingMessage): void => {
+        const maxResponseBytes = resolveResponseLimitBytes(request.maxResponseBytes)
         const chunks: Buffer[] = []
         let size = 0
         const tooLarge = (): void => {
           response.destroy()
           finish(() =>
-            reject(new Error(`The response is larger than ${FETCH_RESPONSE_BYTES / 1024} KB`)),
+            reject(
+              new Error(`The response is larger than ${Math.ceil(maxResponseBytes / 1024)} KB`),
+            ),
           )
         }
-        if (Number(response.headers['content-length']) > FETCH_RESPONSE_BYTES) return tooLarge()
+        if (Number(response.headers['content-length']) > maxResponseBytes) return tooLarge()
         const encoding = response.headers['content-encoding']
         if (typeof encoding === 'string' && encoding.toLowerCase() !== 'identity') {
           response.destroy()
@@ -459,7 +452,7 @@ export function createCustomHttpTransport(options: HttpsTransportOptions = {}): 
         }
         response.on('data', (chunk: Buffer) => {
           size += chunk.length
-          if (size > FETCH_RESPONSE_BYTES) return tooLarge()
+          if (size > maxResponseBytes) return tooLarge()
           chunks.push(chunk)
         })
         response.on('error', (error) =>
@@ -534,15 +527,18 @@ export function createBinaryHttpsTransport(
     if (!isHttps && !(allowHttp && request.url.protocol === 'http:')) {
       throw new Error(`Protocol ${request.url.protocol} is not allowed`)
     }
-    const hostAddress = normalizeHost(request.url.hostname).split('%', 1)[0]!
-    if (isIP(hostAddress) !== 0 && !isPublicAddress(hostAddress)) {
+    const classifiedHost = classifyHost(request.url.hostname)
+    if (
+      (classifiedHost.canonicalIp !== null || classifiedHost.kind !== 'loopback') &&
+      !isPublicClassifiedHost(classifiedHost)
+    ) {
       throw new Error(`${request.url.hostname} is on this computer or a private network`)
     }
     if (request.signal.aborted) {
       throw abortReasonToError(request.signal.reason, request.url, { url: null, source: 'direct' })
     }
     const resolvedProxy = await resolveTransportProxy(request.url, options, platform)
-    if (resolvedProxy.url && !isPublicHost(request.url.hostname)) {
+    if (resolvedProxy.url && !isPublicClassifiedHost(classifiedHost)) {
       throw new Error(`${request.url.hostname} is on this computer or a private network`)
     }
     if (request.signal.aborted) {
@@ -893,6 +889,8 @@ export interface NetworkFetchOptions {
   customOrigins?: (pluginId: string) => readonly string[]
   /** Transport used for `network.custom` origins (allows http/custom ports/private hosts). */
   customTransport?: HttpTransport
+  /** Whether a plugin declares `syncBackend` and receives expanded sync payload caps. */
+  isSyncBackend?: (pluginId: string) => boolean
 }
 
 /** The call's checks and its answer; `transport` sends the request that passed them. */
@@ -902,7 +900,7 @@ export function networkFetch(
 ): PluginApiCall {
   return {
     permission: 'network',
-    async run({ pluginId, permissions }, [target, init]) {
+    async run({ pluginId, permissions, syncBackend }, [target, init]) {
       const { url, custom } = pluginTarget(
         target,
         pluginId,
@@ -918,13 +916,18 @@ export function networkFetch(
       if (!(METHODS as readonly string[]).includes(method)) {
         throw new Error(`The method must be one of ${METHODS.join(', ')}`)
       }
+      const allowSyncPayload = fetchOptions.isSyncBackend
+        ? fetchOptions.isSyncBackend(pluginId)
+        : syncBackend === true
+      const maxRequestBytes = allowSyncPayload ? FETCH_SYNC_REQUEST_BYTES : FETCH_REQUEST_BYTES
+      const maxResponseBytes = allowSyncPayload ? FETCH_SYNC_RESPONSE_BYTES : FETCH_RESPONSE_BYTES
       const body = options.body
       if (body !== undefined && typeof body !== 'string') throw new Error('The body must be text')
       if (body !== undefined && (method === 'GET' || method === 'HEAD')) {
         throw new Error(`A ${method} request has no body`)
       }
-      if (body !== undefined && Buffer.byteLength(body) > FETCH_REQUEST_BYTES) {
-        throw new Error(`The body is larger than ${FETCH_REQUEST_BYTES / 1024} KB`)
+      if (body !== undefined && Buffer.byteLength(body) > maxRequestBytes) {
+        throw new Error(`The body is larger than ${Math.ceil(maxRequestBytes / 1024)} KB`)
       }
       const timeoutMs = readTimeout(options.timeoutMs, FETCH_TIMEOUT_MS)
       const headers = {
@@ -940,6 +943,7 @@ export function networkFetch(
         method,
         headers,
         body: body ?? null,
+        maxResponseBytes,
         signal: AbortSignal.timeout(timeoutMs),
       })
     },

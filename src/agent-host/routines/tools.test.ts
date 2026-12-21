@@ -399,4 +399,134 @@ describe('RoutineTools Bot binding, filtering, and Bot-chat defaults (#6588)', (
     expect(store.get(createdId)?.agentId).toBe('claude-code')
     expect(store.get(createdId)?.inheritBotAgent).toBeUndefined()
   })
+
+  it('applies delete_routine directly without confirmation card in Full access', async () => {
+    const existing = makeRoutine({ id: 'r-0123456789cd', name: 'Cleanup Job' })
+    const deleted: string[] = []
+    const ask = vi.fn(() => ({
+      entryId: 'should-not-ask',
+      answer: Promise.resolve<RoutineAnswer>({ decision: 'decline' }),
+    }))
+    const recordApplied = vi.fn(() => 'rec-delete-1')
+    const tools = new RoutineTools({
+      list: async () => ({ routines: [existing], problem: null }),
+      create: async () => existing,
+      update: async () => existing,
+      delete: async (id) => {
+        deleted.push(id)
+      },
+      runNow: async () => ({ id: 'run-1' }) as unknown as RoutineRun,
+      agents: () => [makeAgent('claude-code')],
+      agentOptions: () => null,
+      optionsStale: async () => false,
+      readOptions: async () => {},
+      sessionAgent: () => 'claude-code',
+      sessionProject: () => '/repo/app',
+      project: async (p) => p,
+      ask,
+      settle: () => {},
+      directApply: () => false,
+      fullAccess: () => true,
+      recordApplied,
+    })
+
+    const res = await tools.call({ sessionId: 'full-1', project: '/repo/app' }, DELETE_ROUTINE, {
+      routine: 'r-0123456789cd',
+    })
+    expect(res.isError).toBeUndefined()
+    expect(ask).not.toHaveBeenCalled()
+    expect(deleted).toEqual(['r-0123456789cd'])
+    expect(recordApplied).toHaveBeenCalledTimes(1)
+  })
+
+  it('supports reportPolicy on create_routine, update_routine, and list_routines (#7835)', async () => {
+    const { tools, store, asks } = buildTools({
+      sessionBot: (sid) => (sid === 'bot-chat-1' ? 'bot-ops' : null),
+      directApply: false,
+    })
+    const caller = { sessionId: 'bot-chat-1', project: '' }
+
+    // 1. Create with reportPolicy: 'never'.
+    const createdNever = await tools.call(caller, CREATE_ROUTINE, {
+      name: 'Silent Note Sync',
+      prompt: 'Sync notes quietly',
+      schedule: { kind: 'every', minutes: 60 },
+      reportPolicy: 'never',
+    })
+    expect(createdNever.isError).toBeUndefined()
+    const neverId = (createdNever.structuredContent as { routine: string; reportPolicy: string })
+      .routine
+    expect(createdNever.structuredContent).toMatchObject({ reportPolicy: 'never' })
+    expect(store.get(neverId)?.reportPolicy).toBe('never')
+    expect(asks[0]?.routine.reportPolicy).toBe('never')
+
+    // 2. Create without reportPolicy defaults to 'always' in structured output & list_routines.
+    const createdDefault = await tools.call(caller, CREATE_ROUTINE, {
+      name: 'Default Check',
+      prompt: 'Check metrics',
+      schedule: { kind: 'every', minutes: 60 },
+    })
+    expect(createdDefault.isError).toBeUndefined()
+    const defaultId = (createdDefault.structuredContent as { routine: string }).routine
+    expect(createdDefault.structuredContent).toMatchObject({ reportPolicy: 'always' })
+
+    // 3. list_routines reports effective policy for all routines and highlights non-default ones.
+    const listed = await tools.call(caller, LIST_ROUTINES, {})
+    expect(listed.isError).toBeUndefined()
+    const listText = (listed.content[0] as { text: string }).text
+    expect(listText).toContain('report never')
+    const listedItems = (listed.structuredContent as { routines: Array<Record<string, unknown>> })
+      .routines
+    expect(listedItems.find((r) => r.id === neverId)?.reportPolicy).toBe('never')
+    expect(listedItems.find((r) => r.id === defaultId)?.reportPolicy).toBe('always')
+
+    // 4. Updating default routine with reportPolicy: 'always' is a no-op.
+    const noop = await tools.call(caller, UPDATE_ROUTINE, {
+      routine: defaultId,
+      reportPolicy: 'always',
+    })
+    expect(noop.isError).toBeUndefined()
+    expect(noop.structuredContent).toMatchObject({ changed: false })
+
+    // 5. Updating reportPolicy transitions cleanly ('never' -> 'on_error' -> 'always').
+    const toOnError = await tools.call(caller, UPDATE_ROUTINE, {
+      routine: neverId,
+      reportPolicy: 'on_error',
+    })
+    expect(toOnError.isError).toBeUndefined()
+    expect(toOnError.structuredContent).toMatchObject({
+      changed: ['reportPolicy'],
+      reportPolicy: 'on_error',
+    })
+    expect(store.get(neverId)?.reportPolicy).toBe('on_error')
+    expect(asks.at(-1)?.before?.reportPolicy).toBe('never')
+    expect(asks.at(-1)?.routine.reportPolicy).toBe('on_error')
+
+    const toAlways = await tools.call(caller, UPDATE_ROUTINE, {
+      routine: neverId,
+      reportPolicy: 'always',
+    })
+    expect(toAlways.isError).toBeUndefined()
+    expect(toAlways.structuredContent).toMatchObject({
+      changed: ['reportPolicy'],
+      reportPolicy: 'always',
+    })
+    expect(store.get(neverId)?.reportPolicy).toBe('always')
+
+    // 6. Invalid reportPolicy is refused before opening any confirmation card.
+    const asksBeforeInvalid = asks.length
+    const badCreate = await tools.call(caller, CREATE_ROUTINE, {
+      name: 'Invalid Policy',
+      prompt: 'Check',
+      schedule: { kind: 'every', minutes: 60 },
+      reportPolicy: 'sometimes',
+    })
+    expect(badCreate.isError).toBe(true)
+    const badUpdate = await tools.call(caller, UPDATE_ROUTINE, {
+      routine: defaultId,
+      reportPolicy: 'quiet',
+    })
+    expect(badUpdate.isError).toBe(true)
+    expect(asks).toHaveLength(asksBeforeInvalid)
+  })
 })

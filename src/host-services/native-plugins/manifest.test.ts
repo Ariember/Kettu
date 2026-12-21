@@ -2,9 +2,10 @@
 // 覆盖 Ed25519 验签/拒签、SHA-256 与体积校验、双线路回退与仅 GitHub 约束、原子落盘与版本回滚。
 
 import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto'
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Writable } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   DYNAMIC_ISLAND_PLUGIN_ID,
@@ -14,6 +15,7 @@ import {
 import { updateFileMessage } from '../update-sources'
 import {
   channelManifestSigningBytes,
+  downloadToTempFile,
   exportRawEd25519PublicKey,
   fetchSignedChannelManifest,
   fetchSignedReleaseManifest,
@@ -547,5 +549,347 @@ describe('独立原生插件频道清单（schema v2）与协议兼容筛选', (
     })
     expect(fetched.source).toBe('github')
     expect(fetched.manifest.releases).toHaveLength(3)
+  })
+})
+
+describe('downloadToTempFile stream error handling and backpressure cleanup', () => {
+  it('rejects cleanly without uncaught errors when WriteStream emits error before the first drain', async () => {
+    const dir = await makeTempDir()
+    const tempPath = join(dir, 'before-drain.tmp')
+
+    let readerCancelled = false
+    const body = new ReadableStream<Uint8Array>({
+      pull() {
+        // Keep reader.read() pending until the stream error cancels the reader.
+        return new Promise<void>(() => {})
+      },
+      cancel() {
+        readerCancelled = true
+      },
+    })
+
+    let createdStream: Writable | null = null
+    const response: NativePluginFetchResponse = {
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => new ArrayBuffer(0),
+      text: async () => '',
+      body,
+    }
+
+    await expect(
+      downloadToTempFile(response, tempPath, 1024, 'com.test.stream', undefined, {
+        createWriteStream: () => {
+          const stream = new Writable({
+            write(_chunk, _encoding, callback) {
+              callback()
+            },
+          })
+          createdStream = stream
+          queueMicrotask(() => {
+            const err = Object.assign(new Error('ENOSPC: no space left on device'), {
+              code: 'ENOSPC',
+            })
+            stream.emit('error', err)
+          })
+          return stream
+        },
+      }),
+    ).rejects.toThrow('ENOSPC: no space left on device')
+
+    expect(createdStream).not.toBeNull()
+    expect(createdStream!.destroyed).toBe(true)
+    expect(readerCancelled).toBe(true)
+  })
+
+  it('rejects cleanly instead of hanging when WriteStream emits error after a drain', async () => {
+    const dir = await makeTempDir()
+    const tempPath1 = join(dir, 'after-drain-during-read.tmp')
+    const chunk = Buffer.alloc(32, 0x61)
+
+    // Case 1: error fires after the first drain while the next reader.read() is pending.
+    let reader1Cancelled = false
+    let reads1 = 0
+    let stream1: Writable | null = null
+    const body1 = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        reads1 += 1
+        if (reads1 === 1) {
+          controller.enqueue(chunk)
+          return
+        }
+        queueMicrotask(() => {
+          stream1?.emit('error', Object.assign(new Error('EIO: disk failure'), { code: 'EIO' }))
+        })
+        return new Promise<void>(() => {})
+      },
+      cancel() {
+        reader1Cancelled = true
+      },
+    })
+
+    await expect(
+      downloadToTempFile(
+        {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => new ArrayBuffer(0),
+          text: async () => '',
+          body: body1,
+        },
+        tempPath1,
+        chunk.byteLength * 2,
+        'com.test.stream',
+        undefined,
+        {
+          createWriteStream: () => {
+            stream1 = new Writable({
+              highWaterMark: 16,
+              write(_data, _encoding, callback) {
+                setTimeout(() => callback(), 5)
+              },
+            })
+            return stream1
+          },
+        },
+      ),
+    ).rejects.toThrow('EIO: disk failure')
+
+    expect(stream1!.destroyed).toBe(true)
+    expect(reader1Cancelled).toBe(true)
+
+    // Case 2: error fires after drain right as the reader closes, before out.end().
+    const tempPath2 = join(dir, 'after-drain-before-end.tmp')
+    let reads2 = 0
+    let stream2: Writable | null = null
+    const body2 = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        reads2 += 1
+        if (reads2 === 1) {
+          controller.enqueue(chunk)
+          return
+        }
+        stream2?.emit('error', Object.assign(new Error('EIO: late write failure'), { code: 'EIO' }))
+        controller.close()
+      },
+    })
+
+    await expect(
+      downloadToTempFile(
+        {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => new ArrayBuffer(0),
+          text: async () => '',
+          body: body2,
+        },
+        tempPath2,
+        chunk.byteLength,
+        'com.test.stream',
+        undefined,
+        {
+          createWriteStream: () => {
+            stream2 = new Writable({
+              highWaterMark: 16,
+              write(_data, _encoding, callback) {
+                setTimeout(() => callback(), 5)
+              },
+            })
+            return stream2
+          },
+        },
+      ),
+    ).rejects.toThrow('EIO: late write failure')
+
+    expect(stream2!.destroyed).toBe(true)
+  })
+
+  it('handles repeated backpressure drains without leaking error or drain listeners', async () => {
+    const dir = await makeTempDir()
+    const tempPath = join(dir, 'backpressure-clean.tmp')
+    const chunkCount = 25
+    const chunks = Array.from({ length: chunkCount }, (_, i) => Buffer.alloc(32, (i % 26) + 97))
+    const expected = Buffer.concat(chunks)
+
+    let index = 0
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (index < chunks.length) {
+          controller.enqueue(chunks[index++]!)
+        } else {
+          controller.close()
+        }
+      },
+    })
+
+    const written: Buffer[] = []
+    let maxErrorListeners = 0
+    let maxDrainListeners = 0
+    let createdStream: Writable | null = null
+
+    const result = await downloadToTempFile(
+      {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => new ArrayBuffer(0),
+        text: async () => '',
+        body,
+      },
+      tempPath,
+      expected.byteLength,
+      'com.test.stream',
+      undefined,
+      {
+        createWriteStream: () => {
+          const stream = new Writable({
+            highWaterMark: 16,
+            write(data, _encoding, callback) {
+              maxErrorListeners = Math.max(maxErrorListeners, stream.listenerCount('error'))
+              maxDrainListeners = Math.max(maxDrainListeners, stream.listenerCount('drain'))
+              written.push(Buffer.from(data))
+              queueMicrotask(() => callback())
+            },
+          })
+          createdStream = stream
+          return stream
+        },
+      },
+    )
+
+    expect(result.sizeBytes).toBe(expected.byteLength)
+    expect(result.sha256).toBe(sha256Hex(expected))
+    expect(Buffer.concat(written).equals(expected)).toBe(true)
+    expect(maxErrorListeners).toBe(1)
+    expect(maxDrainListeners).toBeLessThanOrEqual(1)
+    expect(createdStream!.listenerCount('error')).toBe(0)
+    expect(createdStream!.listenerCount('drain')).toBe(0)
+    expect(createdStream!.listenerCount('close')).toBe(0)
+  })
+
+  it('aborts downloadToTempFile mid-stream, destroys write stream, and cancels reader', async () => {
+    const dir = await makeTempDir()
+    const tempPath = join(dir, 'abort-mid-stream.tmp')
+    const chunk = Buffer.from('first-chunk-bytes', 'utf8')
+    const controller = new AbortController()
+
+    let pullCount = 0
+    let readerCancelled = false
+    let firstChunkSent!: () => void
+    const firstChunkDelivered = new Promise<void>((resolve) => {
+      firstChunkSent = resolve
+    })
+
+    const body = new ReadableStream<Uint8Array>({
+      pull(streamController) {
+        pullCount += 1
+        if (pullCount === 1) {
+          streamController.enqueue(chunk)
+          return
+        }
+        firstChunkSent()
+        return new Promise<void>(() => {})
+      },
+      cancel() {
+        readerCancelled = true
+      },
+    })
+
+    let createdStream: Writable | null = null
+    const downloadPromise = downloadToTempFile(
+      {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => new ArrayBuffer(0),
+        text: async () => '',
+        body,
+      },
+      tempPath,
+      chunk.byteLength * 4,
+      'com.test.abort-stream',
+      undefined,
+      {
+        signal: controller.signal,
+        createWriteStream: () => {
+          const stream = new Writable({
+            write(_data, _encoding, callback) {
+              callback()
+            },
+          })
+          createdStream = stream
+          return stream
+        },
+      },
+    )
+
+    await firstChunkDelivered
+    controller.abort(Object.assign(new Error('cancelled by uninstall'), { name: 'AbortError' }))
+
+    await expect(downloadPromise).rejects.toMatchObject({ name: 'AbortError' })
+    expect(createdStream).not.toBeNull()
+    expect(createdStream!.destroyed).toBe(true)
+    expect(readerCancelled).toBe(true)
+  })
+
+  it('installNativePluginBinary cleans up staging dir and never commits when aborted mid-fetch or before commit', async () => {
+    const baseDir = await makeTempDir()
+    const bytes = Buffer.from('#!/bin/sh\necho aborted\n', 'utf8')
+    const entry = makeEntry(bytes)
+
+    // Case 1: fetcher ignores signal and resolves after abort -> rejects immediately & cancels late body.
+    const c1 = new AbortController()
+    let resolveLateFetch!: (res: NativePluginFetchResponse) => void
+    const lateFetch = new Promise<NativePluginFetchResponse>((resolve) => {
+      resolveLateFetch = resolve
+    })
+    let lateBodyCancelled = false
+
+    const p1 = installNativePluginBinary(entry, {
+      baseDir,
+      route: { downloadSource: 'github', cloudEnabled: true },
+      appVersion: '0.1.85',
+      platform: 'darwin',
+      signal: c1.signal,
+      fetcher: () => lateFetch,
+    })
+
+    c1.abort(Object.assign(new Error('plugin uninstalled'), { name: 'AbortError' }))
+    await expect(p1).rejects.toMatchObject({ name: 'AbortError' })
+
+    resolveLateFetch({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => Uint8Array.from(bytes).buffer,
+      text: async () => bytes.toString('utf8'),
+      body: new ReadableStream<Uint8Array>({
+        cancel() {
+          lateBodyCancelled = true
+        },
+      }),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(lateBodyCancelled).toBe(true)
+    await expect(stat(pluginRootDir(baseDir, entry.id))).rejects.toThrow()
+    expect(await readdir(join(baseDir, '.tmp')).catch(() => [])).toEqual([])
+
+    // Case 2: signal aborts inside withCommitLock before atomic rename -> staging cleaned, no target created.
+    const c2 = new AbortController()
+    const p2 = installNativePluginBinary(entry, {
+      baseDir,
+      route: { downloadSource: 'github', cloudEnabled: true },
+      appVersion: '0.1.85',
+      platform: 'darwin',
+      signal: c2.signal,
+      fetcher: async () => makeBinaryResponse(bytes, 200),
+      withCommitLock: async (commit) => {
+        c2.abort(Object.assign(new Error('uninstalled before commit'), { name: 'AbortError' }))
+        return commit()
+      },
+    })
+
+    await expect(p2).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(stat(pluginRootDir(baseDir, entry.id))).rejects.toThrow()
+    expect(await readdir(join(baseDir, '.tmp')).catch(() => [])).toEqual([])
   })
 })

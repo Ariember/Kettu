@@ -1,9 +1,12 @@
 // A project's files for the Files pane: listed, read and searched through git when the project
 // is in a repository, and through a bounded walk of the folder when it is not.
 
+import { execFile, type ExecFileException } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { constants, type Stats } from 'node:fs'
+import { constants, type BigIntStats, type Stats } from 'node:fs'
 import {
+  access,
+  chmod,
   copyFile,
   cp,
   lstat,
@@ -27,6 +30,7 @@ import {
   FILE_SEARCH_LIMIT,
   HTML_PREVIEW_LIMIT,
   fileReadLimit,
+  formatFileMatchPreview,
   type DeviceFileContent,
   type FileContent,
   type FileList,
@@ -34,6 +38,7 @@ import {
   type FileSearch,
   type FileWritten,
   type FolderList,
+  type ProjectPathStat,
 } from '@shared/files'
 import type { MediaFile, MediaGrant } from '@shared/media'
 import type { Platform } from '@shared/platform'
@@ -52,6 +57,8 @@ export interface FilesLimits {
   matchChars: number
   /** Files the search reads when the project is not in a repository. */
   scanFiles: number
+  /** Total file bytes the non-git search reads before skipping remaining files. */
+  scanBytes: number
   /** Directory levels below the project the walk reads. */
   depth: number
   /** Empty folders the list names. */
@@ -67,6 +74,7 @@ const DEFAULT_LIMITS: FilesLimits = {
   search: FILE_SEARCH_LIMIT,
   matchChars: FILE_MATCH_CHARS,
   scanFiles: 5_000,
+  scanBytes: 64 * 1024 * 1024,
   depth: 20,
   folders: 5_000,
   folderScan: 20_000,
@@ -76,6 +84,7 @@ const GIT_MAX_BUFFER = 64 * 1024 * 1024
 // The same prefix git looks at to call a file binary.
 const BINARY_PROBE_BYTES = 8_000
 const SCAN_BATCH = 16
+const SCAN_BATCH_BYTES = 16 * 1024 * 1024
 const SKIPPED_DIRECTORIES: ReadonlySet<string> = new Set(['.git', 'node_modules'])
 const EMPTY_SEARCH: FileSearch = { matches: [], truncated: false }
 // Copies named after a taken name: `name copy.ext`, then `name copy 2.ext` and on.
@@ -97,6 +106,12 @@ export interface FilesServiceDeps {
   trash(paths: string[]): Promise<void>
   /** Replaces the default limits, for tests. */
   limits?: Partial<FilesLimits>
+  /** Overrides temp-file fchmod during atomic replacement, for tests. */
+  chmodHandle?(handle: FileHandle, mode: number): Promise<void>
+  /** Wraps the open FileHandle used during in-place writes, for tests. */
+  wrapInPlaceHandle?(handle: FileHandle): InPlaceHandle
+  /** Overrides macOS extended-attribute detection and migration during atomic replacement, for tests. */
+  macosExtendedAttributes?: MacosExtendedAttributesOps
 }
 
 function byCodeUnit(a: string, b: string): number {
@@ -260,24 +275,392 @@ function decode(bytes: Buffer): { text: string; editable: boolean } {
   }
 }
 
-const versionOf = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex')
+const versionOf = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
+
+// Prefix distinguishes stat+sample tokens for >limit files from raw SHA-256 content hashes.
+const OVERSIZE_VERSION_PREFIX = 'stat:'
+const OVERSIZE_SAMPLE_BYTES = 8 * 1024
+
+/** `FileContent` with a version token on `binary` and `too-large` results for conflict checks. */
+export type VersionedFileContent =
+  | Exclude<FileContent, { kind: 'binary' | 'too-large' }>
+  | (Extract<FileContent, { kind: 'binary' }> & { version: string })
+  | (Extract<FileContent, { kind: 'too-large' }> & { version: string })
 
 // Windows refuses to replace a file another program holds open; a write in place still works.
 const RENAME_REFUSED: ReadonlySet<string> = new Set(['EPERM', 'EACCES', 'EBUSY'])
+
+// Filesystems without POSIX mode support (e.g. WSL 9P shares, DrvFS without metadata, SMB/CIFS,
+// FAT/exFAT, and some FUSE mounts) reject fchmod on a freshly written temporary file.
+const CHMOD_UNSUPPORTED: ReadonlySet<string> = new Set([
+  'EPERM',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+  'EINVAL',
+  'ENOSYS',
+])
+
+/**
+ * Restores POSIX mode bits on an open temporary file handle where supported. Windows has no POSIX
+ * umask or permission bits and 9P/UNC redirectors reject fchmod, so it is skipped on win32; on
+ * POSIX, unsupported-filesystem errors are ignored while real I/O errors propagate.
+ */
+export async function preserveFileMode(
+  handle: { chmod(mode: number): Promise<void> },
+  mode: number,
+  platform: Platform,
+): Promise<void> {
+  if (platform === 'win32') return
+  const bits = mode & 0o7777
+  if (bits === 0) return
+  try {
+    await handle.chmod(bits)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? ''
+    if (!CHMOD_UNSUPPORTED.has(code)) throw error
+  }
+}
+
+// Attached automatically by the macOS 13+ kernel to newly created files and immutable from
+// user space, so its sole presence does not require seeding the replacement temp file from `real`.
+const KERNEL_MANAGED_MACOS_XATTRS: ReadonlySet<string> = new Set(['com.apple.provenance'])
+
+const MACOS_XATTR_TIMEOUT_MS = 30_000
+const MACOS_XATTR_MAX_BUFFER = 4 * 1024 * 1024
+
+// Error signatures emitted by `/usr/bin/xattr` on volumes without extended-attribute support
+// (e.g. NFSv3 or FUSE mounts).
+const XATTR_UNSUPPORTED_PATTERN =
+  /\b(?:ENOTSUP|EOPNOTSUPP|ENOSYS)\b|\[Errno (?:45|78)\]|Operation not supported|Function not implemented/i
+
+export type RunSystemCommand = (
+  file: string,
+  args: readonly string[],
+  options: { timeoutMs: number; maxBuffer: number; env: NodeJS.ProcessEnv },
+) => Promise<{ stdout: string; stderr: string }>
+
+export interface MacosExtendedAttributesOps {
+  /**
+   * Returns whether `sourcePath` has extended attributes (Finder tags, resource forks, Finder
+   * info, custom xattrs, etc.) that must be migrated onto the atomic replacement temp file.
+   */
+  hasExtendedAttributes(sourcePath: string): Promise<boolean>
+  /**
+   * Copies extended attributes from `sourcePath` onto the already-created `tempPath` without
+   * replacing `tempPath`'s inode. Throws if attributes cannot be preserved safely.
+   */
+  copyExtendedAttributes(sourcePath: string, tempPath: string): Promise<void>
+}
+
+function runSystemCommand(
+  file: string,
+  args: readonly string[],
+  options: { timeoutMs: number; maxBuffer: number; env: NodeJS.ProcessEnv },
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      args,
+      {
+        encoding: 'utf8',
+        timeout: options.timeoutMs,
+        maxBuffer: options.maxBuffer,
+        env: options.env,
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const err = error as ExecFileException & { stdout?: string; stderr?: string }
+          err.stdout = stdout
+          err.stderr = stderr
+          reject(err)
+          return
+        }
+        resolve({ stdout, stderr })
+      },
+    )
+  })
+}
+
+/**
+ * Parses `/usr/bin/xattr -s` output into attribute names that require migration onto a newly
+ * created replacement file, excluding kernel-managed `com.apple.provenance`.
+ */
+export function parsePreservableMacosXattrs(stdout: string): string[] {
+  return stdout
+    .split('\n')
+    .map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
+    .filter((line) => line !== '' && !KERNEL_MANAGED_MACOS_XATTRS.has(line))
+}
+
+function isXattrUnsupportedError(error: unknown): boolean {
+  const err = error as (NodeJS.ErrnoException & { stderr?: string }) | undefined
+  const code = typeof err?.code === 'string' ? err.code : ''
+  if (code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS') return true
+  const detail = `${err?.stderr ?? ''}\n${err?.message ?? ''}`
+  return XATTR_UNSUPPORTED_PATTERN.test(detail)
+}
+
+/**
+ * macOS extended-attribute preservation helpers backed by `/usr/bin/xattr` and `/bin/cp`.
+ * Using `/bin/cp -- src tmp` delegates to Apple's kernel-backed `fcopyfile(COPYFILE_XATTR)` so
+ * arbitrarily large binary resource forks, Finder tag plists, FinderInfo, compressed files, and
+ * kernel-protected attributes (such as `com.apple.macl`) are handled safely without `ARG_MAX`
+ * limits or shell interpolation.
+ */
+export function createMacosExtendedAttributesOps(
+  runCommand: RunSystemCommand = runSystemCommand,
+): MacosExtendedAttributesOps {
+  return {
+    async hasExtendedAttributes(sourcePath: string): Promise<boolean> {
+      try {
+        const { stdout, stderr } = await runCommand('/usr/bin/xattr', ['-s', '--', sourcePath], {
+          timeoutMs: MACOS_XATTR_TIMEOUT_MS,
+          maxBuffer: MACOS_XATTR_MAX_BUFFER,
+          env: { ...process.env, LC_ALL: 'C' },
+        })
+        if (stderr.trim() !== '') {
+          throw new Error(`Failed to inspect macOS extended attributes: ${stderr.trim()}`)
+        }
+        return parsePreservableMacosXattrs(stdout).length > 0
+      } catch (error) {
+        if (isXattrUnsupportedError(error)) return false
+        const detail =
+          (error as { stderr?: string } | undefined)?.stderr?.trim() ||
+          (error instanceof Error ? error.message : String(error))
+        throw new Error(
+          `Unable to inspect macOS extended attributes before replacing file: ${detail}`,
+          { cause: error },
+        )
+      }
+    },
+
+    async copyExtendedAttributes(sourcePath: string, tempPath: string): Promise<void> {
+      try {
+        const { stderr } = await runCommand('/bin/cp', ['--', sourcePath, tempPath], {
+          timeoutMs: MACOS_XATTR_TIMEOUT_MS,
+          maxBuffer: MACOS_XATTR_MAX_BUFFER,
+          env: { ...process.env, LC_ALL: 'C' },
+        })
+        if (stderr.trim() !== '') {
+          throw new Error(`macOS extended attributes copy reported a warning: ${stderr.trim()}`)
+        }
+      } catch (error) {
+        const detail =
+          (error as { stderr?: string } | undefined)?.stderr?.trim() ||
+          (error instanceof Error ? error.message : String(error))
+        throw new Error(
+          `Unable to preserve macOS extended attributes before replacing file: ${detail}`,
+          { cause: error },
+        )
+      }
+    },
+  }
+}
+
+const DEFAULT_MACOS_XATTR_OPS = createMacosExtendedAttributesOps()
 
 function isBinary(bytes: Buffer): boolean {
   return bytes.subarray(0, BINARY_PROBE_BYTES).includes(0)
 }
 
-export async function readBytes(handle: FileHandle, length: number): Promise<Buffer> {
+export interface InPlaceHandle {
+  stat(): Promise<Pick<Stats, 'size'>>
+  read(
+    buffer: Uint8Array,
+    offset: number,
+    length: number,
+    position: number,
+  ): Promise<{ bytesRead: number }>
+  write(
+    buffer: Uint8Array,
+    offset: number,
+    length: number,
+    position: number,
+  ): Promise<{ bytesWritten: number }>
+  truncate(len: number): Promise<void>
+  sync(): Promise<void>
+}
+
+interface InPlaceBackup {
+  bytes: Buffer
+  complete: boolean
+}
+
+const BACKUP_CHUNK_BYTES = 64 * 1024
+
+export async function readBytes(
+  handle: Pick<InPlaceHandle, 'read'>,
+  length: number,
+): Promise<Buffer> {
+  return readBytesAt(handle, 0, length)
+}
+
+async function readBytesAt(
+  handle: Pick<InPlaceHandle, 'read'>,
+  position: number,
+  length: number,
+): Promise<Buffer> {
   const buffer = Buffer.allocUnsafe(length)
   let filled = 0
   while (filled < length) {
-    const { bytesRead } = await handle.read(buffer, filled, length - filled, filled)
+    const { bytesRead } = await handle.read(buffer, filled, length - filled, position + filled)
     if (bytesRead === 0) break
     filled += bytesRead
   }
   return buffer.subarray(0, filled)
+}
+
+/**
+ * Computes a conflict-check token for a file larger than the read limit without loading it into
+ * memory: combines device, inode, byte size, nanosecond mtime, and bounded head/mid/tail samples.
+ */
+async function oversizeVersionFromHandle(handle: FileHandle, info: BigIntStats): Promise<string> {
+  const hash = createHash('sha256')
+  hash.update(
+    `${info.dev.toString()}:${info.ino.toString()}:${info.size.toString()}:${info.mtimeNs.toString()}\0`,
+  )
+  if (info.size <= BigInt(Number.MAX_SAFE_INTEGER)) {
+    const size = Number(info.size)
+    const sample = Math.min(OVERSIZE_SAMPLE_BYTES, size)
+    const head = sample > 0 ? await readBytesAt(handle, 0, sample) : Buffer.alloc(0)
+    const midStart = Math.max(0, Math.floor((size - sample) / 2))
+    const mid = midStart > 0 ? await readBytesAt(handle, midStart, sample) : Buffer.alloc(0)
+    const tailStart = Math.max(0, size - sample)
+    const tail =
+      tailStart > midStart ? await readBytesAt(handle, tailStart, sample) : Buffer.alloc(0)
+    for (const chunk of [head, mid, tail]) {
+      hash.update(`${chunk.byteLength}:`)
+      hash.update(chunk)
+      hash.update('\0')
+    }
+  }
+  return `${OVERSIZE_VERSION_PREFIX}${hash.digest('hex')}`
+}
+
+/** Writes all of `data` starting at `startOffset`, looping across short writes and failing on zero progress. */
+export async function writeAll(
+  handle: Pick<InPlaceHandle, 'write'>,
+  data: Uint8Array,
+  startOffset = 0,
+): Promise<void> {
+  if (!Number.isInteger(startOffset) || startOffset < 0) {
+    throw new RangeError(`Invalid write start offset: ${startOffset}`)
+  }
+  let written = 0
+  while (written < data.byteLength) {
+    const remaining = data.byteLength - written
+    const { bytesWritten } = await handle.write(data, written, remaining, startOffset + written)
+    if (!Number.isInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > remaining) {
+      throw new Error(
+        bytesWritten === 0
+          ? `Short write made no progress at offset ${startOffset + written} (${remaining} bytes remaining)`
+          : `Invalid bytesWritten (${bytesWritten}) at offset ${startOffset + written} (${remaining} bytes remaining)`,
+      )
+    }
+    written += bytesWritten
+  }
+}
+
+/**
+ * Captures the original bytes before an in-place overwrite, bounded by `maxBackupBytes`.
+ * When the existing file exceeds the cap, captures only the prefix that `writeAll` will overwrite
+ * so mid-write failures remain recoverable without unbounded memory use.
+ */
+async function readInPlaceBackup(
+  handle: Pick<InPlaceHandle, 'stat' | 'read'>,
+  writeLength: number,
+  maxBackupBytes: number,
+): Promise<InPlaceBackup> {
+  const before = await handle.stat()
+  if (before.size <= maxBackupBytes) {
+    const cap = maxBackupBytes + 1
+    const firstLength = Math.min(before.size + 1, cap)
+    const first = await readBytes(handle, firstLength)
+    if (first.byteLength <= before.size) {
+      return { bytes: first, complete: true }
+    }
+    if (first.byteLength >= cap) {
+      return { bytes: first.subarray(0, Math.min(writeLength, first.byteLength)), complete: false }
+    }
+    const chunks: Buffer[] = [first]
+    let total = first.byteLength
+    while (total < cap) {
+      const want = Math.min(BACKUP_CHUNK_BYTES, cap - total)
+      const chunk = Buffer.allocUnsafe(want)
+      const { bytesRead } = await handle.read(chunk, 0, want, total)
+      if (bytesRead === 0) break
+      chunks.push(chunk.subarray(0, bytesRead))
+      total += bytesRead
+    }
+    const combined = Buffer.concat(chunks, total)
+    if (total <= maxBackupBytes) {
+      return { bytes: combined, complete: true }
+    }
+    return { bytes: combined.subarray(0, Math.min(writeLength, total)), complete: false }
+  }
+  const prefixLength = Math.min(writeLength, before.size)
+  const bytes = prefixLength === 0 ? Buffer.alloc(0) : await readBytes(handle, prefixLength)
+  return { bytes, complete: prefixLength > 0 && bytes.byteLength < prefixLength }
+}
+
+async function rollbackInPlace(
+  handle: Pick<InPlaceHandle, 'stat' | 'write' | 'truncate' | 'sync'>,
+  backup: InPlaceBackup,
+): Promise<void> {
+  try {
+    let needsFinalTruncate = backup.complete
+    if (backup.complete) {
+      const current = await handle.stat().catch(() => null)
+      if (current !== null) {
+        needsFinalTruncate = false
+        if (current.size > backup.bytes.byteLength) {
+          // Trim excess growth first so recovery has room even after ENOSPC.
+          await handle.truncate(backup.bytes.byteLength).catch(() => {
+            needsFinalTruncate = true
+          })
+        }
+      }
+    }
+    await writeAll(handle, backup.bytes, 0)
+    if (needsFinalTruncate) {
+      await handle.truncate(backup.bytes.byteLength)
+    }
+  } finally {
+    await handle.sync().catch(() => {})
+  }
+}
+
+/**
+ * Overwrites an already-open file handle in place without pre-truncating: snapshots original bytes,
+ * writes the full payload, trims any old tail only after all bytes land, syncs, verifies the synced
+ * size on disk, and rolls back on failure without masking the original error.
+ */
+export async function writeHandleInPlace(
+  handle: InPlaceHandle,
+  bytes: Uint8Array,
+  maxBackupBytes: number,
+): Promise<FileWritten> {
+  const backup = await readInPlaceBackup(handle, bytes.byteLength, maxBackupBytes)
+  let truncated = false
+  try {
+    await writeAll(handle, bytes, 0)
+    await handle.truncate(bytes.byteLength)
+    truncated = true
+    await handle.sync()
+    const synced = await handle.stat()
+    if (synced.size !== bytes.byteLength) {
+      throw new Error(
+        `In-place write size mismatch: expected ${bytes.byteLength} bytes, got ${synced.size}`,
+      )
+    }
+    return { version: versionOf(bytes), size: synced.size }
+  } catch (error) {
+    if (backup.complete || !truncated) {
+      await rollbackInPlace(handle, backup).catch(() => {})
+    }
+    throw error
+  }
 }
 
 /** Writes `bytes` to a new file at `at`, which fails when anything is there, a link included. */
@@ -293,17 +676,8 @@ async function writeNew(at: string, bytes: Uint8Array): Promise<void> {
   await handle.close()
 }
 
-/** A line as a match shows it: without its line end and cut to `chars` characters. */
-function cutLine(line: string, chars: number): string {
-  const text = line.endsWith('\r') ? line.slice(0, -1) : line
-  if (text.length <= chars) return text
-  // Do not leave half of a surrogate pair at the cut.
-  const end = /[\uD800-\uDBFF]/.test(text[chars - 1] ?? '') ? chars - 1 : chars
-  return text.slice(0, end)
-}
-
 /** Parses `git grep -z -n` output: `path NUL line NUL text LF`, in that order. */
-function parseGrep(output: string, limit: number, chars: number): FileSearch {
+function parseGrep(output: string, query: string, limit: number, chars: number): FileSearch {
   const matches: FileMatch[] = []
   let at = 0
   while (at < output.length) {
@@ -318,7 +692,7 @@ function parseGrep(output: string, limit: number, chars: number): FileSearch {
     matches.push({
       path: output.slice(at, pathEnd),
       line: Number(output.slice(pathEnd + 1, lineEnd)),
-      text: cutLine(output.slice(lineEnd + 1, textEnd), chars),
+      text: formatFileMatchPreview(output.slice(lineEnd + 1, textEnd), query, chars),
     })
     at = textEnd + 1
   }
@@ -353,6 +727,18 @@ export type UploadSource = { bytes: ArrayBuffer } | { path: string }
 
 /** Makes a new entry at a path where nothing may be, and leaves nothing there when it fails. */
 type MakeAt = (at: string) => Promise<void>
+
+type PreparedScanFile =
+  | { kind: 'skip' }
+  | { kind: 'oversized' }
+  | {
+      kind: 'read'
+      relative: string
+      real: string
+      size: number
+      limit: number
+      probedNonBinary: boolean
+    }
 
 class KeyLock {
   private readonly tails = new Map<string, Promise<void>>()
@@ -790,19 +1176,19 @@ export class FilesService {
    * bytes say so; `asText` reads
    * it as any other file. A paired `device` gets media described instead of granted.
    */
-  read(root: string, relativePath: string, asText?: boolean): Promise<FileContent>
+  read(root: string, relativePath: string, asText?: boolean): Promise<VersionedFileContent>
   read(
     root: string,
     relativePath: string,
     asText: boolean | undefined,
     device: boolean,
-  ): Promise<FileContent | DeviceFileContent>
+  ): Promise<VersionedFileContent | DeviceFileContent>
   async read(
     root: string,
     relativePath: string,
     asText = false,
     device = false,
-  ): Promise<FileContent | DeviceFileContent> {
+  ): Promise<VersionedFileContent | DeviceFileContent> {
     const relative = this.normalize(relativePath)
     const real = await this.resolveInside(root, relative)
     const info = await this.fileStat(real, relative)
@@ -813,30 +1199,132 @@ export class FilesService {
       const grant = await this.deps.media(real, info)
       if (grant) return { kind: 'media', path: relative, grant }
     }
-    return this.content(real, relative, info)
+    return this.content(real, relative)
   }
 
   /**
    * The regular file at `real`, a real path the caller has allowed, read as `read` reads a file
    * named as no media, under the name `shown`.
    */
-  async readAllowed(real: string, shown: string): Promise<FileContent> {
-    return this.content(real, shown, await this.fileStat(real, shown))
+  async readAllowed(real: string, shown: string): Promise<VersionedFileContent> {
+    await this.fileStat(real, shown)
+    return this.content(real, shown)
   }
 
   private readLimit(shown: string): number {
     return fileReadLimit(shown, this.limits.read, this.limits.htmlRead)
   }
 
-  private async content(real: string, shown: string, info: Stats): Promise<FileContent> {
-    const { size } = info
+  private async content(real: string, shown: string): Promise<VersionedFileContent> {
     const limit = this.readLimit(shown)
-    if (size > limit) {
-      return { kind: 'too-large', path: shown, size, limit }
+    let handle: FileHandle
+    try {
+      handle = await open(real, 'r')
+    } catch (error) {
+      throw this.fsError(error, shown)
     }
-    const bytes = await this.readFile(real, size)
-    if (isBinary(bytes)) return { kind: 'binary', path: shown, size }
-    return { kind: 'text', path: shown, size, ...decode(bytes), version: versionOf(bytes) }
+    try {
+      const current = await handle.stat({ bigint: true })
+      if (!current.isFile()) {
+        throw invalidParams(
+          t('files.notFile', { path: shown }),
+          current.isDirectory() ? { reason: 'is_directory' } : undefined,
+        )
+      }
+      const size = Number(current.size)
+      if (size > limit) {
+        const version = await oversizeVersionFromHandle(handle, current)
+        return { kind: 'too-large', path: shown, size, limit, version }
+      }
+      let bytes = await readBytes(handle, size)
+      // Re-check for growth during the read so we never hash a truncated prefix.
+      const probe = Buffer.allocUnsafe(1)
+      const { bytesRead } = await handle.read(probe, 0, 1, bytes.byteLength)
+      if (bytesRead > 0) {
+        const grown = await handle.stat({ bigint: true })
+        const grownSize = Number(grown.size)
+        if (grownSize > limit) {
+          const version = await oversizeVersionFromHandle(handle, grown)
+          return { kind: 'too-large', path: shown, size: grownSize, limit, version }
+        }
+        const rest = await readBytesAt(handle, bytes.byteLength, grownSize - bytes.byteLength)
+        bytes = Buffer.concat([bytes, rest])
+      }
+      if (isBinary(bytes)) {
+        return { kind: 'binary', path: shown, size: bytes.byteLength, version: versionOf(bytes) }
+      }
+      return {
+        kind: 'text',
+        path: shown,
+        size: bytes.byteLength,
+        ...decode(bytes),
+        version: versionOf(bytes),
+      }
+    } catch (error) {
+      if (error instanceof HostError) throw error
+      throw this.fsError(error, shown)
+    } finally {
+      await handle.close()
+    }
+  }
+
+  private async matchesVersion(
+    real: string,
+    relative: string,
+    expectedVersion: string,
+    limit: number,
+  ): Promise<boolean> {
+    let handle: FileHandle
+    try {
+      handle = await open(real, 'r')
+    } catch (error) {
+      throw this.fsError(error, relative)
+    }
+    try {
+      const info = await handle.stat({ bigint: true })
+      if (!info.isFile()) return false
+      const size = Number(info.size)
+      if (size > limit) {
+        if (!expectedVersion.startsWith(OVERSIZE_VERSION_PREFIX)) return false
+        return (await oversizeVersionFromHandle(handle, info)) === expectedVersion
+      }
+      if (expectedVersion.startsWith(OVERSIZE_VERSION_PREFIX)) return false
+      const bytes = await readBytes(handle, size)
+      const probe = Buffer.allocUnsafe(1)
+      const { bytesRead } = await handle.read(probe, 0, 1, bytes.byteLength)
+      if (bytesRead > 0) return false
+      return versionOf(bytes) === expectedVersion
+    } catch (error) {
+      if (error instanceof HostError) throw error
+      throw this.fsError(error, relative)
+    } finally {
+      await handle.close()
+    }
+  }
+
+  /**
+   * Checks whether `relativePath` exists strictly inside `root` as a regular file or folder.
+   * Returns `null` when missing; rejects invalid paths and symlinks escaping `root`.
+   */
+  async stat(root: string, relativePath: string): Promise<ProjectPathStat | null> {
+    const relative = this.normalize(relativePath)
+    let real: string
+    try {
+      real = await this.resolveInside(root, relative)
+    } catch (error) {
+      if (error instanceof HostError && error.code === 'not_found') return null
+      throw error
+    }
+    let info: Stats
+    try {
+      info = await stat(real)
+    } catch (error) {
+      if (isGone(error)) return null
+      throw this.fsError(error, relative)
+    }
+    if (info.isFile()) return { kind: 'file', path: relative }
+    if (info.isDirectory()) return { kind: 'folder', path: relative }
+    return null
   }
 
   /**
@@ -892,15 +1380,13 @@ export class FilesService {
         if (this.lockKey(currentReal) !== key) return null
         const info = await this.fileStat(currentReal, relative)
         if (version !== null) {
-          const current = info.size > limit ? null : await this.readFile(currentReal, info.size)
-          if (current === null || versionOf(current) !== version) {
+          if (!(await this.matchesVersion(currentReal, relative, version, limit))) {
             throw new HostError('conflict', t('files.changedSinceRead', { path: relative }))
           }
         }
         // A rename would leave the other names of a hard-linked file with the old text.
-        if (info.nlink > 1) await this.writeInPlace(currentReal, bytes)
-        else await this.replace(currentReal, bytes, info.mode)
-        return { version: versionOf(bytes), size: bytes.length }
+        if (info.nlink > 1) return this.writeInPlace(currentReal, bytes, limit)
+        return this.replace(currentReal, bytes, info.mode, limit)
       })
       if (written !== null) return written
     }
@@ -928,13 +1414,24 @@ export class FilesService {
     const source = this.editable(from)
     const target = this.editable(to)
     if (source === target) return
+    const top = await this.realRoot(root)
     const real = await this.entry(root, source)
     const info = await this.entryStat(real, source)
-    if (info.isDirectory() && target.startsWith(`${source}/`)) {
-      throw invalidParams(t('files.moveIntoItself', { path: source }))
+    let realDir: string | null = null
+    if (info.isDirectory()) {
+      if (target.startsWith(`${source}/`)) {
+        throw invalidParams(t('files.moveIntoItself', { path: source }))
+      }
+      realDir = await realpath(real).catch((error: unknown) => {
+        throw this.fsError(error, source)
+      })
+      if (!this.within(top, realDir)) {
+        throw invalidParams(t('files.outsideProject', { path: source }))
+      }
     }
+    await this.precheckParentFolders(top, folderOf(target), realDir, source)
     const parent = await this.makeFolders(root, folderOf(target))
-    if (info.isDirectory() && this.within(real, parent)) {
+    if (realDir !== null && this.within(realDir, parent)) {
       throw invalidParams(t('files.moveIntoItself', { path: source }))
     }
     const destination = this.paths.join(parent, nameOf(target))
@@ -957,31 +1454,266 @@ export class FilesService {
   }
 
   /**
+   * Moves each of `relativePaths` into `folder` ('' for the project's own), keeping each entry's
+   * name. Links are moved themselves, never what they point to. Entries already directly inside
+   * `folder` are left in place and omitted from the result. All sources and destinations are
+   * validated before any filesystem mutation so an invalid batch target leaves zero partial moves.
+   */
+  async move(root: string, relativePaths: string[], folder: string): Promise<string[]> {
+    const into = this.normalizeFolder(folder)
+    if (into.split('/').includes('.git')) throw invalidParams(t('files.insideGit', { path: into }))
+    const top = await this.realRoot(root)
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const initialParent = await this.folder(root, into)
+      const parentLock = this.lockKey(initialParent)
+      const lockKeys = [parentLock]
+      for (const relativePath of relativePaths) {
+        const source = this.editable(relativePath)
+        const real = await this.entry(root, source)
+        lockKeys.push(
+          this.lockKey(real),
+          this.lockKey(this.paths.join(initialParent, nameOf(source))),
+        )
+      }
+      const lockKeySet = new Set(lockKeys)
+
+      const result = await this.locks.run(lockKeys, async () => {
+        const parent = await this.folder(root, into)
+        if (this.lockKey(parent) !== parentLock) return null
+        const parentKey = pathKey(parent, this.deps.platform)
+
+        // Pass 1: validate every source (syntax, confinement, existence, self/descendant containment).
+        const validated: Array<{
+          source: string
+          real: string
+          sourceParent: string
+          destination: string
+          target: string
+          isDirectory: boolean
+          realDir: string | null
+          noOp: boolean
+        }> = []
+
+        for (const relativePath of relativePaths) {
+          const source = this.editable(relativePath)
+          const real = await this.entry(root, source)
+          const info = await this.entryStat(real, source)
+          const isDirectory = info.isDirectory()
+          const name = nameOf(source)
+          const target = into === '' ? name : `${into}/${name}`
+          const destination = this.paths.join(parent, name)
+          if (!lockKeySet.has(this.lockKey(real)) || !lockKeySet.has(this.lockKey(destination))) {
+            return null
+          }
+          let realDir: string | null = null
+          if (isDirectory) {
+            realDir = await realpath(real).catch((error: unknown) => {
+              throw this.fsError(error, source)
+            })
+            if (!this.within(top, realDir)) {
+              throw invalidParams(t('files.outsideProject', { path: source }))
+            }
+            if (target.startsWith(`${source}/`) || this.within(realDir, parent)) {
+              throw invalidParams(t('files.moveIntoItself', { path: source }))
+            }
+          }
+          const sourceParent = this.paths.dirname(real)
+          const noOp = pathKey(sourceParent, this.deps.platform) === parentKey
+          validated.push({
+            source,
+            real,
+            sourceParent,
+            destination,
+            target,
+            isDirectory,
+            realDir,
+            noOp,
+          })
+        }
+
+        // Pass 2: check overlapping sources, destination conflicts, and POSIX permissions.
+        const seenSources = new Set<string>()
+        const seenDestinations = new Set<string>()
+        const movedDirs: string[] = []
+        const plan: typeof validated = []
+        for (const item of validated) {
+          if (item.noOp) continue
+          const sourceKey = this.lockKey(item.real)
+          if (seenSources.has(sourceKey)) continue
+          seenSources.add(sourceKey)
+
+          if (movedDirs.some((dir) => this.within(dir, item.real))) {
+            throw invalidParams(t('files.moveIntoItself', { path: item.source }))
+          }
+
+          const destinationKey = this.lockKey(item.destination)
+          if (seenDestinations.has(destinationKey)) {
+            throw new HostError('conflict', t('files.alreadyExists', { path: item.target }))
+          }
+          seenDestinations.add(destinationKey)
+
+          const there = await lstat(item.destination).catch((error: unknown) => {
+            if (isGone(error)) return null
+            throw this.fsError(error, item.target)
+          })
+          if (there !== null) {
+            throw new HostError('conflict', t('files.alreadyExists', { path: item.target }))
+          }
+
+          if (item.isDirectory && item.realDir !== null) movedDirs.push(item.realDir)
+          plan.push(item)
+        }
+
+        if (plan.length === 0) return []
+
+        if (this.deps.platform !== 'win32') {
+          await access(parent, constants.W_OK | constants.X_OK).catch((error: unknown) => {
+            throw this.fsError(error, into || root)
+          })
+          const checkedParents = new Set<string>()
+          for (const item of plan) {
+            const srcParentKey = this.lockKey(item.sourceParent)
+            if (!checkedParents.has(srcParentKey)) {
+              checkedParents.add(srcParentKey)
+              await access(item.sourceParent, constants.W_OK | constants.X_OK).catch(
+                (error: unknown) => {
+                  throw this.fsError(error, folderOf(item.source) || root)
+                },
+              )
+            }
+            if (item.isDirectory) {
+              await access(item.real, constants.W_OK | constants.X_OK).catch((error: unknown) => {
+                throw this.fsError(error, item.source)
+              })
+            }
+          }
+        }
+
+        // Pass 3: execute renames and roll back in reverse order on unexpected I/O failure.
+        const moved: Array<{ from: string; to: string; target: string }> = []
+        try {
+          for (const item of plan) {
+            await rename(item.real, item.destination)
+            moved.push({ from: item.real, to: item.destination, target: item.target })
+          }
+        } catch (error) {
+          for (let i = moved.length - 1; i >= 0; i--) {
+            const done = moved[i]!
+            await rename(done.to, done.from).catch(() => {})
+          }
+          throw error
+        }
+        return moved.map((m) => m.target)
+      })
+      if (result !== null) return result
+    }
+    throw new HostError('conflict', t('files.changedSinceRead', { path: into || '.' }))
+  }
+
+  /**
    * Copies each of `relativePaths` into `folder` ('' for the project's own), naming a copy whose
-   * name is taken there `name copy.ext`. Links are copied as links. The copies' paths, in order.
+   * name is taken there `name copy.ext`. Links are copied as links. All sources and destinations
+   * are validated before any filesystem mutation so an invalid batch target leaves zero partial
+   * copies on disk.
    */
   async copy(root: string, relativePaths: string[], folder: string): Promise<string[]> {
     const into = this.normalizeFolder(folder)
     if (into.split('/').includes('.git')) throw invalidParams(t('files.insideGit', { path: into }))
-    const parent = await this.folder(root, into)
-    const copies: string[] = []
-    for (const relativePath of relativePaths) {
-      const source = this.editable(relativePath)
-      const real = await this.entry(root, source)
-      const info = await this.entryStat(real, source)
-      if (info.isDirectory() && this.within(real, parent)) {
-        throw invalidParams(t('files.copyIntoItself', { path: source }))
-      }
-      const name = await this.freeName(parent, nameOf(source), info.isDirectory())
-      await cp(real, this.paths.join(parent, name), {
-        recursive: true,
-        errorOnExist: true,
-        force: false,
-        verbatimSymlinks: true,
+    const top = await this.realRoot(root)
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const initialParent = await this.folder(root, into)
+      const parentLock = this.lockKey(initialParent)
+      const result = await this.locks.run([parentLock], async () => {
+        const parent = await this.folder(root, into)
+        if (this.lockKey(parent) !== parentLock) return null
+
+        // Pass 1: validate every source before allocating names or mutating the filesystem.
+        const sources: Array<{ source: string; real: string; isDirectory: boolean }> = []
+        for (const relativePath of relativePaths) {
+          const source = this.editable(relativePath)
+          const real = await this.entry(root, source)
+          const info = await this.entryStat(real, source)
+          const isDirectory = info.isDirectory()
+          const isLink = info.isSymbolicLink()
+          if (!isDirectory && !isLink && !info.isFile()) {
+            throw invalidParams(t('files.notFileOrFolder', { path: source }))
+          }
+          if (isDirectory) {
+            const realDir = await realpath(real).catch((error: unknown) => {
+              throw this.fsError(error, source)
+            })
+            if (!this.within(top, realDir)) {
+              throw invalidParams(t('files.outsideProject', { path: source }))
+            }
+            if (this.within(realDir, parent)) {
+              throw invalidParams(t('files.copyIntoItself', { path: source }))
+            }
+          }
+          if (isLink) {
+            await readlink(real).catch((error: unknown) => {
+              throw this.fsError(error, source)
+            })
+          } else if (this.deps.platform !== 'win32') {
+            const mode = isDirectory ? constants.R_OK | constants.X_OK : constants.R_OK
+            await access(real, mode).catch((error: unknown) => {
+              throw this.fsError(error, source)
+            })
+          }
+          sources.push({ source, real, isDirectory })
+        }
+
+        if (sources.length === 0) return []
+
+        if (this.deps.platform !== 'win32') {
+          await access(parent, constants.W_OK | constants.X_OK).catch((error: unknown) => {
+            throw this.fsError(error, into || root)
+          })
+        }
+
+        // Pass 2: reserve free destination names for the entire batch before writing anything.
+        const reserved = new Set<string>()
+        const plan: Array<{ real: string; name: string }> = []
+        for (const item of sources) {
+          const name = await this.freeName(parent, nameOf(item.source), item.isDirectory, reserved)
+          plan.push({ real: item.real, name })
+        }
+
+        // Pass 3: execute copies and roll back newly created targets on unexpected I/O failure.
+        const copies: string[] = []
+        const created: string[] = []
+        try {
+          for (const item of plan) {
+            const dest = this.paths.join(parent, item.name)
+            try {
+              await cp(item.real, dest, {
+                recursive: true,
+                errorOnExist: true,
+                force: false,
+                verbatimSymlinks: true,
+              })
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException | undefined)?.code
+              if (code !== 'EEXIST' && code !== 'ERR_FS_CP_EEXIST') {
+                await this.removeCreated(dest)
+              }
+              throw error
+            }
+            created.push(dest)
+            copies.push(into === '' ? item.name : `${into}/${item.name}`)
+          }
+        } catch (error) {
+          for (let i = created.length - 1; i >= 0; i--) {
+            await this.removeCreated(created[i]!)
+          }
+          throw error
+        }
+        return copies
       })
-      copies.push(into === '' ? name : `${into}/${name}`)
+      if (result !== null) return result
     }
-    return copies
+    throw new HostError('conflict', t('files.changedSinceRead', { path: into || '.' }))
   }
 
   /**
@@ -1207,7 +1939,7 @@ export class FilesService {
     ])
     if (result.failure === 'max-buffer') {
       return {
-        ...parseGrep(result.stdout, this.limits.search, this.limits.matchChars),
+        ...parseGrep(result.stdout, query, this.limits.search, this.limits.matchChars),
         truncated: true,
       }
     }
@@ -1215,7 +1947,7 @@ export class FilesService {
     if (result.failure === null && result.code === 1) return EMPTY_SEARCH
     const output = gitOutput('git grep', result)
     if (output === null) return this.scan(root, query)
-    return parseGrep(output, this.limits.search, this.limits.matchChars)
+    return parseGrep(output, query, this.limits.search, this.limits.matchChars)
   }
 
   private git(root: string, args: string[]): Promise<ExecResult> {
@@ -1460,45 +2192,157 @@ export class FilesService {
 
   /** Search for a project that git cannot answer for: reads the walk's files one by one. */
   private async scan(root: string, query: string): Promise<FileSearch> {
-    const { paths, truncated: partial } = await this.walk(root, this.limits.scanFiles)
+    const { paths, truncated: walkTruncated } = await this.walk(root, this.limits.scanFiles)
     const needle = query.toLowerCase()
     const matches: FileMatch[] = []
+    let truncated = walkTruncated
+    let remainingBytes = this.limits.scanBytes
+
     for (let from = 0; from < paths.length; from += SCAN_BATCH) {
-      const batch = await Promise.all(
-        paths.slice(from, from + SCAN_BATCH).map((file) => this.scanFile(root, file, needle)),
+      if (remainingBytes <= 0 && truncated) break
+      const candidates = await Promise.all(
+        paths.slice(from, from + SCAN_BATCH).map((file) => this.prepareScanFile(root, file)),
       )
-      for (const found of batch) {
-        for (const match of found) {
-          if (matches.length >= this.limits.search) return { matches, truncated: true }
-          matches.push(match)
+
+      const toScan: Array<Extract<PreparedScanFile, { kind: 'read' }>> = []
+      for (const candidate of candidates) {
+        if (candidate.kind === 'skip') continue
+        if (candidate.kind === 'oversized') {
+          truncated = true
+          if (remainingBytes <= 0) break
+          continue
+        }
+        if (candidate.size > remainingBytes) {
+          if (!truncated) {
+            if (candidate.probedNonBinary) {
+              truncated = true
+            } else {
+              const binary = await this.isBinaryFile(candidate.real, candidate.size).catch(
+                () => true,
+              )
+              if (!binary) truncated = true
+            }
+          }
+          if (remainingBytes <= 0 && truncated) break
+          continue
+        }
+        remainingBytes -= candidate.size
+        toScan.push(candidate)
+      }
+
+      // Bound concurrent in-flight file bytes so multi-megabyte HTML files do not all allocate at once.
+      let cursor = 0
+      while (cursor < toScan.length) {
+        const chunk: Array<Extract<PreparedScanFile, { kind: 'read' }>> = []
+        let chunkBytes = 0
+        while (cursor < toScan.length) {
+          const item = toScan[cursor]!
+          if (chunk.length > 0 && chunkBytes + item.size > SCAN_BATCH_BYTES) break
+          chunk.push(item)
+          chunkBytes += item.size
+          cursor++
+        }
+        const maxMatches = Math.max(1, this.limits.search - matches.length + 1)
+        const results = await Promise.all(
+          chunk.map((item) => this.scanPreparedFile(item, query, needle, maxMatches)),
+        )
+        for (const result of results) {
+          if (result.skipped) truncated = true
+          for (const match of result.matches) {
+            if (matches.length >= this.limits.search) return { matches, truncated: true }
+            matches.push(match)
+          }
+          if (matches.length >= this.limits.search && truncated) {
+            return { matches, truncated: true }
+          }
         }
       }
     }
-    return { matches, truncated: partial }
+    return { matches, truncated }
   }
 
-  /** Up to one more match than the search limit, so the caller can tell it was exceeded. */
-  private async scanFile(root: string, relative: string, needle: string): Promise<FileMatch[]> {
-    let bytes: Buffer
+  private async isBinaryFile(real: string, size: number): Promise<boolean> {
+    const handle = await open(real, 'r')
+    try {
+      const probe = await readBytes(handle, Math.min(size, BINARY_PROBE_BYTES))
+      return isBinary(probe)
+    } finally {
+      await handle.close()
+    }
+  }
+
+  /**
+   * Resolves a walk entry for non-git scanning, aligning per-file byte limits with `readLimit`
+   * (1 MiB default, 10 MB for HTML) and probing only the binary prefix for oversized or large files.
+   */
+  private async prepareScanFile(root: string, relative: string): Promise<PreparedScanFile> {
     try {
       const real = await this.resolveInside(root, relative)
       const info = await stat(real)
-      if (!info.isFile() || info.size > this.limits.read) return []
-      bytes = await this.readFile(real, info.size)
+      if (!info.isFile() || info.size === 0) return { kind: 'skip' }
+      const limit = this.readLimit(relative)
+      if (info.size > limit) {
+        const binary = await this.isBinaryFile(real, info.size)
+        return binary ? { kind: 'skip' } : { kind: 'oversized' }
+      }
+      if (info.size > BINARY_PROBE_BYTES) {
+        const binary = await this.isBinaryFile(real, info.size)
+        if (binary) return { kind: 'skip' }
+        return { kind: 'read', relative, real, size: info.size, limit, probedNonBinary: true }
+      }
+      return { kind: 'read', relative, real, size: info.size, limit, probedNonBinary: false }
     } catch {
       // Like grep, skip what cannot be read: it vanished, or it points out of the project.
-      return []
+      return { kind: 'skip' }
     }
-    if (isBinary(bytes)) return []
+  }
+
+  /** Up to `maxMatches` matches from one prepared file, or `skipped` if it grew past its limit. */
+  private async scanPreparedFile(
+    item: Extract<PreparedScanFile, { kind: 'read' }>,
+    query: string,
+    needle: string,
+    maxMatches: number,
+  ): Promise<{ matches: FileMatch[]; skipped: boolean }> {
+    let bytes: Buffer
+    try {
+      const handle = await open(item.real, 'r')
+      try {
+        const info = await handle.stat()
+        if (!info.isFile() || info.size === 0) return { matches: [], skipped: false }
+        if (info.size > item.limit) {
+          const probe = await readBytes(handle, Math.min(info.size, BINARY_PROBE_BYTES))
+          return { matches: [], skipped: !isBinary(probe) }
+        }
+        bytes = await readBytes(handle, info.size)
+      } finally {
+        await handle.close()
+      }
+    } catch {
+      // Like grep, skip what cannot be read: it vanished, or it points out of the project.
+      return { matches: [], skipped: false }
+    }
+    if (isBinary(bytes)) return { matches: [], skipped: false }
     const found: FileMatch[] = []
-    const lines = bytes.toString('utf8').split('\n')
-    for (let index = 0; index < lines.length; index++) {
-      const line = lines[index]!
-      if (!line.toLowerCase().includes(needle)) continue
-      found.push({ path: relative, line: index + 1, text: cutLine(line, this.limits.matchChars) })
-      if (found.length > this.limits.search) break
+    const text = bytes.toString('utf8')
+    let start = 0
+    let lineNumber = 1
+    while (start <= text.length) {
+      const end = text.indexOf('\n', start)
+      const line = end < 0 ? text.slice(start) : text.slice(start, end)
+      if (line.length > 0 && line.toLowerCase().includes(needle)) {
+        found.push({
+          path: item.relative,
+          line: lineNumber,
+          text: formatFileMatchPreview(line, query, this.limits.matchChars),
+        })
+        if (found.length >= maxMatches) break
+      }
+      if (end < 0) break
+      start = end + 1
+      lineNumber++
     }
-    return found
+    return { matches: found, skipped: false }
   }
 
   /** The path as `/`-separated segments, or `invalid_params` when it could leave the project. */
@@ -1570,6 +2414,61 @@ export class FilesService {
     }
   }
 
+  /**
+   * Verifies any already-existing prefix of `relative` before `makeFolders` creates missing
+   * directories, preventing `rename` from creating nested folders inside `forbiddenDir` via symlinks.
+   */
+  private async precheckParentFolders(
+    top: string,
+    relative: string,
+    forbiddenDir: string | null,
+    forbiddenSource: string,
+  ): Promise<void> {
+    let current = top
+    for (const segment of relative === '' ? [] : relative.split('/')) {
+      const next = this.paths.join(current, segment)
+      let resolved: string
+      try {
+        resolved = await realpath(next)
+      } catch (error) {
+        if (isGone(error)) return
+        throw error
+      }
+      if (!this.within(top, resolved)) {
+        throw invalidParams(t('files.outsideProject', { path: relative }))
+      }
+      if (!(await stat(resolved)).isDirectory()) {
+        throw invalidParams(t('files.notFolder', { path: relative }))
+      }
+      if (forbiddenDir !== null && this.within(forbiddenDir, resolved)) {
+        throw invalidParams(t('files.moveIntoItself', { path: forbiddenSource }))
+      }
+      current = resolved
+    }
+  }
+
+  /** Removes a path created during an aborted copy, relaxing copied read-only directories on POSIX. */
+  private async removeCreated(target: string): Promise<void> {
+    try {
+      await rm(target, { recursive: true, force: true })
+    } catch {
+      if (this.deps.platform === 'win32') return
+      await this.makeWritableTree(target).catch(() => {})
+      await rm(target, { recursive: true, force: true }).catch(() => {})
+    }
+  }
+
+  private async makeWritableTree(target: string): Promise<void> {
+    const info = await lstat(target)
+    if (!info.isDirectory()) return
+    await chmod(target, (info.mode & 0o7777) | 0o700).catch(() => {})
+    for (const entry of await readdir(target, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        await this.makeWritableTree(this.paths.join(target, entry.name)).catch(() => {})
+      }
+    }
+  }
+
   /** The real path of `relative`, a folder of the project, making the folders that are missing. */
   private async makeFolders(root: string, relative: string): Promise<string> {
     const top = await this.realRoot(root)
@@ -1591,14 +2490,25 @@ export class FilesService {
     return real
   }
 
-  /** `name`, or the first of its copy names that nothing in `folder` has. */
-  private async freeName(folder: string, name: string, isFolder: boolean): Promise<string> {
+  /** `name`, or the first of its copy names that nothing in `folder` has (and not in `reserved`). */
+  private async freeName(
+    folder: string,
+    name: string,
+    isFolder: boolean,
+    reserved?: Set<string>,
+  ): Promise<string> {
     for (let n = 0; n <= COPY_NAMES; n++) {
       const candidate = n === 0 ? name : copyName(name, n, isFolder)
+      const full = this.paths.join(folder, candidate)
+      const key = this.lockKey(full)
+      if (reserved?.has(key)) continue
       try {
-        await lstat(this.paths.join(folder, candidate))
+        await lstat(full)
       } catch (error) {
-        if (isGone(error)) return candidate
+        if (isGone(error)) {
+          reserved?.add(key)
+          return candidate
+        }
         throw error
       }
     }
@@ -1662,20 +2572,59 @@ export class FilesService {
     }
   }
 
+  private macosXattrs(): MacosExtendedAttributesOps | null {
+    if (this.deps.platform !== 'darwin') return null
+    if (this.deps.macosExtendedAttributes) return this.deps.macosExtendedAttributes
+    return process.platform === 'darwin' ? DEFAULT_MACOS_XATTR_OPS : null
+  }
+
   /** Writes beside the file and renames over it, so a crash leaves one whole file or the other. */
-  private async replace(real: string, bytes: Buffer, mode: number): Promise<void> {
+  private async replace(
+    real: string,
+    bytes: Buffer,
+    mode: number,
+    maxBackupBytes: number,
+  ): Promise<FileWritten> {
     const temp = this.paths.join(
       this.paths.dirname(real),
       `.${this.paths.basename(real)}.${randomBytes(4).toString('hex')}.kettu-tmp`,
     )
-    const handle = await open(temp, 'wx', mode & 0o7777)
+    const fileMode = mode & 0o7777
+    const xattrOps = this.macosXattrs()
+    const preserveXattrs = xattrOps !== null && (await xattrOps.hasExtendedAttributes(real))
+    // When seeding macOS extended attributes onto the temporary file, keep it owner-writable even
+    // if the source is read-only (e.g. 0o444); `preserveFileMode` restores `fileMode` before sync.
+    const openMode = preserveXattrs ? (fileMode || 0o666) | 0o600 : fileMode || 0o666
+    const handle = await open(temp, 'wx', openMode)
     try {
-      await handle.writeFile(bytes)
+      if (preserveXattrs && xattrOps) {
+        if (((await handle.stat()).mode & 0o600) !== 0o600) {
+          await preserveFileMode(handle, openMode, this.deps.platform)
+        }
+        await xattrOps.copyExtendedAttributes(real, temp)
+        const [handleInfo, tempInfo] = await Promise.all([handle.stat(), lstat(temp)])
+        if (
+          !tempInfo.isFile() ||
+          tempInfo.ino !== handleInfo.ino ||
+          tempInfo.dev !== handleInfo.dev
+        ) {
+          throw new Error(
+            `Temporary file identity changed while preserving extended attributes: ${temp}`,
+          )
+        }
+        await handle.truncate(0)
+        await writeAll(handle, bytes, 0)
+      } else {
+        await handle.writeFile(bytes)
+      }
       // The mode given to open is reduced by the umask.
-      await handle.chmod(mode & 0o7777)
+      const chmodTarget = this.deps.chmodHandle
+        ? { chmod: (nextMode: number) => this.deps.chmodHandle!(handle, nextMode) }
+        : handle
+      await preserveFileMode(chmodTarget, fileMode, this.deps.platform)
       await handle.sync()
     } catch (error) {
-      await handle.close()
+      await handle.close().catch(() => {})
       await unlink(temp).catch(() => {})
       throw error
     }
@@ -1686,19 +2635,29 @@ export class FilesService {
       await unlink(temp).catch(() => {})
       const code = (error as NodeJS.ErrnoException | undefined)?.code ?? ''
       if (this.deps.platform !== 'win32' || !RENAME_REFUSED.has(code)) throw error
-      await this.writeInPlace(real, bytes)
+      return this.writeInPlace(real, bytes, maxBackupBytes)
     }
+    return { version: versionOf(bytes), size: bytes.length }
   }
 
-  private async writeInPlace(real: string, bytes: Buffer): Promise<void> {
-    const handle = await open(real, 'r+')
+  private async writeInPlace(
+    real: string,
+    bytes: Buffer,
+    maxBackupBytes: number,
+  ): Promise<FileWritten> {
+    const rawHandle = await open(real, 'r+')
+    const handle: InPlaceHandle = this.deps.wrapInPlaceHandle
+      ? this.deps.wrapInPlaceHandle(rawHandle)
+      : rawHandle
+    let written: FileWritten
     try {
-      await handle.truncate(0)
-      await handle.write(bytes, 0, bytes.length, 0)
-      await handle.sync()
-    } finally {
-      await handle.close()
+      written = await writeHandleInPlace(handle, bytes, maxBackupBytes)
+    } catch (error) {
+      await rawHandle.close().catch(() => {})
+      throw error
     }
+    await rawHandle.close()
+    return written
   }
 
   private fsError(error: unknown, subject: string): Error {

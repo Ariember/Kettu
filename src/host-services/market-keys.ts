@@ -861,7 +861,7 @@ export class MarketKeys {
     await this.run(async () => {
       if (options?.requireEncryption && !this.canSyncEncrypted())
         throw new MarketKeysError('unavailable', 'Encrypted storage unavailable')
-      if (this.readOnly) return
+      if (this.readOnly) throw new MarketKeysError('unavailable', readOnlyText(this.readOnly))
       const keys: Keys = new Map(Array.from(this.contents.keys, ([k, v]) => [k, new Map(v)]))
       const oauth = new Map(this.contents.oauth)
       const agentEnv: Keys = new Map(

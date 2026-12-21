@@ -130,6 +130,16 @@ export const STEP_OUTPUTS = ['note', 'document'] as const
 /** Expected output artifact type for a workflow step (`format: 2`). */
 export type StepOutput = (typeof STEP_OUTPUTS)[number]
 
+/**
+ * Optional step-level permission ceiling declared in workflow YAML (`options.permission`).
+ * Intentionally excludes `'full-access'`: workflow files may narrow a step below the task
+ * permission policy, never widen or escalate privileges.
+ */
+export const STEP_PERMISSION_CAPS = ['read-only', 'ask', 'accept-edits', 'auto'] as const
+export type StepPermissionCap = (typeof STEP_PERMISSION_CAPS)[number]
+export const MAX_STEP_ALLOWED_PATHS = 20
+export const STEP_ALLOWED_PATH_CHARS = 260
+
 /** Optional input widget configuration for a `mode: 'input'` step. */
 export interface StepInputConfig {
   placeholder?: string
@@ -211,6 +221,10 @@ export interface WorkflowStep {
   host?: string
   /** Optional project path or name on the target host (used only with `host`). */
   project?: string
+  /** Optional step-level permission ceiling (`options.permission` in v2); narrows only, never widens. */
+  permission?: StepPermissionCap
+  /** Optional relative file/folder allowlist (`options.allowed_paths` in v2) constraining edits. */
+  allowedPaths?: string[]
 }
 
 /** A workflow's text, step names, prefixes and outcome names in another language. */
@@ -439,6 +453,8 @@ export interface WorkflowPlanPrefs {
 }
 
 export interface WorkflowPlanParams {
+  /** Optional client token so an abandoned or superseded planning request can be cancelled. */
+  planId?: string
   prompt: string
   currentYaml?: string
   history?: WorkflowPlanHistoryItem[]
@@ -610,6 +626,7 @@ export type BlockedReason =
   | { kind: 'picking'; roundId: string } // waits for that round's agent to pick
   | { kind: 'host_offline'; host: string; hostId: string | null } // 目标远端主机当前离线
   | { kind: 'host_unknown'; host: string } // 目标远端主机未找到或未配对
+  | { kind: 'project_unknown'; host: string; project: string } // Explicit remote project did not match on target host
   | { kind: 'pool_unavailable'; empty: boolean; issues: PoolCandidateDiagnostic[] }
   | {
       kind: 'pool_conflict'
@@ -972,6 +989,8 @@ export interface SessionTaskRef {
   roundId: string
   /** 1-based position of this step in the workflow. */
   stepIndex?: number
+  /** Step display name (distinct from `stepPrefix` when a custom prefix is set). */
+  stepName?: string
   /** Immutable system node prefix (e.g. "02 Design"); never overwritten by models. */
   stepPrefix?: string
   /** 1-based round number for this step. */
@@ -1011,13 +1030,31 @@ export interface CheckLine<C extends string> {
   detail: string | null
 }
 
+/** Waiting branch details when one or more next steps did not start yet. */
+export interface CheckNextWait {
+  steps: string[]
+  /** Why the step(s) did not start yet when blocked or paused (omitted for plain branch joins). */
+  reason?: string
+  /** Whether user intervention is required before the waiting step(s) can start. */
+  needsUser?: boolean
+}
+
 /** What happens after an accepted report or pick, for the card's last line. */
 export type CheckNext =
   | { kind: 'review' } // the person reviews what it handed in
   | { kind: 'pick'; steps: string[] } // it picks who does these
   | { kind: 'start'; steps: string[] }
-  | { kind: 'wait'; steps: string[] } // these wait for other branches
+  | ({ kind: 'wait' } & CheckNextWait) // these wait for other branches, a circuit breaker, or a blocker
   | { kind: 'person'; steps: string[] }
+  | {
+      kind: 'mixed'
+      /** Parallel targets that started (queued for execution), when any. */
+      started?: string[]
+      /** Parallel targets waiting for a join, circuit breaker, or blocker, when any. */
+      waiting?: CheckNextWait
+      /** Parallel targets waiting for user input (`by: you`), when any. */
+      person?: string[]
+    } // parallel split where targets ended in different states
   | { kind: 'end'; end: TaskEnd }
   | { kind: 'retry' } // refused: fix and report or pick again
   | { kind: 'stop' } // refused permanently (step closed or task ended): do not retry report_step
@@ -1294,12 +1331,65 @@ export function isStepOutput(value: unknown): value is StepOutput {
   return typeof value === 'string' && (STEP_OUTPUTS as readonly string[]).includes(value)
 }
 
+export function isStepPermissionCap(value: unknown): value is StepPermissionCap {
+  return typeof value === 'string' && (STEP_PERMISSION_CAPS as readonly string[]).includes(value)
+}
+
+/** Maps a step-level permission cap to the corresponding cross-harness workflow permission tier. */
+export function stepPermissionCapMode(cap: StepPermissionCap): WorkflowPermissionMode {
+  return cap === 'read-only' ? 'ask' : cap
+}
+
+/**
+ * Validates and normalizes one relative file/folder entry for a workflow step's `allowed_paths`.
+ * Rejects non-strings, empty or overly long entries, NUL/line breaks, absolute roots, and `..`.
+ */
+export function normalizeStepAllowedPath(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const raw = value.trim()
+  if (
+    !raw ||
+    raw.length > STEP_ALLOWED_PATH_CHARS ||
+    raw.includes('\0') ||
+    /[\r\n\u2028\u2029]/u.test(raw) ||
+    raw.startsWith('/') ||
+    raw.startsWith('\\') ||
+    raw.startsWith('~') ||
+    /^[A-Za-z]:/.test(raw)
+  ) {
+    return null
+  }
+  const normalized = raw.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  const segments = normalized.split('/').filter((segment) => segment.length > 0 && segment !== '.')
+  if (segments.length === 0 || segments.some((segment) => segment === '..')) {
+    return null
+  }
+  return normalized.endsWith('/') ? `${segments.join('/')}/` : segments.join('/')
+}
+
+/**
+ * Normalizes and deduplicates a persisted `allowed_paths` list, dropping invalid entries.
+ * Returns undefined when no valid relative paths remain.
+ */
+export function parseStepAllowedPaths(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: string[] = []
+  for (const item of value.slice(0, MAX_STEP_ALLOWED_PATHS)) {
+    const clean = normalizeStepAllowedPath(item)
+    if (clean && !out.includes(clean)) out.push(clean)
+  }
+  return out.length > 0 ? out : undefined
+}
+
+const STEP_INPUT_ATTACHMENT_ID = /^[A-Za-z0-9_-]{1,128}$/
+
 export function isStepInputAttachment(value: unknown): value is StepInputAttachment {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const item = value as Record<string, unknown>
   if (item.kind !== 'image' && item.kind !== 'file') return false
   if (
     typeof item.name !== 'string' ||
+    item.name.includes('\0') ||
     item.name.trim().length === 0 ||
     item.name.length > STEP_INPUT_ATTACHMENT_NAME_CHARS
   ) {
@@ -1308,6 +1398,7 @@ export function isStepInputAttachment(value: unknown): value is StepInputAttachm
   if (
     item.path !== undefined &&
     (typeof item.path !== 'string' ||
+      item.path.includes('\0') ||
       item.path.trim().length === 0 ||
       item.path.length > STEP_INPUT_ATTACHMENT_PATH_CHARS)
   ) {
@@ -1315,7 +1406,9 @@ export function isStepInputAttachment(value: unknown): value is StepInputAttachm
   }
   if (
     item.mimeType !== undefined &&
-    (typeof item.mimeType !== 'string' || item.mimeType.length > 120)
+    (typeof item.mimeType !== 'string' ||
+      item.mimeType.includes('\0') ||
+      item.mimeType.length > 120)
   ) {
     return false
   }
@@ -1329,9 +1422,7 @@ export function isStepInputAttachment(value: unknown): value is StepInputAttachm
   }
   if (
     item.attachmentId !== undefined &&
-    (typeof item.attachmentId !== 'string' ||
-      item.attachmentId.trim().length === 0 ||
-      item.attachmentId.length > 128)
+    (typeof item.attachmentId !== 'string' || !STEP_INPUT_ATTACHMENT_ID.test(item.attachmentId))
   ) {
     return false
   }

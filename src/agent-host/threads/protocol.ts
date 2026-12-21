@@ -9,7 +9,14 @@ import type { RoutineCall } from '../routines/calls'
 import type { TaskCall } from '../workflow/model'
 import type { AutoFixCall } from '../autofix/calls'
 import type { ThreadEntry } from '@shared/thread'
-import type { ImageMode, PositionedEntry, StoredSession, ThreadHead, ThreadWrite } from './model'
+import type {
+  ImageMode,
+  PageWindowOptions,
+  PositionedEntry,
+  StoredSession,
+  ThreadHead,
+  ThreadWrite,
+} from './model'
 import type { StoredOrigin } from './origins'
 
 /**
@@ -20,6 +27,10 @@ export interface ThreadWorkerData {
   file: string
   contentDir: string | null
   reader?: boolean
+  /** Defer initial search index reconcile until `setSearchExcluded` delivers the exclusion set. */
+  deferSearchIndex?: boolean
+  /** Initial session IDs excluded from the search index (e.g. archived `bot_work` sessions). */
+  excludedSearchSessions?: string[]
 }
 
 /**
@@ -55,6 +66,15 @@ export type ThreadRequest =
       sessionId: string
       before: number | null
       from: number | null
+      images?: ImageMode
+      digest?: boolean
+    }
+  | {
+      id: number
+      op: 'pageWindow'
+      sessionId: string
+      before: number
+      options: PageWindowOptions
       images?: ImageMode
       digest?: boolean
     }
@@ -100,7 +120,11 @@ export type ThreadRequest =
   | { id: number; op: 'task'; call: TaskCall }
   | { id: number; op: 'autofix'; call: AutoFixCall }
   | { id: number; op: 'closeSearchReader' }
-  | { id: number; op: 'rebuildSearchIndex' }
+  | { id: number; op: 'setSearchExcluded'; sessionIds: string[] }
+  | { id: number; op: 'excludeSearchSessions'; sessionIds: string[] }
+  | { id: number; op: 'includeSearchSessions'; sessionIds: string[] }
+  | { id: number; op: 'rebuildSearchIndex'; excludedSessionIds?: string[] }
+  | { id: number; op: 'reclaimSpace' }
   | { id: number; op: 'close' }
 
 /** 大线程 `load` 响应的分片原始 UTF-8 JSON 数组载荷，经 Transferable 零拷贝回传后在宿主侧逐片解析。 */

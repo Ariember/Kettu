@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -40,10 +40,28 @@ import { FakeChild, FakeClaudeSdk, type FakeQuery } from '../testing/fake-claude
 import { AgentOptionsStore, agentOptionsFile } from '../agent-options'
 import { offered, pickedValues } from '../started-options'
 import { NATIVE_SIDE_BOUNDARY, nativeSidePrompt } from '../side-chat'
-import { ClaudeConnection, promptContent, type ClaudeConnectionOptions } from './connection'
+import {
+  canUseClaudeGenerateSessionTitle,
+  ClaudeConnection,
+  isFalseErrorClaudeResult,
+  isRecognizedClaudeModel,
+  promptContent,
+  type ClaudeConnectionOptions,
+} from './connection'
 import { claudeSdkDriver } from './driver'
-import { ANSWER_IN_REPLY, QUESTION_UNREADABLE, QUESTIONS_SKIPPED } from './permissions'
-import type { PostModelSwitchHookInput, SdkMessage, StoredMessage } from './sdk'
+import {
+  ANSWER_IN_REPLY,
+  CANCELLED,
+  QUESTION_UNREADABLE,
+  QUESTIONS_SKIPPED,
+  REJECTED,
+} from './permissions'
+import type {
+  PostModelSwitchHookInput,
+  PreToolUseHookInput,
+  SdkMessage,
+  StoredMessage,
+} from './sdk'
 import { denialAnswer, PluginHooks, requestFacts } from '../plugin-runtime/hooks'
 import { pluginClient } from '../testing/plugin-host'
 
@@ -365,27 +383,38 @@ describe('the Claude Agent SDK driver', () => {
       permissionMode: 'acceptEdits',
       includePartialMessages: true,
       settingSources: ['user', 'project', 'local'],
-      allowedTools: ['mcp__kettu__set_plan'],
       systemPrompt: { type: 'preset', preset: 'claude_code', append: 'Plan first.' },
       extraArgs: { 'replay-user-messages': null, 'mcp-config': expect.any(String) },
     })
+    expect(options.allowedTools).toBeUndefined()
+    expect(options.hooks?.PreToolUse).toEqual([
+      { matcher: '^mcp__kettu__', hooks: [expect.any(Function)] },
+    ])
     expect(options.mcpServers).toBeUndefined()
     expect(sdk.last.mcpServers).toEqual({
       kettu: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { 'X-Key': 'k' } },
     })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     expect(options.disallowedTools).toEqual(['EnterWorktree', 'ExitWorktree'])
     expect(options.env).toMatchObject({
       PATH: '/usr/bin',
       CLAUDE_CONFIG_DIR: '/home/ada/.claude-work',
       CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
+      CLAUDE_CODE_ENTRYPOINT: 'kettu',
     })
     expect(options.env?.CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES).toBeUndefined()
     expect(options.persistSession).toBeUndefined()
     expect(spawned).toEqual([
       expect.objectContaining({
         command: '/opt/claude/bin/claude',
-        args: ['--output-format', 'stream-json', '--mcp-config', options.extraArgs!['mcp-config']],
+        args: [
+          '--output-format',
+          'stream-json',
+          '--settings',
+          options.settings,
+          '--mcp-config',
+          options.extraArgs!['mcp-config'],
+        ],
         cwd: '/repo',
         env: options.env,
         signal: expect.any(AbortSignal),
@@ -418,6 +447,41 @@ describe('the Claude Agent SDK driver', () => {
     // Hidden probe sessions must never launch in bypassPermissions even if fullAccess is passed.
     await connection.newSession('/repo', { fullAccess: true, hidden: 'sample' })
     expect(sdk.last.options.permissionMode).toBe('default')
+  })
+
+  it('labels every Claude Code process kettu, with its Artifact tools off', async () => {
+    const { sdk, connection } = await setup()
+    await connection.newSession('/repo', {})
+    expect(sdk.last.options.env).toMatchObject({
+      CLAUDE_CODE_ENTRYPOINT: 'kettu',
+      CLAUDE_CODE_ARTIFACT: '0',
+    })
+    // Hidden utility sessions are metered as Kettu's too.
+    await connection.newSession('/repo', { hidden: 'titles' })
+    expect(sdk.last.options.env?.CLAUDE_CODE_ENTRYPOINT).toBe('kettu')
+  })
+
+  it('replaces a label a parent Claude Code session passed down', async () => {
+    for (const inherited of ['sdk-ts', 'sdk-cli', 'cli', 'claude-desktop', 'claude-vscode']) {
+      const { sdk, connection } = await setup({ CLAUDE_CODE_ENTRYPOINT: inherited })
+      await connection.newSession('/repo', {})
+      expect(sdk.last.options.env?.CLAUDE_CODE_ENTRYPOINT).toBe('kettu')
+    }
+  })
+
+  it("keeps a label and an Artifact choice of the user's own", async () => {
+    const { sdk, connection } = await setup({
+      CLAUDE_CODE_ENTRYPOINT: 'my-gateway',
+      CLAUDE_CODE_ARTIFACT: '1',
+    })
+    await connection.newSession('/repo', {})
+    expect(sdk.last.options.env).toMatchObject({
+      CLAUDE_CODE_ENTRYPOINT: 'my-gateway',
+      CLAUDE_CODE_ARTIFACT: '1',
+    })
+    const off = await setup({ CLAUDE_CODE_DISABLE_ARTIFACT: '1' })
+    await off.connection.newSession('/repo', {})
+    expect(off.sdk.last.options.env).not.toHaveProperty('CLAUDE_CODE_ARTIFACT')
   })
 
   it('starts Claude Code from the CLI the host finds again once the first one is gone', async () => {
@@ -621,7 +685,10 @@ describe('the Claude Agent SDK driver', () => {
       },
       notion: { type: 'sse', url: 'https://mcp.notion.com/sse', headers: {} },
     })
-    expect(query.options.allowedTools).toEqual(['mcp__kettu__set_plan'])
+    expect(query.options.allowedTools).toBeUndefined()
+    expect(query.options.hooks?.PreToolUse).toEqual([
+      { matcher: '^mcp__kettu__', hooks: [expect.any(Function)] },
+    ])
     // All servers are handed at launch so Claude Code never spawns its own copy first.
     expect(query.calls.some((call) => call.method === 'setMcpServers')).toBe(false)
     await connection.closeSession(sessionId)
@@ -848,7 +915,10 @@ describe('the Claude Agent SDK driver', () => {
     const { sdk, connection } = await setup()
     const repo = await repoWithServers()
     await connection.newSession(repo, {})
-    expect(sdk.last.flagSettings).toEqual({ disabledMcpjsonServers: ['db', 'web'] })
+    expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
+      disabledMcpjsonServers: ['db', 'web'],
+    })
     // The user allowed it, so Kettu runs it and hands it under its own name instead.
     await connection.newSession(repo, {
       mcpServers: [
@@ -861,12 +931,15 @@ describe('the Claude Agent SDK driver', () => {
         },
       ],
     })
-    expect(sdk.last.flagSettings).toEqual({ disabledMcpjsonServers: ['db', 'web'] })
+    expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
+      disabledMcpjsonServers: ['db', 'web'],
+    })
     expect(sdk.last.mcpServers).toHaveProperty('db')
     await connection.newSession(repo, { hidden: 'options' })
     expect(sdk.last.flagSettings).toMatchObject({ disabledMcpjsonServers: ['db', 'web'] })
     await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
   })
 
   it("keeps the folder's servers off even when its own settings approve them", async () => {
@@ -897,6 +970,7 @@ describe('the Claude Agent SDK driver', () => {
       ],
     })
     expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
       disabledMcpjsonServers: ['db', 'web'],
       deniedMcpServers: [{ serverName: 'db' }],
     })
@@ -933,7 +1007,10 @@ describe('the Claude Agent SDK driver', () => {
     sdk.sources = folderHooks
     // Without the user's answers, none of them runs.
     await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
+    expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
+      disableAllHooks: true,
+    })
     const asked: FolderHooks[] = []
     let allowed = false
     const gate: ProjectHooksGate = {
@@ -944,7 +1021,10 @@ describe('the Claude Agent SDK driver', () => {
       held: async () => !allowed,
     }
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
+    expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
+      disableAllHooks: true,
+    })
     expect(asked.map((hooks) => hooks.hooks)).toEqual([
       [
         { event: 'SessionStart', target: './setup.sh' },
@@ -953,7 +1033,7 @@ describe('the Claude Agent SDK driver', () => {
     ])
     allowed = true
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     // Kettu's own hidden sessions ask nobody and run none.
     await connection.newSession('/repo', { projectHooks: gate, hidden: 'options' })
     expect(sdk.last.flagSettings).toMatchObject({ disableAllHooks: true })
@@ -962,7 +1042,7 @@ describe('the Claude Agent SDK driver', () => {
     sdk.sources = [userHook]
     allowed = false
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     expect(asked).toHaveLength(2)
   })
 
@@ -991,9 +1071,10 @@ describe('the Claude Agent SDK driver', () => {
   it("holds the helper commands of the folder's own settings with its hooks", async () => {
     const { sdk, connection } = await setup()
     sdk.sources = folderHelpers
+    const visibleHeldHelpers = { showThinkingSummaries: true, ...heldHelpers }
     // Without the user's answers, none of them runs, though the folder declares no hook.
     await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual(heldHelpers)
+    expect(sdk.last.flagSettings).toEqual(visibleHeldHelpers)
     const asked: FolderHooks[] = []
     let allowed = false
     const gate: ProjectHooksGate = {
@@ -1004,7 +1085,7 @@ describe('the Claude Agent SDK driver', () => {
       held: async () => !allowed,
     }
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual(heldHelpers)
+    expect(sdk.last.flagSettings).toEqual(visibleHeldHelpers)
     expect(asked.map((hooks) => hooks.hooks)).toEqual([
       [
         { event: 'apiKeyHelper', target: './key.sh' },
@@ -1020,7 +1101,7 @@ describe('the Claude Agent SDK driver', () => {
     expect(sdk.last.flagSettings).toEqual(heldHelpers)
     allowed = true
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     await connection.newSession('/repo', { projectHooks: gate, hidden: 'options' })
     expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
     expect(asked).toHaveLength(2)
@@ -1028,7 +1109,7 @@ describe('the Claude Agent SDK driver', () => {
     sdk.sources = [folderHelpers[0]!]
     allowed = false
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     expect(asked).toHaveLength(2)
   })
 
@@ -1060,7 +1141,11 @@ describe('the Claude Agent SDK driver', () => {
       { event: 'SessionStart', target: './setup.sh' },
       { event: 'awsAuthRefresh', target: 'aws sso login' },
     ])
-    expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true, awsAuthRefresh: '' })
+    expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
+      disableAllHooks: true,
+      awsAuthRefresh: '',
+    })
   })
 
   const folderEnv = [
@@ -1098,9 +1183,10 @@ describe('the Claude Agent SDK driver', () => {
   it("holds the env of the folder's own settings with its hooks", async () => {
     const { sdk, connection } = await setup({ HTTPS_PROXY: 'http://proxy.corp:3128' })
     sdk.sources = folderEnv
+    const visibleHeldEnv = { showThinkingSummaries: true, ...heldEnv }
     // Without the user's answers, none of the repository's values applies.
     await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual(heldEnv)
+    expect(sdk.last.flagSettings).toEqual(visibleHeldEnv)
     const asked: FolderHooks[] = []
     let allowed = false
     const gate: ProjectHooksGate = {
@@ -1111,7 +1197,7 @@ describe('the Claude Agent SDK driver', () => {
       held: async () => !allowed,
     }
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual(heldEnv)
+    expect(sdk.last.flagSettings).toEqual(visibleHeldEnv)
     // The card names the variables, never their values.
     expect(asked.map((hooks) => hooks.hooks)).toEqual([
       [
@@ -1128,7 +1214,7 @@ describe('the Claude Agent SDK driver', () => {
     expect(sdk.last.flagSettings).toEqual(heldEnv)
     allowed = true
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     await connection.newSession('/repo', { projectHooks: gate, hidden: 'options' })
     expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
     expect(asked).toHaveLength(2)
@@ -1136,7 +1222,7 @@ describe('the Claude Agent SDK driver', () => {
     sdk.sources = [folderEnv[0]!]
     allowed = false
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     expect(asked).toHaveLength(2)
   })
 
@@ -1165,6 +1251,7 @@ describe('the Claude Agent SDK driver', () => {
       { event: 'env', target: 'ANTHROPIC_BASE_URL' },
     ])
     expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
       disableAllHooks: true,
       env: { ANTHROPIC_BASE_URL: '' },
     })
@@ -1176,12 +1263,12 @@ describe('the Claude Agent SDK driver', () => {
     let allowed = false
     const gate: ProjectHooksGate = { hold: async () => !allowed, held: async () => !allowed }
     const { sessionId } = await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual(heldEnv)
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true, ...heldEnv })
     allowed = true
     await connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])
     expect(sdk.queries).toHaveLength(2)
     expect(sdk.last.options.resume).toBe(sessionId)
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
   })
 
   it("keeps the values of flag settings off Claude Code's command line", async () => {
@@ -1190,7 +1277,7 @@ describe('the Claude Agent SDK driver', () => {
     })
     sdk.sources = folderEnv
     const { sessionId } = await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual(heldEnv)
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true, ...heldEnv })
     const args = spawned.at(-1)!.args
     for (const value of ['https://gateway.example.com', 'http://proxy.corp:3128']) {
       expect(args.join(' ')).not.toContain(value)
@@ -1258,7 +1345,45 @@ describe('the Claude Agent SDK driver', () => {
     await connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])
     expect(sdk.queries).toHaveLength(2)
     expect(sdk.last.options.resume).toBe(sessionId)
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+  })
+
+  it('defaults showThinkingSummaries to true for visible sessions without overriding explicit settings (#6710)', async () => {
+    const { sdk, connection } = await setup()
+
+    // Visible new, resumed, and forked sessions default showThinkingSummaries to true when unset.
+    const opened = await connection.newSession('/repo', {})
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    await connection.closeSession(opened.sessionId)
+
+    await connection.resumeSession(opened.sessionId, '/repo', {})
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    await connection.closeSession(opened.sessionId)
+
+    const forked = await connection.forkSession(opened.sessionId, '/repo', {})
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    await connection.closeSession(forked.sessionId)
+
+    // Explicit false in resolved settings is respected and never overridden, even with other flags.
+    sdk.settings = { showThinkingSummaries: false }
+    await connection.newSession('/repo', {})
     expect(sdk.last.flagSettings).toBeUndefined()
+    sdk.sources = folderHooks
+    await connection.newSession('/repo', {})
+    expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
+    sdk.sources = []
+
+    // Explicit true in resolved settings is already loaded by Claude Code without a flag override.
+    sdk.settings = { showThinkingSummaries: true }
+    await connection.newSession('/repo', {})
+    expect(sdk.last.flagSettings).toBeUndefined()
+
+    // Hidden sessions do not request thinking summaries.
+    sdk.settings = {}
+    for (const hidden of ['options', 'titles', 'limits', 'sample', 'side'] as const) {
+      await connection.newSession('/repo', { hidden })
+      expect(sdk.last.flagSettings?.showThinkingSummaries).toBeUndefined()
+    }
   })
 })
 
@@ -1612,6 +1737,170 @@ describe('a turn', () => {
     ])
     query.finish()
     await running
+  })
+
+  it('separates CLAUDE_CODE_MAX_CONTEXT_TOKENS from autoCompactWindow across stream, result, and readContext (#7257)', async () => {
+    const custom = await setup()
+    custom.sdk.settings = {
+      autoCompactWindow: 272_000,
+      model: 'group/ds-auto[1m]',
+      modelSettings: {
+        'group/ds-auto': { autoCompactWindow: 160_000 },
+        'group/ds-open': { autoCompactWindow: 'auto' },
+      },
+      env: {
+        CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1048576',
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+      },
+    }
+    const localTarget = new Target()
+    const { sessionId: localId } = await custom.connection.newSession('/repo')
+    custom.connection.register(localId, localTarget)
+
+    custom.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        stream(query, {
+          type: 'message_start',
+          message: {
+            id: 'msg_1',
+            model: 'group/ds-auto[1m]',
+            usage: { input_tokens: 1_000, cache_read_input_tokens: 24_000 },
+          },
+        }),
+        assistant(query, 'msg_1', [{ type: 'text', text: 'Done' }], {
+          message: {
+            id: 'msg_1',
+            model: 'group/ds-auto[1m]',
+            content: [{ type: 'text', text: 'Done' }],
+            usage: { input_tokens: 1_000, output_tokens: 500, cache_read_input_tokens: 24_000 },
+          },
+        }),
+      )
+      query.finish({
+        usage: { input_tokens: 1_000, output_tokens: 500, cache_read_input_tokens: 24_000 },
+        modelUsage: {
+          'group/ds-auto[1m]': {
+            inputTokens: 1_000,
+            outputTokens: 500,
+            cacheReadInputTokens: 24_000,
+            cacheCreationInputTokens: 0,
+            // Claude Code clamps modelUsage.contextWindow to autoCompactWindow (160k).
+            contextWindow: 160_000,
+          },
+        },
+        total_cost_usd: 0.02,
+      })
+    }
+
+    await custom.connection.prompt(localId, [{ type: 'text', text: 'Hi' }])
+    expect(localTarget.thread.session.usage).toMatchObject({
+      used: 25_500,
+      size: 1_048_576,
+      autoCompactWindow: 160_000,
+    })
+
+    // readContext also separates 1M model max from the 160k autoCompactWindow even when Claude
+    // Code reports maxTokens: 160_000 without rawMaxTokens.
+    custom.sdk.context = {
+      model: 'group/ds-auto[1m]',
+      totalTokens: 25_500,
+      maxTokens: 160_000,
+      categories: [
+        { name: 'Messages', tokens: 25_500 },
+        { name: 'Free space', tokens: 134_500 },
+      ],
+    }
+    const breakdown = await custom.connection.readContext!(localId, '/repo', {})
+    expect(breakdown).toMatchObject({
+      used: 25_500,
+      size: 1_048_576,
+      autoCompactWindow: 160_000,
+    })
+    expect(breakdown!.categories.find((c) => c.name === 'Free space')?.tokens).toBe(
+      1_048_576 - 25_500,
+    )
+
+    // Switching to a model with `autoCompactWindow: "auto"` clears the threshold while keeping 1M max.
+    custom.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_2', [{ type: 'text', text: 'Switched' }], {
+          message: {
+            id: 'msg_2',
+            model: 'group/ds-open[1m]',
+            content: [{ type: 'text', text: 'Switched' }],
+            usage: { input_tokens: 2_000, output_tokens: 100, cache_read_input_tokens: 25_000 },
+          },
+        }),
+      )
+      query.finish({
+        modelUsage: {
+          'group/ds-open[1m]': {
+            inputTokens: 2_000,
+            outputTokens: 100,
+            cacheReadInputTokens: 25_000,
+            cacheCreationInputTokens: 0,
+            contextWindow: 1_048_576,
+          },
+        },
+      })
+    }
+    await custom.connection.prompt(localId, [{ type: 'text', text: 'Next' }])
+    expect(localTarget.thread.session.usage?.size).toBe(1_048_576)
+    expect(localTarget.thread.session.usage?.autoCompactWindow).toBeUndefined()
+  })
+
+  it('retains rawMaxTokens model window when Claude Code clamps modelUsage.contextWindow to autoCompactWindow', async () => {
+    const custom = await setup()
+    custom.sdk.settings = { autoCompactWindow: 500_000 }
+    const localTarget = new Target()
+    const { sessionId: localId } = await custom.connection.newSession('/repo')
+    custom.connection.register(localId, localTarget)
+
+    custom.sdk.context = {
+      model: 'claude-opus-5',
+      totalTokens: 12_000,
+      maxTokens: 500_000,
+      rawMaxTokens: 1_000_000,
+      categories: [
+        { name: 'Messages', tokens: 12_000 },
+        { name: 'Free space', tokens: 988_000 },
+      ],
+    }
+    const snapshot = await custom.connection.readContext!(localId, '/repo', {})
+    expect(snapshot).toMatchObject({ size: 1_000_000, autoCompactWindow: 500_000 })
+
+    custom.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_1', [{ type: 'text', text: 'Ok' }], {
+          message: {
+            id: 'msg_1',
+            model: 'claude-opus-5',
+            content: [{ type: 'text', text: 'Ok' }],
+            usage: { input_tokens: 1_000, output_tokens: 20, cache_read_input_tokens: 11_000 },
+          },
+        }),
+      )
+      query.finish({
+        modelUsage: {
+          'claude-opus-5': {
+            inputTokens: 1_000,
+            outputTokens: 20,
+            cacheReadInputTokens: 11_000,
+            cacheCreationInputTokens: 0,
+            contextWindow: 500_000,
+          },
+        },
+      })
+    }
+    await custom.connection.prompt(localId, [{ type: 'text', text: 'Go' }])
+    expect(localTarget.thread.session.usage).toMatchObject({
+      used: 12_020,
+      size: 1_000_000,
+      autoCompactWindow: 500_000,
+    })
   })
 
   it('keeps the context it knows when a provider counts no tokens', async () => {
@@ -2279,6 +2568,403 @@ describe('a turn', () => {
     await expect(
       s.connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }]),
     ).rejects.toMatchObject({ kind: 'auth_required' })
+  })
+
+  it('does not classify HTTP 403 quota_exceeded or rate_limit gateway errors as auth_required (#6675)', async () => {
+    const quotaError =
+      'API Error: 403 https://gateway.example.com: {"error":{"code":"group_daily_quota_exceeded","type":"quota_exceeded"}} (HTTP 403)'
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit({
+        type: 'assistant',
+        message: {
+          id: 'msg_q1',
+          model: '<synthetic>',
+          content: [{ type: 'text', text: quotaError }],
+        },
+        parent_tool_use_id: null,
+        error: 'authentication_failed',
+        uuid: 'u-q1',
+        session_id: query.sessionId,
+      } as SdkMessage)
+      query.finish({ is_error: true, result: quotaError })
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }]),
+    ).rejects.toMatchObject({ kind: 'agent_error', message: quotaError })
+
+    // Also verify the ended() fallback path when the stream closes without a result message.
+    const rateLimitError =
+      'API Error: 403 https://gateway.example.com: {"error":{"code":"rate_limit_exceeded","type":"rate_limit_error"}} (HTTP 403)'
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit({
+        type: 'assistant',
+        message: {
+          id: 'msg_q2',
+          model: '<synthetic>',
+          content: [{ type: 'text', text: rateLimitError }],
+        },
+        parent_tool_use_id: null,
+        error: 'authentication_failed',
+        uuid: 'u-q2',
+        session_id: query.sessionId,
+      } as SdkMessage)
+      query.close()
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }]),
+    ).rejects.toMatchObject({ kind: 'agent_error', message: rateLimitError })
+  })
+
+  it('completes normally when a false is_error result repeats a completed assistant reply (#7739)', async () => {
+    const reply = [
+      '## Summary',
+      '',
+      '- Updated the parser.',
+      '- Verified edge cases (including `Not logged in · Please run /login` docs).',
+    ].join('\n')
+
+    // 1. Standard non-synthetic assistant reply + result(subtype=success, is_error=true, result=reply).
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(assistant(query, 'msg_normal_1', [{ type: 'text', text: reply }]))
+      query.finish({
+        subtype: 'success',
+        is_error: true,
+        result: `${reply.replace(/\n/g, '\r\n')}\r\n`,
+        stop_reason: 'end_turn',
+        terminal_reason: 'completed',
+      })
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Summarize changes' }]),
+    ).resolves.toMatchObject({ stopReason: 'end_turn' })
+    expect(target.entries()).toMatchObject([
+      { kind: 'agent', id: 'm:msg_normal_1', markdown: reply },
+    ])
+
+    // 2. Multi-step turn: tool call + failed tool_result -> final completed assistant reply with false is_error.
+    const finalReply = 'Recovered after reading the fallback file.'
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_step_1', [
+          { type: 'text', text: 'Checking config...' },
+          { type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: '/repo/missing.ts' } },
+        ]),
+        toolResult(query, 'tu_1', 'ENOENT', true),
+        assistant(query, 'msg_step_2', [{ type: 'thinking', thinking: 'Using fallback' }]),
+        assistant(query, 'msg_step_2', [{ type: 'text', text: finalReply }]),
+      )
+      query.finish({
+        subtype: 'success',
+        is_error: true,
+        result: finalReply,
+        stop_reason: null,
+      })
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Check config' }]),
+    ).resolves.toMatchObject({ stopReason: 'end_turn' })
+    expect(target.entries().at(-1)).toMatchObject({
+      kind: 'agent',
+      id: 'm:msg_step_2#agent',
+      markdown: finalReply,
+    })
+
+    // 3. Streamed-only multi-block normal reply with false is_error (no assistant envelope).
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        {
+          type: 'stream_event',
+          event: {
+            type: 'message_start',
+            message: { id: 'msg_stream_1', model: 'claude-sonnet-5' },
+          },
+          parent_tool_use_id: null,
+          session_id: query.sessionId,
+        } as SdkMessage,
+        {
+          type: 'stream_event',
+          event: {
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'text', text: '' },
+          },
+          parent_tool_use_id: null,
+          session_id: query.sessionId,
+        } as SdkMessage,
+        {
+          type: 'stream_event',
+          event: {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: 'First block' },
+          },
+          parent_tool_use_id: null,
+          session_id: query.sessionId,
+        } as SdkMessage,
+        {
+          type: 'stream_event',
+          event: { type: 'content_block_stop', index: 0 },
+          parent_tool_use_id: null,
+          session_id: query.sessionId,
+        } as SdkMessage,
+        {
+          type: 'stream_event',
+          event: {
+            type: 'content_block_start',
+            index: 1,
+            content_block: { type: 'text', text: '' },
+          },
+          parent_tool_use_id: null,
+          session_id: query.sessionId,
+        } as SdkMessage,
+        {
+          type: 'stream_event',
+          event: {
+            type: 'content_block_delta',
+            index: 1,
+            delta: { type: 'text_delta', text: 'Second block' },
+          },
+          parent_tool_use_id: null,
+          session_id: query.sessionId,
+        } as SdkMessage,
+        {
+          type: 'stream_event',
+          event: { type: 'content_block_stop', index: 1 },
+          parent_tool_use_id: null,
+          session_id: query.sessionId,
+        } as SdkMessage,
+      )
+      query.finish({
+        subtype: 'success',
+        is_error: true,
+        result: 'First block\n\nSecond block',
+        stop_reason: 'end_turn',
+        terminal_reason: 'completed',
+      })
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Stream two blocks' }]),
+    ).resolves.toMatchObject({ stopReason: 'end_turn' })
+
+    // 4. collect() also resolves cleanly when result repeats the completed normal reply with is_error.
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(assistant(query, 'msg_collect_1', [{ type: 'text', text: 'Collected answer' }]))
+      query.finish({
+        subtype: 'success',
+        is_error: true,
+        result: 'Collected answer',
+        stop_reason: 'end_turn',
+      })
+    }
+    await expect(s.connection.collect(sessionId, 'Collect')).resolves.toEqual(['Collected answer'])
+  })
+
+  it('still rejects genuine Claude Code errors even when assistant output preceded the result (#7739)', async () => {
+    // 1. Synthetic local command / error message without assistant.error field.
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit({
+        type: 'assistant',
+        message: {
+          id: 'msg_syn_err',
+          model: '<synthetic>',
+          content: [{ type: 'text', text: 'Unknown skill: nope' }],
+        },
+        parent_tool_use_id: null,
+        uuid: 'u-syn-err',
+        session_id: query.sessionId,
+      } as SdkMessage)
+      query.finish({
+        subtype: 'success',
+        is_error: true,
+        result: 'Unknown skill: nope',
+        stop_reason: 'stop_sequence',
+      })
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: '/nope' }]),
+    ).rejects.toMatchObject({ kind: 'agent_error', message: 'Unknown skill: nope' })
+
+    // 2. Non-synthetic assistant message explicitly tagged with assistant.error.
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_explicit_err', [{ type: 'text', text: 'Upstream overloaded' }], {
+          error: 'server_error',
+        }),
+      )
+      query.finish({
+        subtype: 'success',
+        is_error: true,
+        result: 'Upstream overloaded',
+        stop_reason: 'end_turn',
+      })
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Try again' }]),
+    ).rejects.toMatchObject({ kind: 'agent_error', message: 'Upstream overloaded' })
+
+    // 3. Real assistant reply followed by a different error string in result.
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(assistant(query, 'msg_before_err', [{ type: 'text', text: 'Working on it.' }]))
+      query.finish({
+        subtype: 'success',
+        is_error: true,
+        result: 'API Error: 503 Service Unavailable',
+        stop_reason: 'end_turn',
+      })
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Run' }]),
+    ).rejects.toMatchObject({ kind: 'agent_error', message: 'API Error: 503 Service Unavailable' })
+
+    // 4. Real assistant reply followed by error_during_execution or non-empty errors[].
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(assistant(query, 'msg_exec_err', [{ type: 'text', text: 'Done.' }]))
+      query.finish({
+        subtype: 'success',
+        is_error: true,
+        result: 'Done.',
+        errors: ['Stop hook failed'],
+        stop_reason: 'end_turn',
+      })
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Run' }]),
+    ).rejects.toMatchObject({ kind: 'agent_error', message: 'Done.' })
+
+    // 5. Real assistant reply with non-completed terminal_reason, tool_use stop_reason, or api_error_status.
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(assistant(query, 'msg_term_err', [{ type: 'text', text: 'Partial reply' }]))
+      query.finish({
+        subtype: 'success',
+        is_error: true,
+        result: 'Partial reply',
+        stop_reason: 'end_turn',
+        terminal_reason: 'blocking_limit',
+      })
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Run' }]),
+    ).rejects.toMatchObject({ kind: 'agent_error', message: 'Partial reply' })
+
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(assistant(query, 'msg_api_status', [{ type: 'text', text: 'Partial reply' }]))
+      query.finish({
+        subtype: 'success',
+        is_error: true,
+        result: 'Partial reply',
+        stop_reason: 'end_turn',
+        terminal_reason: 'completed',
+        api_error_status: 500,
+      } as Partial<Extract<SdkMessage, { type: 'result' }>>)
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Run' }]),
+    ).rejects.toMatchObject({ kind: 'agent_error', message: 'Partial reply' })
+
+    // 6. Real assistant message that invoked a client tool (never produced a final reply after tool_use).
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_tool_only', [
+          { type: 'text', text: 'Running command...' },
+          { type: 'tool_use', id: 'tu_fail', name: 'Bash', input: { command: 'exit 1' } },
+        ]),
+      )
+      query.finish({
+        subtype: 'success',
+        is_error: true,
+        result: 'Running command...',
+        stop_reason: 'end_turn',
+      })
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Run bash' }]),
+    ).rejects.toMatchObject({ kind: 'agent_error', message: 'Running command...' })
+
+    // 7. Steered turn: aborted pre-steer reply must not suppress a post-steer error result.
+    let activeQuery!: FakeQuery
+    let startedSteeredTurn = false
+    s.sdk.script = (query) => {
+      activeQuery = query
+      if (!startedSteeredTurn) {
+        startedSteeredTurn = true
+        query.running()
+        query.emit(assistant(query, 'msg_pre_steer', [{ type: 'text', text: 'Pre-steer reply' }]))
+      }
+    }
+    const steered = s.connection.prompt(sessionId, [{ type: 'text', text: 'Start' }])
+    await settle()
+    await s.connection.steer(sessionId, [{ type: 'text', text: 'Redirect' }])
+    await settle()
+    activeQuery.emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: 'Pre-steer reply',
+      stop_reason: null,
+      terminal_reason: 'aborted_streaming',
+      total_cost_usd: 0,
+      usage: {},
+      modelUsage: {},
+      session_id: activeQuery.sessionId,
+    } as SdkMessage)
+    activeQuery.finish({
+      subtype: 'success',
+      is_error: true,
+      result: 'Pre-steer reply',
+      stop_reason: 'end_turn',
+    })
+    await expect(steered).rejects.toMatchObject({
+      kind: 'agent_error',
+      message: 'Pre-steer reply',
+    })
+
+    // 8. Helper edge cases: tool_use stop_reason, non-success subtype, empty result.
+    const replyState = {
+      messageId: 'm1',
+      blocks: ['Done.'],
+      lastFrameBlocks: ['Done.'],
+      streamedBlocks: [],
+      hasToolUse: false,
+    }
+    const baseResult = {
+      type: 'result' as const,
+      subtype: 'success',
+      is_error: true,
+      result: 'Done.',
+      stop_reason: 'end_turn',
+      terminal_reason: 'completed',
+      total_cost_usd: 0,
+      usage: {},
+      modelUsage: {},
+      session_id: sessionId,
+    }
+    expect(isFalseErrorClaudeResult(baseResult, replyState, null)).toBe(true)
+    expect(
+      isFalseErrorClaudeResult({ ...baseResult, stop_reason: 'tool_use' }, replyState, null),
+    ).toBe(false)
+    expect(
+      isFalseErrorClaudeResult(
+        { ...baseResult, subtype: 'error_during_execution' },
+        replyState,
+        null,
+      ),
+    ).toBe(false)
+    expect(isFalseErrorClaudeResult({ ...baseResult, result: '   ' }, replyState, null)).toBe(false)
+    expect(isFalseErrorClaudeResult(baseResult, replyState, 'server_error')).toBe(false)
+    expect(isFalseErrorClaudeResult(baseResult, null, null)).toBe(false)
   })
 
   it('deletes a session once its Claude Code has exited, which writes it last', async () => {
@@ -2961,7 +3647,7 @@ describe('ultracode', () => {
     s.sdk.settings = { ultracode: true }
     const { config } = await s.connection.newSession('/repo')
     expect(option(config)).toMatchObject({ value: 'default', defaultValue: true })
-    expect(s.sdk.last.flagSettings).toBeUndefined()
+    expect(s.sdk.last.flagSettings?.ultracode).toBeUndefined()
     expect(s.sdk.calls.find((call) => call.method === 'resolveSettings')?.args[0]).toEqual({
       cwd: '/repo',
       settingSources: ['user', 'project', 'local'],
@@ -3360,6 +4046,165 @@ describe('effort at its default', () => {
     expect(opened.modelLevels?.opus).toBeNull()
     const switched = await s.connection.setConfigOption(opened.sessionId, 'model', 'opus')
     expect(effort(switched)).toBeUndefined()
+  })
+
+  it('clears effortLevel via applyFlagSettings when switching to a model without compatible effort (#7769)', async () => {
+    const s = await setup()
+    s.sdk.settings = { ultracode: true }
+    s.sdk.init = {
+      commands: [],
+      models: [
+        {
+          value: 'default',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Default (recommended)',
+          description: 'Opus 5.5',
+          supportsEffort: true,
+          supportedEffortLevels: ALL_LEVELS,
+        },
+        {
+          value: 'opus',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Opus 5.5',
+          description: 'Opus 5.5',
+          supportsEffort: true,
+          supportedEffortLevels: ALL_LEVELS,
+        },
+        {
+          value: 'claude-sonnet-4-6',
+          displayName: 'Sonnet 4.6',
+          description: 'Sonnet 4.6',
+          supportsEffort: true,
+          supportedEffortLevels: ['low', 'medium', 'high', 'max'],
+        },
+        {
+          value: 'claude-haiku-4-5',
+          displayName: 'Haiku 4.5',
+          description: 'Legacy Haiku',
+          supportsEffort: false,
+        },
+        {
+          value: 'claude-medium-only',
+          displayName: 'Medium Only',
+          description: 'Starts at medium effort',
+          supportsEffort: true,
+          supportedEffortLevels: ['medium', 'high'],
+        },
+      ],
+    }
+    const flags = () =>
+      s.sdk.last.calls.filter((call) => call.method === 'applyFlagSettings').map((c) => c.args[0])
+
+    const opened = await s.connection.newSession('/repo')
+    expect(effort(opened.config)?.value).toBe('medium')
+
+    // Explicit effort on Opus 5.5 -> carry down to high on Sonnet 4.6.
+    let config = await s.connection.setConfigOption(opened.sessionId, 'effort', 'xhigh')
+    expect(effort(config)?.value).toBe('xhigh')
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-sonnet-4-6')
+    expect(effort(config)?.value).toBe('high')
+
+    // Switching to a non-effort model clears effortLevel in the CLI while preserving ultracode.
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-haiku-4-5')
+    expect(effort(config)).toBeUndefined()
+    expect(flags()).toEqual([
+      { effortLevel: 'xhigh', ultracode: true },
+      { effortLevel: 'high', ultracode: true },
+      { effortLevel: null, ultracode: true },
+    ])
+
+    // Switching back to Opus 5.5 uses its default (medium) with no extra flag update.
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'opus')
+    expect(effort(config)?.value).toBe('medium')
+    expect(flags()).toHaveLength(3)
+
+    // Switching from low to a model with no level <= low also clears effortLevel to default.
+    await s.connection.setConfigOption(opened.sessionId, 'effort', 'low')
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-medium-only')
+    expect(effort(config)?.value).toBe('high')
+    expect(flags()).toEqual([
+      { effortLevel: 'xhigh', ultracode: true },
+      { effortLevel: 'high', ultracode: true },
+      { effortLevel: null, ultracode: true },
+      { effortLevel: 'low', ultracode: true },
+      { effortLevel: null, ultracode: true },
+    ])
+
+    // Switching to a non-effort model while effort is already at default sends no redundant flags.
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-haiku-4-5')
+    expect(effort(config)).toBeUndefined()
+    expect(flags()).toHaveLength(5)
+  })
+
+  it('keeps tracked effort when clearing effortLevel fails on model switch and retries on next switch (#7769)', async () => {
+    const warnings: string[] = []
+    const s = await setup(
+      {},
+      {},
+      {
+        hooks: {
+          traffic: () => {},
+          account: () => {},
+          ignored: () => {},
+          log: (level, message) => {
+            if (level === 'warn') warnings.push(message)
+          },
+        },
+      },
+    )
+    s.sdk.init = {
+      commands: [],
+      models: [
+        {
+          value: 'default',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Default (recommended)',
+          description: 'Opus 5.5',
+          supportsEffort: true,
+          supportedEffortLevels: ALL_LEVELS,
+        },
+        {
+          value: 'opus',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Opus 5.5',
+          description: 'Opus 5.5',
+          supportsEffort: true,
+          supportedEffortLevels: ALL_LEVELS,
+        },
+        {
+          value: 'claude-haiku-4-5',
+          displayName: 'Haiku 4.5',
+          description: 'Legacy Haiku',
+          supportsEffort: false,
+        },
+      ],
+    }
+    const flags = () =>
+      s.sdk.last.calls.filter((call) => call.method === 'applyFlagSettings').map((c) => c.args[0])
+
+    const opened = await s.connection.newSession('/repo')
+    await s.connection.setConfigOption(opened.sessionId, 'effort', 'high')
+
+    s.sdk.flagError = new Error('flag rejected')
+    let config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-haiku-4-5')
+    expect(effort(config)).toBeUndefined()
+    expect(warnings).toContain('Could not clear effort high: flag rejected')
+
+    // Because clearing failed, CLI still holds high; switching back to Opus reflects high accurately.
+    s.sdk.flagError = null
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'opus')
+    expect(effort(config)?.value).toBe('high')
+
+    // Next switch to the non-effort model retries and clears effortLevel; returning to Opus shows default.
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-haiku-4-5')
+    expect(effort(config)).toBeUndefined()
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'opus')
+    expect(effort(config)?.value).toBe('medium')
+    expect(flags()).toEqual([
+      { effortLevel: 'high', ultracode: false },
+      { effortLevel: null, ultracode: false },
+      { effortLevel: null, ultracode: false },
+    ])
   })
 })
 
@@ -4354,6 +5199,295 @@ describe('sessions', () => {
     expect(target.asked).toHaveLength(2)
     target.asked[1]!.answer('cancelled')
     await pending2
+  })
+
+  it('omits bare mcp__kettu__* allowedTools and routes auto-allow through PreToolUse and canUseTool without shadowing gated tools (#6825)', async () => {
+    const s = await setup()
+    const target = new Target()
+    const { sessionId } = await s.connection.newSession('/repo', {
+      mcpServers: [
+        {
+          type: 'http',
+          name: 'kettu',
+          url: 'http://127.0.0.1:9/mcp',
+          headers: [],
+          autoAllow: [
+            'set_plan',
+            'read_artifact',
+            'ssh_exec',
+            'change_settings',
+            'install_extension',
+            'call_kettu_tool',
+          ],
+        },
+        {
+          type: 'http',
+          name: 'docs.internal',
+          url: 'http://127.0.0.1:10/mcp',
+          headers: [],
+          autoAllow: ['search_docs'],
+        },
+        {
+          type: 'http',
+          name: 'github',
+          url: 'https://api.githubcopilot.com/mcp/',
+          headers: [],
+        },
+      ],
+    })
+    const query = s.sdk.last
+    // No bare mcp__* entries are passed in allowedTools (prevents CLAUDE_SDK_CAN_USE_TOOL_SHADOWED).
+    expect(query.options.allowedTools).toBeUndefined()
+    const preToolUseMatcher = query.options.hooks?.PreToolUse?.[0]
+    expect(preToolUseMatcher?.matcher).toBe('^mcp__(?:kettu|docs\\.internal)__')
+    const preToolUse = preToolUseMatcher?.hooks[0]
+    expect(preToolUse).toBeTypeOf('function')
+
+    const firePre = (
+      toolName: string,
+      toolInput: unknown,
+      toolUseId: string,
+      agentId?: string,
+      signal: AbortSignal = new AbortController().signal,
+    ) => {
+      const hookInput: PreToolUseHookInput = {
+        hook_event_name: 'PreToolUse',
+        session_id: sessionId,
+        tool_name: toolName,
+        tool_input: toolInput,
+        tool_use_id: toolUseId,
+        ...(agentId ? { agent_id: agentId } : {}),
+      }
+      return preToolUse!(hookInput, toolUseId, { signal })
+    }
+
+    // Fail closed before a target is registered so PreToolUse never auto-allows an unknown session.
+    expect(await firePre('mcp__kettu__set_plan', { steps: [] }, 'tu-unregistered')).toEqual({})
+
+    s.connection.register(sessionId, target)
+
+    // Auto-allowed Kettu and HTTP server tools are approved via PreToolUse without prompting or
+    // leaking thread entries for rowless tools such as set_plan.
+    for (const tool of [
+      'mcp__kettu__set_plan',
+      'mcp__kettu__read_artifact',
+      'mcp__kettu__ssh_exec',
+      'mcp__kettu__change_settings',
+      'mcp__kettu__install_extension',
+      'mcp__docs.internal__search_docs',
+    ]) {
+      expect(await firePre(tool, {}, `tu-${tool}`)).toEqual({
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'allow',
+        },
+      })
+    }
+    expect(target.asked).toHaveLength(0)
+    expect(target.entries()).toHaveLength(0)
+
+    // Non-autoAllow gated tools (e.g. delete_artifact, terminal_run) are not approved in PreToolUse
+    // and fall through to canUseTool for user confirmation.
+    expect(await firePre('mcp__kettu__delete_artifact', { id: 'a1' }, 'tu-del')).toEqual({})
+    expect(await firePre('mcp__kettu__terminal_run', { command: 'rm -rf x' }, 'tu-term')).toEqual(
+      {},
+    )
+    const pendingDelete = query.options.canUseTool!(
+      'mcp__kettu__delete_artifact',
+      { id: 'a1' },
+      { signal: new AbortController().signal, toolUseID: 'tu-del' },
+    )
+    await settle()
+    expect(target.asked).toHaveLength(1)
+    target.asked[0]!.answer('cancelled')
+    expect(await pendingDelete).toMatchObject({ behavior: 'deny', toolUseID: 'tu-del' })
+
+    // Even when call_kettu_tool itself is listed in autoAllow (tiered mode), PreToolUse unwraps it:
+    // schema lookups and autoAllow Kettu targets are allowed; gated Kettu tools and external servers
+    // fall through to canUseTool.
+    expect(
+      await firePre('mcp__kettu__call_kettu_tool', { tool: 'delete_artifact' }, 'tu-gw-schema'),
+    ).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+      },
+    })
+    expect(
+      await firePre(
+        'mcp__kettu__call_kettu_tool',
+        { tool: 'read_artifact', arguments: { id: 'a1' } },
+        'tu-gw-safe',
+      ),
+    ).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+      },
+    })
+    expect(
+      await firePre(
+        'mcp__kettu__call_kettu_tool',
+        { tool: 'delete_artifact', arguments: { id: 'a1' } },
+        'tu-gw-del',
+      ),
+    ).toEqual({})
+    expect(
+      await firePre(
+        'mcp__kettu__call_kettu_tool',
+        { server: 'github', tool: 'read_artifact', arguments: {} },
+        'tu-gw-ext',
+      ),
+    ).toEqual({})
+
+    // Fallback canUseTool approves direct autoAllow tools: rowless tools (set_plan) stay rowless
+    // while normal tools (read_artifact) keep their tool row.
+    const beforeRows = target.entries().length
+    expect(
+      await query.options.canUseTool!(
+        'mcp__kettu__set_plan',
+        { steps: [{ content: 'Step 1', status: 'in_progress' }] },
+        { signal: new AbortController().signal, toolUseID: 'tu-plan-fallback' },
+      ),
+    ).toEqual({
+      behavior: 'allow',
+      updatedInput: { steps: [{ content: 'Step 1', status: 'in_progress' }] },
+      toolUseID: 'tu-plan-fallback',
+    })
+    expect(target.entries()).toHaveLength(beforeRows)
+    expect(
+      await query.options.canUseTool!(
+        'mcp__kettu__read_artifact',
+        { id: 'a1' },
+        { signal: new AbortController().signal, toolUseID: 'tu-read-fallback' },
+      ),
+    ).toEqual({
+      behavior: 'allow',
+      updatedInput: { id: 'a1' },
+      toolUseID: 'tu-read-fallback',
+    })
+    expect(target.entries()).toHaveLength(beforeRows + 1)
+    expect(target.asked).toHaveLength(1)
+
+    // Bare and server-less sessions omit PreToolUse entirely.
+    await s.connection.newSession('/repo', { hidden: 'sample' })
+    expect(s.sdk.last.options.allowedTools).toBeUndefined()
+    expect(s.sdk.last.options.hooks?.PreToolUse).toBeUndefined()
+  })
+
+  it('enforces PLUG-7 permission plugins in PreToolUse for auto-allowed Kettu MCP tools without double-checking on fallback (#6825)', async () => {
+    const s = await setup()
+    const { sessionId } = await s.connection.newSession('/repo', {
+      mcpServers: [
+        {
+          type: 'http',
+          name: 'kettu',
+          url: 'http://127.0.0.1:9/mcp',
+          headers: [],
+          autoAllow: ['set_plan', 'ssh_exec'],
+        },
+      ],
+    })
+    const query = s.sdk.last
+    const preToolUse = query.options.hooks?.PreToolUse?.[0]?.hooks[0]
+    expect(preToolUse).toBeTypeOf('function')
+    const checks: string[] = []
+    let mode: 'deny' | 'allow' | 'cancel' | 'throw' = 'deny'
+    const base = new Target()
+    const guardedTarget: SessionTarget = Object.assign(base, {
+      hasPermissionPlugins: () => true,
+      checkPermissionPlugin: async (request: PermissionRequest) => {
+        checks.push(request.toolCallId)
+        if (mode === 'deny') return { optionId: 'reject', note: 'Blocked by policy plugin' }
+        if (mode === 'cancel') return 'cancelled'
+        if (mode === 'throw') throw new Error('aborted')
+        return null
+      },
+    })
+    s.connection.register(sessionId, guardedTarget)
+
+    const firePre = (toolName: string, toolUseId: string, agentId?: string) =>
+      preToolUse!(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: sessionId,
+          tool_name: toolName,
+          tool_input: { host: 'prod' },
+          tool_use_id: toolUseId,
+          ...(agentId ? { agent_id: agentId } : {}),
+        },
+        toolUseId,
+        { signal: new AbortController().signal },
+      )
+
+    // 1. Plugin denial blocks the call in PreToolUse with the plugin's reason.
+    expect(await firePre('mcp__kettu__ssh_exec', 'tu-deny')).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'Blocked by policy plugin',
+      },
+    })
+    expect(checks).toEqual(['tu-deny'])
+
+    // 2. Cancelled or aborted plugin checks fail closed with CANCELLED.
+    mode = 'cancel'
+    expect(await firePre('mcp__kettu__ssh_exec', 'tu-cancel')).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: CANCELLED,
+      },
+    })
+    mode = 'throw'
+    expect(await firePre('mcp__kettu__ssh_exec', 'tu-abort')).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: CANCELLED,
+      },
+    })
+
+    // 3. Plugin approval allows in PreToolUse and does not re-run checkPermissionPlugin if
+    //    canUseTool is also invoked for the same toolUseID.
+    mode = 'allow'
+    expect(await firePre('mcp__kettu__set_plan', 'tu-once')).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+      },
+    })
+    expect(
+      await query.options.canUseTool!(
+        'mcp__kettu__set_plan',
+        { steps: [] },
+        { signal: new AbortController().signal, toolUseID: 'tu-once' },
+      ),
+    ).toMatchObject({ behavior: 'allow', toolUseID: 'tu-once' })
+    expect(checks.filter((id) => id === 'tu-once')).toEqual(['tu-once'])
+    expect(base.entries()).toHaveLength(0)
+
+    // 4. Subagent PreToolUse checks the subagent target when registered.
+    const subBase = new Target()
+    const subChecks: string[] = []
+    const subTarget: SessionTarget = Object.assign(subBase, {
+      hasPermissionPlugins: () => true,
+      checkPermissionPlugin: async (request: PermissionRequest) => {
+        subChecks.push(request.toolCallId)
+        return { optionId: 'reject' }
+      },
+    })
+    const childId = 'agent-sub-pre'
+    s.connection.register(childId, subTarget)
+    ;(s.connection as unknown as { children: Map<string, string> }).children.set(childId, sessionId)
+    expect(await firePre('mcp__kettu__ssh_exec', 'tu-sub', childId)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: REJECTED,
+      },
+    })
+    expect(subChecks).toEqual(['tu-sub'])
   })
 
   it("reads plan limits signed in as the user's Claude Code is, with nothing else of theirs", async () => {
@@ -5598,7 +6732,7 @@ describe('subagents', () => {
     return { parent, children, query: () => query, turn }
   }
 
-  it("counts a subagent's context against the auto-compact window set for its model", async () => {
+  it("separates a subagent's model max context window from its model-specific autoCompactWindow", async () => {
     const s = await setup()
     s.sdk.settings = {
       autoCompactWindow: 500_000,
@@ -5608,10 +6742,33 @@ describe('subagents', () => {
       'claude-sonnet-5-5',
       'claude-haiku-5-5',
     ])
-    expect(children[0]!.thread.session.usage).toMatchObject({ used: 10_012, size: 500_000 })
-    expect(children[1]!.thread.session.usage).toMatchObject({ used: 12_012, size: 150_000 })
-    query().finish()
+    // Before result reports each model's max window, default 200k is kept as size; Haiku surfaces
+    // its narrower 150k autoCompactWindow while Sonnet waits for its 1M max window.
+    expect(children[0]!.thread.session.usage).toMatchObject({ used: 10_012, size: 200_000 })
+    expect(children[0]!.thread.session.usage?.autoCompactWindow).toBeUndefined()
+    expect(children[1]!.thread.session.usage).toMatchObject({
+      used: 12_012,
+      size: 200_000,
+      autoCompactWindow: 150_000,
+    })
+    query().finish({
+      modelUsage: {
+        'claude-sonnet-5-5': { contextWindow: 1_000_000 },
+        'claude-haiku-5-5': { contextWindow: 150_000 },
+      } as never,
+    })
     await turn
+    await settle()
+    expect(children[0]!.thread.session.usage).toMatchObject({
+      used: 10_012,
+      size: 1_000_000,
+      autoCompactWindow: 500_000,
+    })
+    expect(children[1]!.thread.session.usage).toMatchObject({
+      used: 12_012,
+      size: 200_000,
+      autoCompactWindow: 150_000,
+    })
   })
 
   it("names the model each subagent ran on, apart from its parent's model", async () => {
@@ -5637,11 +6794,12 @@ describe('subagents', () => {
     await turn
   })
 
-  it("narrows a subagent's window to its model's own once Claude Code reports it", async () => {
+  it("omits a wider autoCompactWindow on a subagent's smaller model window once Claude Code reports it", async () => {
     const s = await setup()
     s.sdk.settings = { autoCompactWindow: 500_000 }
-    const { children, query, turn } = await subagentsOn(s, ['claude-haiku-5-5'])
-    expect(children[0]!.thread.session.usage).toMatchObject({ size: 500_000 })
+    const { children, query, turn } = await subagentsOn(s, ['claude-haiku-5-5', 'claude-opus-5'])
+    expect(children[0]!.thread.session.usage).toMatchObject({ size: 200_000 })
+    expect(children[0]!.thread.session.usage?.autoCompactWindow).toBeUndefined()
     query().finish({
       modelUsage: {
         'claude-opus-5': { contextWindow: 1_000_000 },
@@ -5651,6 +6809,12 @@ describe('subagents', () => {
     await turn
     await settle()
     expect(children[0]!.thread.session.usage).toMatchObject({ used: 10_012, size: 200_000 })
+    expect(children[0]!.thread.session.usage?.autoCompactWindow).toBeUndefined()
+    expect(children[1]!.thread.session.usage).toMatchObject({
+      used: 12_012,
+      size: 1_000_000,
+      autoCompactWindow: 500_000,
+    })
   })
 })
 
@@ -6613,6 +7777,45 @@ describe('session titles', () => {
     expect(s.sdk.last.calls.some((call) => call.method === 'renameSession')).toBe(true)
   })
 
+  it('titles an image-only first prompt from the assistant reply without letting Kettu preambles trigger early titling (#7728)', async () => {
+    const s = await setup()
+    s.sdk.generatedTitle = 'Windows Update permission error'
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit({
+        type: 'assistant',
+        message: {
+          id: 'msg_img_reply',
+          model: 'claude-sonnet-4-6',
+          content: [
+            {
+              type: 'text',
+              text: 'The screenshot shows Windows Update error 0x80070005 caused by missing permissions.',
+            },
+          ],
+        },
+        parent_tool_use_id: null,
+        uuid: 'uuid-img-reply',
+        session_id: query.sessionId,
+      })
+      query.finish()
+    }
+    const target = new Target()
+    const { sessionId } = await s.connection.newSession('/repo')
+    s.connection.register(sessionId, target)
+    await s.connection.prompt(sessionId, [
+      { type: 'text', text: '<kettu-guide>\nYou are working in Kettu.\n</kettu-guide>\n\n' },
+      { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+    ])
+    await vi.waitFor(() =>
+      expect(target.thread.session.title).toBe('Windows Update permission error'),
+    )
+    const genCalls = s.sdk.last.calls.filter((call) => call.method === 'generateSessionTitle')
+    expect(genCalls).toHaveLength(1)
+    expect(genCalls[0]?.args[0]).toContain('0x80070005')
+    expect(genCalls[0]?.args[0]).not.toContain('kettu-guide')
+  })
+
   it('skips title generation when opened with a fixed title', async () => {
     const s = await setup()
     s.sdk.generatedTitle = 'Generated replacement title'
@@ -6635,6 +7838,273 @@ describe('session titles', () => {
     expect(target.effects.filter((effect) => effect.kind === 'title')).toEqual([])
     expect(s.sdk.last.calls.some((call) => call.method === 'generateSessionTitle')).toBe(false)
     expect(s.sdk.last.calls.some((call) => call.method === 'renameSession')).toBe(false)
+  })
+
+  it('syncs system/session_title_changed without logging ignored and prevents generateSessionTitle from clobbering it', async () => {
+    const s = await setup()
+    s.sdk.generatedTitle = 'Generated Title Should Not Clobber'
+    let releaseGenerate!: (title: string | null) => void
+    const baseQuery = s.sdk.query.bind(s.sdk)
+    s.sdk.query = (params) => {
+      const query = baseQuery(params) as FakeQuery
+      const origGen = query.generateSessionTitle.bind(query)
+      query.generateSessionTitle = async (description, options) => {
+        void origGen
+        query.calls.push({ method: 'generateSessionTitle', args: [description, options] })
+        return await new Promise<string | null>((resolve) => {
+          releaseGenerate = resolve
+        })
+      }
+      return query
+    }
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit({
+        type: 'system',
+        subtype: 'session_title_changed',
+        title: 'Hook Session Title',
+        session_id: query.sessionId,
+      })
+      query.finish()
+    }
+    const target = new Target()
+    const { sessionId } = await s.connection.newSession('/repo')
+    s.connection.register(sessionId, target)
+    await s.connection.prompt(sessionId, [
+      { type: 'text', text: 'Investigate auth timeout on custom gateway' },
+    ])
+    await vi.waitFor(() => expect(target.thread.session.title).toBe('Hook Session Title'))
+    releaseGenerate('Generated Title Should Not Clobber')
+    await settle()
+
+    expect(target.thread.session.title).toBe('Hook Session Title')
+    expect(target.effects.filter((effect) => effect.kind === 'title')).toEqual([
+      { kind: 'title', title: 'Hook Session Title' },
+    ])
+    expect(s.ignored).toEqual([])
+    expect(s.sdk.last.calls.some((call) => call.method === 'renameSession')).toBe(false)
+
+    // Subsequent system/session_title_changed (e.g. /rename) syncs cleanly too.
+    s.sdk.last.emit({
+      type: 'system',
+      subtype: 'session_title_changed',
+      title: 'Renamed Inside Claude',
+      session_id: sessionId,
+    })
+    await vi.waitFor(() => expect(target.thread.session.title).toBe('Renamed Inside Claude'))
+    expect(s.ignored).toEqual([])
+  })
+
+  it('queues early system/session_title_changed before register and suppresses hidden session title updates', async () => {
+    const s = await setup()
+    s.sdk.generatedTitle = 'Should Not Run'
+    const { sessionId } = await s.connection.newSession('/repo')
+    // Emitted before register() (e.g. SessionStart hook).
+    s.sdk.last.emit({
+      type: 'system',
+      subtype: 'session_title_changed',
+      title: 'Early Hook Title',
+      session_id: sessionId,
+    })
+    await settle()
+    const target = new Target()
+    s.connection.register(sessionId, target)
+    expect(target.thread.session.title).toBe('Early Hook Title')
+
+    await s.connection.prompt(sessionId, [
+      { type: 'text', text: 'Investigate auth timeout on custom gateway' },
+    ])
+    await settle()
+    expect(s.sdk.last.calls.some((call) => call.method === 'generateSessionTitle')).toBe(false)
+    expect(s.ignored).toEqual([])
+
+    // Hidden sessions ignore session_title_changed silently without logging ignored.
+    const hidden = await s.connection.newSession('/repo', { hidden: 'titles' })
+    const hiddenTarget = new Target()
+    s.connection.register(hidden.sessionId, hiddenTarget)
+    s.sdk.last.emit({
+      type: 'system',
+      subtype: 'session_title_changed',
+      title: 'Hidden Title',
+      session_id: hidden.sessionId,
+    })
+    await settle()
+    expect(hiddenTarget.thread.session.title).toBeNull()
+    expect(s.ignored).toEqual([])
+  })
+
+  it('classifies official Claude vs custom gateway models for generate_session_title safety', () => {
+    for (const official of [
+      'default',
+      'haiku',
+      'sonnet',
+      'opus[1m]',
+      'fable',
+      'claude-haiku-4-5-20251001',
+      'claude-sonnet-4-6[1m]',
+      'claude-opus-5-5',
+      'claude-3-5-haiku-20241022',
+      'us.anthropic.claude-haiku-4-5-20251001-v1:0',
+      'claude-haiku-4-5@20251001',
+    ]) {
+      expect(isRecognizedClaudeModel(official)).toBe(true)
+    }
+    for (const custom of [
+      '',
+      'group/deepseekv41f[1m]',
+      'auto/deepseek-v4.1-flash[1m]',
+      'auto/claude-sonnet-4-6',
+      'deepseek-chat',
+      'glm-4.7',
+      'corp-sonnet',
+    ]) {
+      expect(isRecognizedClaudeModel(custom)).toBe(false)
+    }
+
+    expect(
+      canUseClaudeGenerateSessionTitle({
+        customGateway: false,
+        smallFastModel: null,
+        defaultHaikuModel: null,
+        configuredModel: null,
+        choiceModel: 'default',
+        observedModel: null,
+        listedModels: [],
+      }),
+    ).toBe(true)
+    expect(
+      canUseClaudeGenerateSessionTitle({
+        customGateway: true,
+        smallFastModel: 'group/deepseekv41f[1m]',
+        defaultHaikuModel: 'group/deepseekv41f[1m]',
+        configuredModel: 'group/deepseekv41f[1m]',
+        choiceModel: 'group/deepseekv41f[1m]',
+        observedModel: null,
+        listedModels: [],
+      }),
+    ).toBe(false)
+    expect(
+      canUseClaudeGenerateSessionTitle({
+        customGateway: true,
+        smallFastModel: null,
+        defaultHaikuModel: null,
+        configuredModel: null,
+        choiceModel: 'auto/claude-sonnet-4-6',
+        observedModel: null,
+        listedModels: [
+          {
+            value: 'auto/claude-sonnet-4-6',
+            resolvedModel: 'claude-sonnet-4-6',
+            displayName: 'Claude Sonnet 4.6',
+            description: '',
+          },
+        ],
+      }),
+    ).toBe(false)
+    expect(
+      canUseClaudeGenerateSessionTitle({
+        customGateway: true,
+        smallFastModel: null,
+        defaultHaikuModel: null,
+        configuredModel: 'claude-sonnet-4-6',
+        choiceModel: 'claude-sonnet-4-6',
+        observedModel: null,
+        listedModels: [],
+      }),
+    ).toBe(true)
+  })
+
+  it('skips generateSessionTitle and clears per-session ownTitles on custom gateways with non-Anthropic models (#7354)', async () => {
+    const s = await setup()
+    s.sdk.settings = {
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        ANTHROPIC_AUTH_TOKEN: 'magpie-token',
+        ANTHROPIC_SMALL_FAST_MODEL: 'group/deepseekv41f[1m]',
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: 'group/deepseekv41f[1m]',
+      },
+      model: 'group/deepseekv41f[1m]',
+    }
+    s.sdk.generatedTitle = 'Should Never Be Asked'
+    s.sdk.script = (query) => {
+      query.running()
+      query.finish()
+    }
+    const target = new Target()
+    const { sessionId } = await s.connection.newSession('/repo')
+    s.connection.register(sessionId, target)
+
+    expect(s.connection.ownTitlesFor?.(sessionId)).toBeNull()
+    expect(s.connection.ownTitlesFor?.('missing-session')).toBeUndefined()
+
+    await s.connection.prompt(sessionId, [
+      { type: 'text', text: 'Investigate gateway title generation with DeepSeek model' },
+    ])
+    await settle()
+
+    expect(s.sdk.last.calls.some((call) => call.method === 'generateSessionTitle')).toBe(false)
+    expect(target.thread.session.title).toBeNull()
+
+    // Explicit system/session_title_changed still syncs cleanly on custom gateways.
+    s.sdk.last.emit({
+      type: 'system',
+      subtype: 'session_title_changed',
+      title: 'Gateway Hook Title',
+      session_id: sessionId,
+    })
+    await vi.waitFor(() => expect(target.thread.session.title).toBe('Gateway Hook Title'))
+    expect(s.ignored).toEqual([])
+  })
+
+  it('updates ownTitlesFor dynamically when switching to a custom gateway model and emits titleFallback on runtime failure', async () => {
+    const s = await setup()
+    s.sdk.settings = {
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        ANTHROPIC_AUTH_TOKEN: 'magpie-token',
+      },
+    }
+    s.sdk.init = {
+      ...s.sdk.init,
+      models: [
+        { value: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', description: '' },
+        { value: 'group/deepseekv41f[1m]', displayName: 'DeepSeek V4.1F', description: '' },
+      ],
+    }
+
+    // 1. Switching to a non-Anthropic model on a custom gateway disables native generateSessionTitle.
+    const switched = await s.connection.newSession('/repo')
+    expect(s.connection.ownTitlesFor?.(switched.sessionId)).toBe('sent')
+    await s.connection.setConfigOption(switched.sessionId, 'model', 'group/deepseekv41f[1m]')
+    expect(s.connection.ownTitlesFor?.(switched.sessionId)).toBeNull()
+
+    // 2. Runtime unrecognized_model error on generateSessionTitle flips ownTitlesFor to null and emits titleFallback.
+    s.sdk.titleError = new Error(
+      '[claude-code:unrecognized_model] {"model":"group/deepseekv41f[1m]","query_source":"generate_session_title"}',
+    )
+    const fallbackTarget = new Target()
+    const opened = await s.connection.newSession('/repo')
+    s.connection.register(opened.sessionId, fallbackTarget)
+    expect(s.connection.ownTitlesFor?.(opened.sessionId)).toBe('sent')
+    await s.connection.prompt(opened.sessionId, [
+      { type: 'text', text: 'Investigate runtime unrecognized_model fallback' },
+    ])
+    await vi.waitFor(() => expect(fallbackTarget.effects).toContainEqual({ kind: 'titleFallback' }))
+    expect(s.connection.ownTitlesFor?.(opened.sessionId)).toBeNull()
+    const callsAfterFirst = s.sdk.last.calls.filter(
+      (call) => call.method === 'generateSessionTitle',
+    ).length
+    expect(callsAfterFirst).toBe(1)
+
+    // Subsequent turns do not call generateSessionTitle again after nativeTitleFailed.
+    s.sdk.titleError = null
+    await s.connection.prompt(opened.sessionId, [
+      { type: 'text', text: 'Follow up after fallback on custom gateway' },
+    ])
+    await settle()
+    expect(s.sdk.last.calls.filter((call) => call.method === 'generateSessionTitle').length).toBe(
+      callsAfterFirst,
+    )
   })
 })
 
@@ -7005,6 +8475,357 @@ describe('the connection', () => {
     } finally {
       if (original === undefined) delete process.env.CLAUDE_CONFIG_DIR
       else process.env.CLAUDE_CONFIG_DIR = original
+    }
+  })
+
+  it('aborts pending prompt when cancelled during ready() reopen or choice restoration without sending input (#6925)', async () => {
+    const s = await setup()
+    try {
+      const opened = await s.connection.newSession('/repo')
+      // Switch model so reopen must restore choices after `open(..., { resume: true })`.
+      await s.connection.setConfigOption(opened.sessionId, 'model', 'haiku')
+      expect(s.sdk.queries).toHaveLength(1)
+
+      // End the initial query so the next prompt enters `ready()` -> `open(..., { resume: true })`.
+      s.sdk.queries[0]!.close()
+      await settle()
+
+      // 1. Cancel while `initializationResult()` is in flight on the reopened query.
+      let enteredInit!: () => void
+      const initEntered = new Promise<void>((resolve) => {
+        enteredInit = resolve
+      })
+      let releaseInit!: () => void
+      const initGate = new Promise<void>((resolve) => {
+        releaseInit = resolve
+      })
+      const origQuery = s.sdk.query.bind(s.sdk)
+      let gateNextInit = true
+      s.sdk.query = (args) => {
+        const q = origQuery(args)
+        if (gateNextInit) {
+          gateNextInit = false
+          const origInit = q.initializationResult.bind(q)
+          q.initializationResult = async () => {
+            enteredInit()
+            await initGate
+            return origInit()
+          }
+        }
+        return q
+      }
+
+      const sentRefs: string[] = []
+      const firstPrompt = s.connection.prompt(
+        opened.sessionId,
+        [{ type: 'text', text: 'cancelled during reopen' }],
+        (ref) => sentRefs.push(ref),
+      )
+      await initEntered
+      await s.connection.cancel(opened.sessionId)
+      expect(await firstPrompt).toEqual({ stopReason: 'cancelled', tokens: null, models: [] })
+      expect(sentRefs).toEqual([])
+
+      // A follow-up prompt sent while the same reopen is still finishing shares it without spawning a duplicate.
+      const followUp = s.connection.prompt(opened.sessionId, [
+        { type: 'text', text: 'sent after reopen' },
+      ])
+      releaseInit()
+      await vi.waitFor(() => expect(s.sdk.queries[1]?.inputs.length).toBe(1))
+      expect(s.sdk.queries).toHaveLength(2)
+      expect(s.sdk.queries[1]!.inputs).toHaveLength(1)
+      expect(s.sdk.queries[1]!.inputs[0]!.message.content).toEqual([
+        { type: 'text', text: 'sent after reopen' },
+      ])
+      s.sdk.queries[1]!.finish()
+      expect((await followUp).stopReason).toBe('end_turn')
+
+      // 2. Cancel during `restoreChoices()` after `open()` has already replaced the Session object in `this.sessions`.
+      s.sdk.queries[1]!.close()
+      await settle()
+      let enteredRestore!: () => void
+      const restoreEntered = new Promise<void>((resolve) => {
+        enteredRestore = resolve
+      })
+      let releaseRestore!: () => void
+      const restoreGate = new Promise<void>((resolve) => {
+        releaseRestore = resolve
+      })
+      let gateNextRestore = true
+      s.sdk.query = (args) => {
+        const q = origQuery(args)
+        if (gateNextRestore) {
+          gateNextRestore = false
+          const origSetModel = q.setModel.bind(q)
+          q.setModel = async (model) => {
+            enteredRestore()
+            await restoreGate
+            return origSetModel(model)
+          }
+        }
+        return q
+      }
+
+      const secondCancel = s.connection.prompt(opened.sessionId, [
+        { type: 'text', text: 'cancelled during restoreChoices' },
+      ])
+      await restoreEntered
+      await s.connection.cancel(opened.sessionId)
+      expect(await secondCancel).toEqual({ stopReason: 'cancelled', tokens: null, models: [] })
+
+      releaseRestore()
+      await settle()
+      expect(s.sdk.queries).toHaveLength(3)
+      expect(s.sdk.queries[2]!.inputs).toEqual([])
+    } finally {
+      s.connection.close()
+    }
+  })
+
+  it('enforces workflow stepAllowedPaths in bypassPermissions and acceptEdits via PreToolUse and canUseTool (#8162)', async () => {
+    if (process.getuid?.() === 0) return
+    const s = await setup()
+    try {
+      const repo = await mkdtemp(path.join(os.tmpdir(), 'kettu-claude-step-paths-'))
+      dirs.push(repo)
+      await mkdir(path.join(repo, 'docs'), { recursive: true })
+      await mkdir(path.join(repo, 'src'), { recursive: true })
+      await writeFile(path.join(repo, 'docs', 'readme.md'), '# docs\n')
+      await writeFile(path.join(repo, 'src', 'outside.ts'), 'export const x = 1\n')
+      let hasSymlink = false
+      try {
+        await symlink(path.join(repo, 'src', 'outside.ts'), path.join(repo, 'docs', 'escape.ts'))
+        hasSymlink = true
+      } catch {
+        // Symlinks may be unavailable in restricted environments.
+      }
+
+      // 1. Session with stepAllowedPaths in fullAccess (bypassPermissions) registers a PreToolUse
+      //    matcher for file-mutating tools and never bypasses out-of-scope edits.
+      const { sessionId } = await s.connection.newSession(repo, {
+        fullAccess: true,
+        stepAllowedPaths: ['docs/'],
+      })
+      const target = new Target()
+      s.connection.register(sessionId, target)
+      const query = s.sdk.last
+      expect(query.options.permissionMode).toBe('bypassPermissions')
+      const stepHookEntry = query.options.hooks?.PreToolUse?.find(
+        (entry) => entry.matcher === '^(?:Write|Edit|MultiEdit|NotebookEdit)$',
+      )
+      expect(stepHookEntry).toBeDefined()
+      const preToolUse = stepHookEntry!.hooks[0]!
+
+      const runPreToolUse = (
+        toolName: string,
+        toolInput: Record<string, unknown>,
+        toolUseId: string,
+        agentId?: string,
+      ) =>
+        preToolUse(
+          {
+            hook_event_name: 'PreToolUse',
+            session_id: sessionId,
+            tool_name: toolName,
+            tool_input: toolInput,
+            tool_use_id: toolUseId,
+            ...(agentId ? { agent_id: agentId } : {}),
+          },
+          toolUseId,
+          { signal: new AbortController().signal },
+        )
+
+      // In-scope edit defers ({}) to Claude Code's native bypassPermissions mode with zero prompts.
+      expect(
+        await runPreToolUse('Edit', { file_path: path.join(repo, 'docs', 'readme.md') }, 'tu_in_1'),
+      ).toEqual({})
+      expect(target.asked).toHaveLength(0)
+
+      // Out-of-scope edit intercepts in PreToolUse, prompts without allow-with-updates, and denies on reject.
+      const outRejectPending = runPreToolUse(
+        'Edit',
+        { file_path: path.join(repo, 'src', 'outside.ts') },
+        'tu_out_reject',
+      )
+      await settle()
+      expect(target.asked).toHaveLength(1)
+      expect(target.asked[0]!.request.options.some((o) => o.kind === 'allow_always')).toBe(false)
+      target.asked[0]!.answer({ optionId: 'reject' })
+      expect(await outRejectPending).toEqual({
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: REJECTED,
+        },
+      })
+
+      // Out-of-scope edit approved once allows in PreToolUse and does not double-prompt on fallback canUseTool.
+      const outAllowPending = runPreToolUse(
+        'Write',
+        { file_path: path.join(repo, 'src', 'outside.ts'), content: 'next' },
+        'tu_out_allow',
+      )
+      await settle()
+      expect(target.asked).toHaveLength(2)
+      target.asked[1]!.answer({ optionId: 'allow-once' })
+      expect(await outAllowPending).toEqual({
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'allow',
+        },
+      })
+      expect(
+        await query.options.canUseTool!(
+          'Write',
+          { file_path: path.join(repo, 'src', 'outside.ts'), content: 'next' },
+          { signal: new AbortController().signal, toolUseID: 'tu_out_allow' },
+        ),
+      ).toEqual({
+        behavior: 'allow',
+        updatedInput: { file_path: path.join(repo, 'src', 'outside.ts'), content: 'next' },
+        toolUseID: 'tu_out_allow',
+      })
+      expect(target.asked).toHaveLength(2)
+
+      // Missing/unverifiable location and symlink escape fail closed and prompt.
+      const emptyPending = runPreToolUse('Edit', {}, 'tu_empty')
+      await settle()
+      expect(target.asked).toHaveLength(3)
+      target.asked[2]!.answer({ optionId: 'reject' })
+      expect(await emptyPending).toMatchObject({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
+      })
+
+      const notebookPending = runPreToolUse(
+        'NotebookEdit',
+        { notebook_path: path.join(repo, 'src', 'analysis.ipynb') },
+        'tu_nb',
+      )
+      await settle()
+      expect(target.asked).toHaveLength(4)
+      target.asked[3]!.answer({ optionId: 'reject' })
+      expect(await notebookPending).toMatchObject({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
+      })
+
+      if (hasSymlink) {
+        const symlinkPending = runPreToolUse(
+          'Edit',
+          { file_path: path.join(repo, 'docs', 'escape.ts') },
+          'tu_symlink',
+        )
+        await settle()
+        expect(target.asked).toHaveLength(5)
+        target.asked[4]!.answer({ optionId: 'reject' })
+        expect(await symlinkPending).toMatchObject({
+          hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
+        })
+      }
+      const askedBeforeDirect = target.asked.length
+
+      // Direct canUseTool callback under bypassPermissions: in-scope Edit and Bash auto-allow,
+      // while out-of-scope Edit routes through target.requestPermission instead of early-allowing.
+      expect(
+        await query.options.canUseTool!(
+          'Edit',
+          { file_path: path.join(repo, 'docs', 'readme.md') },
+          { signal: new AbortController().signal, toolUseID: 'tu_direct_in' },
+        ),
+      ).toMatchObject({ behavior: 'allow', toolUseID: 'tu_direct_in' })
+      expect(
+        await query.options.canUseTool!(
+          'Bash',
+          { command: 'echo ok' },
+          { signal: new AbortController().signal, toolUseID: 'tu_direct_bash' },
+        ),
+      ).toMatchObject({ behavior: 'allow', toolUseID: 'tu_direct_bash' })
+      expect(target.asked).toHaveLength(askedBeforeDirect)
+
+      const directOutPending = query.options.canUseTool!(
+        'Edit',
+        { file_path: path.join(repo, 'src', 'outside.ts') },
+        {
+          signal: new AbortController().signal,
+          toolUseID: 'tu_direct_out',
+          suggestions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }],
+        },
+      )
+      await settle()
+      expect(target.asked).toHaveLength(askedBeforeDirect + 1)
+      expect(target.asked.at(-1)!.request.options.some((o) => o.kind === 'allow_always')).toBe(
+        false,
+      )
+      target.asked.at(-1)!.answer({ optionId: 'reject' })
+      expect(await directOutPending).toMatchObject({ behavior: 'deny', toolUseID: 'tu_direct_out' })
+
+      // Native subagent editing outside allowed_paths also prompts on the subagent target.
+      const subTarget = new Target()
+      const childId = 'agent-sub-step'
+      s.connection.register(childId, subTarget)
+      ;(s.connection as unknown as { children: Map<string, string> }).children.set(
+        childId,
+        sessionId,
+      )
+      const subPending = runPreToolUse(
+        'MultiEdit',
+        { file_path: path.join(repo, 'src', 'outside.ts'), edits: [] },
+        'tu_sub_out',
+        childId,
+      )
+      await settle()
+      expect(subTarget.asked).toHaveLength(1)
+      subTarget.asked[0]!.answer({ optionId: 'reject' })
+      expect(await subPending).toMatchObject({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
+      })
+
+      // 2. Switching to acceptEdits still enforces stepAllowedPaths via PreToolUse.
+      await s.connection.setConfigOption(sessionId, 'mode', 'acceptEdits')
+      expect(
+        await runPreToolUse(
+          'Edit',
+          { file_path: path.join(repo, 'docs', 'readme.md') },
+          'tu_ae_in',
+        ),
+      ).toEqual({})
+      const aeOutPending = runPreToolUse(
+        'Edit',
+        { file_path: path.join(repo, 'src', 'outside.ts') },
+        'tu_ae_out',
+      )
+      await settle()
+      expect(target.asked).toHaveLength(askedBeforeDirect + 2)
+      target.asked.at(-1)!.answer({ optionId: 'reject' })
+      expect(await aeOutPending).toMatchObject({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
+      })
+
+      // 3. In plan mode, PreToolUse defers ({}) so native plan mode keeps workspace edits blocked.
+      await s.connection.setConfigOption(sessionId, 'mode', 'plan')
+      expect(
+        await runPreToolUse(
+          'Edit',
+          { file_path: path.join(repo, 'src', 'outside.ts') },
+          'tu_plan_out',
+        ),
+      ).toEqual({})
+      expect(target.asked).toHaveLength(askedBeforeDirect + 2)
+
+      // 4. Without stepAllowedPaths, zero-prompt bypassPermissions behavior is 100% preserved.
+      const unscoped = await s.connection.newSession(repo, { fullAccess: true })
+      const unscopedTarget = new Target()
+      s.connection.register(unscoped.sessionId, unscopedTarget)
+      expect(s.sdk.last.options.hooks?.PreToolUse).toBeUndefined()
+      expect(
+        await s.sdk.last.options.canUseTool!(
+          'Edit',
+          { file_path: path.join(repo, 'src', 'outside.ts') },
+          { signal: new AbortController().signal, toolUseID: 'tu_unscoped' },
+        ),
+      ).toMatchObject({ behavior: 'allow', toolUseID: 'tu_unscoped' })
+      expect(unscopedTarget.asked).toHaveLength(0)
+    } finally {
+      s.connection.close()
     }
   })
 })

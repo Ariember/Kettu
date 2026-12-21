@@ -385,7 +385,10 @@ export class AccountService {
           device_id: await loadAccountDeviceId(profile),
         }),
       locale: () => this.ctx.locale(),
-      cloud: () => this.enabled() && !this.cancelled,
+      // Closing waits for an accepted callback to finish its atomic write. Explicit
+      // cancellation or disabling cloud access still invalidates the sign-in.
+      cloud: () =>
+        this.ctx.cloud() && !this.cancelled && (!this.shutdown.signal.aborted || !!this.saving),
       openBrowser: (url) => this.openBrowser(url),
       bringToFront: () => {},
       avatar: (url) => this.avatars.load(url),

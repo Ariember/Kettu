@@ -520,13 +520,19 @@ impl Workbench {
             t.setting("advanced.removeSessions.dialogTitle_other")
         })
         .replace("{{count}}", &count.to_string());
+        let confirm = (if count == 1 && !t.zh {
+            t.setting("advanced.removeSessions.confirm_one")
+        } else {
+            t.setting("advanced.removeSessions.confirm_other")
+        })
+        .replace("{{count}}", &count.to_string());
         let result = window.prompt(
             PromptLevel::Warning,
             &title,
             Some(t.setting("advanced.removeSessions.dialogDescription")),
             &[
                 PromptButton::cancel(t.tr("Cancel", "取消")),
-                PromptButton::new(t.setting("advanced.removeSessions.confirm")),
+                PromptButton::new(confirm),
             ],
             cx,
         );

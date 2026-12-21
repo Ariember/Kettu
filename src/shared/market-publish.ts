@@ -2,6 +2,8 @@
 // calls the agent host makes through main or the daemon, which alone hold the access token, and
 // the drafts a host keeps of what was not published.
 
+import type { MarketAvatarPackSummary } from './avatar-packs'
+
 /** Listing kinds that can be published or installed in Kettu. */
 export const PUBLISHABLE_KINDS = [
   'skill',
@@ -9,6 +11,7 @@ export const PUBLISHABLE_KINDS = [
   'mcp-server',
   'agent-plugin',
   'theme',
+  'avatar-pack',
 ] as const
 export type PublishableKind = (typeof PUBLISHABLE_KINDS)[number]
 
@@ -30,9 +33,48 @@ export type PublishVisibility = Exclude<ListingVisibility, 'unlisted'>
 /** A version's limits, the same as the service's. */
 export const PUBLISH_LIMITS = { files: 400, bytes: 10 * 1024 * 1024 } as const
 export const LISTING_NAME_CHARS = 80
+/** The most characters a listing's one line may have when it is written or edited. */
+export const LISTING_LINE_CHARS = 50
+/**
+ * The longest one line the service stores, which a line written before `LISTING_LINE_CHARS`
+ * existed may still reach; such a line stays as it is until its next edit.
+ */
 export const LISTING_DESCRIPTION_CHARS = 120
 export const LISTING_ABOUT_CHARS = 4000
 export const LISTING_NOTES_CHARS = 4000
+
+/** A one-line text counted as a person counts it: by characters, not by UTF-16 units. */
+export function lineLength(text: string): number {
+  return Array.from(text).length
+}
+
+/** Why a one-line text cannot be saved: nothing in it, a line break, or past the limit. */
+export type LineProblem = 'empty' | 'multiline' | 'long'
+
+/**
+ * Whether a listing's one line may be saved, as it is typed. A line already listed that is longer
+ * than the limit may be left as it is (`kept`); once it is edited, it has to fit.
+ */
+export function lineProblem(
+  text: string,
+  kept: string | null = null,
+  max: number = LISTING_LINE_CHARS,
+): LineProblem | null {
+  if (text.trim() === '') return 'empty'
+  if (/[\r\n]/.test(text)) return 'multiline'
+  if (kept !== null && text === kept) return null
+  return lineLength(text.trim()) > max ? 'long' : null
+}
+
+/**
+ * The text a first publish lists the item with when the publisher changed what its files gave;
+ * a part left out stays as the files gave it, and an `about` that is empty leaves it out.
+ */
+export interface PublishListingText {
+  name?: string
+  description?: string
+  about?: string
+}
 /** How long a publish or unlisting card waits before what it asked is put off. */
 export const MARKET_WAIT_MS = 10 * 60_000
 
@@ -174,6 +216,10 @@ export interface MineListing {
   current: string | null
   /** The current version's icon, or the latest held one's without a current version. */
   icon?: MarketIcon | null
+  /** Summary for theme listings so private cards render their preview image and colors. */
+  theme?: MarketThemeSummary
+  /** Summary for Bot avatar pack listings so private cards render sample previews. */
+  avatarPack?: MarketAvatarPackSummary
   versions: MineVersion[]
   /** `days`: the last 30, oldest first. */
   installs: { total: number; week: number; days: number[] }
@@ -280,6 +326,8 @@ export interface MarketListing {
   icon?: MarketIcon | null
   /** Summary for theme listings so cards render without downloading the package. */
   theme?: MarketThemeSummary
+  /** Summary for Bot avatar pack listings so cards preview sample characters before install. */
+  avatarPack?: MarketAvatarPackSummary
   adds?: PublishAdds[]
   server?: Record<string, unknown>
   installs: number
@@ -290,6 +338,8 @@ export interface MarketListing {
 export interface MarketDirectory {
   items: MarketListing[]
   next: string | null
+  /** Total public listings matching the active directory query; absent on older servers. */
+  total?: number | null
 }
 
 export interface VersionFile {
@@ -310,6 +360,9 @@ export interface ListingChange {
   visibility?: ListingVisibility
 }
 
+/** The part of a version's check a problem belongs to, which the review page lists it under. */
+export type MarketProblemCheck = 'manifest' | 'secrets' | 'paths' | 'limits'
+
 /** A problem a check found, the service's or the host's, with the file it is in. */
 export interface MarketProblem {
   path?: string
@@ -317,6 +370,8 @@ export interface MarketProblem {
   message: string
   /** The same in the user's language when that is not English; the interface shows it first. */
   text?: string
+  /** Which check found it, when the host knows; the service's problems have none. */
+  check?: MarketProblemCheck
 }
 
 /**
@@ -361,7 +416,7 @@ export type MarketCall =
   | { kind: 'standings'; ids: string[] }
   | { kind: 'version'; id: string; version: string }
   | { kind: 'file'; id: string; version: string; path: string }
-  | { kind: 'icon'; url: string; preview?: boolean }
+  | { kind: 'icon'; url: string; preview?: boolean; avatar?: boolean }
   | { kind: 'install'; id: string; version: string; reason: 'install' | 'update' }
   | { kind: 'report'; id: string; message: string }
 
@@ -392,6 +447,47 @@ export interface MarketAccount {
   email: string
 }
 
+/** Display identity derived from a Marketplace account; fields are null when unavailable. */
+export interface MarketAccountIdentity {
+  signedIn: boolean
+  name: string | null
+  email: string | null
+  initial: string | null
+  avatar: string | null
+}
+
+/** Whether two Marketplace accounts identify the same user (or both are signed out). */
+export function sameMarketAccount(
+  a: MarketAccount | null | undefined,
+  b: MarketAccount | null | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  const emailA = a.email.trim().toLowerCase()
+  const emailB = b.email.trim().toLowerCase()
+  if (!emailA || !emailB)
+    return emailA === emailB && (a.name?.trim() ?? '') === (b.name?.trim() ?? '')
+  return emailA === emailB
+}
+
+/** Derives a safe display identity for a Marketplace account, tolerating a missing account. */
+export function marketAccountIdentity(
+  account: MarketAccount | null | undefined,
+): MarketAccountIdentity {
+  if (!account) {
+    return { signedIn: false, name: null, email: null, initial: null, avatar: null }
+  }
+  const email = account.email.trim()
+  const name = account.name?.trim() || email || null
+  return {
+    signedIn: true,
+    name,
+    email: account.email,
+    initial: name ? name.charAt(0).toUpperCase() || null : null,
+    avatar: null,
+  }
+}
+
 /**
  * Where a listing was last published from on this host, and the session each version came from,
  * kept on the host since the service knows neither.
@@ -415,6 +511,20 @@ export interface MarketPublished {
   origins: Record<string, PublishOrigin>
   /** The icons of the account's plugins as data URLs, by listing id; absent from older hosts. */
   icons?: Record<string, string>
+}
+
+/** A `MarketPublished` snapshot guaranteed to carry a signed-in account. */
+export type ReadyMarketPublished = MarketPublished & { account: MarketAccount }
+
+/**
+ * Whether `published` belongs to a signed-in account that matches the store's current `account`,
+ * preventing views from rendering stale signed-out or previous-account snapshots.
+ */
+export function isPublishedReadyForAccount(
+  account: MarketAccount | null | undefined,
+  published: MarketPublished | null,
+): published is ReadyMarketPublished {
+  return Boolean(account && published?.account && sameMarketAccount(published.account, account))
 }
 
 /** A version the user put off, or the service refused, kept on the host to publish later. */

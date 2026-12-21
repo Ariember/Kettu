@@ -1,10 +1,29 @@
 import { describe, expect, it } from 'vitest'
-import { botDeliveryMerged, botDeliveryWaits, type BotDelivery } from '@shared/bot-delivery'
 import {
+  botDeliveryHasSteps,
+  botDeliveryMerged,
+  botDeliveryStuck,
+  botDeliveryWaits,
+  hasPendingBotDelivery,
+  isBotDeliveryPendingDecision,
+  parseBotDelivery,
+  type BotDelivery,
+} from '@shared/bot-delivery'
+import { baseRefProblem, isValidBaseRef, normalizeWorktreeBaseBranch } from '@shared/branch-name'
+import {
+  deliveryActionText,
+  deliveryAfterAction,
   deliveryCleaned,
+  deliveryContext,
   deliveryFromReport,
   deliveryMerged,
   deliveryNextText,
+  deliveryPassed,
+  deliveryStopped,
+  extractWorkDeliveryRules,
+  isLegacyBotWorkRoleContext,
+  isMissingWorktreeOrRepoError,
+  sanitizeLegacyBotWorkContext,
   type BotDeliveryReport,
 } from './delivery'
 
@@ -100,5 +119,557 @@ describe('bot delivery state transitions (#5613)', () => {
       { kind: 'merge', state: 'done', into: 'main' },
       { kind: 'cleanup', state: 'done' },
     ])
+  })
+})
+
+describe('Bot worktree context ROLE.md isolation (#6363)', () => {
+  it('excludes coordinator triage/dispatch ROLE.md from <kettu-bot-work> and guides read-only tasks clearly', () => {
+    const coordinatorRole =
+      '你只负责统筹调度和结果验证。收到新会话先读 `rules/triage.md`，再把具体任务分派给工作会话执行。'
+
+    expect(extractWorkDeliveryRules(coordinatorRole)).toBe('')
+
+    const ctx = deliveryContext({
+      botName: 'Dev Coordinator',
+      botHandle: 'dev-coord',
+      branch: 'kettu/inspect-java-field',
+      role: coordinatorRole,
+    })
+
+    expect(ctx).toContain('<kettu-bot-work>')
+    expect(ctx).toContain('</kettu-bot-work>')
+    expect(ctx).toContain('execution work session')
+    expect(ctx).toContain('do not triage or re-dispatch this task')
+    expect(ctx).toContain(
+      'If the assigned task is read-only, investigative, or requires no code changes',
+    )
+    expect(ctx).toContain('Only if the assigned task changes code or files')
+    expect(ctx).not.toContain('## Role instructions (ROLE.md)')
+    expect(ctx).not.toContain('## Delivery & check rules')
+    expect(ctx).not.toContain('rules/triage.md')
+    expect(ctx).not.toContain('统筹调度')
+    expect(ctx).not.toContain('分派给工作会话')
+  })
+
+  it('excludes built-in English and Chinese coordinator example ROLE.md templates', () => {
+    const templates = [
+      'You are my engineering lead.\n\n- Break requirements into clear, scoped work sessions and dispatch each to the computer that owns the target project.\n- Prefer read-only review sessions on a different model after major edits.\n- Keep status summaries concise and surface blockers or approvals immediately.',
+      'You are a strict, read-only PR reviewer.\n\n- Dispatch review sessions in read-only scope.\n- Focus on correctness, security, edge cases, race conditions and test coverage.\n- Group findings by severity and quote exact file paths.',
+      'You are my CI on-call responder.\n\n- Diagnose failing builds or flaky tests on the computer where the repo lives.\n- Reproduce first, isolate root cause, then propose or dispatch a minimal fix with a regression test.',
+      '你是我的研发管家。\n\n- 把需求拆解为边界清晰的工作会话，自动派发到对应项目所在的电脑。\n- 重大改动后优先安排另一个模型做只读 Code Review。\n- 汇报简明扼要，遇到需要我拍板的风险或阻塞第一时间突出提示。',
+      '你是严格的只读 PR 审查官。\n\n- 始终以只读（read）权限派发审阅会话。\n- 重点检查逻辑正确性、并发竞态、安全隐患与测试覆盖。\n- 按严重程度分组汇报，并给出精确文件路径。',
+      '你是我的 CI 值班员。\n\n- 到对应仓库所在的电脑上复现并定位构建或测试失败原因。\n- 坚持先复现再修补，提交最小改动并附带回归测试。',
+    ]
+
+    for (const template of templates) {
+      expect(extractWorkDeliveryRules(template)).toBe('')
+    }
+  })
+
+  it('preserves concise delivery-only ROLE.md under a code-change-only delivery section', () => {
+    const ctx = deliveryContext({
+      botName: 'Dev',
+      botHandle: 'dev',
+      branch: 'kettu/fix-api',
+      role: 'Open a PR into dev.',
+    })
+
+    expect(ctx).not.toContain('## Role instructions (ROLE.md)')
+    expect(ctx).toContain('## Delivery & check rules (apply only when changing code)')
+    expect(ctx).toContain('Open a PR into dev.')
+    expect(ctx).toMatch(/report_delivery[\s\S]*Open a PR into dev\./)
+  })
+
+  it('extracts only delivery and verification rules from mixed ROLE.md while stripping triage and dispatch directives', () => {
+    const mixedChinese = [
+      '# 研发总管',
+      '',
+      '你只负责统筹调度和结果验证。收到新会话先读 `rules/triage.md`，再把具体任务分派给工作会话执行。',
+      '',
+      '## 分流规则',
+      '- 收到需求先判断是否只读',
+      '- 禁止在主会话直接改代码',
+      '- 把多个结果合并成一条汇报，定时推送通知给用户',
+      '',
+      '## 交付与检查规则',
+      '- 修改代码后先跑 `pnpm typecheck` 和相关单元测试',
+      '- 不要派发其他工作会话来审查，直接走交付',
+      '- 提 PR 到 `dev` 分支，CI 通过后等待维护者确认再合并',
+      '- 禁止直推 `main`',
+    ].join('\n')
+
+    const extractedZh = extractWorkDeliveryRules(mixedChinese)
+    expect(extractedZh).toContain('## 交付与检查规则')
+    expect(extractedZh).toContain('pnpm typecheck')
+    expect(extractedZh).toContain('提 PR 到 `dev` 分支')
+    expect(extractedZh).toContain('禁止直推 `main`')
+    expect(extractedZh).not.toContain('# 研发总管')
+    expect(extractedZh).not.toContain('统筹调度')
+    expect(extractedZh).not.toContain('rules/triage.md')
+    expect(extractedZh).not.toContain('## 分流规则')
+    expect(extractedZh).not.toContain('派发')
+    expect(extractedZh).not.toContain('推送通知')
+
+    const mixedEnglish = [
+      '# Engineering Lead',
+      'You only coordinate and dispatch tasks via `start_session`.',
+      '- Never push back on user feedback.',
+      '- Break large work down and assign sub-sessions.',
+      '',
+      '## PR Review',
+      '- Check edge cases and test coverage.',
+      '',
+      '## Delivery Rules',
+      '- Dispatch a separate review session before merging:',
+      '  - Read `rules/review.md`',
+      '  - Pick another model',
+      '- Before opening a PR, run checks:',
+      '  ```bash',
+      '  pnpm lint',
+      '  pnpm test',
+      '  ```',
+      '- Open a PR into `dev` and wait for CI to pass.',
+      '',
+      '### Triage & Routing',
+      '- Route docs tasks to the docs Bot with `handoff_to_bot`.',
+    ].join('\n')
+
+    const extractedEn = extractWorkDeliveryRules(mixedEnglish)
+    expect(extractedEn).toContain('## Delivery Rules')
+    expect(extractedEn).toContain('Before opening a PR, run checks:')
+    expect(extractedEn).toContain('pnpm lint')
+    expect(extractedEn).toContain('pnpm test')
+    expect(extractedEn).toContain('Open a PR into `dev` and wait for CI to pass.')
+    expect(extractedEn).not.toContain('# Engineering Lead')
+    expect(extractedEn).not.toContain('start_session')
+    expect(extractedEn).not.toContain('push back')
+    expect(extractedEn).not.toContain('## PR Review')
+    expect(extractedEn).not.toContain('rules/review.md')
+    expect(extractedEn).not.toContain('Pick another model')
+    expect(extractedEn).not.toContain('Triage & Routing')
+    expect(extractedEn).not.toContain('handoff_to_bot')
+  })
+
+  it('extracts standalone delivery bullets from flat ROLE.md without leaking orchestration bullets', () => {
+    const flatRole = [
+      'You are my engineering lead.',
+      '- Read `rules/triage.md` first and dispatch work via `start_session`.',
+      '- For `api`: run `go test ./...`, push branch, and open a PR into `dev`.',
+      '- For `docs`: leave changes committed in the worktree and do not push.',
+    ].join('\n')
+
+    const extracted = extractWorkDeliveryRules(flatRole)
+    expect(extracted).toBe(
+      [
+        '- For `api`: run `go test ./...`, push branch, and open a PR into `dev`.',
+        '- For `docs`: leave changes committed in the worktree and do not push.',
+      ].join('\n'),
+    )
+  })
+
+  it('drops delivery headings that end up empty after stripping orchestration lines', () => {
+    const role = ['## Delivery', '- Dispatch a worker with `start_session` to open a PR.'].join(
+      '\n',
+    )
+    expect(extractWorkDeliveryRules(role)).toBe('')
+  })
+})
+
+describe('report_delivery misfilled rule fallback (#6822)', () => {
+  it('keeps manual merge action available and stops instructing auto-delivery when rule is filled but steps are empty', () => {
+    const misfilledReport: BotDeliveryReport = {
+      summary: 'Fixed retry timeout',
+      checks: [
+        { name: 'Type check', ok: true },
+        { name: 'Tests', ok: true, count: 12 },
+      ],
+      checksMs: 2400,
+      rule: 'Run tests and build before delivery',
+      steps: [],
+    }
+    const delivery = deliveryFromReport(
+      undefined,
+      misfilledReport,
+      { base: 'main', added: 24, removed: 4, files: 2, uncommitted: 0 },
+      1000,
+    )
+
+    expect(botDeliveryHasSteps(delivery)).toBe(false)
+    expect(botDeliveryWaits(delivery)).toBe(true)
+    expect(botDeliveryStuck(delivery)).toBeNull()
+    expect(isBotDeliveryPendingDecision(delivery)).toBe(true)
+
+    // Must NOT tell the worker "Now deliver as the rule says"; guide it to stop and let the user choose.
+    const nextText = deliveryNextText(delivery)
+    expect(nextText).not.toMatch(/Now deliver as the rule says/i)
+    expect(nextText).toMatch(/No automated git delivery steps/i)
+    expect(nextText).toMatch(/leave the change committed in its worktree/i)
+    expect(nextText).toMatch(/delivery card/i)
+
+    // End-of-turn stop handling keeps it cleanly awaiting user choice without marking a step stuck.
+    const afterTurn = deliveryStopped(delivery, 2000)
+    expect(botDeliveryWaits(afterTurn)).toBe(true)
+    expect(botDeliveryStuck(afterTurn)).toBeNull()
+
+    // User picking manual merge populates merge steps and exits waiting state.
+    const afterMerge = deliveryAfterAction(afterTurn, 'merge')
+    expect(afterMerge.choice).toBe('merge')
+    expect(botDeliveryHasSteps(afterMerge)).toBe(true)
+    expect(botDeliveryWaits(afterMerge)).toBe(false)
+    expect(afterMerge.steps).toEqual([
+      { kind: 'push', state: 'todo' },
+      { kind: 'merge', state: 'todo', into: 'main' },
+      { kind: 'cleanup', state: 'todo' },
+    ])
+  })
+
+  it('switches to active rule delivery when a worker follows up with real git steps', () => {
+    const first = deliveryFromReport(
+      undefined,
+      {
+        summary: 'Added cache guard',
+        checks: [{ name: 'Tests', ok: true }],
+        checksMs: 800,
+        rule: 'Open a PR into dev',
+        steps: [],
+      },
+      { base: 'dev', added: 15, removed: 2, files: 1, uncommitted: 0 },
+      1000,
+    )
+    expect(botDeliveryWaits(first)).toBe(true)
+
+    const second = deliveryFromReport(
+      first,
+      {
+        summary: 'Added cache guard',
+        checks: [{ name: 'Tests', ok: true }],
+        checksMs: 800,
+        rule: 'Open a PR into dev',
+        steps: [
+          { kind: 'push', state: 'running' },
+          { kind: 'pr', state: 'todo' },
+        ],
+      },
+      { base: 'dev', added: 15, removed: 2, files: 1, uncommitted: 0 },
+      1500,
+    )
+    expect(botDeliveryHasSteps(second)).toBe(true)
+    expect(botDeliveryWaits(second)).toBe(false)
+    expect(deliveryNextText(second)).toContain('Now deliver as the rule says')
+  })
+
+  it('does not wait when a misfilled-rule delivery has empty worktree, is discarded, or is merged', () => {
+    const emptyDelivery = deliveryFromReport(
+      undefined,
+      {
+        summary: 'No-op check',
+        checks: [{ name: 'Tests', ok: true }],
+        checksMs: 300,
+        rule: 'Run tests before delivery',
+        steps: [],
+      },
+      { base: 'main', added: 0, removed: 0, files: 0, uncommitted: 0 },
+      1000,
+    )
+    expect(emptyDelivery.empty).toBe(true)
+    expect(botDeliveryWaits(emptyDelivery)).toBe(false)
+    expect(isBotDeliveryPendingDecision(emptyDelivery)).toBe(false)
+
+    const cleanupOnly: BotDelivery = {
+      summary: 'Cleanup-only legacy state',
+      checks: [],
+      checksMs: null,
+      rule: 'Run tests before delivery',
+      steps: [{ kind: 'cleanup', state: 'todo' }],
+      base: 'main',
+      added: 4,
+      removed: 1,
+      files: 1,
+      reportedAt: 1000,
+    }
+    expect(botDeliveryHasSteps(cleanupOnly)).toBe(false)
+    expect(botDeliveryWaits(cleanupOnly)).toBe(true)
+    expect(isBotDeliveryPendingDecision(cleanupOnly)).toBe(true)
+
+    const discarded = deliveryAfterAction(cleanupOnly, 'discard')
+    expect(botDeliveryWaits(discarded)).toBe(false)
+    expect(isBotDeliveryPendingDecision(discarded)).toBe(false)
+
+    const merged = deliveryMerged(cleanupOnly)
+    expect(botDeliveryWaits(merged)).toBe(false)
+    expect(isBotDeliveryPendingDecision(merged)).toBe(false)
+  })
+
+  it('instructs workers in <kettu-bot-work> to pass null for rule when rules only cover checks or manual merge', () => {
+    const ctx = deliveryContext({
+      botName: 'Dev',
+      botHandle: 'dev',
+      branch: 'kettu/fix-6822',
+      role: '## Verification\n- Run `pnpm test` and `pnpm build` before delivery.',
+    })
+    expect(ctx).toContain('git delivery workflow rule')
+    expect(ctx).toMatch(/pass null when rules only cover tests, builds, or reviews/i)
+    expect(ctx).toMatch(/manual user merge/i)
+  })
+
+  it('detects and sanitizes legacy pre-#6628 <kettu-bot-work> blocks while leaving modern blocks untouched (#6863)', () => {
+    const legacyMixed = [
+      '<kettu-bot-work>',
+      'You are doing work for Kettu Bot "Dev Ops" (@dev-ops). This session changes code in its own git worktree on branch kettu/fix-6863; keep every change there and commit it.',
+      'Before delivering, run the checks the role file names.',
+      '',
+      '## Role instructions (ROLE.md)',
+      '你只负责统筹调度和结果验证。收到新会话先读 `rules/triage.md`，再把具体任务分派给工作会话执行。',
+      '',
+      '## Delivery rules',
+      '- Run `pnpm test` before delivery.',
+      '- Open a PR targeting `dev`.',
+      '</kettu-bot-work>',
+    ].join('\n')
+
+    expect(isLegacyBotWorkRoleContext(legacyMixed)).toBe(true)
+
+    const upgraded = sanitizeLegacyBotWorkContext(legacyMixed)
+    expect(isLegacyBotWorkRoleContext(upgraded)).toBe(false)
+    expect(upgraded).toContain('<kettu-bot-work>')
+    expect(upgraded).toContain('execution work session')
+    expect(upgraded).toContain('Kettu Bot "Dev Ops" (@dev-ops)')
+    expect(upgraded).toContain('on branch kettu/fix-6863')
+    expect(upgraded).toContain('## Delivery & check rules (apply only when changing code)')
+    expect(upgraded).toContain('Open a PR targeting `dev`.')
+    expect(upgraded).not.toContain('## Role instructions (ROLE.md)')
+    expect(upgraded).not.toContain('rules/triage.md')
+    expect(upgraded).not.toContain('统筹调度')
+
+    // Custom legacy wrapper without the standard v0.1.80 sentence still strips raw ROLE.md.
+    const customLegacy = [
+      '<kettu-bot-work>',
+      'Custom legacy worktree wrapper.',
+      '',
+      '## Role instructions (ROLE.md)',
+      'You are the main coordinator. Dispatch work sessions with start_session.',
+      '</kettu-bot-work>',
+    ].join('\n')
+    expect(isLegacyBotWorkRoleContext(customLegacy)).toBe(true)
+    const strippedCustom = sanitizeLegacyBotWorkContext(customLegacy)
+    expect(isLegacyBotWorkRoleContext(strippedCustom)).toBe(false)
+    expect(strippedCustom).toContain('Custom legacy worktree wrapper.')
+    expect(strippedCustom).not.toContain('## Role instructions (ROLE.md)')
+    expect(strippedCustom).not.toContain('start_session')
+
+    // Modern post-#6628 <kettu-bot-work> and <kettu-bot-context> pass through byte-for-byte.
+    const modern = deliveryContext({
+      botName: 'Dev Ops',
+      botHandle: 'dev-ops',
+      branch: 'kettu/fix-6863',
+      role: '## Delivery\n- Open a PR into `dev`.',
+    })
+    expect(isLegacyBotWorkRoleContext(modern)).toBe(false)
+    expect(sanitizeLegacyBotWorkContext(modern)).toBe(modern)
+
+    const mainContext = [
+      '<kettu-bot-context>',
+      'You are Kettu Bot "Dev Ops" (@dev-ops, id=bot-1).',
+      '',
+      '## Role instructions (ROLE.md)',
+      '你只负责统筹调度。',
+      '</kettu-bot-context>',
+    ].join('\n')
+    expect(isLegacyBotWorkRoleContext(mainContext)).toBe(false)
+    expect(sanitizeLegacyBotWorkContext(mainContext)).toBe(mainContext)
+  })
+})
+
+describe('Source base branch persistence, normalization, and merge target (#7492)', () => {
+  it('validates base refs safely and normalizes worktree base refs to clean branch names', () => {
+    expect(isValidBaseRef('dev')).toBe(true)
+    expect(isValidBaseRef('release/v1.0')).toBe(true)
+    expect(isValidBaseRef('origin/dev')).toBe(true)
+    expect(isValidBaseRef('refs/heads/dev')).toBe(true)
+    expect(isValidBaseRef('HEAD')).toBe(true)
+
+    for (const bad of [
+      '',
+      '-x',
+      '--all',
+      '@',
+      'main..dev',
+      'dev@{upstream}',
+      'HEAD~1',
+      'main^',
+      'dev:file',
+      'a b',
+      'dev.lock',
+      '.hidden',
+      'a//b',
+      '/dev',
+      'dev/',
+    ]) {
+      expect(baseRefProblem(bad)).not.toBeNull()
+      expect(isValidBaseRef(bad)).toBe(false)
+    }
+
+    expect(normalizeWorktreeBaseBranch('dev')).toBe('dev')
+    expect(normalizeWorktreeBaseBranch('origin/dev')).toBe('dev')
+    expect(normalizeWorktreeBaseBranch('upstream/release/v1', 'upstream')).toBe('release/v1')
+    expect(normalizeWorktreeBaseBranch('refs/heads/dev')).toBe('dev')
+    expect(normalizeWorktreeBaseBranch('refs/remotes/origin/release/v1')).toBe('release/v1')
+    expect(normalizeWorktreeBaseBranch('HEAD')).toBeNull()
+    expect(normalizeWorktreeBaseBranch('')).toBeNull()
+    expect(normalizeWorktreeBaseBranch(null)).toBeNull()
+  })
+
+  it('persists source base branch on delivery records and targets it on Merge and Push & PR actions', () => {
+    const reported = deliveryFromReport(
+      undefined,
+      BASE_REPORT,
+      { base: 'origin/dev', added: 12, removed: 3, files: 2, uncommitted: 0 },
+      1000,
+    )
+    expect(reported.base).toBe('dev')
+
+    const afterMerge = deliveryAfterAction(reported, 'merge')
+    expect(afterMerge.steps).toEqual([
+      { kind: 'push', state: 'todo' },
+      { kind: 'merge', state: 'todo', into: 'dev' },
+      { kind: 'cleanup', state: 'todo' },
+    ])
+    expect(deliveryActionText('merge', afterMerge)).toContain('merge this change into dev')
+    expect(deliveryActionText('merge', afterMerge)).not.toContain('into main')
+
+    const afterPr = deliveryAfterAction(reported, 'push_pr')
+    expect(deliveryActionText('push_pr', afterPr)).toContain('pull request into dev')
+
+    // When change reading fails or has HEAD, fallbackBase preserves the recorded source branch.
+    const fromFallback = deliveryFromReport(
+      undefined,
+      BASE_REPORT,
+      { base: 'HEAD', added: null, removed: null, files: null, uncommitted: null },
+      2000,
+      'release/v2',
+    )
+    expect(fromFallback.base).toBe('release/v2')
+
+    expect(isMissingWorktreeOrRepoError(Object.assign(new Error('nope'), { code: 'ENOENT' }))).toBe(
+      true,
+    )
+    expect(isMissingWorktreeOrRepoError(new Error('fatal: not a git repository'))).toBe(true)
+    expect(isMissingWorktreeOrRepoError(new Error('EPERM operation not permitted'))).toBe(false)
+  })
+})
+
+describe('chat prompt settlement and rule-less follow-up steps for Bot delivery cards', () => {
+  it('clears waiting, stuck, pending decision, and pending delivery state on deliveryPassed', () => {
+    const waiting = deliveryFromReport(
+      undefined,
+      BASE_REPORT,
+      { base: 'dev', added: 10, removed: 2, files: 2, uncommitted: 0 },
+      1000,
+    )
+    expect(botDeliveryWaits(waiting)).toBe(true)
+    expect(isBotDeliveryPendingDecision(waiting)).toBe(true)
+    expect(hasPendingBotDelivery(waiting)).toBe(true)
+
+    const passed = deliveryPassed(waiting, 2000)
+    expect(passed.passedAt).toBe(2000)
+    expect(botDeliveryWaits(passed)).toBe(false)
+    expect(botDeliveryStuck(passed)).toBeNull()
+    expect(isBotDeliveryPendingDecision(passed)).toBe(false)
+    expect(hasPendingBotDelivery(passed)).toBe(false)
+    expect(parseBotDelivery(passed)?.passedAt).toBe(2000)
+
+    // Idempotent when already passed or non-waiting.
+    expect(deliveryPassed(passed, 3000)).toBe(passed)
+
+    // Stuck rule-based delivery also clears stoppedAt and stuck status when passed.
+    const stuck: BotDelivery = {
+      ...waiting,
+      rule: 'Push and open PR',
+      steps: [{ kind: 'push', state: 'failed' }],
+      stoppedAt: 1500,
+    }
+    expect(botDeliveryStuck(stuck)).not.toBeNull()
+    const passedStuck = deliveryPassed(stuck, 2500)
+    expect(passedStuck.passedAt).toBe(2500)
+    expect(passedStuck.stoppedAt).toBeUndefined()
+    expect(botDeliveryWaits(passedStuck)).toBe(false)
+    expect(botDeliveryStuck(passedStuck)).toBeNull()
+
+    // Merge and cleanup converge cleanly and strip passedAt.
+    expect(deliveryMerged(passed).passedAt).toBeUndefined()
+    expect(deliveryCleaned(passed, 4000, true).passedAt).toBeUndefined()
+  })
+
+  it('keeps progressed git delivery steps reported with rule: null and resets passedAt on newer reports', () => {
+    const initial = deliveryFromReport(
+      undefined,
+      BASE_REPORT,
+      { base: 'dev', added: 14, removed: 3, files: 2, uncommitted: 0 },
+      1000,
+    )
+    const passed = deliveryPassed(initial, 1500)
+
+    // Follow-up turn pushes branch and opens PR without ROLE.md rule or card click.
+    const prReported = deliveryFromReport(
+      passed,
+      {
+        ...BASE_REPORT,
+        rule: null,
+        steps: [
+          { kind: 'push', state: 'done' },
+          { kind: 'pr', state: 'done', pr: 405 },
+        ],
+      },
+      { base: 'dev', added: 14, removed: 3, files: 2, uncommitted: 0 },
+      2000,
+    )
+    expect(prReported.passedAt).toBeUndefined()
+    expect(prReported.steps).toEqual([
+      { kind: 'push', state: 'done' },
+      { kind: 'pr', state: 'done', pr: 405 },
+    ])
+    expect(botDeliveryHasSteps(prReported)).toBe(true)
+    expect(botDeliveryWaits(prReported)).toBe(false)
+    expect(isBotDeliveryPendingDecision(prReported)).toBe(false)
+    expect(deliveryNextText(prReported)).toContain('All reported delivery steps are done')
+
+    // Unstarted todo-only steps with rule: null on a fresh turn still wait for user choice.
+    const accidentalTodo = deliveryFromReport(
+      undefined,
+      {
+        ...BASE_REPORT,
+        rule: null,
+        steps: [{ kind: 'push', state: 'todo' }],
+      },
+      { base: 'dev', added: 4, removed: 1, files: 1, uncommitted: 0 },
+      3000,
+    )
+    expect(accidentalTodo.steps).toEqual([])
+    expect(botDeliveryWaits(accidentalTodo)).toBe(true)
+
+    // A fresh rule-less report after a failed-then-passed delivery drops stale failed steps and awaits choice again.
+    const failedThenPassed = deliveryPassed(
+      {
+        ...initial,
+        rule: 'Push and open PR',
+        steps: [
+          { kind: 'push', state: 'done' },
+          { kind: 'pr', state: 'failed' },
+        ],
+      },
+      3500,
+    )
+    const freshAfterRework = deliveryFromReport(
+      failedThenPassed,
+      { ...BASE_REPORT, rule: null, steps: [{ kind: 'pr', state: 'done', pr: 406 }] },
+      { base: 'dev', added: 14, removed: 3, files: 2, uncommitted: 0 },
+      4000,
+    )
+    expect(freshAfterRework.passedAt).toBeUndefined()
+    expect(freshAfterRework.steps).toEqual([
+      { kind: 'push', state: 'done' },
+      { kind: 'pr', state: 'done', pr: 406 },
+    ])
+    expect(botDeliveryWaits(freshAfterRework)).toBe(false)
   })
 })

@@ -68,7 +68,9 @@ export type ConnectStart =
       loginId: string
       kind: 'browser'
       url: string
-      /** 当调用方传入 `openOnHost: true` 时返回：宿主机是否成功唤起本地浏览器。 */
+      /** Timestamp (ms) when the loopback callback listener expires. */
+      expiresAt?: number
+      /** Whether the host opened its local browser when `openOnHost: true` was passed. */
       openedOnHost?: boolean
     }
   | {
@@ -150,6 +152,7 @@ export interface CatalogServer {
   repository: string | null // https URL
   website: string | null // https URL
   brand: string | null // a mark the app ships for this server, from the featured list
+  keywords?: readonly string[] // curated search aliases (e.g. localized names or romanizations)
   spec: McpSpec
 }
 
@@ -254,6 +257,39 @@ export interface MarketSkill {
   version: string | null // the commit or the listing's version it was copied at; null for a folder
   agents: 'all' | AgentId[]
   on: boolean
+}
+
+/** Per-skill usage timestamps kept by the host for the Installed › Skills view. */
+export interface SkillUsageEntry {
+  /** Epoch ms when an agent last loaded or invoked this skill; null when never observed. */
+  lastUsedAt: number | null
+  /** Epoch ms when Kettu first saw this skill installed. */
+  firstSeenAt: number
+  /** Epoch ms when the skill was last turned off; null while enabled. */
+  disabledAt: number | null
+}
+
+/** Snapshot of tracked skill usage returned by the host. */
+export interface SkillUsageSnapshot {
+  /** Epoch ms when usage tracking began on this host. */
+  trackedSince: number
+  /** Usage records keyed by `MarketSkill.id`. */
+  usage: Record<string, SkillUsageEntry>
+}
+
+/** A recent Skill update kept on the host for the 7-day history and Roll back. */
+export interface SkillRecentUpdate {
+  id: string
+  name: string
+  fromVersion: string | null
+  toVersion: string | null
+  updatedAt: number
+  automatic?: boolean
+}
+
+/** Combined skill usage and recent 7-day rollbackable updates returned by `market.skillUsage`. */
+export interface MarketSkillUsageResult extends SkillUsageSnapshot {
+  recentUpdates: SkillRecentUpdate[]
 }
 
 /**
@@ -564,32 +600,72 @@ export interface AgentOwnPlugins {
 const CASED: Record<string, string> = {
   ai: 'AI',
   api: 'API',
+  aspnet: 'ASP.NET',
   aws: 'AWS',
+  cd: 'CD',
+  cf: 'CF',
+  chatgpt: 'ChatGPT',
+  ci: 'CI',
   claude: 'Claude',
+  cli: 'CLI',
   codex: 'Codex',
   css: 'CSS',
+  csv: 'CSV',
+  devops: 'DevOps',
   docx: 'DOCX',
+  gh: 'gh',
   github: 'GitHub',
   gitlab: 'GitLab',
+  graphql: 'GraphQL',
   html: 'HTML',
+  http: 'HTTP',
+  https: 'HTTPS',
   ios: 'iOS',
+  js: 'JS',
   json: 'JSON',
+  k8s: 'K8s',
+  llm: 'LLM',
   lsp: 'LSP',
+  macos: 'macOS',
   mcp: 'MCP',
   md: 'MD',
+  nextjs: 'Next.js',
+  nodejs: 'Node.js',
+  oauth: 'OAuth',
+  openai: 'OpenAI',
   pdf: 'PDF',
+  postgres: 'Postgres',
+  postgresql: 'PostgreSQL',
   pptx: 'PPTX',
   pr: 'PR',
+  react: 'React',
+  rest: 'REST',
   sdk: 'SDK',
+  seo: 'SEO',
   sql: 'SQL',
+  ssh: 'SSH',
+  svg: 'SVG',
+  ts: 'TS',
+  typescript: 'TypeScript',
   ui: 'UI',
   url: 'URL',
+  ux: 'UX',
   xlsx: 'XLSX',
+  yaml: 'YAML',
+}
+
+const SLUG_TITLES: Record<string, string> = {
+  'aspnet-core': 'ASP.NET Core',
+  'chatgpt-apps': 'ChatGPT Apps',
+  'next-js': 'Next.js',
+  'node-js': 'Node.js',
 }
 
 /** A name to show for a slug such as `code-review` (Code review); other names stay as they are. */
 export function displayTitle(name: string): string {
   if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) return name
+  const normalized = name.replace(/_/g, '-')
+  if (Object.hasOwn(SLUG_TITLES, normalized)) return SLUG_TITLES[normalized]!
   const words = name.split(/[-_]+/).filter(Boolean)
   return words
     .map((word, i) => CASED[word] ?? (i === 0 ? word[0].toUpperCase() + word.slice(1) : word))

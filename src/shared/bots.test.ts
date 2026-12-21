@@ -12,8 +12,10 @@ import {
   canUserDeleteBotWorkSession,
   DEFAULT_BOT_LIMITS,
   isBlankBotClone,
+  isBotLimits,
   isBotWorkProjectVisible,
   isBotWorkReadOnly,
+  normalizeBotLimits,
   normalizeBotRelocation,
   normalizeBotSpaceFolderPath,
   resolveBotEmptyPermissionMode,
@@ -22,7 +24,7 @@ import {
   type BotRequestStatus,
   type BotView,
 } from './bots'
-import { visibleBotsForHost } from './bot-sidebar-dedupe'
+import { sortBotsByPriority, sortedBotsForHost, visibleBotsForHost } from './bot-sidebar-dedupe'
 
 const CLAUDE_CHOICES = [
   { value: 'default' },
@@ -750,5 +752,135 @@ describe('Single-host Bot sync mode and sidebar deduplication', () => {
     expect(visible).toHaveLength(1)
     expect(visible[0]?.id).toBe('kettu-host:host-a:bot-offline1')
     expect(visible[0]?.name).toBe('Ops Bot')
+  })
+
+  it('scopes and sorts Bots per host for Settings > Bots without cross-host leaks (#6429)', () => {
+    const localIdle = makeSidebarBot({
+      id: 'bot-local-1',
+      name: 'Local Bot',
+      status: 'idle',
+      createdAt: 1_000,
+    })
+    const remoteIdleOlder = makeSidebarBot({
+      id: 'kettu-host:host-b:bot-b-old',
+      name: 'Remote Older',
+      status: 'idle',
+      createdAt: 1_000,
+      lastActivityAt: 2_000,
+    })
+    const remoteTestBot = makeSidebarBot({
+      id: 'kettu-host:host-b:bot-b-new',
+      name: 'test-bot',
+      status: 'idle',
+      createdAt: 3_000,
+      lastActivityAt: 4_000,
+    })
+    const remoteRunning = makeSidebarBot({
+      id: 'kettu-host:host-b:bot-b-run',
+      name: 'Remote Running',
+      status: 'running',
+      createdAt: 500,
+    })
+    const remoteNeedsYou = makeSidebarBot({
+      id: 'kettu-host:host-b:bot-b-need',
+      name: 'Remote Attention',
+      status: 'needs_you',
+      createdAt: 100,
+    })
+    const remotePaused = makeSidebarBot({
+      id: 'kettu-host:host-b:bot-b-paused',
+      name: 'Remote Paused',
+      status: 'paused',
+      paused: true,
+      createdAt: 9_000,
+    })
+    const otherHostBot = makeSidebarBot({
+      id: 'kettu-host:host-c:bot-c-1',
+      name: 'Host C Bot',
+      status: 'needs_you',
+      createdAt: 9_999,
+    })
+
+    const byId: Record<string, BotView> = {
+      [localIdle.id]: localIdle,
+      [remoteIdleOlder.id]: remoteIdleOlder,
+      [remoteTestBot.id]: remoteTestBot,
+      [remoteRunning.id]: remoteRunning,
+      [remoteNeedsYou.id]: remoteNeedsYou,
+      [remotePaused.id]: remotePaused,
+      [otherHostBot.id]: otherHostBot,
+    }
+    const homes: Record<string, string | null> = {
+      [localIdle.id]: null,
+      [remoteIdleOlder.id]: 'host-b',
+      [remoteTestBot.id]: 'host-b',
+      [remoteRunning.id]: 'host-b',
+      [remoteNeedsYou.id]: 'host-b',
+      [remotePaused.id]: 'host-b',
+      [otherHostBot.id]: 'host-c',
+    }
+
+    expect(sortedBotsForHost({ byId, homes, hostId: 'host-b' }).map((b) => b.name)).toEqual([
+      'Remote Attention',
+      'Remote Running',
+      'test-bot',
+      'Remote Older',
+      'Remote Paused',
+    ])
+    expect(sortedBotsForHost({ byId, homes, hostId: null }).map((b) => b.name)).toEqual([
+      'Local Bot',
+    ])
+    expect(sortedBotsForHost({ byId, homes, hostId: 'host-c' }).map((b) => b.name)).toEqual([
+      'Host C Bot',
+    ])
+
+    // Falls back to the scoped key's embedded host ID when homes omits an entry.
+    expect(
+      sortedBotsForHost({
+        byId: { [remoteTestBot.id]: remoteTestBot },
+        homes: {},
+        hostId: 'host-b',
+      }).map((b) => b.name),
+    ).toEqual(['test-bot'])
+    expect(
+      sortedBotsForHost({ byId: { [remoteTestBot.id]: remoteTestBot }, homes: {}, hostId: null }),
+    ).toEqual([])
+
+    // sortBotsByPriority does not mutate its input array.
+    const input = [remotePaused, remoteRunning, remoteNeedsYou]
+    expect(sortBotsByPriority(input).map((b) => b.name)).toEqual([
+      'Remote Attention',
+      'Remote Running',
+      'Remote Paused',
+    ])
+    expect(input[0]).toBe(remotePaused)
+  })
+})
+
+describe('BotLimits inactivityLimitMinutes (#7708)', () => {
+  it('validates and normalizes optional inactivityLimitMinutes without breaking legacy 4-field limits', () => {
+    expect(isBotLimits({ ...DEFAULT_BOT_LIMITS })).toBe(true)
+    expect(isBotLimits({ ...DEFAULT_BOT_LIMITS, inactivityLimitMinutes: null })).toBe(true)
+    expect(isBotLimits({ ...DEFAULT_BOT_LIMITS, inactivityLimitMinutes: 15 })).toBe(true)
+    expect(isBotLimits({ ...DEFAULT_BOT_LIMITS, inactivityLimitMinutes: 0 })).toBe(false)
+    expect(isBotLimits({ ...DEFAULT_BOT_LIMITS, inactivityLimitMinutes: 241 })).toBe(false)
+    expect(isBotLimits({ ...DEFAULT_BOT_LIMITS, inactivityLimitMinutes: 1.5 })).toBe(false)
+    expect(isBotLimits({ ...DEFAULT_BOT_LIMITS, inactivityLimitMinutes: '15' })).toBe(false)
+
+    // Omitted or null stays absent so legacy 4-field payloads remain unchanged.
+    expect(normalizeBotLimits()).toEqual(DEFAULT_BOT_LIMITS)
+    expect(normalizeBotLimits({ inactivityLimitMinutes: null })).toEqual(DEFAULT_BOT_LIMITS)
+    expect(normalizeBotLimits({ inactivityLimitMinutes: 15 })).toEqual({
+      ...DEFAULT_BOT_LIMITS,
+      inactivityLimitMinutes: 15,
+    })
+    expect(normalizeBotLimits({ inactivityLimitMinutes: 0 })).toEqual({
+      ...DEFAULT_BOT_LIMITS,
+      inactivityLimitMinutes: 1,
+    })
+    expect(normalizeBotLimits({ inactivityLimitMinutes: 999 })).toEqual({
+      ...DEFAULT_BOT_LIMITS,
+      inactivityLimitMinutes: 240,
+    })
   })
 })

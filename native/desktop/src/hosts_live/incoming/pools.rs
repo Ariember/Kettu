@@ -91,7 +91,7 @@ fn route_line(t: Theme, pools: &[&RelayPool], desktop: bool) -> Div {
 }
 
 struct PoolReview {
-    title: &'static str,
+    title: String,
     body: String,
     confirm: &'static str,
 }
@@ -112,7 +112,7 @@ fn pool_review(t: Theme, s: &Snapshot, pool: &RelayPool, remove: bool) -> Option
         None
     } else if last {
         Some(PoolReview {
-            title: t.setting("remote.relay.confirm.offTitle"),
+            title: t.setting("remote.relay.confirm.offTitle").into(),
             body: t
                 .setting(if count == 1 {
                     "remote.relay.confirm.offBody_one"
@@ -138,7 +138,7 @@ fn pool_review(t: Theme, s: &Snapshot, pool: &RelayPool, remove: bool) -> Option
             .replace("{{count}}", &count.to_string())
             .replace("{{names}}", &names);
         Some(PoolReview {
-            title: t.setting("remote.relay.combo.disableOneTitle"),
+            title: t.setting("remote.relay.combo.disableOneTitle").into(),
             body: format!(
                 "{message} {}",
                 t.setting("remote.relay.combo.disableOneWarning")
@@ -149,18 +149,33 @@ fn pool_review(t: Theme, s: &Snapshot, pool: &RelayPool, remove: bool) -> Option
     if !remove {
         return warning;
     }
-    let mut body = t.setting("remote.relay.combo.removeBody").replace(
-        "{{name}}",
-        pool.name
-            .as_deref()
-            .unwrap_or_else(|| t.setting("remote.relay.combo.selfHostedBadge")),
-    );
-    if let Some(warning) = warning {
-        body.push(' ');
-        body.push_str(&warning.body);
-    }
+    let name = pool
+        .name
+        .as_deref()
+        .unwrap_or_else(|| t.setting("remote.relay.combo.selfHostedBadge"));
+    let body = if !pool.enabled || affected.is_empty() {
+        t.setting("remote.relay.combo.removeBody").to_owned()
+    } else if last {
+        t.setting(if count == 1 {
+            "remote.relay.combo.removeLastBody_one"
+        } else {
+            "remote.relay.combo.removeLastBody_other"
+        })
+        .replace("{{count}}", &count.to_string())
+    } else {
+        let names = affected
+            .iter()
+            .take(2)
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        t.setting("remote.relay.combo.removeOfflineBody")
+            .replace("{{names}}", &names)
+    };
     Some(PoolReview {
-        title: t.setting("remote.relay.combo.removeTitle"),
+        title: t
+            .setting("remote.relay.combo.removeTitle")
+            .replace("{{name}}", name),
         body,
         confirm: t.setting("remote.relay.combo.removeConfirm"),
     })
@@ -928,7 +943,10 @@ mod tests {
         );
         assert!(review.body.contains("Phone") && !review.body.contains("Tablet"));
         let remove = pool_review(t, &s, &s.relay.pools[3], true).unwrap();
-        assert!(remove.body.contains("Office") && !remove.body.contains("Phone"));
+        assert!(remove.title.contains("Office") && !remove.title.contains("{{"));
+        assert!(!remove.body.contains("Phone"));
+        let active_remove = pool_review(t, &s, first, true).unwrap();
+        assert!(active_remove.body.contains("Phone") && !active_remove.body.contains("Tablet"));
         s.devices[1].online = true;
         assert!(pool_review(t, &s, first, false).is_none());
         s.relay.pools[1].enabled = false;
@@ -936,5 +954,10 @@ mod tests {
         let review = pool_review(t, &s, &s.relay.pools[0], false).unwrap();
         assert_eq!(review.title, t.setting("remote.relay.confirm.offTitle"));
         assert!(review.body.contains('2') && !review.body.contains("{{"));
+        for zh in [false, true] {
+            let remove = pool_review(Theme { zh, ..t }, &s, &s.relay.pools[0], true).unwrap();
+            assert!(remove.body.contains('2') && !remove.body.contains("{{"));
+            assert!(!remove.title.contains("{{"));
+        }
     }
 }

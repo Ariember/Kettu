@@ -3,18 +3,21 @@
 
 import type { AgentStatus, Project, SessionSummary } from '@shared/agent-host'
 import { countHostWorkingSessions } from '@shared/bots'
-import type {
-  HostBridgeAnswer,
-  HostBridgeCall,
-  HostBridgeTarget,
-  HostTargetAgent,
-  RemoteAgentCatalog,
-  RemoteHistoryTurn,
-  RemoteSessionInspect,
-  RemoteToolDelivery,
-  RemoteToolMarkReadResult,
-  RemoteToolStopResult,
-  RemoteToolUnarchiveResult,
+import {
+  resolveRemoteHostTargetProjects,
+  resolveToolAgentStatus,
+  type HostBridgeAnswer,
+  type HostBridgeCall,
+  type HostBridgeTarget,
+  type HostTargetAgent,
+  type RemoteAgentCatalog,
+  type RemoteHistoryTurn,
+  type RemoteSessionInspect,
+  type RemoteToolDelivery,
+  type RemoteToolMarkReadResult,
+  type RemoteToolStopResult,
+  type RemoteToolSwitchAgentResult,
+  type RemoteToolUnarchiveResult,
 } from '@shared/host-dispatch'
 import { formatPortErrorMessage, isPortError } from '@shared/port-rpc'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
@@ -22,21 +25,7 @@ import type { SessionSnapshot } from '@shared/thread'
 
 /** 将 AgentStatus 映射为统一跨机目标视图里的可用状态。 */
 function bridgeAgentStatus(status: AgentStatus): HostTargetAgent['status'] | null {
-  if (status.registered === false || status.disabled || status.hidden) return null
-  switch (status.state) {
-    case 'not-installed':
-    case 'node-missing':
-    case 'node-outdated':
-      return 'not_installed'
-    case 'installing':
-      return 'installing'
-    case 'failed':
-      return 'failed'
-  }
-  if (status.uninstalled || (status.package && !status.package.installed && !status.cli)) {
-    return 'not_installed'
-  }
-  return status.signIn === 'required' ? 'needs_sign_in' : 'ready'
+  return resolveToolAgentStatus(status)
 }
 
 /** 判断远程调用错误是否属于旧版目标机尚未实现的新 RPC 方法。 */
@@ -164,6 +153,7 @@ export async function listBridgeTargets(params: {
           load: null,
         }
       }
+      const startedAt = Date.now()
       const [projRes, agentRes, sessRes] = await settleWithinTimeout(
         [
           () => callHost(host.id, 'projects.list', undefined) as Promise<Project[]>,
@@ -188,12 +178,18 @@ export async function listBridgeTargets(params: {
           load: null,
         }
       }
-      const projects =
+      const rawProjects =
         projRes.status === 'fulfilled' && Array.isArray(projRes.value)
-          ? projRes.value
-              .filter((project) => !project.missing && !project.archivedAt)
-              .map((project) => ({ path: project.path, name: project.name }))
+          ? projRes.value.filter((project) => !project.missing && !project.archivedAt)
           : []
+      const remainingTimeoutMs = Math.max(0, perHostTimeoutMs - (Date.now() - startedAt))
+      const projects = await resolveRemoteHostTargetProjects({
+        hostId: host.id,
+        platform: host.platform,
+        projects: rawProjects,
+        callHost,
+        timeoutMs: remainingTimeoutMs,
+      })
       const agents: HostTargetAgent[] =
         agentRes.status === 'fulfilled' && Array.isArray(agentRes.value)
           ? agentRes.value.flatMap((agent) => {
@@ -465,10 +461,13 @@ export async function handleHostBridgeCall(params: {
           )) as SessionSummary
           return { ok: true, data: created }
         } catch (error) {
-          // 兼容尚未支持 from / remoteStartedBy / permissionMode 字段的旧版目标主机。
+          // Retry without newer fields on older hosts that reject them, but never strip
+          // `allowedPaths` or retry without permission restrictions when an allowlist is set.
           if (
             isPortError(error) &&
             error.code === 'invalid_params' &&
+            call.params.allowedPaths === undefined &&
+            call.params.authorizedRoots === undefined &&
             (call.params.from !== undefined ||
               call.params.remoteStartedBy !== undefined ||
               call.params.permissionMode !== undefined)
@@ -737,6 +736,34 @@ export async function handleHostBridgeCall(params: {
               attention: 'none',
               when: 'now',
             } satisfies RemoteToolMarkReadResult,
+          }
+        }
+      }
+      case 'switch_session_agent': {
+        try {
+          const outcome = (await callHost(call.hostId, 'sessions.toolSwitchAgent', {
+            sessionId: call.sessionId,
+            agentId: call.agentId,
+            ...(call.options !== undefined ? { options: call.options } : {}),
+            ...(call.mode !== undefined ? { mode: call.mode } : {}),
+            ...(call.maxRank !== undefined ? { maxRank: call.maxRank } : {}),
+            ...(call.summarize === true ? { summarize: true } : {}),
+            ...(call.text !== undefined ? { text: call.text } : {}),
+            ...(call.from !== undefined ? { from: call.from } : {}),
+            ...(call.botUserSession === true ? { botUserSession: true } : {}),
+          })) as RemoteToolSwitchAgentResult
+          return { ok: true, data: outcome }
+        } catch (error) {
+          const isSessionNotFound =
+            isPortError(error) &&
+            error.code === 'not_found' &&
+            !/unknown method|method not found|not implemented|no handler/i.test(error.message)
+          if (isSessionNotFound || !isUnsupportedMethodError(error)) throw error
+          return {
+            ok: false,
+            code: 'failed',
+            message:
+              'That computer runs a Kettu too old to switch a session agent in place via session tools; update Kettu there first.',
           }
         }
       }

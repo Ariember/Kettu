@@ -1,4 +1,21 @@
-import { describe, expect, it, vi } from 'vitest'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  parseCodebuddyBillingTime,
+  parseCodebuddyPackageExpiries,
+  readCodebuddyUsage,
+  resolveCodebuddyOrigin,
+} from './codebuddy'
+import { codebuddyCredentialFile, codebuddyLogoutMarkerFile } from '../codebuddy/credentials'
+import {
+  decodePowerShellSecretResponse,
+  parseCursorAbout,
+  parseDpapiEnvelope,
+  readCursorUsage,
+  type CursorPlace,
+} from './cursor'
 import { askVendor, readerOpen, UsageReadError, type SignInPlace } from './stored-sign-in'
 
 const SECRET = 'sk-stored-secret-123'
@@ -99,5 +116,966 @@ describe('readerOpen', () => {
     const devin = { version: '3000.11.228', read: vi.fn() }
     expect(readerOpen(devin, '3000.12.1')).toBe(true)
     expect(readerOpen(devin, '3000.11.200')).toBe(false)
+  })
+})
+
+describe('Cursor Windows DPAPI and OS secret-store credentials', () => {
+  const tempDirs: string[] = []
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  async function makeWindowsCursorDir(): Promise<{
+    home: string
+    appData: string
+    cursorDir: string
+  }> {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-cursor-dpapi-'))
+    tempDirs.push(root)
+    const home = path.join(root, 'home')
+    const appData = path.join(root, 'roaming')
+    const cursorDir = path.join(appData, 'Cursor')
+    await mkdir(cursorDir, { recursive: true })
+    return { home, appData, cursorDir }
+  }
+
+  function cursorDashboardFetch(expectedToken: string, planName = 'Pro'): typeof globalThis.fetch {
+    return vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const headers = new Headers(init?.headers)
+      if (headers.get('authorization') !== `Bearer ${expectedToken}`) {
+        return new Response('{"code":"unauthenticated"}', { status: 401 })
+      }
+      if (url.endsWith('/GetCurrentPeriodUsage')) {
+        return new Response(
+          JSON.stringify({
+            billingCycleEnd: '2026-12-31T00:00:00.000Z',
+            planUsage: { totalPercentUsed: 25, autoPercentUsed: 10, apiPercentUsed: 15 },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/GetPlanInfo')) {
+        return new Response(
+          JSON.stringify({
+            planInfo: { planName, includedUsagePeriod: 'monthly' },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+  }
+
+  function winPlace(home: string, overrides: Partial<CursorPlace> = {}): CursorPlace {
+    return {
+      env: {},
+      home,
+      platform: 'win32',
+      now: 10_000,
+      ...overrides,
+    }
+  }
+
+  it('reads Windows Cursor accessToken from auth.dpapi when auth.json points to os-secret-store', async () => {
+    const { home, appData, cursorDir } = await makeWindowsCursorDir()
+    const blob = Buffer.from('dpapi-protected-bytes').toString('base64')
+    await writeFile(
+      path.join(cursorDir, 'auth.json'),
+      JSON.stringify({ storedIn: 'os-secret-store' }),
+    )
+    await writeFile(path.join(cursorDir, 'auth.dpapi'), JSON.stringify({ version: 1, dpapi: blob }))
+
+    const dpapiUnprotect = vi.fn(async (rawBlob: string) => {
+      expect(rawBlob).toBe(blob)
+      return JSON.stringify({ accessToken: '  dpapi-access-token  ', refreshToken: 'refresh-tok' })
+    })
+    const windowsCredential = vi.fn(async () => ({ missing: true as const }))
+    const fetch = cursorDashboardFetch('dpapi-access-token')
+
+    const usage = await readCursorUsage(
+      winPlace(home, {
+        env: { APPDATA: appData },
+        fetch,
+        dpapiUnprotect,
+        windowsCredential,
+      }),
+    )
+
+    expect(dpapiUnprotect).toHaveBeenCalledTimes(1)
+    expect(windowsCredential).not.toHaveBeenCalled()
+    expect(usage.tier).toBe('Pro')
+    expect(usage.limits.find((limit) => limit.window === 'monthly')?.usedPercent).toBe(25)
+  })
+
+  it('reads auth.dpapi from <home>/AppData/Roaming/Cursor when APPDATA is unset and auth.json is absent', async () => {
+    const { home } = await makeWindowsCursorDir()
+    const defaultCursorDir = path.join(home, 'AppData', 'Roaming', 'Cursor')
+    const blob = Buffer.from('dpapi-fallback-home').toString('base64')
+    await mkdir(defaultCursorDir, { recursive: true })
+    await writeFile(
+      path.join(defaultCursorDir, 'auth.dpapi'),
+      JSON.stringify({ version: 1, dpapi: blob }),
+    )
+
+    const dpapiUnprotect = vi.fn(async () => JSON.stringify({ accessToken: 'home-dpapi-token' }))
+    const usage = await readCursorUsage(
+      winPlace(home, {
+        fetch: cursorDashboardFetch('home-dpapi-token', 'Pro Plus'),
+        dpapiUnprotect,
+      }),
+    )
+
+    expect(dpapiUnprotect).toHaveBeenCalledWith(blob)
+    expect(usage.tier).toBe('Pro Plus')
+  })
+
+  it('reads plaintext accessToken from auth.json directly without invoking DPAPI', async () => {
+    const { home, appData, cursorDir } = await makeWindowsCursorDir()
+    await writeFile(
+      path.join(cursorDir, 'auth.json'),
+      JSON.stringify({ accessToken: 'plain-file-token' }),
+    )
+    await writeFile(
+      path.join(cursorDir, 'auth.dpapi'),
+      JSON.stringify({ version: 1, dpapi: Buffer.from('ignored').toString('base64') }),
+    )
+
+    const dpapiUnprotect = vi.fn(async () => {
+      throw new Error('should not decrypt when plaintext auth.json has a token')
+    })
+    const usage = await readCursorUsage(
+      winPlace(home, {
+        env: { appdata: appData },
+        fetch: cursorDashboardFetch('plain-file-token'),
+        dpapiUnprotect,
+      }),
+    )
+
+    expect(dpapiUnprotect).not.toHaveBeenCalled()
+    expect(usage.tier).toBe('Pro')
+  })
+
+  it('respects signedOut:true in auth.json and ignores stale auth.dpapi or Credential Manager', async () => {
+    const { home, appData, cursorDir } = await makeWindowsCursorDir()
+    await writeFile(path.join(cursorDir, 'auth.json'), JSON.stringify({ signedOut: true }))
+    await writeFile(
+      path.join(cursorDir, 'auth.dpapi'),
+      JSON.stringify({ version: 1, dpapi: Buffer.from('stale').toString('base64') }),
+    )
+
+    const dpapiUnprotect = vi.fn(async () => JSON.stringify({ accessToken: 'stale-token' }))
+    const windowsCredential = vi.fn(async () => ({
+      secret: JSON.stringify({ accessToken: 'stale-vault-token' }),
+    }))
+
+    await expect(
+      readCursorUsage(
+        winPlace(home, {
+          env: { APPDATA: appData },
+          fetch: cursorDashboardFetch('stale-token'),
+          dpapiUnprotect,
+          windowsCredential,
+        }),
+      ),
+    ).rejects.toThrow(UsageReadError)
+
+    expect(dpapiUnprotect).not.toHaveBeenCalled()
+    expect(windowsCredential).not.toHaveBeenCalled()
+  })
+
+  it('does not invoke DPAPI or Credential Manager when neither auth.json nor auth.dpapi exists', async () => {
+    const { home, appData } = await makeWindowsCursorDir()
+    const dpapiUnprotect = vi.fn(async () => '')
+    const windowsCredential = vi.fn(async () => ({ missing: true as const }))
+
+    await expect(
+      readCursorUsage(
+        winPlace(home, {
+          env: { APPDATA: appData },
+          fetch: cursorDashboardFetch('unused'),
+          dpapiUnprotect,
+          windowsCredential,
+        }),
+      ),
+    ).rejects.toThrow(UsageReadError)
+
+    expect(dpapiUnprotect).not.toHaveBeenCalled()
+    expect(windowsCredential).not.toHaveBeenCalled()
+  })
+
+  it('skips Windows OS secret stores when AGENT_CLI_CREDENTIAL_STORE is file or memory', async () => {
+    const { home, appData, cursorDir } = await makeWindowsCursorDir()
+    await writeFile(
+      path.join(cursorDir, 'auth.json'),
+      JSON.stringify({ storedIn: 'os-secret-store' }),
+    )
+    await writeFile(
+      path.join(cursorDir, 'auth.dpapi'),
+      JSON.stringify({ version: 1, dpapi: Buffer.from('dpapi').toString('base64') }),
+    )
+
+    for (const store of ['file', 'memory']) {
+      const dpapiUnprotect = vi.fn(async () => JSON.stringify({ accessToken: 'secret-tok' }))
+      const windowsCredential = vi.fn(async () => ({
+        secret: JSON.stringify({ accessToken: 'secret-tok' }),
+      }))
+
+      await expect(
+        readCursorUsage(
+          winPlace(home, {
+            env: { APPDATA: appData, AGENT_CLI_CREDENTIAL_STORE: store },
+            fetch: cursorDashboardFetch('secret-tok'),
+            dpapiUnprotect,
+            windowsCredential,
+          }),
+        ),
+      ).rejects.toThrow(UsageReadError)
+
+      expect(dpapiUnprotect).not.toHaveBeenCalled()
+      expect(windowsCredential).not.toHaveBeenCalled()
+    }
+  })
+
+  it('reads Windows Credential Manager when CURSOR_CLI_WINDOWS_CREDENTIAL_MANAGER=1', async () => {
+    const { home, appData, cursorDir } = await makeWindowsCursorDir()
+    await writeFile(
+      path.join(cursorDir, 'auth.json'),
+      JSON.stringify({ storedIn: 'os-secret-store' }),
+    )
+    await writeFile(
+      path.join(cursorDir, 'auth.dpapi'),
+      JSON.stringify({ version: 1, dpapi: Buffer.from('unused').toString('base64') }),
+    )
+
+    const dpapiUnprotect = vi.fn(async () => JSON.stringify({ accessToken: 'wrong-store-token' }))
+    const windowsCredential = vi.fn(async (resource: string, user: string) => {
+      expect(resource).toBe('cursor-credentials')
+      expect(user).toBe('cursor-user')
+      return { secret: JSON.stringify({ accessToken: 'vault-token' }) }
+    })
+
+    const usage = await readCursorUsage(
+      winPlace(home, {
+        env: { APPDATA: appData, CURSOR_CLI_WINDOWS_CREDENTIAL_MANAGER: '1' },
+        fetch: cursorDashboardFetch('vault-token', 'Enterprise'),
+        dpapiUnprotect,
+        windowsCredential,
+      }),
+    )
+
+    expect(dpapiUnprotect).not.toHaveBeenCalled()
+    expect(windowsCredential).toHaveBeenCalledTimes(1)
+    expect(usage.tier).toBe('Enterprise')
+  })
+
+  it('falls back to Windows Credential Manager when auth.json says os-secret-store and auth.dpapi is absent', async () => {
+    const { home, appData, cursorDir } = await makeWindowsCursorDir()
+    await writeFile(
+      path.join(cursorDir, 'auth.json'),
+      JSON.stringify({ storedIn: 'os-secret-store' }),
+    )
+
+    const windowsCredential = vi.fn(async () => ({
+      secret: JSON.stringify({ accessToken: 'fallback-vault-token' }),
+    }))
+    const usage = await readCursorUsage(
+      winPlace(home, {
+        env: { APPDATA: appData },
+        fetch: cursorDashboardFetch('fallback-vault-token'),
+        windowsCredential,
+      }),
+    )
+    expect(usage.tier).toBe('Pro')
+    expect(windowsCredential).toHaveBeenCalledWith('cursor-credentials', 'cursor-user')
+
+    // If the opportunistic PasswordVault fallback fails while auth.dpapi is absent, treat as signed out.
+    const failingVault = vi.fn(async () => {
+      throw new Error(`PasswordVault failed for ${SECRET}`)
+    })
+    const err = await readCursorUsage(
+      winPlace(home, {
+        env: { APPDATA: appData },
+        fetch: cursorDashboardFetch('unused'),
+        windowsCredential: failingVault,
+      }),
+    ).catch((caught: unknown) => caught)
+    expect(err).toBeInstanceOf(UsageReadError)
+    expect(String((err as Error).message)).not.toContain(SECRET)
+  })
+
+  it('re-reads a renewed token migrated from auth.json to auth.dpapi after a 401 response', async () => {
+    const { home, appData, cursorDir } = await makeWindowsCursorDir()
+    const authPath = path.join(cursorDir, 'auth.json')
+    const dpapiPath = path.join(cursorDir, 'auth.dpapi')
+    await writeFile(authPath, JSON.stringify({ accessToken: 'expired-file-token' }))
+
+    const freshBlob = Buffer.from('fresh-dpapi-blob').toString('base64')
+    const dpapiUnprotect = vi.fn(async (rawBlob: string) => {
+      expect(rawBlob).toBe(freshBlob)
+      return JSON.stringify({ accessToken: 'fresh-dpapi-token' })
+    })
+    const renew = vi.fn(async () => {
+      await writeFile(authPath, JSON.stringify({ storedIn: 'os-secret-store' }))
+      await writeFile(dpapiPath, JSON.stringify({ version: 1, dpapi: freshBlob }))
+    })
+
+    const usage = await readCursorUsage(
+      winPlace(home, {
+        env: { APPDATA: appData },
+        fetch: cursorDashboardFetch('fresh-dpapi-token'),
+        dpapiUnprotect,
+        renew,
+      }),
+    )
+
+    expect(renew).toHaveBeenCalledTimes(1)
+    expect(dpapiUnprotect).toHaveBeenCalledTimes(1)
+    expect(usage.tier).toBe('Pro')
+  })
+
+  it('never leaks DPAPI blobs or decrypted secrets on corrupt files, decryption errors, or invalid payloads', async () => {
+    const { home, appData, cursorDir } = await makeWindowsCursorDir()
+    const dpapiPath = path.join(cursorDir, 'auth.dpapi')
+    await writeFile(
+      path.join(cursorDir, 'auth.json'),
+      JSON.stringify({ storedIn: 'os-secret-store' }),
+    )
+
+    const validBlob = Buffer.from(`encrypted-${SECRET}`).toString('base64')
+    const cases: { file: string; unprotect: (blob: string) => Promise<string> }[] = [
+      {
+        file: `not json ${SECRET}`,
+        unprotect: async () => '',
+      },
+      {
+        file: JSON.stringify({ version: 2, dpapi: validBlob }),
+        unprotect: async () => '',
+      },
+      {
+        file: JSON.stringify({ version: 1, dpapi: `not-base64!${SECRET}` }),
+        unprotect: async () => '',
+      },
+      {
+        file: JSON.stringify({ version: 1, dpapi: validBlob }),
+        unprotect: async () => {
+          throw new Error(`CryptographicException for ${SECRET}`)
+        },
+      },
+      {
+        file: JSON.stringify({ version: 1, dpapi: validBlob }),
+        unprotect: async () => `unparseable decrypted payload ${SECRET}`,
+      },
+      {
+        file: JSON.stringify({ version: 1, dpapi: validBlob }),
+        unprotect: async () => JSON.stringify([SECRET]),
+      },
+    ]
+
+    for (const testCase of cases) {
+      await writeFile(dpapiPath, testCase.file)
+      const caught = await readCursorUsage(
+        winPlace(home, {
+          env: { APPDATA: appData },
+          fetch: cursorDashboardFetch('unused'),
+          dpapiUnprotect: testCase.unprotect,
+        }),
+      ).catch((error: unknown) => error)
+
+      expect(caught).toBeInstanceOf(UsageReadError)
+      expect(String((caught as Error).message)).not.toContain(SECRET)
+      expect(String((caught as Error).message)).not.toContain(validBlob)
+      expect(JSON.stringify(caught)).not.toContain(SECRET)
+    }
+  })
+
+  it('surfaces noApiKeyUsage when auth.dpapi holds no accessToken and CURSOR_API_KEY is set', async () => {
+    const { home, appData, cursorDir } = await makeWindowsCursorDir()
+    await writeFile(
+      path.join(cursorDir, 'auth.json'),
+      JSON.stringify({ storedIn: 'os-secret-store' }),
+    )
+    await writeFile(
+      path.join(cursorDir, 'auth.dpapi'),
+      JSON.stringify({ version: 1, dpapi: Buffer.from('apikey-only').toString('base64') }),
+    )
+
+    const caught = await readCursorUsage(
+      winPlace(home, {
+        env: { APPDATA: appData, CURSOR_API_KEY: 'key_abc' },
+        fetch: cursorDashboardFetch('unused'),
+        dpapiUnprotect: async () => JSON.stringify({ apiKey: 'key_abc' }),
+      }),
+    ).catch((error: unknown) => error)
+
+    expect(caught).toBeInstanceOf(UsageReadError)
+    expect((caught as Error).message).toContain('API key')
+  })
+
+  it('never attempts Windows DPAPI decryption on macOS', async () => {
+    const { home } = await makeWindowsCursorDir()
+    const macDir = path.join(home, '.cursor')
+    await mkdir(macDir, { recursive: true })
+    await writeFile(path.join(macDir, 'auth.json'), JSON.stringify({ storedIn: 'os-secret-store' }))
+    await writeFile(
+      path.join(macDir, 'auth.dpapi'),
+      JSON.stringify({ version: 1, dpapi: Buffer.from('mac').toString('base64') }),
+    )
+
+    const dpapiUnprotect = vi.fn(async () => JSON.stringify({ accessToken: 'should-not-run' }))
+    await expect(
+      readCursorUsage({
+        env: {},
+        home,
+        platform: 'darwin',
+        now: 10_000,
+        fetch: cursorDashboardFetch('unused'),
+        keychain: async () => ({ missing: true }),
+        dpapiUnprotect,
+      }),
+    ).rejects.toThrow(UsageReadError)
+
+    expect(dpapiUnprotect).not.toHaveBeenCalled()
+  })
+})
+
+describe('parseDpapiEnvelope and decodePowerShellSecretResponse', () => {
+  it('parses a valid version 1 DPAPI envelope including BOM and whitespace', () => {
+    const blob = Buffer.from('hello-dpapi').toString('base64')
+    expect(parseDpapiEnvelope(`\uFEFF{"version":1,"dpapi":" ${blob} "}`)).toBe(blob)
+  })
+
+  it('rejects malformed envelopes without echoing input', () => {
+    for (const bad of [
+      'not-json',
+      '{}',
+      '{"version":2,"dpapi":"YWJj"}',
+      '{"version":1,"dpapi":""}',
+      '{"version":1,"dpapi":"abc"}',
+      '{"version":1,"dpapi":"not!base64!"}',
+    ]) {
+      expect(() => parseDpapiEnvelope(bad)).toThrow(UsageReadError)
+    }
+  })
+
+  it('decodes UTF-8 base64 payloads, empty payloads, and MISSING markers', () => {
+    const payload = JSON.stringify({ accessToken: 'tok-中文-🔑' })
+    const encoded = Buffer.from(payload, 'utf8').toString('base64')
+    expect(decodePowerShellSecretResponse(`\uFEFFOK:${encoded}\r\n`)).toEqual({ secret: payload })
+    expect(decodePowerShellSecretResponse('OK:')).toEqual({ secret: '' })
+    expect(decodePowerShellSecretResponse('MISSING\r\n', { allowMissing: true })).toEqual({
+      missing: true,
+    })
+    expect(() => decodePowerShellSecretResponse('MISSING')).toThrow(UsageReadError)
+    expect(() => decodePowerShellSecretResponse('ERR:something')).toThrow(UsageReadError)
+    expect(() => decodePowerShellSecretResponse('OK:not!base64!')).toThrow(UsageReadError)
+    expect(() => decodePowerShellSecretResponse('OK:abc')).toThrow(UsageReadError)
+  })
+})
+
+describe('parseCursorAbout', () => {
+  it('parses standard JSON, BOM/ANSI-prefixed JSON, and warning-prefixed JSON', () => {
+    expect(
+      parseCursorAbout({
+        code: 0,
+        stdout: JSON.stringify({ userEmail: 'dev@example.com', subscriptionTier: 'Pro' }),
+        stderr: '',
+      }),
+    ).toEqual({
+      state: 'authenticated',
+      account: { kind: 'account', label: 'Pro', email: 'dev@example.com' },
+    })
+
+    expect(
+      parseCursorAbout({
+        code: 0,
+        stdout:
+          '\uFEFF\x1b[33mWarning: {shim notice}\x1b[0m\r\n' +
+          JSON.stringify({
+            cliVersion: '2026.12.15',
+            userEmail: 'win@example.com',
+            subscriptionTier: 'Pro',
+          }),
+        stderr: '',
+      }),
+    ).toEqual({
+      state: 'authenticated',
+      account: { kind: 'account', label: 'Pro', email: 'win@example.com' },
+    })
+  })
+
+  it('keeps authenticated state when subscriptionTier is present even if userEmail is null', () => {
+    expect(
+      parseCursorAbout({
+        code: 0,
+        stdout: JSON.stringify({ userEmail: null, subscriptionTier: 'Pro' }),
+        stderr: '',
+      }),
+    ).toEqual({
+      state: 'authenticated',
+      account: { kind: 'account', label: 'Pro', email: null },
+    })
+  })
+
+  it('detects signed-out state from null userEmail or auth-required messages, and returns null on unknown errors', () => {
+    expect(
+      parseCursorAbout({
+        code: 0,
+        stdout: JSON.stringify({ userEmail: null, subscriptionTier: null }),
+        stderr: '',
+      }),
+    ).toEqual({ state: 'unauthenticated', account: null })
+
+    expect(
+      parseCursorAbout({
+        code: 1,
+        stdout: '',
+        stderr: 'Authentication required. Run cursor-agent login.',
+      }),
+    ).toEqual({ state: 'unauthenticated', account: null })
+
+    expect(
+      parseCursorAbout({
+        code: 1,
+        stdout: JSON.stringify({ status: 'error', message: 'Failed to get about info: timeout' }),
+        stderr: '',
+      }),
+    ).toBeNull()
+  })
+})
+
+describe('Codebuddy Code stored sign-in usage reader (#7735)', () => {
+  const tempDirs: string[] = []
+  const NOW = Date.UTC(2026, 11, 20, 8, 0, 0) // 2026-12-20 16:00:00 UTC+8
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  async function writeCodebuddyCreds(
+    payload: unknown,
+    options?: { logoutMarker?: boolean; platform?: 'darwin' | 'linux' | 'win32' },
+  ): Promise<{ home: string; platform: 'darwin' | 'linux' | 'win32'; authFile: string }> {
+    const home = await mkdtemp(path.join(os.tmpdir(), 'kettu-codebuddy-usage-'))
+    tempDirs.push(home)
+    const platform = options?.platform ?? 'linux'
+    const authFile = codebuddyCredentialFile({}, home, platform)
+    await mkdir(path.dirname(authFile), { recursive: true })
+    await writeFile(
+      authFile,
+      typeof payload === 'string' ? payload : JSON.stringify(payload),
+      'utf8',
+    )
+    if (options?.logoutMarker) {
+      await writeFile(codebuddyLogoutMarkerFile(authFile), 'logout-marker', 'utf8')
+    }
+    return { home, platform, authFile }
+  }
+
+  it('validates Codebuddy origins strictly and parses Beijing-time and epoch billing timestamps', () => {
+    expect(resolveCodebuddyOrigin('www.codebuddy.cn')).toBe('https://www.codebuddy.cn')
+    expect(resolveCodebuddyOrigin('WWW.CODEBUDDY.AI.')).toBe('https://www.codebuddy.ai')
+    expect(resolveCodebuddyOrigin('copilot.tencent.com')).toBe('https://copilot.tencent.com')
+    expect(resolveCodebuddyOrigin('sub.codebuddy.ai')).toBe('https://sub.codebuddy.ai')
+    expect(resolveCodebuddyOrigin('evil-codebuddy.ai')).toBeNull()
+    expect(resolveCodebuddyOrigin('codebuddy.ai:8443')).toBeNull()
+    expect(resolveCodebuddyOrigin('https://www.codebuddy.ai')).toBeNull()
+    expect(resolveCodebuddyOrigin('')).toBeNull()
+    expect(resolveCodebuddyOrigin(null)).toBeNull()
+
+    // 2026-12-31 23:59:59 UTC+8 == 2026-12-31T15:59:59Z
+    expect(parseCodebuddyBillingTime('2026-12-31 23:59:59')).toBe(
+      Date.UTC(2026, 11, 31, 15, 59, 59),
+    )
+    expect(parseCodebuddyBillingTime('2026-02-31 23:59:59')).toBeNull()
+    expect(parseCodebuddyBillingTime(1_798_732_799)).toBe(1_798_732_799_000)
+    expect(parseCodebuddyBillingTime(1_798_732_799_000)).toBe(1_798_732_799_000)
+    expect(parseCodebuddyBillingTime('1798732799000')).toBe(1_798_732_799_000)
+    expect(parseCodebuddyBillingTime('2026-12-31T15:59:59Z')).toBe(
+      Date.UTC(2026, 11, 31, 15, 59, 59),
+    )
+    expect(parseCodebuddyBillingTime(0)).toBeNull()
+    expect(parseCodebuddyBillingTime('')).toBeNull()
+  })
+
+  it('reads personal plan credits and earliest non-slice package expiry date across free and paid packages', async () => {
+    const { home, platform } = await writeCodebuddyCreds({
+      auth: {
+        accessToken: SECRET,
+        domain: 'www.codebuddy.ai',
+        expiresAt: NOW + 3_600_000,
+      },
+      account: {
+        uid: 'u-100',
+        nickname: 'Alice',
+      },
+    })
+
+    const calls: { url: string; headers: Headers; body: unknown }[] = []
+    const fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const headers = new Headers(init?.headers)
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      calls.push({ url, headers, body })
+
+      if (url === 'https://www.codebuddy.ai/billing/meter/get-user-resource-summary') {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              SubscriptionPackageName: 'Pro',
+              IsPaidUser: true,
+              Packages: [
+                {
+                  PackageCode: 'TCACA_code_002_AkiJS3ZHF5',
+                  CycleTotalCapacity: '1000',
+                  CycleRemainCapacity: '650.5',
+                  CycleUsedCapacity: '349.5',
+                },
+                {
+                  PackageCode: 'TCACA_code_006_DbXS0lrypC',
+                  CycleTotalCapacity: '200',
+                  CycleRemainCapacity: '100',
+                  CycleUsedCapacity: '100',
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url === 'https://www.codebuddy.ai/billing/meter/get-user-resource-free-packages') {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              Accounts: [
+                // Daily slice resource must be excluded from expiry tracking.
+                {
+                  ResourceId: 'slice-1',
+                  CapacityType: 4,
+                  SlicePeriodUsageDetails: [{ used: 1 }],
+                  CapacitySizePrecise: '50',
+                  CapacityRemainPrecise: '40',
+                  ExpiredTime: '2026-12-20 23:59:59',
+                },
+                // Gift package expiring later.
+                {
+                  ResourceId: 'gift-1',
+                  CapacitySizePrecise: '200',
+                  CapacityRemainPrecise: '100',
+                  DeductionEndTime: '2027-01-15 23:59:59',
+                },
+                // Placeholder far-future expiry treated as never expiring.
+                {
+                  ResourceId: 'forever-1',
+                  CapacitySizePrecise: '10',
+                  CapacityRemainPrecise: '10',
+                  ExpiredTime: '2049-12-31 23:59:59',
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url === 'https://www.codebuddy.ai/billing/meter/get-user-resource-paid-packages') {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              Accounts: [
+                // Duplicate of gift-1 must be deduped by ResourceId.
+                {
+                  ResourceId: 'gift-1',
+                  CapacitySizePrecise: '200',
+                  CapacityRemainPrecise: '100',
+                  DeductionEndTime: '2026-12-22 23:59:59',
+                },
+                // Monthly subscription: resource expires in 2035, but current cycle ends Dec 31.
+                {
+                  ResourceId: 'pro-1',
+                  CycleCapacityRemainPrecise: '650.5',
+                  ExpiredTime: '2035-12-31 23:59:59',
+                  CycleEndTime: '2026-12-31 23:59:59',
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const usage = await readCodebuddyUsage({ env: {}, home, platform, now: NOW, fetch })
+    const expectedExpiry = Date.UTC(2026, 11, 31, 15, 59, 59)
+
+    expect(calls.map((c) => c.url)).toEqual([
+      'https://www.codebuddy.ai/billing/meter/get-user-resource-summary',
+      'https://www.codebuddy.ai/billing/meter/get-user-resource-free-packages',
+      'https://www.codebuddy.ai/billing/meter/get-user-resource-paid-packages',
+    ])
+    for (const call of calls) {
+      expect(call.headers.get('authorization')).toBe(`Bearer ${SECRET}`)
+      expect(call.headers.get('x-user-id')).toBe('u-100')
+      expect(call.headers.get('x-domain')).toBe('www.codebuddy.ai')
+      expect(call.headers.get('x-product')).toBe('SaaS')
+    }
+    expect(usage).toEqual({
+      tier: 'Codebuddy Pro',
+      limits: [
+        {
+          window: 'monthly',
+          label: 'Monthly',
+          usedPercent: (449.5 / 1200) * 100,
+          resetsAt: expectedExpiry,
+          state: 'ok',
+          observedAt: NOW,
+          amount: { used: 449.5, total: 1200, unit: 'credits' },
+        },
+      ],
+      balances: [
+        {
+          label: 'Balance',
+          amount: 750.5,
+          currency: 'credits',
+          expiresAt: expectedExpiry,
+        },
+      ],
+    })
+  })
+
+  it('degrades gracefully to summary credits when package detail lookup fails', async () => {
+    const { home, platform } = await writeCodebuddyCreds({
+      auth: { accessToken: SECRET, domain: 'www.codebuddy.cn' },
+      account: { uid: 42 },
+    })
+
+    const fetch = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.endsWith('/get-user-resource-summary')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              SubscriptionPackageName: '体验版',
+              IsPaidUser: false,
+              Packages: [
+                {
+                  PackageCode: 'TCACA_code_008_cfWoLwvjU4',
+                  CycleTotalCapacity: 100,
+                  CycleRemainCapacity: 60,
+                  CycleUsedCapacity: 40,
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response('{"code":500}', { status: 500 })
+    }) as unknown as typeof globalThis.fetch
+
+    const usage = await readCodebuddyUsage({ env: {}, home, platform, now: NOW, fetch })
+    expect(usage).toEqual({
+      tier: 'Codebuddy 体验版',
+      limits: [
+        {
+          window: 'monthly',
+          label: 'Monthly',
+          usedPercent: 40,
+          resetsAt: null,
+          state: 'ok',
+          observedAt: NOW,
+          amount: { used: 40, total: 100, unit: 'credits' },
+        },
+      ],
+      balances: [{ label: 'Balance', amount: 60, currency: 'credits' }],
+    })
+  })
+
+  it('reads enterprise finite quota with cycleEndTime expiry and unlimited enterprise plans', async () => {
+    const { home, platform } = await writeCodebuddyCreds({
+      auth: { accessToken: SECRET, domain: 'copilot.tencent.com' },
+      account: { uid: 'ent-user', enterpriseId: 'ent-99' },
+    })
+
+    const finiteFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const headers = new Headers(init?.headers)
+      expect(url).toBe('https://copilot.tencent.com/v2/billing/meter/get-enterprise-user-usage')
+      expect(headers.get('x-enterprise-id')).toBe('ent-99')
+      expect(headers.get('x-tenant-id')).toBe('ent-99')
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            limit_num: '500',
+            used_num: '125',
+            cycleEndTime: '2026-12-31 23:59:59',
+          },
+        }),
+        { status: 200 },
+      )
+    }) as unknown as typeof globalThis.fetch
+
+    const expectedExpiry = Date.UTC(2026, 11, 31, 15, 59, 59)
+    const finiteUsage = await readCodebuddyUsage({
+      env: {},
+      home,
+      platform,
+      now: NOW,
+      fetch: finiteFetch,
+    })
+    expect(finiteUsage).toEqual({
+      limits: [
+        {
+          window: 'monthly',
+          label: 'Monthly',
+          usedPercent: 25,
+          resetsAt: expectedExpiry,
+          state: 'ok',
+          observedAt: NOW,
+          amount: { used: 125, total: 500, unit: 'credits' },
+        },
+      ],
+      balances: [{ label: 'Balance', amount: 375, currency: 'credits', expiresAt: expectedExpiry }],
+    })
+
+    const unlimitedFetch = reply(JSON.stringify({ code: 0, data: { limitNum: -1, credit: 42 } }))
+    const unlimitedUsage = await readCodebuddyUsage({
+      env: {},
+      home,
+      platform,
+      now: NOW,
+      fetch: unlimitedFetch,
+    })
+    expect(unlimitedUsage).toEqual({
+      limits: [
+        {
+          window: 'unlimited',
+          label: 'Unlimited',
+          usedPercent: 0,
+          resetsAt: null,
+          state: 'ok',
+          observedAt: NOW,
+        },
+      ],
+      balances: [],
+    })
+  })
+
+  it('enforces logout marker, domain allowlist, expiry, encryption, and API-key isolation without leaking secrets', async () => {
+    const fetch = reply('{}')
+
+    // 1. Logout marker present -> treated as signed out without reading or sending token.
+    const loggedOut = await writeCodebuddyCreds(
+      { auth: { accessToken: SECRET, domain: 'www.codebuddy.ai' }, account: { uid: 'u1' } },
+      { logoutMarker: true },
+    )
+    await expect(
+      readCodebuddyUsage({
+        env: {},
+        home: loggedOut.home,
+        platform: loggedOut.platform,
+        now: NOW,
+        fetch,
+      }),
+    ).rejects.toThrow(/not signed in/i)
+
+    // 2. Untrusted domain -> refused before any network request.
+    const badDomain = await writeCodebuddyCreds({
+      auth: { accessToken: SECRET, domain: 'evil.example.com' },
+      account: { uid: 'u1' },
+    })
+    await expect(
+      readCodebuddyUsage({
+        env: {},
+        home: badDomain.home,
+        platform: badDomain.platform,
+        now: NOW,
+        fetch,
+      }),
+    ).rejects.toThrow(UsageReadError)
+
+    // 3. Expired access token -> refused without refreshing or sending token.
+    const expired = await writeCodebuddyCreds({
+      auth: {
+        accessToken: SECRET,
+        domain: 'www.codebuddy.ai',
+        lastRefreshTime: NOW - 7_200_000,
+        expiresIn: 3600,
+      },
+      account: { uid: 'u1' },
+    })
+    await expect(
+      readCodebuddyUsage({
+        env: {},
+        home: expired.home,
+        platform: expired.platform,
+        now: NOW,
+        fetch,
+      }),
+    ).rejects.toThrow(/expired/i)
+
+    // 4. Encrypted WorkBuddy envelope -> storedUnreadable without crashing.
+    const encrypted = await writeCodebuddyCreds({
+      auth: { accessToken: { $wbEncrypted: 'ciphertext' }, domain: 'www.codebuddy.ai' },
+      account: { uid: 'u1' },
+    })
+    await expect(
+      readCodebuddyUsage({
+        env: {},
+        home: encrypted.home,
+        platform: encrypted.platform,
+        now: NOW,
+        fetch,
+      }),
+    ).rejects.toThrow(/could not be read/i)
+
+    // 5. Key-only / in-memory env overrides -> refused before touching global auth file.
+    for (const env of [
+      { CODEBUDDY_CREDENTIALS_IN_MEMORY: '1' },
+      { CODEBUDDY_API_KEY: 'cb-key' },
+      { CODEBUDDY_AUTH_TOKEN: 'cb-tok' },
+    ]) {
+      await expect(
+        readCodebuddyUsage({
+          env,
+          home: loggedOut.home,
+          platform: loggedOut.platform,
+          now: NOW,
+          fetch,
+        }),
+      ).rejects.toThrow(/API key/i)
+    }
+
+    expect(fetch).not.toHaveBeenCalled()
+
+    // 6. Business error never leaks the access token or echoed response text.
+    const valid = await writeCodebuddyCreds({
+      auth: { accessToken: SECRET, domain: 'www.codebuddy.ai' },
+      account: { uid: 'u1' },
+    })
+    const err = await readCodebuddyUsage({
+      env: {},
+      home: valid.home,
+      platform: valid.platform,
+      now: NOW,
+      fetch: reply(JSON.stringify({ code: 40001, msg: `invalid ${SECRET}` })),
+    }).catch((caught: unknown) => caught)
+    expect(err).toBeInstanceOf(UsageReadError)
+    expect(String((err as Error).message)).not.toContain(SECRET)
+
+    // 7. parseCodebuddyPackageExpiries rejects non-zero envelope codes cleanly.
+    expect(parseCodebuddyPackageExpiries([{ code: 1, msg: 'err' }], NOW)).toBeNull()
   })
 })

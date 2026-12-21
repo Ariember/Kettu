@@ -48,6 +48,7 @@
     "cannotFork": "{{agent}} 不支持复制会话",
     "cannotForkAgyVersion": "{{agent}} {{version}} 不支持原生会话分叉，请将 Antigravity CLI 升级至 {{minVersion}} 或更高版本。",
     "cannotForkAgyUpgrade": "{{agent}} 不支持原生会话分叉，请将 Antigravity CLI 升级至 {{minVersion}} 或更高版本。",
+    "cannotForkAgySubagent": "{{agent}} 不支持对调用过子智能体的会话进行分叉。",
     "cannotForkAt": "{{agent}} 只能从最新一条回复另开会话",
     "noForkPoint": "无法从这条回复另开会话",
     "forkTitle": "{{title}}（副本）",
@@ -105,6 +106,8 @@
     },
     "notFound": "这个会话已经不存在了",
     "subSessionProject": "子会话要和它的父会话在同一个项目里",
+    "subSessionNested": "只有顶层会话可以创建子会话",
+    "subSessionNotUser": "只有普通用户会话可以创建子会话",
     "worktreeNeedsRepo": "工作树需要项目在 Git 仓库里",
     "noWorktree": "这个会话没有工作树",
     "noWorktreeToRemove": "这个会话没有可以删除的工作树",
@@ -269,7 +272,25 @@
     "limitAutoSwitched": {
       "title": "已自动切换至 {{to}} 继续",
       "description": "{{from}} 触发{{limit}}限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。",
-      "descriptionNoLimit": "{{from}} 触发套餐限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。"
+      "descriptionNoLimit": "{{from}} 触发套餐限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。",
+      "descriptionPreSendLimit": "{{from}} 的{{limit}}限额已耗尽，发送前已自动切换至同模型可用账号 {{to}}（{{model}}）。",
+      "descriptionPreSendNoLimit": "{{from}} 的套餐限额已耗尽，发送前已自动切换至同模型可用账号 {{to}}（{{model}}）。",
+      "descriptionDisabled": "{{from}} 已停用，已自动切换至同模型可用账号 {{to}}（{{model}}）。",
+      "descriptionRevoked": "{{from}} 的登录凭据已失效或被撤销，已自动切换至同模型可用账号 {{to}}（{{model}}）。"
+    },
+    "accountAutoSwitchFailed": {
+      "title": "未能自动切换至备用账号 {{to}}",
+      "description": "从 {{from}} 切换至 {{to}} 失败：{{detail}}"
+    },
+    "contentRestricted": {
+      "title": "请求触发内容限制",
+      "description": "当前请求命中上游内容、安全或版权限制规则，已保留在原账号 {{agent}}，未自动切换账号。请调整消息内容后重试。\n{{detail}}",
+      "descriptionNoDetail": "当前请求命中上游内容、安全或版权限制规则，已保留在原账号 {{agent}}，未自动切换账号。请调整消息内容后重试。"
+    },
+    "concurrencyLimit": {
+      "title": "并发请求超限",
+      "description": "{{agent}} 触发并发或瞬时频率限制，已保留在原账号，未自动切换账号。请等待其他进行中的请求完成后重试。\n{{detail}}",
+      "descriptionNoDetail": "{{agent}} 触发并发或瞬时频率限制，已保留在原账号，未自动切换账号。请等待其他进行中的请求完成后重试。"
     },
     "pendingModelSwitchFailed": {
       "title": "未能切换到预约的模型",
@@ -484,6 +505,8 @@
     "tokens": "Token 用量",
     "usage": "用量",
     "unlimited": "无限制",
+    "resource_pack": "资源包",
+    "org_resource_pack": "组织资源包",
     "scoped": "{{window}} · {{scope}}"
   },
   "planWindowInText": {
@@ -498,6 +521,8 @@
     "budget": "每月预算",
     "usage": "用量",
     "unlimited": "无限制",
+    "resource_pack": "资源包",
+    "org_resource_pack": "组织资源包",
     "scoped": "{{scope}} {{window}}"
   },
   "agent": {
@@ -512,6 +537,10 @@
     "closeSessionsFirst": "请先关闭使用 {{agent}} 的会话",
     "stillRunning": "{{agent}} 未能停止，仍在运行，请等它退出后再试",
     "noLogout": "{{agent}} 不支持退出登录",
+    "agyLocalLogoutFailed": "无法删除 {{agent}} 的本地登录凭据文件（{{detail}}）。本地凭据可能仍留在磁盘上，请解决文件权限或占用问题后重试退出登录。",
+    "agyLocalLogoutFailedAfterRemote": "{{agent}} 已完成远端退出，但 Kettu 无法删除本地登录凭据文件（{{detail}}）。本地凭据可能仍留在磁盘上，请解决文件权限或占用问题后重试退出登录。",
+    "agyLocalLogoutFailedWithRemote": "{{agent}} 退出登录失败（{{remoteError}}），且 Kettu 无法删除本地登录凭据文件（{{detail}}）。本地凭据可能仍留在磁盘上，请解决文件权限或占用问题后重试退出登录。",
+    "agyRemoteLogoutFailedAfterLocal": "Kettu 已删除 {{agent}} 的本地登录凭据文件，但运行中的进程退出登录失败（{{remoteError}}）。",
     "noClearCredentials": "{{agent}} 不支持通过 Kettu 清除本地凭据",
     "credentialsNotExpired": "{{agent}} 当前未处于凭据失效状态，无法执行清理",
     "agyIsolationTooOld": "当前 Google Antigravity 版本（{{version}}）不支持多账号隔离登录（需要 agy {{minVersion}} 或更高版本）。请先升级 agy，避免串号写入系统钥匙串。",
@@ -639,7 +668,11 @@
       "terminal": "在终端里登录"
     },
     "sessionFolderMissing": "会话的文件夹 {{folder}} 不存在",
-    "noSessionFlag": "这个智能体没有用来启动会话的参数"
+    "noSessionFlag": "这个智能体没有用来启动会话的参数",
+    "crowMcpMissingModule": "{{agent}} 默认的 MCP 服务器 \"crow-mcp\" 启动失败（crow-cli mcp 报 ModuleNotFoundError: No module named 'crow_cli.mcp.execute'）。这是 crow-cli macOS 构建版的已知打包问题。在官方发布修复版本前，可在 ~/.agents/crow/config.yaml 中设置 \"mcpServers: {}\" 以禁用 crow-mcp（会话将正常运行，但暂不含 crow-cli 内置工具）。",
+    "crowMcpBinaryNotOnPath": "{{agent}} 默认的 MCP 服务器 \"crow-mcp\" 启动失败，因为在 PATH 中找不到 \"crow-cli\"。请将 crow-cli 所在目录加入 PATH 并在设置中重新加载环境，或在 ~/.agents/crow/config.yaml 中设置 \"mcpServers: {}\" 以禁用 crow-mcp。",
+    "crowMcpConnectFailedMacos": "{{agent}} 默认的 MCP 服务器 \"crow-mcp\" 连接失败。crow-cli 的 macOS 构建版存在已知问题，会导致 \"crow-cli mcp\" 启动失败。在官方发布修复版本前，可在 ~/.agents/crow/config.yaml 中设置 \"mcpServers: {}\" 以禁用 crow-mcp（会话将正常运行，但暂不含 crow-cli 内置工具）。",
+    "crowMcpConnectFailed": "{{agent}} 默认的 MCP 服务器 \"crow-mcp\" 连接失败。请检查 \"crow-cli mcp\" 能否正常运行，或在 ~/.agents/crow/config.yaml 中设置 \"mcpServers: {}\" 以禁用 crow-mcp。"
   },
   "detect": {
     "noVersion": "没有适合这台电脑的 {{agent}} 版本，所以无法安装。",
@@ -661,6 +694,8 @@
     "opencodeInstallNotice": "Kettu 运行的是 OpenCode 2。OpenCode 1 用同一个命令，所以安装前请先卸载用 Homebrew 或 npm 装的 OpenCode 1；用安装脚本装会直接替换它。",
     "geminiAudience": "Gemini CLI 供 Gemini Code Assist Standard 和 Enterprise、Code Assist for GitHub 以及付费的 Gemini API 或 Vertex AI key 使用。自 2026 年 6 月 18 日起，Google 把个人 Google 账号（免费版和 Google AI Pro、Ultra）转到了 Google Antigravity。",
     "hermesInstallNotice": "官方安装程序会修改你的 Shell 配置文件，将 ~/.local/bin 加入 PATH。安装包含 ACP，会跳过浏览器和 computer-use 组件。",
+    "crowMacosMcpNoteTitle": "macOS 已知问题：默认 crow-mcp 服务器启动失败",
+    "crowMacosMcpNoteBody": "crow-cli 的 macOS 构建版自带的 `crow-cli mcp` 子命令缺少 `crow_cli.mcp.execute` 模块，会导致使用默认 `crow-mcp` 配置时无法启动会话。在官方发布修复版本前，可在 `~/.agents/crow/config.yaml` 中设置 `mcpServers: {}` 以正常启动会话（暂不含内置工具）。",
     "hint": {
       "node": "请从 nodejs.org 安装 Node.js，然后在设置中点击「重新加载环境」。",
       "uv": "请从 docs.astral.sh/uv 安装 uv，然后在设置中点击「重新加载环境」。",
@@ -678,7 +713,6 @@
       "muse": "请从 dev.meta.ai 安装 Muse Code，或在「设置 › Harness」中选择它的程序。",
       "codewhale": "请用 codewhale.net 上的安装程序安装 CodeWhale，或在「设置 › Harness」中选择它的程序。",
       "deepseek": "请从 nodejs.org 安装 Node.js 24.9 或更高版本（自带 npm），然后在设置中点击「重新加载环境」。",
-      "harn": "请安装 Harn，或在「设置 › Harness」中选择它的程序。",
       "kimchi": "请安装 Kimchi，或在「设置 › Harness」中选择它的程序。",
       "archive": "请在「设置 › Harness」中安装。",
       "fakeAgent": "Fake agent 运行仓库中的 tools/fake-agent/main.ts。",
@@ -724,6 +758,8 @@
     "operationInProgress": "请先完成正在进行的合并或变基",
     "conflicts": "请先解决冲突",
     "notAChange": "{{path}} 没有未提交的更改",
+    "ambiguousChange": "{{path}} 匹配到多条变更记录，请指定要操作的条目或刷新后重试",
+    "changeStatusChanged": "{{path}} 的变更状态已发生变化，请刷新后重试",
     "nestedRepository": "{{path}} 是一个独立的仓库，请在终端中处理",
     "alreadyPublished": "此分支已在跟踪 {{upstream}}",
     "remoteNotFound": "此仓库没有名为 {{remote}} 的远程仓库",
@@ -770,6 +806,12 @@
     "stashNothingToSave": "没有可暂存的本地更改",
     "stashNoCommits": "请先完成首次提交，再使用 Stash 暂存更改",
     "discardConflicted": "不会丢弃有冲突的文件：{{path}}",
+    "commitRenameOldPathOccupied": "无法单独提交 {{path}}：原路径 {{oldPath}} 已被未选中的文件或文件夹占用。请一并选中，或先移走后再重试。",
+    "commitRenameAncestorOccupied": "无法单独提交 {{path}}：未选中的 {{blockingPath}} 占用了原路径 {{oldPath}} 的上级路径。请一并选中 {{blockingPath}}，或先移走后再重试。",
+    "discardRenameOldPathOccupied": "无法单独丢弃 {{path}}：恢复原路径 {{oldPath}} 会覆盖未选中的文件或文件夹。请一并选中，或先移走后再重试。",
+    "discardRenameAncestorOccupied": "无法单独丢弃 {{path}}：恢复 {{oldPath}} 会覆盖未选中的 {{blockingPath}}。请一并选中 {{blockingPath}}，或先移走后再重试。",
+    "discardPathOccupied": "无法单独丢弃 {{path}}：恢复 {{path}} 会覆盖或删除未选中的文件或文件夹。请一并选中，或先移走后再重试。",
+    "discardAncestorOccupied": "无法单独丢弃 {{path}}：恢复 {{path}} 会覆盖未选中的 {{blockingPath}}。请一并选中 {{blockingPath}}，或先移走后再重试。",
     "notRepositoryName": "{{name}} 不是有效的仓库名",
     "noPullRequestUrl": "gh 没有输出新 PR 的链接",
     "notPullRequestUrl": "不是 GitHub PR 的链接：{{url}}",
@@ -843,6 +885,7 @@
     "branchGone": "分支 {{branch}} 已不存在",
     "setupStopped": "已停止",
     "keptUncommitted_other": "已保留 {{repo}}（{{count}} 处未提交更改）",
+    "keptNested": "已保留 {{repo}}（包含未清理的子仓库）",
     "noValidRepos": "没有包含提交的 Git 仓库可用于创建工作树",
     "tooManyRepos": "请先选择要加入此工作树的仓库",
     "repoNotInProject": "{{path}} 不是当前项目中可用的 Git 仓库",
@@ -896,6 +939,11 @@
     "terminal": "终端 {{id}}",
     "unknownTool": "未知工具内容",
     "toolCall": "工具调用"
+  },
+  "codebuddy": {
+    "model": {
+      "syncFailed": "发送前未能将所选模型（{{model}}）同步到 {{agent}}（{{error}}）。请重试发送。"
+    }
   },
   "antigravity": {
     "model": {
@@ -973,6 +1021,10 @@
       "waitingPrompt": "请先处理当前的确认或提问卡片，再切换完全访问",
       "backgroundRunning": "请先停止正在运行的后台任务、定时任务或子智能体，再切换完全访问",
       "cancelling": "请等待当前回合停止后再切换完全访问"
+    },
+    "mcpBlocked": {
+      "title": "{{agent}} 未加载任何 MCP 工具",
+      "description": "Kettu 已向 {{agent}} 传入 MCP 服务，但 {{agent}} 未建立任何 MCP 连接。如果该账号属于 Google Workspace 组织，可能是管理员策略禁用了 MCP——请在 Gemini 管理控制台（gemini.admin.google.com › Browser and MCP）开启 MCP Servers 后重启会话。"
     }
   },
   "grok": {
@@ -1372,6 +1424,10 @@
     },
     "noModel": "DeepSeek Harness 没有可用的模型",
     "didNotStart": "DeepSeek Harness 没有启动",
+    "emptyReply": "DeepSeek Harness 结束了这一轮，但没有返回内容。",
+    "emptyReplyAfterReasoning": "DeepSeek Harness 完成思考后没有返回回复内容。",
+    "emptyReplyWithDetail": "DeepSeek Harness 结束了这一轮，但没有返回内容：{{detail}}",
+    "queryUnsupported": "当前 DeepSeek Harness 运行时不支持 {{command}}（缺少 session/query 接口），请将 DeepSeek Harness 更新到 0.2.2 或更高版本。",
     "credentialsInvalid": "{{file}} 不是有效的 YAML，请先修好它，或自己删除那里的 key",
     "credentialsNotMap": "{{file}} 里没有凭据映射"
   },
@@ -1411,6 +1467,14 @@
     },
     "model": {
       "name": "模型"
+    },
+    "permission": {
+      "allowAlways": "本会话始终允许",
+      "reject": "拒绝"
+    },
+    "provider": {
+      "noBuiltIn": "ZCode 需要 ZCode 桌面端自带的内置供应商文件才能使用模型 API。请安装 ZCode 桌面端，或在「设置 › Harness」中选择它自带的 CLI。",
+      "modelFixed": "ZCode 会沿用对话开始时的模型。要换模型，请新建会话。"
     },
     "loginFailed": "ZCode 登录失败。",
     "loginCancelled": "ZCode 登录已取消。",
@@ -1527,7 +1591,8 @@
     },
     "start": {
       "failed": "Pi 还没应答就退出了",
-      "failedWith": "Pi 还没应答就退出了：{{reason}}"
+      "failedWith": "Pi 还没应答就退出了：{{reason}}",
+      "commandTooLong": "Pi 启动命令行超出 Windows 长度上限（{{length}} 字符，上限 {{limit}}）。请减少启用的 Skill 数量，或将 Pi 升级至 1.0.0 及以上以通过扩展加载 Skill。"
     },
     "fork": {
       "noReply": "Pi 的会话里没有这条回复",
@@ -1630,6 +1695,7 @@
     },
     "model": "模型",
     "provider": {
+      "needsSdk": "Cline 只有通过它的 SDK 才能使用模型 API，而这个版本的 SDK 没能启动。请在「设置 › Harness」中更新 Cline，或换一个模型。",
       "name": "供应商",
       "description": "Cline 通过它调用模型"
     },
@@ -1749,6 +1815,7 @@
     "notPerson": "这一步没有在等你回答",
     "notCollab": "这一步当前不支持手动完成推进",
     "inputRequired": "请先输入内容或添加附件再继续",
+    "attachmentsNotAllowed": "这一步不支持添加附件",
     "outcomeRequired": "请先选择一个分支再继续",
     "retriggerEmpty": "请输入补充说明或新指令后再重新触发此节点",
     "noOutcome": "{{step}} 没有“{{outcome}}”这个结果",
@@ -1900,6 +1967,7 @@
     "channelsNeedScript": "它的渠道 {{channel}} 没有脚本来接收通知，包里需要一个脚本。",
     "syncBackendNeedsScript": "它的云同步存储后端 {{id}} 没有脚本来读写加密数据，包里需要一个脚本。",
     "memoryBackendNeedsScript": "它的记忆后端 {{id}} 没有脚本来读写记忆数据，包里需要一个脚本。",
+    "quotaSourceNeedsScript": "它的额度数据源 {{id}} 没有脚本来读取额度，包里需要一个脚本。",
     "unsafePath": "它写了一个包外面的路径：{{path}}。",
     "link": "{{path}} 是一个链接，插件里不能有链接。",
     "tooLarge": "它超过了 {{files}} 个文件或 {{mb}} MB。",
@@ -1946,6 +2014,7 @@
       "channelField": "渠道 {{channel}} 有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
       "syncBackendField": "云同步存储后端 {{id}} 有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
       "memoryBackendField": "记忆后端 {{id}} 有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
+      "quotaSourceField": "额度数据源 {{id}} 有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
       "item": "没有带上 {{path}}：{{reason}}",
       "server": "没有带上 MCP 服务器 {{name}}：{{reason}}",
       "cwd": "MCP 服务器 {{name}} 要在 {{cwd}} 里启动，智能体会在会话的文件夹里启动它。",
@@ -2007,6 +2076,7 @@
   "commands": {
     "missingArguments": "/{{command}} 没有发出：命令后面还要写 {{names}} 的值。",
     "notSent": "/{{command}} 没有发出：它需要 {{items}}。",
+    "ambiguous": "/{{command}} 没有发出：有多个插件都提供了这个命令，请改用 {{options}}。",
     "missing": {
       "skill": "技能 {{name}}（没有安装）",
       "mcp": "MCP 服务器 {{name}}（没有安装）"
@@ -2145,6 +2215,9 @@
     "noModel": "它已不再提供模型 {{model}}",
     "noRemoval": "此智能体当前不支持临时会话无痕清理，无法用于后台轻量任务",
     "noAnswer": "{{seconds}} 秒内没有回答",
+    "stalled": "生成中断，连续 {{seconds}} 秒没有新进展",
+    "timedOut": "生成未在 {{seconds}} 秒总时限内完成",
+    "cancelled": "生成已取消",
     "noCommitMessage": "它的回复里没有提交信息",
     "noPullRequestDraft": "它的回复里没有 PR 标题",
     "noTranslation": "它的回复里没有译文",
@@ -2222,7 +2295,11 @@
     "modeKind": "必须是 auto、input、collab 或 review",
     "outputKind": "必须是 note 或 document",
     "limitsMapping": "必须是包含 send_back、max_rounds 或 max_minutes 的映射",
-    "optionsMapping": "必须是包含 review_of、tools、host、project、role 或 model_hint 的映射",
+    "optionsMapping": "必须是包含 review_of、tools、host、project、role、model_hint、permission 或 allowed_paths 的映射",
+    "permissionKind": "必须是 read-only、ask、accept-edits 或 auto（工作流文件不能授予完全访问权限）",
+    "allowedPathsList": "必须是相对文件或目录路径列表",
+    "tooManyAllowedPaths": "允许的路径不能超过 {{max}} 个",
+    "allowedPathText": "必须是无 .. 与绝对根目录的相对路径，最多 {{max}} 个字符",
     "inputMapping": "必须是包含 placeholder、allow_attachments、required 或 choices 的映射",
     "inputOnlyMode": "仅在 mode 为 input 时才允许配置 input",
     "inputNoDocument": "input 步骤不能设置 output: document",
@@ -2295,6 +2372,7 @@
     "archived": "先恢复这个会话，再重新编辑其中的消息",
     "unsupported": "{{agent}} 不能回到更早的消息",
     "olderThread": "这个 Codex 会话太旧，不能回到更早的消息",
+    "agySubagentUnsupported": "{{agent}} 不支持在调用过子智能体的会话中回到更早的消息",
     "starting": "请等会话启动完成",
     "noPoint": "智能体的历史里已经没有这条消息",
     "nothing": "没有可以放回原处的内容",
@@ -2393,8 +2471,41 @@
     "noServer": "Kettu 里没有这个需要登录的服务器",
     "noLogin": "该浏览器登录已失效或不存在",
     "landing": {
-      "done": "已登录。可以关掉这个标签页，回到 Kettu。",
-      "failed": "登录没有完成。可以关掉这个标签页，回到 Kettu 重试。"
+      "done": "访问令牌已安全保存在这台电脑的 Kettu 中。可以关闭这个标签页，回到 Kettu 继续工作。",
+      "cancelled": "你未授予访问权限，Kettu 没有保存任何凭据。可以关闭这个标签页，需要时再回到 Kettu 重新连接。",
+      "failed": "登录没有完成。可以关闭这个标签页，回到 Kettu 重试。",
+      "expired": "这次授权已经完成、超过五分钟未继续，或来自另一轮登录。请关闭这个标签页，在 Kettu 中重新发起连接。",
+      "badgeSuccess": "已连接",
+      "badgeCancelled": "已取消",
+      "badgeFailed": "连接失败",
+      "badgeExpired": "已失效",
+      "titleSuccess": "已登录 · Kettu",
+      "titleSuccessNamed": "已连接到 {{name}} · Kettu",
+      "titleCancelled": "已取消授权 · Kettu",
+      "titleFailed": "未能完成连接 · Kettu",
+      "titleExpired": "链接已失效 · Kettu",
+      "headingSuccess": "已登录",
+      "headingSuccessNamed": "已连接到 {{name}}",
+      "headingCancelled": "已取消登录",
+      "headingCancelledNamed": "已取消连接 {{name}}",
+      "headingFailed": "未能完成登录",
+      "headingFailedNamed": "未能连接到 {{name}}",
+      "headingExpired": "这个登录回调已失效",
+      "factServer": "服务器",
+      "factStorage": "凭据保管",
+      "factStorageValue": "本机钥匙串（不交给智能体）",
+      "factProtocol": "验证方式",
+      "factStatus": "状态",
+      "factReason": "原因",
+      "factNext": "下一步",
+      "expiredReason": "state 校验未通过或回调已关闭",
+      "expiredNext": "回到 Kettu 重新点击「连接」",
+      "closeTab": "关闭这个标签页",
+      "shortcutHint": "或直接按 ⌘W / Ctrl+W 返回 Kettu",
+      "closeHint": "浏览器未允许脚本自动关闭标签页，按 ⌘W（Windows 按 Ctrl+W）即可。",
+      "copyError": "复制错误摘要",
+      "copied": "已复制",
+      "footerNote": "仅本机回环处理 · 离线自包含"
     }
   },
   "project": {

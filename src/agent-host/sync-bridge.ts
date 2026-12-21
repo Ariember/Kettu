@@ -179,7 +179,8 @@ export class AgentHostSyncBridge {
       return projectIdentities
     }
 
-    // 6. Export builtin-routed memory layers only (Global / Project / Bot); external plugins sync themselves.
+    // 6. Export builtin-routed memory layers only (Global / Project / Bot); mark externally routed layers
+    // unavailable so switching backends never tombstones synced builtin memories on other devices.
     const memories: HostSyncMemoryEntry[] = []
     const isBuiltinMemoryLayer = (layer: MemoryLayer): boolean =>
       this.deps.memory?.isBuiltinLayer ? this.deps.memory.isBuiltinLayer(layer) : true
@@ -201,6 +202,8 @@ export class AgentHostSyncBridge {
               updatedAt: entry.updatedAt,
             })
           }
+        } else {
+          unavailableScopes.push('memory.global')
         }
         if (isBuiltinMemoryLayer('project')) {
           const identities = await getProjectIdentities()
@@ -228,8 +231,12 @@ export class AgentHostSyncBridge {
               })
             }
           }
+        } else {
+          unavailableScopes.push('memory.project')
         }
-        if (isBuiltinMemoryLayer('bot')) {
+        if (!isBuiltinMemoryLayer('bot') || unavailableScopes.includes('optional.botPersonas')) {
+          unavailableScopes.push('memory.bot')
+        } else {
           for (const persona of botPersonas) {
             const botEntries = await this.deps.memory.list({
               layer: 'bot',
@@ -348,15 +355,22 @@ export class AgentHostSyncBridge {
       outcomes.customSkillUpserts = skillOutcomes
     }
 
-    for (const rawId of request.customSkillDeletes ?? []) {
-      try {
-        const removed = await this.deps.marketSkills.syncDeleteCustomSkill(rawId)
-        if (removed) customSkillsTouched = true
-      } catch (error) {
-        const msg = `Failed to delete custom skill "${rawId}": ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
+    if (request.customSkillDeletes && request.customSkillDeletes.length > 0) {
+      const skillDeleteOutcomes: HostSyncApplyItemOutcome[] = []
+      for (const rawId of request.customSkillDeletes) {
+        try {
+          const removed = await this.deps.marketSkills.syncDeleteCustomSkill(rawId)
+          if (removed) customSkillsTouched = true
+          skillDeleteOutcomes.push({ status: 'applied' })
+        } catch (error) {
+          const reason = errorMessage(error)
+          const msg = `Failed to delete custom skill "${rawId}": ${reason}`
+          warnings.push(msg)
+          this.deps.log?.('warn', msg)
+          skillDeleteOutcomes.push({ status: 'failed', reason })
+        }
       }
+      outcomes.customSkillDeletes = skillDeleteOutcomes
     }
 
     if (customSkillsTouched || request.syncSkills) {
@@ -393,16 +407,29 @@ export class AgentHostSyncBridge {
       outcomes.pluginUpserts = pluginOutcomes
     }
 
-    for (const stableId of request.pluginDeletes ?? []) {
-      try {
-        const res = await this.deps.plugins.syncRemove(stableId)
-        if (res.warning) warnings.push(res.warning)
-        if (res.removed) pluginsTouched = true
-      } catch (error) {
-        const msg = `Failed to remove synced plugin "${stableId}": ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
+    if (request.pluginDeletes && request.pluginDeletes.length > 0) {
+      const pluginDeleteOutcomes: HostSyncApplyItemOutcome[] = []
+      for (const stableId of request.pluginDeletes) {
+        try {
+          const res = await this.deps.plugins.syncRemove(stableId)
+          if (res.warning) warnings.push(res.warning)
+          if (res.removed) {
+            pluginsTouched = true
+            pluginDeleteOutcomes.push({ status: 'applied' })
+          } else if (res.warning) {
+            pluginDeleteOutcomes.push({ status: 'failed', reason: res.warning })
+          } else {
+            pluginDeleteOutcomes.push({ status: 'applied' })
+          }
+        } catch (error) {
+          const reason = errorMessage(error)
+          const msg = `Failed to remove synced plugin "${stableId}": ${reason}`
+          warnings.push(msg)
+          this.deps.log?.('warn', msg)
+          pluginDeleteOutcomes.push({ status: 'failed', reason })
+        }
       }
+      outcomes.pluginDeletes = pluginDeleteOutcomes
     }
 
     if (pluginsTouched) {
@@ -435,14 +462,21 @@ export class AgentHostSyncBridge {
       outcomes.botUpserts = botOutcomes
     }
 
-    for (const botId of request.botDeletes ?? []) {
-      try {
-        await this.deps.bots.syncDeletePersona(botId)
-      } catch (error) {
-        const msg = `Failed to delete synced Bot "${botId}": ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
+    if (request.botDeletes && request.botDeletes.length > 0) {
+      const botDeleteOutcomes: HostSyncApplyItemOutcome[] = []
+      for (const botId of request.botDeletes) {
+        try {
+          await this.deps.bots.syncDeletePersona(botId)
+          botDeleteOutcomes.push({ status: 'applied' })
+        } catch (error) {
+          const reason = errorMessage(error)
+          const msg = `Failed to delete synced Bot "${botId}": ${reason}`
+          warnings.push(msg)
+          this.deps.log?.('warn', msg)
+          botDeleteOutcomes.push({ status: 'failed', reason })
+        }
       }
+      outcomes.botDeletes = botDeleteOutcomes
     }
 
     const needsProjectIdentities =
@@ -477,14 +511,21 @@ export class AgentHostSyncBridge {
       outcomes.routineUpserts = routineOutcomes
     }
 
-    for (const routineId of request.routineDeletes ?? []) {
-      try {
-        await this.deps.routines.syncDeleteTemplate(routineId)
-      } catch (error) {
-        const msg = `Failed to delete synced routine "${routineId}": ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
+    if (request.routineDeletes && request.routineDeletes.length > 0) {
+      const routineDeleteOutcomes: HostSyncApplyItemOutcome[] = []
+      for (const routineId of request.routineDeletes) {
+        try {
+          await this.deps.routines.syncDeleteTemplate(routineId)
+          routineDeleteOutcomes.push({ status: 'applied' })
+        } catch (error) {
+          const reason = errorMessage(error)
+          const msg = `Failed to delete synced routine "${routineId}": ${reason}`
+          warnings.push(msg)
+          this.deps.log?.('warn', msg)
+          routineDeleteOutcomes.push({ status: 'failed', reason })
+        }
       }
+      outcomes.routineDeletes = routineDeleteOutcomes
     }
 
     // 5. 模型服务商无 Key 结构更新、新建与删除
@@ -509,24 +550,31 @@ export class AgentHostSyncBridge {
       outcomes.providerUpserts = providerOutcomes
     }
 
-    for (const providerId of request.providerDeletes ?? []) {
-      try {
-        await this.deps.providers.syncRemoveStructure(providerId)
-      } catch (error) {
-        const msg = `Failed to delete synced model provider "${providerId}": ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-        continue
-      }
-      if (this.deps.onProviderRemoved) {
+    if (request.providerDeletes && request.providerDeletes.length > 0) {
+      const providerDeleteOutcomes: HostSyncApplyItemOutcome[] = []
+      for (const providerId of request.providerDeletes) {
         try {
-          await this.deps.onProviderRemoved(providerId)
+          await this.deps.providers.syncRemoveStructure(providerId)
         } catch (error) {
-          const msg = `Failed to clean up bindings for deleted model provider "${providerId}": ${errorMessage(error)}`
+          const reason = errorMessage(error)
+          const msg = `Failed to delete synced model provider "${providerId}": ${reason}`
           warnings.push(msg)
           this.deps.log?.('warn', msg)
+          providerDeleteOutcomes.push({ status: 'failed', reason })
+          continue
+        }
+        providerDeleteOutcomes.push({ status: 'applied' })
+        if (this.deps.onProviderRemoved) {
+          try {
+            await this.deps.onProviderRemoved(providerId)
+          } catch (error) {
+            const msg = `Failed to clean up bindings for deleted model provider "${providerId}": ${errorMessage(error)}`
+            warnings.push(msg)
+            this.deps.log?.('warn', msg)
+          }
         }
       }
+      outcomes.providerDeletes = providerDeleteOutcomes
     }
 
     // 6. Sync memory backend routing config (`settings` domain), then apply builtin memory upserts/deletes.
@@ -603,20 +651,49 @@ export class AgentHostSyncBridge {
       }
       outcomes.memoryUpserts = memoryOutcomes
     }
-    if (this.deps.memory) {
-      for (const del of request.memoryDeletes ?? []) {
-        try {
-          const scope = this.resolveMemoryScope(del, projectIdentities)
-          if (!scope) continue
-          if (!isBuiltinMemoryLayer(scope.layer)) continue
-          if (scope.layer === 'bot' && !(await hasLocalBotForMemory(scope.botId))) continue
-          await this.deps.memory.syncDelete(scope, del.id)
-        } catch (error) {
-          const msg = `Failed to delete synced memory "${del.id}": ${errorMessage(error)}`
-          warnings.push(msg)
-          this.deps.log?.('warn', msg)
+    if (request.memoryDeletes && request.memoryDeletes.length > 0) {
+      const memoryDeleteOutcomes: HostSyncApplyItemOutcome[] = []
+      if (!this.deps.memory) {
+        for (let i = 0; i < request.memoryDeletes.length; i++) {
+          memoryDeleteOutcomes.push({ status: 'failed', reason: 'memory_unavailable' })
+        }
+      } else {
+        for (const del of request.memoryDeletes) {
+          try {
+            const scope = this.resolveMemoryScope(del, projectIdentities)
+            if (!scope) {
+              memoryDeleteOutcomes.push({
+                status: 'deferred',
+                reason: del.layer === 'project' ? 'unmapped_project' : 'unmapped_scope',
+              })
+              continue
+            }
+            if (!isBuiltinMemoryLayer(scope.layer)) {
+              memoryDeleteOutcomes.push({
+                status: 'deferred',
+                reason: 'external_memory_backend',
+              })
+              continue
+            }
+            if (scope.layer === 'bot' && !(await hasLocalBotForMemory(scope.botId))) {
+              memoryDeleteOutcomes.push({
+                status: 'deferred',
+                reason: 'unmapped_bot',
+              })
+              continue
+            }
+            await this.deps.memory.syncDelete(scope, del.id)
+            memoryDeleteOutcomes.push({ status: 'applied' })
+          } catch (error) {
+            const reason = errorMessage(error)
+            const msg = `Failed to delete synced memory "${del.id}": ${reason}`
+            warnings.push(msg)
+            this.deps.log?.('warn', msg)
+            memoryDeleteOutcomes.push({ status: 'failed', reason })
+          }
         }
       }
+      outcomes.memoryDeletes = memoryDeleteOutcomes
     }
 
     // 7. 跨机项目元数据（名称/图标/脚本/置顶）应用到本机同名项目

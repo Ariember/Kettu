@@ -1,7 +1,7 @@
 // An Android emulator or phone through scrcpy's server, pushed over adb and reached through a
 // forward tunnel: one socket for H.264, one for control.
 
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { randomInt } from 'node:crypto'
 import { connect, type Socket } from 'node:net'
 import type { Env } from '../agent-host/find-command'
@@ -63,9 +63,36 @@ const BUTTON_KEYCODE: Partial<Record<string, number>> = {
 function connectOnce(port: number): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const socket = connect(port, '127.0.0.1')
-    socket.once('connect', () => resolve(socket))
-    socket.once('error', reject)
+    const onConnect = (): void => {
+      socket.off('error', onError)
+      resolve(socket)
+    }
+    const onError = (error: Error): void => {
+      socket.off('connect', onConnect)
+      socket.destroy()
+      reject(error)
+    }
+    socket.once('connect', onConnect)
+    socket.once('error', onError)
   })
+}
+
+type VideoWaitOutcome =
+  | { kind: 'ready' }
+  | { kind: 'retry' }
+  | { kind: 'timeout' }
+  | { kind: 'stopped' }
+  | { kind: 'protocol'; error: DriverError }
+
+export interface AndroidDriverDeps {
+  helperPath?: typeof helperPath
+  prepareAdbServer?: typeof prepareAdbServer
+  run?: typeof run
+  freePort?: typeof freePort
+  spawn?: (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess
+  connectOnce?: typeof connectOnce
+  connectTimeoutMs?: number
+  connectRetryMs?: number
 }
 
 export class AndroidDriver implements DeviceDriver {
@@ -73,6 +100,8 @@ export class AndroidDriver implements DeviceDriver {
   private video: Socket | null = null
   private control: Socket | null = null
   private port = 0
+  private removingForward: Promise<void> | null = null
+  private abortConnect: (() => void) | null = null
   private events: DriverEvents | null = null
   private size: { width: number; height: number } | null = null
   private codec: string | null = null
@@ -85,75 +114,95 @@ export class AndroidDriver implements DeviceDriver {
     private readonly resourcesPath: string | null,
     private readonly env: Env,
     private readonly log: (message: string) => void,
+    private readonly deps: AndroidDriverDeps = {},
   ) {}
 
   async start(events: DriverEvents): Promise<void> {
     this.events = events
-    const jar = await helperPath('scrcpy-server', this.resourcesPath)
+    const findHelper = this.deps.helperPath ?? helperPath
+    const prepare = this.deps.prepareAdbServer ?? prepareAdbServer
+    const runCmd = this.deps.run ?? run
+    const nextPort = this.deps.freePort ?? freePort
+    const spawnProcess = this.deps.spawn ?? spawn
+    const dial = this.deps.connectOnce ?? connectOnce
+
+    const jar = await findHelper('scrcpy-server', this.resourcesPath)
     if (!jar) {
       throw new DriverError('helper_missing', t('devices.notInstalled', { name: 'scrcpy-server' }))
     }
-    await prepareAdbServer(this.adb, this.env)
-    await run(this.adb, ['-s', this.serial, 'push', jar, DEVICE_PATH], this.env, 60_000)
+    await prepare(this.adb, this.env)
+    if (this.stopped) throw new DriverError('stopped', 'Stopped')
+    await runCmd(this.adb, ['-s', this.serial, 'push', jar, DEVICE_PATH], this.env, 60_000)
+    if (this.stopped) throw new DriverError('stopped', 'Stopped')
     const scid = randomInt(1, 0x7fffffff).toString(16).padStart(8, '0')
-    this.port = await freePort()
-    await run(
+    const port = await nextPort()
+    if (this.stopped) throw new DriverError('stopped', 'Stopped')
+    await runCmd(
       this.adb,
-      ['-s', this.serial, 'forward', `tcp:${this.port}`, `localabstract:scrcpy_${scid}`],
+      ['-s', this.serial, 'forward', `tcp:${port}`, `localabstract:scrcpy_${scid}`],
       this.env,
     )
-    const server = spawn(
-      this.adb,
-      [
-        '-s',
-        this.serial,
-        'shell',
-        `CLASSPATH=${DEVICE_PATH}`,
-        'app_process',
-        '/',
-        'com.genymobile.scrcpy.Server',
-        SCRCPY_VERSION,
-        `scid=${scid}`,
-        'log_level=info',
-        'tunnel_forward=true',
-        'audio=false',
-        'control=true',
-        'video_codec=h264',
-        'max_size=1920',
-        'video_bit_rate=8000000',
-        'max_fps=60',
-        'cleanup=true',
-        'clipboard_autosync=false',
-      ],
-      { env: this.env as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
-    )
-    this.server = server
-    server.stdout?.on('data', (chunk: Buffer) => this.log(chunk.toString().trimEnd()))
-    server.stderr?.on('data', (chunk: Buffer) => this.log(chunk.toString().trimEnd()))
-    server.once('exit', (code) => {
-      this.server = null
-      if (!this.stopped) this.end(t('devices.androidStopped', { code: code ?? 'signal' }))
-    })
-    this.video = await this.connectVideo()
-    this.control = await connectOnce(this.port)
-    this.control.on('error', (error) => this.log(`Control socket: ${error.message}`))
-    // Device messages (clipboard, acknowledgements) are not used.
-    this.control.on('data', () => undefined)
-    events.input(true)
+    this.port = port
+    try {
+      if (this.stopped) throw new DriverError('stopped', 'Stopped')
+      const server = spawnProcess(
+        this.adb,
+        [
+          '-s',
+          this.serial,
+          'shell',
+          `CLASSPATH=${DEVICE_PATH}`,
+          'app_process',
+          '/',
+          'com.genymobile.scrcpy.Server',
+          SCRCPY_VERSION,
+          `scid=${scid}`,
+          'log_level=info',
+          'tunnel_forward=true',
+          'audio=false',
+          'control=true',
+          'video_codec=h264',
+          'max_size=1920',
+          'video_bit_rate=8000000',
+          'max_fps=60',
+          'cleanup=true',
+          'clipboard_autosync=false',
+        ],
+        {
+          env: this.env as NodeJS.ProcessEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        },
+      )
+      this.server = server
+      server.stdout?.on('data', (chunk: Buffer) => this.log(chunk.toString().trimEnd()))
+      server.stderr?.on('data', (chunk: Buffer) => this.log(chunk.toString().trimEnd()))
+      server.once('error', (error) => {
+        if (this.server === server) this.server = null
+        if (!this.stopped) this.end(error.message)
+      })
+      server.once('exit', (code) => {
+        if (this.server === server) this.server = null
+        if (!this.stopped) this.end(t('devices.androidStopped', { code: code ?? 'signal' }))
+      })
+      this.video = await this.connectVideo(port)
+      if (this.stopped) throw new DriverError('stopped', 'Stopped')
+      this.control = await dial(port)
+      if (this.stopped) throw new DriverError('stopped', 'Stopped')
+      this.control.on('error', (error) => this.log(`Control socket: ${error.message}`))
+      // Device messages (clipboard, acknowledgements) are not used.
+      this.control.on('data', () => undefined)
+      events.input(true)
+    } catch (error) {
+      await this.stop()
+      throw error
+    }
   }
 
   async stop(): Promise<void> {
     this.stopped = true
-    this.video?.destroy()
-    this.control?.destroy()
-    this.server?.kill('SIGTERM')
-    if (this.port) {
-      await run(
-        this.adb,
-        ['-s', this.serial, 'forward', '--remove', `tcp:${this.port}`],
-        this.env,
-      ).catch(() => undefined)
-    }
+    this.teardown()
+    await this.removeForward()
   }
 
   requestKeyframe(): void {
@@ -226,41 +275,164 @@ export class AndroidDriver implements DeviceDriver {
   }
 
   /** The forward tunnel accepts before the server listens; its dummy byte says it does. */
-  private async connectVideo(): Promise<Socket> {
-    const deadline = Date.now() + CONNECT_TIMEOUT_MS
+  private async connectVideo(port: number): Promise<Socket> {
+    const dial = this.deps.connectOnce ?? connectOnce
+    const timeoutMs = this.deps.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
+    const retryMs = this.deps.connectRetryMs ?? 250
+    const deadline = Date.now() + timeoutMs
     for (;;) {
       if (this.stopped) throw new DriverError('stopped', 'Stopped')
       try {
-        const socket = await connectOnce(this.port)
+        const socket = await dial(port)
+        if (this.stopped) {
+          socket.destroy()
+          throw new DriverError('stopped', 'Stopped')
+        }
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) {
+          socket.destroy()
+          throw new DriverError('connect', t('devices.androidStreamSlow'))
+        }
+        this.video = socket
         const reader = new ScrcpyVideoReader()
         const converter = new AnnexBToAvcc()
-        const ready = await new Promise<boolean>((resolve) => {
-          let first = true
-          socket.on('data', (chunk: Buffer) => {
-            if (first) {
-              first = false
-              resolve(true)
-            }
-            this.onVideo(reader.push(new Uint8Array(chunk)), converter)
-          })
-          socket.once('close', () => {
-            if (first) resolve(false)
-            else if (!this.stopped) this.end(t('devices.androidVideoStopped'))
-          })
-          socket.once('error', () => undefined)
-        })
-        if (ready) return socket
-        socket.destroy()
-      } catch {
+        const outcome = await this.awaitVideoSocket(socket, reader, converter, remaining)
+        if (outcome.kind === 'ready') {
+          if (this.stopped) {
+            if (!socket.destroyed) socket.destroy()
+            if (this.video === socket) this.video = null
+            throw new DriverError('stopped', 'Stopped')
+          }
+          return socket
+        }
+        if (!socket.destroyed) socket.destroy()
+        if (this.video === socket) this.video = null
+        if (outcome.kind === 'stopped') throw new DriverError('stopped', 'Stopped')
+        if (outcome.kind === 'timeout') {
+          throw new DriverError('connect', t('devices.androidStreamSlow'))
+        }
+        if (outcome.kind === 'protocol') throw outcome.error
+      } catch (error) {
+        if (error instanceof DriverError) throw error
         // Not listening yet.
       }
-      if (Date.now() > deadline) throw new DriverError('connect', t('devices.androidStreamSlow'))
-      await new Promise((resolve) => setTimeout(resolve, 250))
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new DriverError('connect', t('devices.androidStreamSlow'))
+      await this.sleepConnectRetry(Math.min(retryMs, Math.max(1, remaining)))
     }
+  }
+
+  private awaitVideoSocket(
+    socket: Socket,
+    reader: ScrcpyVideoReader,
+    converter: AnnexBToAvcc,
+    waitMs: number,
+  ): Promise<VideoWaitOutcome> {
+    return new Promise((resolve) => {
+      let phase: 'waiting' | 'ready' | 'failed' = 'waiting'
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const abort = (): void => {
+        settle({ kind: 'stopped' })
+      }
+      const settle = (outcome: VideoWaitOutcome): void => {
+        if (phase !== 'waiting') return
+        phase = outcome.kind === 'ready' ? 'ready' : 'failed'
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (this.abortConnect === abort) this.abortConnect = null
+        resolve(outcome)
+      }
+      this.abortConnect = abort
+      timer = setTimeout(
+        () => {
+          settle({ kind: 'timeout' })
+          if (this.video === socket) this.video = null
+          if (!socket.destroyed) socket.destroy()
+        },
+        Math.max(1, waitMs),
+      )
+
+      socket.on('data', (chunk: Buffer) => {
+        if (this.stopped || phase === 'failed' || chunk.length === 0) return
+        try {
+          const videoEvents = reader.push(new Uint8Array(chunk))
+          if (phase === 'waiting') {
+            this.onVideo(videoEvents, converter)
+            if (this.stopped) {
+              settle({ kind: 'stopped' })
+              return
+            }
+            settle({ kind: 'ready' })
+            return
+          }
+          this.onVideo(videoEvents, converter)
+        } catch (error) {
+          const message =
+            (error instanceof Error ? error.message || error.name : String(error)) ||
+            t('devices.androidVideoStopped')
+          this.log(`Video stream error: ${message}`)
+          if (phase === 'waiting') {
+            settle({ kind: 'protocol', error: new DriverError('protocol', message) })
+            if (this.video === socket) this.video = null
+            if (!socket.destroyed) socket.destroy()
+            return
+          }
+          phase = 'failed'
+          this.end(message)
+          if (!socket.destroyed) socket.destroy()
+        }
+      })
+
+      socket.once('close', () => {
+        if (phase === 'waiting') {
+          if (this.video === socket) this.video = null
+          settle({ kind: 'retry' })
+          return
+        }
+        if (phase === 'ready' && !this.stopped) {
+          phase = 'failed'
+          this.end(t('devices.androidVideoStopped'))
+        }
+      })
+
+      socket.on('error', (error: Error) => {
+        if (phase === 'waiting') {
+          settle({ kind: 'retry' })
+          if (this.video === socket) this.video = null
+          if (!socket.destroyed) socket.destroy()
+          return
+        }
+        if (phase === 'ready' && !this.stopped) {
+          phase = 'failed'
+          const message = error.message || error.name || t('devices.androidVideoStopped')
+          this.log(`Video socket: ${message}`)
+          this.end(message)
+          if (!socket.destroyed) socket.destroy()
+        }
+      })
+    })
+  }
+
+  private sleepConnectRetry(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      let done = false
+      const finish = (): void => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        if (this.abortConnect === finish) this.abortConnect = null
+        resolve()
+      }
+      const timer = setTimeout(finish, ms)
+      this.abortConnect = finish
+    })
   }
 
   private onVideo(events: ReturnType<ScrcpyVideoReader['push']>, converter: AnnexBToAvcc): void {
     for (const event of events) {
+      if (this.stopped) return
       if (event.type === 'codec' && event.codec !== SCRCPY_CODEC_H264) {
         this.end(t('devices.noH264'))
       } else if (event.type === 'disabled') {
@@ -293,12 +465,40 @@ export class AndroidDriver implements DeviceDriver {
     this.events?.screen(screen)
   }
 
+  private teardown(): void {
+    const abort = this.abortConnect
+    this.abortConnect = null
+    abort?.()
+    this.video?.destroy()
+    this.video = null
+    this.control?.destroy()
+    this.control = null
+    const server = this.server
+    this.server = null
+    server?.kill('SIGTERM')
+  }
+
+  private removeForward(): Promise<void> {
+    if (this.removingForward) return this.removingForward
+    const port = this.port
+    if (!port) return Promise.resolve()
+    this.port = 0
+    const runCmd = this.deps.run ?? run
+    this.removingForward = runCmd(
+      this.adb,
+      ['-s', this.serial, 'forward', '--remove', `tcp:${port}`],
+      this.env,
+    )
+      .then(() => undefined)
+      .catch(() => undefined)
+    return this.removingForward
+  }
+
   private end(error: string | null): void {
     if (this.stopped) return
     this.stopped = true
-    this.video?.destroy()
-    this.control?.destroy()
-    this.server?.kill('SIGTERM')
+    this.teardown()
+    void this.removeForward()
     this.events?.ended(error)
   }
 }

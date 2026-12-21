@@ -15,6 +15,7 @@ import {
   inspectWorkflowYaml,
   patchWorkflowMeta,
   patchWorkflowStep,
+  serializeWorkflowToYamlV2,
   upgradeWorkflowYamlToV2,
 } from '@shared/workflow-ast'
 import { diffWorkflows } from '@shared/workflow-diff'
@@ -803,5 +804,201 @@ steps:
     expect(v2Upgraded.problems).toEqual([])
     expect(v2Upgraded.workflow!.format).toBe(2)
     expect(sameFlow(v1Parsed.workflow!, v2Upgraded.workflow!)).toBe(true)
+  })
+
+  it('#6854: keeps step targets named done or dropped as list next entries instead of task ends', () => {
+    for (const targetId of ['done', 'dropped'] as const) {
+      const v1Yaml = `format: 1
+name: Preserve ${targetId} step target
+steps:
+  - id: build
+    name: Build
+    prompt: Build it.
+    outcomes:
+      - name: Done
+        to: ${targetId}
+  - id: ${targetId}
+    name: Finish
+    prompt: Finish it.
+    outcomes:
+      - name: Done
+        end: ${targetId}
+`
+      const parsedV1 = parseWorkflow(v1Yaml)
+      expect(parsedV1.problems).toEqual([])
+
+      for (const emitted of [
+        upgradeWorkflowYamlToV2(v1Yaml),
+        serializeWorkflowToYamlV2(parsedV1.workflow!),
+      ]) {
+        expect(emitted).toMatch(new RegExp(`next:\\s*\\[\\s*${targetId}\\s*\\]`))
+        expect(emitted).toContain(`next: ${targetId}`)
+        const reparsed = parseWorkflow(emitted)
+        expect(reparsed.problems).toEqual([])
+        expect(reparsed.workflow!.steps[0]!.outcomes).toEqual([
+          { name: 'Done', to: [targetId], end: null, limit: null },
+        ])
+        expect(reparsed.workflow!.steps[1]!.outcomes).toEqual([
+          { name: 'Done', to: [], end: targetId, limit: null },
+        ])
+        expect(sameFlow(parsedV1.workflow!, reparsed.workflow!)).toBe(true)
+
+        const inspected = inspectWorkflowYaml(emitted)
+        expect(inspected.syntaxError).toBeNull()
+        expect(inspected.view!.problems).toEqual([])
+        expect(inspected.view!.steps[0]!.outcomes).toEqual([
+          { name: 'Done', to: [targetId], end: null, limit: null },
+        ])
+        expect(inspected.view!.steps[1]!.outcomes).toEqual([
+          { name: 'Done', to: [], end: targetId, limit: null },
+        ])
+      }
+
+      // Editing a v2 step's routing to target a step named `done` or `dropped` preserves list form.
+      const baseV2 = `format: 2
+name: Edit v2 routing to ${targetId}
+steps:
+  - id: build
+    name: Build
+    prompt: Build it.
+    next: ${targetId === 'done' ? 'dropped' : 'done'}
+  - id: ${targetId}
+    name: Finish
+    prompt: Finish it.
+    next: ${targetId}
+`
+      const patched = patchWorkflowStep(baseV2, 'build', {
+        outcomes: [{ name: 'Done', to: [targetId], end: null, limit: null }],
+      })
+      expect(patched).toMatch(new RegExp(`next:\\s*\\[\\s*${targetId}\\s*\\]`))
+      const reparsedPatched = parseWorkflow(patched)
+      expect(reparsedPatched.problems).toEqual([])
+      expect(reparsedPatched.workflow!.steps[0]!.outcomes).toEqual([
+        { name: 'Done', to: [targetId], end: null, limit: null },
+      ])
+    }
+  })
+
+  it('#7709: parses options.permission caps and options.allowed_paths while rejecting full-access and unsafe paths', () => {
+    const validYaml = `format: 2
+name: Scoped Audit & Docs
+steps:
+  - id: audit
+    name: Audit
+    prompt: Inspect code without changing files.
+    next: docs
+    options:
+      role: security-reviewer
+      permission: read-only
+  - id: docs
+    name: Update docs
+    prompt: Update only documentation files.
+    next: done
+    options:
+      role: tech-writer
+      permission: accept-edits
+      allowed_paths:
+        - ./docs/guide.md
+        - README.md
+        - docs\\sub\\intro.md
+`
+    const parsed = parseWorkflow(validYaml)
+    expect(parsed.problems).toEqual([])
+    expect(parsed.workflow).not.toBeNull()
+    expect(parsed.workflow!.steps[0]).toMatchObject({
+      id: 'audit',
+      role: 'security-reviewer',
+      permission: 'read-only',
+    })
+    expect(parsed.workflow!.steps[0]!.allowedPaths).toBeUndefined()
+    expect(parsed.workflow!.steps[1]).toMatchObject({
+      id: 'docs',
+      role: 'tech-writer',
+      permission: 'accept-edits',
+      allowedPaths: ['docs/guide.md', 'README.md', 'docs/sub/intro.md'],
+    })
+
+    // Round-trip through serializeWorkflowToYamlV2 and inspectWorkflowYaml preserves permission & allowed_paths.
+    const serialized = serializeWorkflowToYamlV2(parsed.workflow!)
+    const reparsed = parseWorkflow(serialized)
+    expect(reparsed.problems).toEqual([])
+    expect(reparsed.workflow!.steps[0]!.permission).toBe('read-only')
+    expect(reparsed.workflow!.steps[1]!.permission).toBe('accept-edits')
+    expect(reparsed.workflow!.steps[1]!.allowedPaths).toEqual([
+      'docs/guide.md',
+      'README.md',
+      'docs/sub/intro.md',
+    ])
+    const inspected = inspectWorkflowYaml(serialized)
+    expect(inspected.syntaxError).toBeNull()
+    expect(inspected.view!.problems).toEqual([])
+    expect(inspected.view!.steps[0]!.permission).toBe('read-only')
+    expect(inspected.view!.steps[1]!.permission).toBe('accept-edits')
+    expect(inspected.view!.steps[1]!.allowedPaths).toEqual([
+      'docs/guide.md',
+      'README.md',
+      'docs/sub/intro.md',
+    ])
+
+    // Reject full-access as a step permission cap (workflow YAML can only narrow, never grant full-access).
+    const fullAccessBad = parseWorkflow(`format: 2
+name: Bad Full Access
+steps:
+  - id: run
+    name: Run
+    prompt: Do work.
+    next: done
+    options:
+      permission: full-access
+`)
+    expect(fullAccessBad.workflow).toBeNull()
+    expect(fullAccessBad.problems.some((p) => p.at === 'steps[0].options.permission')).toBe(true)
+
+    // Reject unsafe allowed_paths (traversal, absolute POSIX/Windows paths, home dir, non-list).
+    for (const badPath of ['../secret.env', '/etc/passwd', '~/notes.md', 'C:\\Windows\\win.ini']) {
+      const bad = parseWorkflow(`format: 2
+name: Bad Paths
+steps:
+  - id: edit
+    name: Edit
+    prompt: Edit files.
+    next: done
+    options:
+      allowed_paths:
+        - "${badPath.replace(/\\/g, '\\\\')}"
+`)
+      expect(bad.workflow).toBeNull()
+      expect(bad.problems.some((p) => p.at.startsWith('steps[0].options.allowed_paths'))).toBe(true)
+    }
+
+    // Reject too many allowed_paths (> 20) and manual input step setting options.permission.
+    const manyPaths = Array.from({ length: 21 }, (_, i) => `        - file-${i}.ts`).join('\n')
+    const tooMany = parseWorkflow(`format: 2
+name: Too Many Paths
+steps:
+  - id: edit
+    name: Edit
+    prompt: Edit files.
+    next: done
+    options:
+      allowed_paths:
+${manyPaths}
+`)
+    expect(tooMany.workflow).toBeNull()
+    expect(tooMany.problems.some((p) => p.at === 'steps[0].options.allowed_paths')).toBe(true)
+
+    const inputWithOptions = parseWorkflow(`format: 2
+name: Input With Permission
+steps:
+  - id: ask
+    name: Ask
+    mode: input
+    prompt: Ask user.
+    next: done
+    options:
+      permission: read-only
+`)
+    expect(inputWithOptions.workflow).toBeNull()
+    expect(inputWithOptions.problems.length).toBeGreaterThan(0)
   })
 })

@@ -60,6 +60,12 @@ export interface BotDelivery {
    * its worktree; a later report or turn clears it.
    */
   stoppedAt?: number
+  /**
+   * When the user moved on in chat (or the work session was reworked) instead of picking an action
+   * on this waiting delivery card, so it stops waiting for a card click while keeping the worktree
+   * eligible for later merge/cleanup convergence or a newer `report_delivery`.
+   */
+  passedAt?: number
   reportedAt: number
 }
 
@@ -153,6 +159,7 @@ export function parseBotDelivery(raw: unknown): BotDelivery | null {
     ...(typeof o.cleanedAt === 'number' ? { cleanedAt: o.cleanedAt } : {}),
     ...(o.empty === true ? { empty: true as const } : {}),
     ...(typeof o.stoppedAt === 'number' ? { stoppedAt: o.stoppedAt } : {}),
+    ...(typeof o.passedAt === 'number' ? { passedAt: o.passedAt } : {}),
     reportedAt: o.reportedAt,
   }
 }
@@ -173,6 +180,11 @@ export interface BotDeliveryStuck {
   failed: boolean
 }
 
+/** Whether a delivery records any automated git delivery step (push, pr, ci or merge). */
+export function botDeliveryHasSteps(delivery: BotDelivery | null | undefined): boolean {
+  return delivery?.steps.some((step) => step.kind !== 'cleanup') === true
+}
+
 /**
  * The step a delivery with steps did not get through: one that failed, or, once its work
  * session's turn ended, the first one still to do. A merge the user held is not left to do.
@@ -181,7 +193,13 @@ export function botDeliveryStuck(
   delivery: BotDelivery | null | undefined,
 ): BotDeliveryStuck | null {
   if (!delivery || delivery.empty || delivery.choice === 'discard') return null
-  if (delivery.cleanedAt !== undefined || botDeliveryMerged(delivery)) return null
+  if (
+    delivery.cleanedAt !== undefined ||
+    delivery.passedAt !== undefined ||
+    botDeliveryMerged(delivery)
+  ) {
+    return null
+  }
   const steps = delivery.steps.filter((step) => step.kind !== 'cleanup')
   const failed = steps.find((step) => step.state === 'failed')
   if (failed) return { step: failed, failed: true }
@@ -193,18 +211,20 @@ export function botDeliveryStuck(
 }
 
 /**
- * Whether a delivery waits for the user: the role file said nothing for its project, so the change
- * stays in its worktree until the user picks what happens to it; or its steps stopped short.
+ * Whether a delivery waits for the user: the role file said nothing for its project (or no
+ * automated git delivery steps were recorded), so the change stays in its worktree until the user
+ * picks what happens to it; or its steps stopped short.
  */
 export function botDeliveryWaits(delivery: BotDelivery | null | undefined): boolean {
   if (!delivery) return false
   if (botDeliveryMerged(delivery)) return false
-  const noRule =
+  if (delivery.passedAt !== undefined) return false
+  const awaitingChoice =
     delivery.empty !== true &&
-    delivery.rule === null &&
     delivery.choice === undefined &&
-    delivery.cleanedAt === undefined
-  return noRule || botDeliveryStuck(delivery) !== null
+    delivery.cleanedAt === undefined &&
+    !botDeliveryHasSteps(delivery)
+  return awaitingChoice || botDeliveryStuck(delivery) !== null
 }
 
 /** The pull request a delivery opened, from its `pr` step. */
@@ -224,10 +244,36 @@ export function botDeliveryMerged(delivery: BotDelivery | null | undefined): boo
  */
 export function isBotDeliveryPendingDecision(delivery: BotDelivery | null | undefined): boolean {
   if (!delivery || delivery.empty === true) return false
-  if (delivery.cleanedAt !== undefined || delivery.choice === 'discard') return false
+  if (
+    delivery.cleanedAt !== undefined ||
+    delivery.choice === 'discard' ||
+    delivery.passedAt !== undefined
+  ) {
+    return false
+  }
   if (botDeliveryMerged(delivery)) return false
   if (delivery.held === true) return true
-  const awaitingChoice =
-    delivery.choice === undefined && (delivery.rule === null || delivery.steps.length === 0)
+  const awaitingChoice = delivery.choice === undefined && !botDeliveryHasSteps(delivery)
   return awaitingChoice || botDeliveryStuck(delivery) !== null
+}
+
+/**
+ * Whether a `BotDelivery` still holds in-flight, held, undecided, stuck, or unmerged non-cleanup
+ * work that must protect its session from archived `bot_work` retention cleanup.
+ */
+export function hasPendingBotDelivery(delivery: BotDelivery | null | undefined): boolean {
+  if (!delivery) return false
+  if (delivery.steps.some((step) => step.state === 'running')) return true
+  if (
+    delivery.empty === true ||
+    delivery.choice === 'discard' ||
+    delivery.cleanedAt !== undefined ||
+    delivery.passedAt !== undefined
+  ) {
+    return false
+  }
+  if (botDeliveryMerged(delivery)) return false
+  if (delivery.held === true) return true
+  if (botDeliveryWaits(delivery) || isBotDeliveryPendingDecision(delivery)) return true
+  return delivery.steps.some((step) => step.kind !== 'cleanup' && step.state !== 'done')
 }

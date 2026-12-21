@@ -10,6 +10,7 @@ import type { PluginChannelDecl, PluginNoticeKind } from './plugin-channels'
 import { customUrlOrigin, type PluginBotChannelDecl } from './plugin-bot-channels'
 import type { MemoryLayer } from './memory'
 import type { PluginMemoryBackendDecl } from './plugin-memory'
+import type { PluginQuotaSourceDecl } from './external-quotas'
 import type { PluginSyncBackendDecl } from './plugin-sync'
 import type { PluginActionDecl, PluginViewDecl } from './plugin-views'
 export {
@@ -141,6 +142,8 @@ export const PLUGIN_PERMISSIONS = [
   'remote.forward',
   'desktop.control',
   'usage.read',
+  'providers.read',
+  'projects.add',
 ] as const
 type FixedPermission = (typeof PLUGIN_PERMISSIONS)[number]
 const NETWORK_PREFIX = 'network:'
@@ -209,6 +212,8 @@ const PERMISSION_RISK: Readonly<Record<FixedPermission, PermissionRisk>> = {
   'remote.forward': 'high',
   'desktop.control': 'high',
   'usage.read': 'normal',
+  'providers.read': 'normal',
+  'projects.add': 'caution',
 }
 
 export function permissionRisk(permission: string): PermissionRisk {
@@ -234,6 +239,8 @@ const PERMISSION_TEXT = {
   'remote.forward': 'remoteForward',
   'desktop.control': 'desktopControl',
   'usage.read': 'usageRead',
+  'providers.read': 'providersRead',
+  'projects.add': 'projectsAdd',
 } as const satisfies Record<FixedPermission, string>
 
 type PermissionText = (typeof PERMISSION_TEXT)[FixedPermission] | 'network' | 'networkSubdomains'
@@ -565,6 +572,8 @@ export interface PluginContents {
   syncBackend?: PluginSyncBackendDecl | null
   /** Pluggable memory storage backend declaration; omitted or null when undeclared. */
   memoryBackend?: PluginMemoryBackendDecl | null
+  /** Pluggable external quota source declaration; omitted or null when undeclared. */
+  quotaSource?: PluginQuotaSourceDecl | null
   /** Portable hooks in the package, which never run in Kettu. */
   hooks: boolean
   /** What was reported and left out: unknown manifest fields, items that do not read. */
@@ -583,6 +592,34 @@ export interface PluginPlan {
   blocked: string | null
   /** Its skills left out, since another skill has the name; absent from older hosts. */
   skipped?: PluginSkippedSkill[]
+}
+
+/**
+ * Whether two plans of the same source ask the person for the same consent: the same package
+ * version, script and permissions, hooks, and the servers, tools and channels it adds. One consent
+ * given for a plan read on one computer only covers a plan read on another that matches it.
+ */
+export function sameConsent(a: PluginPlan, b: PluginPlan): boolean {
+  return consentSignature(a.contents) === consentSignature(b.contents)
+}
+
+function consentSignature(contents: PluginContents): string {
+  const sorted = (list: readonly string[]): string[] => [...list].sort()
+  return JSON.stringify({
+    version: contents.version,
+    native: contents.native === true,
+    script: contents.script,
+    permissions: sorted(contents.permissions),
+    events: sorted(contents.events),
+    servers: contents.servers.map((server) => [server.name, server.type, server.runs]),
+    tools: contents.tools,
+    channels: contents.channels ?? [],
+    botChannels: contents.botChannels ?? [],
+    syncBackend: contents.syncBackend ?? null,
+    memoryBackend: contents.memoryBackend ?? null,
+    quotaSource: contents.quotaSource ?? null,
+    hooks: contents.hooks,
+  })
 }
 
 /** A skill of a plugin left out, since a skill Kettu keeps from elsewhere has its name. */
@@ -644,7 +681,7 @@ export interface InstalledKettuPlugin {
   /** The ids its skills and MCP servers are kept by, and its workflows' ids in the library. */
   kept: { skills: string[]; servers: string[]; workflows: string[] }
   /** The version before the last update, which Roll back returns to; null without one. */
-  previous: { version: string | null; revision: string | null } | null
+  previous: { version: string | null; revision: string | null; automatic?: boolean } | null
   held: PluginHeldUpdate | null
   /** Newer version with no added script or permissions, waiting for manual update when safe auto-update is off. */
   availableUpdate?: PluginAvailableUpdate | null
@@ -741,4 +778,64 @@ export interface PluginResource extends PluginItem {
 export interface PluginServerSpec {
   name: string
   spec: McpSpec
+}
+
+/** Maximum custom project display name length accepted by `projects.add`. */
+export const PLUGIN_PROJECT_NAME_MAX = 200
+/** Maximum optional reason length accepted by `projects.add`. */
+export const PLUGIN_PROJECT_REASON_MAX = 500
+/** Maximum raw path length accepted by `projects.add`. */
+export const PLUGIN_PROJECT_PATH_MAX = 4_096
+/** How long a `projects.add` confirmation card waits for the user before expiring. */
+export const PLUGIN_PROJECT_ADD_CONFIRM_MS = 90_000
+
+/** Minimal project info returned to a plugin by `projects.add`. */
+export interface PluginProjectInfo {
+  /** Canonical local folder path of the project. */
+  path: string
+  /** Sidebar display name of the project. */
+  name: string
+}
+
+/** Input passed by a plugin script to `kettu.call('projects.add', input)`. */
+export interface PluginProjectAddInput {
+  /** Absolute local folder path (or ~/... home-relative path) on this host. */
+  path: string
+  /** Optional custom sidebar display name (at most 200 characters). */
+  name?: string
+  /** Optional short explanation shown to the user in the confirmation card (at most 500 characters). */
+  reason?: string
+}
+
+/** Result returned to a plugin script from `kettu.call('projects.add', input)`. */
+export type PluginProjectAddResult =
+  | { outcome: 'added'; added: true; project: PluginProjectInfo }
+  | { outcome: 'already_registered'; added: false; project: PluginProjectInfo }
+  | { outcome: 'declined'; added: false; project: null }
+  | { outcome: 'expired'; added: false; project: null }
+
+/** Confirmation card payload broadcast by the host when a plugin calls `projects.add`. */
+export interface PluginProjectAddAsk {
+  requestId: string
+  pluginId: string
+  /** Package name (`plugin.json` `name`), used as icon fallback color seed. */
+  pluginName: string
+  /** Human-readable plugin title shown on the confirmation card. */
+  pluginTitle: string
+  /** Optional validated data URL icon from the plugin package. */
+  pluginIcon: string | null
+  /** Canonical local folder path on the asking host. */
+  path: string
+  /** Folder basename derived from `path` on the asking host's platform. */
+  folderName: string
+  /** Display name that will appear in the sidebar (custom `name` if given, else `folderName`). */
+  name: string
+  /** True when the plugin requested a custom display name differing from `folderName`. */
+  customName?: boolean
+  /** Optional plugin-supplied reason displayed in the card's reason slot. */
+  reason?: string
+  /** Host display name as known by the asking host. */
+  hostName: string
+  /** Epoch milliseconds when this confirmation card expires. */
+  expiresAt: number
 }

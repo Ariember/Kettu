@@ -83,8 +83,16 @@ afterEach(async () => {
 /** A host's libraries around the service: the settings' lists, the skills on disk, the workflows. */
 async function host(
   data: PluginsFile = emptyPluginsFile(),
-  options: { autoUpdateSafeExtensions?: boolean } = {},
+  options: {
+    userDataPath?: string
+    autoUpdateSafeExtensions?: boolean
+    removeDir?: (dir: string) => Promise<void>
+    onRemoved?: (id: string) => void | Promise<void>
+    onChanged?: () => void
+    onLog?: (level: string, message: string) => void
+  } = {},
 ) {
+  const dir = options.userDataPath ?? root
   const settings = { skills: [] as MarketSkill[], servers: [] as MarketServer[] }
   let autoUpdateSafe = options.autoUpdateSafeExtensions ?? true
   let saved = structuredClone(data)
@@ -94,11 +102,11 @@ async function host(
   // What the host is told of a plugin's settings and removal, and the secrets its store holds.
   const told = { removed: [] as string[], settings: [] as string[], secrets: [] as string[] }
   const skills = new MarketSkillsService({
-    userDataPath: root,
-    file: skillsCatalogFile(root, log),
+    userDataPath: dir,
+    file: skillsCatalogFile(dir, log),
     log,
     platform: process.platform === 'win32' ? 'win32' : 'darwin',
-    home: root,
+    home: dir,
     settings: () => settings.skills,
     agents: () => [],
     configFolder: () => null,
@@ -107,7 +115,7 @@ async function host(
       throw new Error('not used')
     },
   })
-  const workflowDir = path.join(root, 'workflows')
+  const workflowDir = path.join(dir, 'workflows')
   let workflowsSaved = emptyWorkflowsFile()
   const library: WorkflowLibrary = new WorkflowLibrary({
     dir: workflowDir,
@@ -139,7 +147,7 @@ async function host(
     mine: false,
   })
   const plugins: PluginsService = new PluginsService({
-    userDataPath: root,
+    userDataPath: dir,
     file: {
       load: async () => structuredClone(saved),
       save: (value) => {
@@ -147,7 +155,9 @@ async function host(
       },
       flush: async () => {},
     },
-    log,
+    log: (level, message) => {
+      options.onLog?.(level, message)
+    },
     appVersion: '0.3.0',
     settings: async () => ({ skills: [...settings.skills], servers: [...settings.servers] }),
     editSettings: async (edit) => {
@@ -175,16 +185,22 @@ async function host(
     }),
     count: (id, version, reason) => counted.push(`${reason} ${id} ${version}`),
     secretsSet: () => told.secrets,
-    removed: (id) => told.removed.push(id),
+    removed: async (id) => {
+      told.removed.push(id)
+      await options.onRemoved?.(id)
+    },
     settingChanged: (id, key) => {
       told.settings.push(`${id}:${key}`)
     },
     autoUpdateSafeExtensions: () => autoUpdateSafe,
-    changed: () => {},
+    changed: () => {
+      options.onChanged?.()
+    },
+    ...(options.removeDir ? { removeDir: options.removeDir } : {}),
   })
   await plugins.load()
   const skillFile = (id: string, name: string): string =>
-    path.join(root, 'marketplace', 'skills', skillFolder(id), name, 'SKILL.md')
+    path.join(dir, 'marketplace', 'skills', skillFolder(id), name, 'SKILL.md')
   return {
     plugins,
     settings,
@@ -482,6 +498,108 @@ describe('installing a plugin', () => {
     expect(h.settings).toEqual({ skills: [], servers: [] })
     expect(await h.plugins.list()).toEqual([])
     expect(await readdir(h.plugins.root)).toEqual([])
+  })
+
+  it('logs cleanup failure and rethrows the original apply error on failed install and update', async () => {
+    const warnings: string[] = []
+    let failCleanup = true
+    const h = await host(emptyPluginsFile(), {
+      onLog: (level, message) => {
+        if (level === 'warn') warnings.push(message)
+      },
+      removeDir: async (dir) => {
+        if (failCleanup) {
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    try {
+      // 1. First install fails in apply(), and cleaning up the new version folder also fails.
+      const folder = path.join(root, 'source-fail')
+      await writeTree(folder, packageFiles())
+      const installPlan = await h.plugins.inspect({ kind: 'local', path: folder })
+      const realInstall = h.library.installPlugin.bind(h.library)
+      h.library.installPlugin = async () => {
+        throw new Error('original install failure')
+      }
+      await expect(h.plugins.install(installPlan.token)).rejects.toThrowError(
+        'original install failure',
+      )
+      expect(warnings.some((msg) => msg.includes('EBUSY'))).toBe(true)
+      expect(await h.plugins.list()).toEqual([])
+
+      // 2. Install v1 cleanly, then fail an update in apply() while removing the new dir fails.
+      warnings.length = 0
+      failCleanup = false
+      h.library.installPlugin = realInstall
+      const v1Plan = await h.plugins.inspect(fromMarket)
+      const installed = await h.plugins.install(v1Plan.token)
+
+      h.market.version = '2.0.0'
+      h.market.files = packageFiles({
+        'plugin.json': JSON.stringify({
+          $schema: SCHEMA,
+          name: 'review-kit',
+          version: '2.0.0',
+          extensions: { 'sh.kettu': { format: 1 } },
+        }),
+      })
+      const updatePlan = await h.plugins.inspect(fromMarket)
+      failCleanup = true
+      let failOnce = true
+      h.library.installPlugin = async (text, origin) => {
+        if (failOnce) {
+          failOnce = false
+          throw new Error('original update failure')
+        }
+        return realInstall(text, origin)
+      }
+
+      await expect(h.plugins.install(updatePlan.token)).rejects.toThrowError(
+        'original update failure',
+      )
+      expect(warnings.some((msg) => msg.includes('EBUSY'))).toBe(true)
+      expect((await h.plugins.view(installed.id)).revision).toBe('1.0.0')
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('logs partial-directory cleanup failure and rethrows the original write error', async () => {
+    const warnings: string[] = []
+    const removedDirs: string[] = []
+    const h = await host(emptyPluginsFile(), {
+      onLog: (level, message) => {
+        if (level === 'warn') warnings.push(message)
+      },
+      removeDir: async (dir) => {
+        removedDirs.push(dir)
+        throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+      },
+    })
+    try {
+      h.market.files = packageFiles({
+        conflict: 'file blocking child directory',
+        'conflict/child.txt': 'unreachable child file',
+      })
+      const plan = await h.plugins.inspect(fromMarket)
+      let caught: unknown
+      try {
+        await h.plugins.install(plan.token)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(Error)
+      const code = (caught as NodeJS.ErrnoException).code
+      expect(code).not.toBe('EBUSY')
+      expect(['EEXIST', 'ENOTDIR']).toContain(code)
+      expect(removedDirs.some((dir) => path.basename(dir).startsWith('.partial-'))).toBe(true)
+      expect(warnings.some((msg) => msg.includes('.partial-') && msg.includes('EBUSY'))).toBe(true)
+      expect(await h.plugins.list()).toEqual([])
+    } finally {
+      h.plugins.stop()
+    }
   })
 })
 
@@ -1781,5 +1899,413 @@ describe("a plugin's tools, settings and storage", () => {
     // Clearing the setting revokes the custom origin and never falls back to the manifest default.
     await h.plugins.setSetting(plugin.id, 'endpoint', '')
     expect(h.plugins.customOrigins(plugin.id)).toEqual([])
+  })
+
+  it('removes the record and cleans up runtime before deleting the plugin folder, and retries locked folders', async () => {
+    const order: string[] = []
+    let locked = true
+    let hRef: Awaited<ReturnType<typeof host>> | null = null
+    const h = await host(emptyPluginsFile(), {
+      onChanged: () => {
+        if (order.length > 0 || hRef?.saved().plugins) {
+          order.push(`changed:installed=${Object.keys(hRef?.saved().plugins ?? {}).length}`)
+        }
+      },
+      onRemoved: async (id) => {
+        order.push(`removed:${id}:exists=${existsSync(hRef!.plugins.folderOf(id))}`)
+      },
+      removeDir: async (dir) => {
+        order.push(`removeDir:${path.basename(dir)}:locked=${locked}`)
+        if (locked) {
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    hRef = h
+    try {
+      const { plugin } = await installFolder(h)
+      const folder = h.plugins.folderOf(plugin.id)
+      order.length = 0
+
+      // Uninstall completes cleanly even when the folder is locked on disk.
+      await h.plugins.uninstall(plugin.id)
+
+      // Record removal and runtime cleanup both ran before touching the folder on disk.
+      expect(order).toEqual([
+        'changed:installed=0',
+        `removed:${plugin.id}:exists=true`,
+        `removeDir:${plugin.id}:locked=true`,
+      ])
+      expect(await h.plugins.list()).toEqual([])
+      expect(h.saved().plugins[plugin.id]).toBeUndefined()
+      expect(h.settings).toEqual({ skills: [], servers: [] })
+      expect(await h.library.list()).toEqual([])
+      expect(h.told.removed).toEqual([plugin.id])
+      expect(h.saved().pendingRemovals).toEqual([plugin.id])
+      expect(existsSync(folder)).toBe(true)
+
+      // Once the lock releases, retrying pending removals deletes the folder and clears state.
+      locked = false
+      await h.plugins.cleanupPendingRemovals()
+      expect(existsSync(folder)).toBe(false)
+      expect(h.saved().pendingRemovals).toBeUndefined()
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('does not delete a reinstalled plugin folder when an earlier uninstall had a pending removal', async () => {
+    let failRemoval = true
+    const h = await host(emptyPluginsFile(), {
+      removeDir: async (dir) => {
+        if (failRemoval) {
+          throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    try {
+      const { plugin } = await installFolder(h)
+      await h.plugins.uninstall(plugin.id)
+      expect(h.saved().pendingRemovals).toEqual([plugin.id])
+
+      // Reinstall while the old folder lock still prevents removal of old files.
+      const reinstalled = await installFolder(h)
+      expect(reinstalled.plugin.id).toBe(plugin.id)
+      expect(h.saved().pendingRemovals).toBeUndefined()
+
+      // Even after locks clear, cleanupPendingRemovals never touches the reinstalled folder.
+      failRemoval = false
+      await h.plugins.cleanupPendingRemovals()
+      expect(existsSync(h.plugins.folderOf(plugin.id))).toBe(true)
+      expect(await h.plugins.list()).toHaveLength(1)
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('parses pendingRemovals safely, dropping invalid ids and already-installed plugins', () => {
+    const parsed = parsePluginsFile({
+      version: 1,
+      plugins: {},
+      pendingRemovals: [
+        'p0123456789ab',
+        'p0123456789ab',
+        '../escape',
+        'not-a-plugin-id',
+        'pabcdef012345',
+      ],
+    })
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed === 'string') throw new Error(parsed)
+    expect(parsed.pendingRemovals).toEqual(['p0123456789ab', 'pabcdef012345'])
+  })
+
+  it('reports syncRemove as removed when directory deletion is deferred due to a lock', async () => {
+    let locked = true
+    const h = await host(emptyPluginsFile(), {
+      removeDir: async (dir) => {
+        if (locked) {
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    try {
+      const plan = await h.plugins.inspect(fromMarket)
+      const plugin = await h.plugins.install(plan.token)
+      const res = await h.plugins.syncRemove(`kettu:${LISTING}`)
+      expect(res).toEqual({ removed: true })
+      expect(await h.plugins.list()).toEqual([])
+      expect(h.saved().pendingRemovals).toEqual([plugin.id])
+
+      locked = false
+      await h.plugins.cleanupPendingRemovals()
+      expect(existsSync(h.plugins.folderOf(plugin.id))).toBe(false)
+      expect(h.saved().pendingRemovals).toBeUndefined()
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('succeeds on rollBack when the old version folder is locked, logs, and retries removal later', async () => {
+    const warnings: string[] = []
+    let lockedDir: string | null = null
+    const h = await host(emptyPluginsFile(), {
+      onLog: (level, message) => {
+        if (level === 'warn') warnings.push(message)
+      },
+      removeDir: async (dir) => {
+        if (lockedDir && path.resolve(dir) === path.resolve(lockedDir)) {
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    try {
+      const plan = await h.plugins.inspect(fromMarket)
+      const installed = await h.plugins.install(plan.token)
+      const v1Dir = h.saved().plugins[installed.id]!.dir
+
+      // Update to 2.0.0 so 1.0.0 is kept in `previous`.
+      h.market.version = '2.0.0'
+      h.market.files = packageFiles({
+        'plugin.json': JSON.stringify({
+          $schema: SCHEMA,
+          name: 'review-kit',
+          version: '2.0.0',
+          extensions: { 'sh.kettu': { format: 1 } },
+        }),
+      })
+      await h.plugins.checkUpdates(installed.id)
+      const v2Dir = h.saved().plugins[installed.id]!.dir
+      expect(v2Dir).not.toBe(v1Dir)
+
+      // Lock the v2 folder and roll back to v1: rollBack must still succeed.
+      lockedDir = path.join(h.plugins.folderOf(installed.id), v2Dir)
+      const rolled = await h.plugins.rollBack(installed.id)
+      expect(rolled.revision).toBe('1.0.0')
+      expect(rolled.previous).toBeNull()
+      expect(h.saved().plugins[installed.id]!.dir).toBe(v1Dir)
+      expect(h.saved().pendingRemovals).toEqual([`${installed.id}/${v2Dir}`])
+      expect(existsSync(lockedDir)).toBe(true)
+      expect(warnings.some((msg) => msg.includes(v2Dir))).toBe(true)
+
+      // Simulate restart loading persisted pendingRemovals once the lock releases.
+      lockedDir = null
+      const restarted = await host(h.saved())
+      try {
+        await restarted.plugins.cleanupPendingRemovals()
+        expect(existsSync(path.join(h.plugins.folderOf(installed.id), v2Dir))).toBe(false)
+        expect(existsSync(path.join(h.plugins.folderOf(installed.id), v1Dir))).toBe(true)
+        expect(restarted.saved().pendingRemovals).toBeUndefined()
+      } finally {
+        restarted.plugins.stop()
+      }
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('succeeds on update and reload when stale version folders are locked, and cleans them on retry', async () => {
+    const warnings: string[] = []
+    let lockedDirs = new Set<string>()
+    const h = await host(emptyPluginsFile(), {
+      onLog: (level, message) => {
+        if (level === 'warn') warnings.push(message)
+      },
+      removeDir: async (dir) => {
+        if (lockedDirs.has(path.resolve(dir))) {
+          throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' })
+        }
+        await rm(dir, { recursive: true, force: true })
+      },
+    })
+    try {
+      // 1. Update with keep=true (v1 -> v2 -> v3): removing stale v1 fails, update still succeeds.
+      const plan = await h.plugins.inspect(fromMarket)
+      const installed = await h.plugins.install(plan.token)
+      const v1Dir = h.saved().plugins[installed.id]!.dir
+
+      h.market.version = '2.0.0'
+      h.market.files = packageFiles({
+        'plugin.json': JSON.stringify({
+          $schema: SCHEMA,
+          name: 'review-kit',
+          version: '2.0.0',
+          extensions: { 'sh.kettu': { format: 1 } },
+        }),
+      })
+      await h.plugins.checkUpdates(installed.id)
+      const v2Dir = h.saved().plugins[installed.id]!.dir
+
+      lockedDirs = new Set([path.resolve(path.join(h.plugins.folderOf(installed.id), v1Dir))])
+      h.market.version = '3.0.0'
+      h.market.files = packageFiles({
+        'plugin.json': JSON.stringify({
+          $schema: SCHEMA,
+          name: 'review-kit',
+          version: '3.0.0',
+          extensions: { 'sh.kettu': { format: 1 } },
+        }),
+      })
+      await h.plugins.checkUpdates(installed.id)
+      const afterV3 = await h.plugins.view(installed.id)
+      const v3Dir = h.saved().plugins[installed.id]!.dir
+      expect(afterV3.revision).toBe('3.0.0')
+      expect(afterV3.updateError).toBeNull()
+      expect(afterV3.previous?.revision).toBe('2.0.0')
+      expect(h.saved().pendingRemovals).toEqual([`${installed.id}/${v1Dir}`])
+      expect(warnings.some((msg) => msg.includes(v1Dir))).toBe(true)
+
+      // Once unlocked, retry removes only stale v1 and leaves active v3 and rollback v2 intact.
+      lockedDirs.clear()
+      await h.plugins.cleanupPendingRemovals()
+      expect(existsSync(path.join(h.plugins.folderOf(installed.id), v1Dir))).toBe(false)
+      expect(existsSync(path.join(h.plugins.folderOf(installed.id), v2Dir))).toBe(true)
+      expect(existsSync(path.join(h.plugins.folderOf(installed.id), v3Dir))).toBe(true)
+      expect(h.saved().pendingRemovals).toBeUndefined()
+
+      // 2. Reload with keep=false when previous active folder is locked: reload still succeeds.
+      const { plugin: devPlugin } = await installFolder(h)
+      const devOldDir = h.saved().plugins[devPlugin.id]!.dir
+      lockedDirs = new Set([path.resolve(path.join(h.plugins.folderOf(devPlugin.id), devOldDir))])
+      const reloaded = await h.plugins.reload(devPlugin.id)
+      const devNewDir = h.saved().plugins[devPlugin.id]!.dir
+      expect(reloaded.id).toBe(devPlugin.id)
+      expect(devNewDir).not.toBe(devOldDir)
+      expect(h.saved().pendingRemovals).toEqual([`${devPlugin.id}/${devOldDir}`])
+
+      lockedDirs.clear()
+      await h.plugins.cleanupPendingRemovals()
+      expect(existsSync(path.join(h.plugins.folderOf(devPlugin.id), devOldDir))).toBe(false)
+      expect(existsSync(path.join(h.plugins.folderOf(devPlugin.id), devNewDir))).toBe(true)
+      expect(h.saved().pendingRemovals).toBeUndefined()
+    } finally {
+      h.plugins.stop()
+    }
+  })
+
+  it('sanitizes version-folder pendingRemovals, protecting active, previous, and non-version paths', () => {
+    const activeId = 'p0123456789ab'
+    const uninstalledId = 'pabcdef012345'
+    const parsed = parsePluginsFile({
+      version: 1,
+      plugins: {
+        [activeId]: {
+          id: activeId,
+          source: { kind: 'kettu', id: LISTING },
+          enabled: true,
+          installedAt: 1,
+          updatedAt: 2,
+          dir: 'v-111111111111',
+          previous: { dir: 'v-222222222222', version: '1.0.0', revision: '1.0.0' },
+          contents: { name: 'review-kit', title: 'Review kit' },
+          kept: { skills: [], servers: [], workflows: [] },
+        },
+      },
+      pendingRemovals: [
+        activeId,
+        `${activeId}/v-111111111111`,
+        `${activeId}/v-222222222222`,
+        `${activeId}/v-333333333333`,
+        `${activeId}/v-333333333333`,
+        `${activeId}/data`,
+        `${activeId}/../escape`,
+        `${activeId}/v-333333333333/extra`,
+        uninstalledId,
+        `${uninstalledId}/v-444444444444`,
+      ],
+    })
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed === 'string') throw new Error(parsed)
+    expect(parsed.pendingRemovals).toEqual([`${activeId}/v-333333333333`, uninstalledId])
+  })
+
+  it('marks contents.native plugins with hasNativeBinary in listForSync() and allows approved syncUpsert() (#7611)', async () => {
+    const manifestNativeFiles: Files = {
+      'plugin.json': JSON.stringify({
+        $schema: SCHEMA,
+        name: 'native-manifest-only',
+        version: '1.0.0',
+        extensions: {
+          'sh.kettu': {
+            format: 1,
+            native: { platforms: ['darwin', 'linux', 'win32'] },
+          },
+        },
+      }),
+      'bin/helper': '#!/bin/sh\necho ok\n',
+    }
+    const nativeJsonFiles: Files = {
+      'plugin.json': JSON.stringify({
+        $schema: SCHEMA,
+        name: 'native-json-only',
+        version: '1.0.0',
+        extensions: { 'sh.kettu': { format: 1 } },
+      }),
+      'native.json': JSON.stringify({ entry: './bin/helper' }),
+    }
+    const plainFiles: Files = {
+      'plugin.json': JSON.stringify({
+        $schema: SCHEMA,
+        name: 'plain-no-native',
+        version: '1.0.0',
+        extensions: { 'sh.kettu': { format: 1, native: false } },
+      }),
+      'skills/review/SKILL.md': '---\nname: review\ndescription: Plain.\n---\nPlain.\n',
+    }
+
+    for (const [label, files] of [
+      ['manifest-native', manifestNativeFiles],
+      ['native-json', nativeJsonFiles],
+    ] as const) {
+      const dirA = path.join(root, `${label}-a`)
+      const dirB = path.join(root, `${label}-b`)
+      const hA = await host(emptyPluginsFile(), { userDataPath: dirA })
+      const hB = await host(emptyPluginsFile(), { userDataPath: dirB })
+      try {
+        hA.market.files = files
+        hB.market.files = files
+
+        const plan = await hA.plugins.inspect(fromMarket)
+        expect(plan.contents.native, label).toBe(true)
+        await hA.plugins.install(plan.token)
+
+        const exported = await hA.plugins.listForSync()
+        expect(exported, label).toHaveLength(1)
+        expect(exported[0]?.contents.native, label).toBe(true)
+        expect(exported[0]?.hasNativeBinary, label).toBe(true)
+
+        const baseItem = {
+          id: `kettu:${LISTING}`,
+          source: fromMarket,
+          name: exported[0]!.contents.name,
+          title: exported[0]!.contents.title,
+          version: exported[0]!.contents.version,
+          revision: exported[0]!.revision,
+          origin: exported[0]!.origin,
+          enabled: true,
+          values: {},
+          hasScript: false,
+          permissions: [],
+          needsCredentials: false,
+        }
+
+        // Defense-in-depth: unapproved manifest without hasNativeBinary must still be refused.
+        const refused = await hB.plugins.syncUpsert(baseItem)
+        expect(refused.status, label).toBe('skipped')
+        expect(refused.warning, label).toContain('package capabilities exceed approved manifest')
+
+        // Approved item carrying hasNativeBinary: true from listForSync() installs cleanly.
+        const installed = await hB.plugins.syncUpsert({
+          ...baseItem,
+          hasNativeBinary: exported[0]!.hasNativeBinary,
+        })
+        expect(installed, label).toEqual({ status: 'installed' })
+        const syncedB = await hB.plugins.listForSync()
+        expect(syncedB, label).toHaveLength(1)
+        expect(syncedB[0]?.contents.native, label).toBe(true)
+        expect(syncedB[0]?.hasNativeBinary, label).toBe(true)
+      } finally {
+        hA.plugins.stop()
+        hB.plugins.stop()
+      }
+    }
+
+    // Control: plugin without native declaration, stdio MCP, or binary extensions omits hasNativeBinary.
+    const hPlain = await host(emptyPluginsFile(), { userDataPath: path.join(root, 'plain') })
+    try {
+      hPlain.market.files = plainFiles
+      const plainPlan = await hPlain.plugins.inspect(fromMarket)
+      await hPlain.plugins.install(plainPlan.token)
+      const plainExported = await hPlain.plugins.listForSync()
+      expect(plainExported).toHaveLength(1)
+      expect(plainExported[0]?.contents.native).toBeUndefined()
+      expect(plainExported[0]?.hasNativeBinary).toBeUndefined()
+    } finally {
+      hPlain.plugins.stop()
+    }
   })
 })

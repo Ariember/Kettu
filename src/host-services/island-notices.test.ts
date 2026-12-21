@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentOptions, AgentStatus, PlanLimit, SessionSummary } from '@shared/agent-host'
 import type { LimitView } from '@shared/plan-limits'
 import type { HostAttention } from '@shared/remote/host-admin'
-import { limitNoticeText } from '../agent-host/limit-notices'
+import { LimitNotices, limitNoticeText } from '../agent-host/limit-notices'
 import { setLocale } from './i18n'
 import { IslandBridge, type HelperProcess } from './island/bridge'
 import { buildNotices } from './island/notices'
@@ -227,6 +227,106 @@ describe('Dynamic Island limit notices for Antigravity model pools', () => {
     })
 
     expect(buildNotices(null, [makeHost([healthy])], NOW, 'used').notices).toEqual([])
+  })
+
+  it('ignores stale official plan limits when officialDisabled is true (#6702)', () => {
+    const disabledOfficial = makeAgent({
+      id: 'codex',
+      harnessId: 'codex',
+      name: 'Codex',
+      officialDisabled: true,
+      account: { kind: 'account', label: 'ChatGPT Plus', email: 'dev@example.com' },
+      limits: [
+        makeLimit({
+          window: 'seven_day',
+          label: 'Weekly',
+          usedPercent: 95,
+          resetsAt: NOW + 2 * DAY,
+          state: 'warning',
+        }),
+      ],
+    })
+
+    expect(buildNotices(null, [makeHost([disabledOfficial])], NOW, 'used').notices).toEqual([])
+    const tracker = new LimitNotices()
+    expect(tracker.observe(disabledOfficial, NOW)).toEqual([])
+  })
+
+  it('suppresses LimitNotices reached/reset alerts while extraUsage covers an exhausted window and resumes once revoked (#6812)', () => {
+    const tracker = new LimitNotices()
+    const baseAgent = (limit: PlanLimit) =>
+      makeAgent({
+        id: 'codex',
+        harnessId: 'codex',
+        name: 'Codex',
+        account: { kind: 'account', label: 'ChatGPT Pro 200', email: 'pro@example.com' },
+        limits: [limit],
+      })
+
+    const reachedUncovered = makeLimit({
+      window: 'seven_day',
+      label: 'Weekly',
+      usedPercent: 100,
+      resetsAt: NOW + 4 * DAY,
+      state: 'reached',
+    })
+    const coveredByCredits = makeLimit({
+      window: 'seven_day',
+      label: 'Weekly',
+      usedPercent: 100,
+      resetsAt: NOW + 4 * DAY,
+      state: 'reached',
+      extraUsage: true,
+    })
+
+    // First sight is quiet.
+    expect(tracker.observe(baseAgent(reachedUncovered), NOW)).toEqual([])
+    // Switching to credit overage must NOT emit a false "reset" or "reached" notification.
+    expect(tracker.observe(baseAgent(coveredByCredits), NOW + 1_000)).toEqual([])
+    // Once credits run out or overage is turned off, a fresh "reached" notification fires.
+    const revoked = tracker.observe(baseAgent(reachedUncovered), NOW + 2_000)
+    expect(revoked).toHaveLength(1)
+    expect(revoked[0]?.level).toBe('reached')
+  })
+
+  it('keeps LimitNotices isolated across distinct unidentified email-less agents (#8060)', () => {
+    const tracker = new LimitNotices()
+    const makeTokenAgent = (id: 'claude-code~a' | 'claude-code~b', usedPercent: number) =>
+      makeAgent({
+        id,
+        harnessId: 'claude-code',
+        name: id === 'claude-code~a' ? 'Claude A' : 'Claude B',
+        account: { kind: 'account', label: 'Claude', email: null },
+        limits: [
+          makeLimit({
+            window: 'seven_day',
+            label: 'Weekly',
+            usedPercent,
+            resetsAt: NOW + 4 * DAY,
+            state: usedPercent >= 100 ? 'reached' : 'ok',
+          }),
+        ],
+      })
+
+    // Seed both unidentified token agents in ok state.
+    expect(tracker.observe(makeTokenAgent('claude-code~a', 50), NOW)).toEqual([])
+    expect(tracker.observe(makeTokenAgent('claude-code~b', 19), NOW)).toEqual([])
+
+    // Agent A hits 100% -> fires reached for A.
+    const reachedA = tracker.observe(makeTokenAgent('claude-code~a', 100), NOW + 1_000)
+    expect(reachedA).toHaveLength(1)
+    expect(reachedA[0]?.level).toBe('reached')
+    expect(reachedA[0]?.agentId).toBe('claude-code~a')
+
+    // Agent B reporting 19% must NOT collide with A or fire a bogus reset alert.
+    expect(tracker.observe(makeTokenAgent('claude-code~b', 19), NOW + 2_000)).toEqual([])
+
+    // Agent B independently hitting 100% emits its own reached notice with a distinct key.
+    const reachedB = tracker.observe(makeTokenAgent('claude-code~b', 100), NOW + 3_000)
+    expect(reachedB).toHaveLength(1)
+    expect(reachedB[0]?.level).toBe('reached')
+    expect(reachedB[0]?.agentId).toBe('claude-code~b')
+    expect(reachedB[0]?.key).not.toBe(reachedA[0]?.key)
   })
 
   it('reports Used up when Gemini primary itself is exhausted', () => {

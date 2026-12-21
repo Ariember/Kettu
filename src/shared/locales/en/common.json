@@ -10,7 +10,8 @@
     "done": "Done",
     "hidePassword": "Hide password",
     "retry": "Retry",
-    "showPassword": "Show password"
+    "showPassword": "Show password",
+    "undo": "Undo"
   },
   "untitledSession": "Untitled session",
   "loading": "Loading",
@@ -74,6 +75,8 @@
     "tokens": "Tokens",
     "usage": "Usage",
     "unlimited": "Unlimited",
+    "resource_pack": "Resource pack",
+    "org_resource_pack": "Org resource pack",
     "scoped": "{{window}} · {{scope}}"
   },
   "planWindowInText": {
@@ -88,6 +91,8 @@
     "budget": "monthly budget",
     "usage": "usage",
     "unlimited": "unlimited",
+    "resource_pack": "resource pack",
+    "org_resource_pack": "org resource pack",
     "scoped": "{{scope}} {{window}}"
   },
   "planPool": {
@@ -145,5 +150,30 @@
     "hangMessage": "Switched back to the built-in theme after \"{{name}}\" stopped responding repeatedly.",
     "keepBuiltin": "Keep built-in theme",
     "restoreTheme": "Restore theme"
+  },
+  "deepLink": {
+    "sessionNotFound": "That session could not be found in Kettu.",
+    "projectNotFound": "That project is not registered in Kettu.",
+    "projectArchived": "That project is archived in Kettu.",
+    "projectAmbiguous": "Multiple registered projects match that name; use the project path instead.",
+    "hostUnavailable": "That paired host is offline or unavailable.",
+    "loadFailed": "Could not load data to open that link.",
+    "timedOut": "Timed out waiting for Kettu data to load."
+  },
+  "unsaved": {
+    "title": "Save changes to “{{name}}”?",
+    "description": "Your changes will be lost if you don’t save them.",
+    "dontSave": "Don’t save",
+    "save": "Save",
+    "saving": "Saving…",
+    "indicator": "Unsaved changes"
+  },
+  "dialog": {
+    "goes": "Removed",
+    "stays": "Kept",
+    "deleted": "Deleted",
+    "cleared": "Cleared",
+    "unaffected": "Not affected",
+    "listSep": ", "
   }
 }

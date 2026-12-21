@@ -89,6 +89,12 @@ export interface BinaryInstalls {
   /** The npm package, installed globally. */
   npm?: string
   /**
+   * Optional platform-specific companion npm packages (such as `@openai/codex-win32-x64`) whose
+   * native binaries may be hoisted beside the meta-package in `node_modules` or inside pnpm's
+   * `.pnpm` store, so install-method detection still recognizes them as installs of `npm`.
+   */
+  npmPlatformPackages?: readonly string[]
+  /**
    * The npm package does not ship a runnable native executable on Windows (for example, it only
    * writes a `.cmd` shim for a JS script), so Windows omits npm from offered install and update
    * plans while still keeping `npm` to recognize and uninstall legacy global installs.
@@ -472,6 +478,40 @@ export function routeFolder(
   }
 }
 
+const BREW_CASK_VARIANT = /^[a-z0-9][a-z0-9._+-]*$/i
+
+/**
+ * The Homebrew cask token `realPath` belongs to when it lives under `/Caskroom/<cask>/`, matching
+ * `installs.brewCask` or one of its channel/versioned variants (`<cask>@<variant>`, such as
+ * `claude-code@latest`). Preserves any tap prefix declared on `installs.brewCask`.
+ */
+export function brewCaskOf(
+  installs: Pick<BinaryInstalls, 'brewCask'>,
+  realPath: string,
+  platform: Platform,
+): string | null {
+  if (platform === 'win32' || !installs.brewCask) return null
+  const slash = installs.brewCask.lastIndexOf('/')
+  const tapPrefix = slash >= 0 ? installs.brewCask.slice(0, slash + 1) : ''
+  const baseToken = slash >= 0 ? installs.brewCask.slice(slash + 1) : installs.brewCask
+  if (!baseToken) return null
+  const marker = '/Caskroom/'
+  const at = realPath.lastIndexOf(marker)
+  if (at < 0) return null
+  const rest = realPath.slice(at + marker.length)
+  const nextSlash = rest.indexOf('/')
+  if (nextSlash <= 0) return null
+  const token = rest.slice(0, nextSlash)
+  if (token === baseToken) return `${tapPrefix}${token}`
+  if (
+    token.startsWith(`${baseToken}@`) &&
+    BREW_CASK_VARIANT.test(token.slice(baseToken.length + 1))
+  ) {
+    return `${tapPrefix}${token}`
+  }
+  return null
+}
+
 /**
  * How the program at `realPath`, the file its command resolves to, was installed, told by where
  * it lives; null when Kettu cannot tell, as for a copy the user built or moved themselves.
@@ -487,7 +527,7 @@ export function installMethodOf(
     const base = ctx.platform === 'win32' ? folder.toLowerCase().replaceAll('\\', '/') : folder
     return file.startsWith(base.endsWith('/') ? base : `${base}/`)
   }
-  const global = installs.npm ? globalInstallOf(realPath, installs.npm, ctx.platform) : null
+  const global = packageGlobalInstallOf(installs, realPath, ctx.platform)
   // A package manager's global store (pnpm/yarn/bun, or Unix npm `<prefix>/lib/node_modules`)
   // always beats script folders, including a pnpm global store nested under ~/.local/bin.
   // Non-global node_modules trees (and Windows app-managed homes like ~/.pi/agent/install) yield
@@ -519,7 +559,7 @@ export function installMethodOf(
   // A formula's keg is named for it, which tells OpenCode 2's formula from OpenCode 1's.
   const formula = installs.brew?.split('/').pop()
   if (formula && file.includes(`/Cellar/${formula}/`)) return 'brew'
-  if (installs.brewCask && file.includes('/Caskroom/')) return 'brew'
+  if (brewCaskOf(installs, file, ctx.platform)) return 'brew'
   if (installs.winget && file.includes('/winget/')) return 'winget'
   if (global) return global.manager
   if (installs.scriptExtraHomes?.some((folder) => under(p.join(ctx.home, ...folder)))) {
@@ -569,6 +609,47 @@ export function globalInstallOf(
   const pnpm = /^(.*\/global)\/(?:5|v\d+)(?:\/|$)/.exec(above)
   if (pnpm?.[1]) return { manager: 'pnpm', dir: original(pnpm[1].length) }
   return { manager: 'npm', dir: windows ? npmPrefixOf(file, npmPackage, platform) : null }
+}
+
+/**
+ * The global package-manager install `file` belongs to, checking `installs.npm` first and then
+ * any companion `npmPlatformPackages` (such as hoisted `@openai/codex-win32-x64`).
+ */
+export function packageGlobalInstallOf(
+  installs: Pick<BinaryInstalls, 'npm' | 'npmPlatformPackages'>,
+  file: string,
+  platform: Platform,
+): GlobalInstall | null {
+  if (!installs.npm) return null
+  const direct = globalInstallOf(file, installs.npm, platform)
+  if (direct) return direct
+  for (const pkg of installs.npmPlatformPackages ?? []) {
+    const match = globalInstallOf(file, pkg, platform)
+    if (match) return match
+  }
+  return null
+}
+
+/**
+ * Whether `file` lives inside a desktop app or store package (such as Windows Microsoft Store /
+ * MSIX `WindowsApps` or a macOS `.app/Contents/` bundle) whose binaries are updated by the
+ * enclosing app rather than by a standalone CLI self-update command.
+ */
+export function isAppManagedBinaryPath(file: string, platform: Platform): boolean {
+  if (platform === 'win32') {
+    const normalized = file
+      .toLowerCase()
+      .replaceAll('\\', '/')
+      .replace(/^\/\/\?\//, '')
+    return (
+      /^[a-z]:\/(?:program files(?: \(x86\))?\/)?windowsapps\//.test(normalized) ||
+      normalized.includes('/appdata/local/microsoft/windowsapps/')
+    )
+  }
+  if (platform === 'darwin') {
+    return /\.app\/contents\//i.test(file)
+  }
+  return false
 }
 
 /**
@@ -651,6 +732,8 @@ export async function updatePlan(
     npmPrefix?: string | null
     /** pnpm's global dir or yarn's global folder the program was installed under. */
     globalDir?: string | null
+    /** The installed Homebrew cask token (e.g. `claude-code@latest`), when detected from Caskroom. */
+    brewCask?: string | null
     /** The version a package manager installs; its newest when not given. */
     version?: string
   },
@@ -682,10 +765,11 @@ export async function updatePlan(
       return { command: plan.command, run: plan.run }
     }
     case 'brew': {
-      const name = installs.brewCask ?? installs.brew
+      const caskName = ctx.brewCask ?? installs.brewCask
+      const name = caskName ?? installs.brew
       if (!name) return null
       const brew = await findCommand('brew', ctx)
-      const args = ['upgrade', ...(installs.brewCask ? ['--cask'] : []), name]
+      const args = ['upgrade', ...(caskName ? ['--cask'] : []), name]
       return {
         command: formatCommand({ command: 'brew', args }, platform),
         run: brew ? { program: brew, args } : null,

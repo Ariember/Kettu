@@ -118,6 +118,17 @@ describe('the sh.kettu entry', () => {
     expect(withoutPerm.kettu?.permissions).toEqual([])
   })
 
+  it('accepts projects.add when declared in permissions and deduplicates duplicates', () => {
+    const withPerm = read(
+      kettu({
+        script: './sh.kettu/main.js',
+        api: 1,
+        permissions: ['projects.add', 'projects.add'],
+      }),
+    )
+    expect(withPerm.kettu?.permissions).toEqual(['projects.add'])
+  })
+
   it('reads views of every kind, with titles by language', () => {
     const parsed = read(
       kettu({
@@ -832,6 +843,30 @@ describe('Bot channels with a connection per Bot', () => {
     expect(botChannelMode(decl({ direct: false, pairing: false, scopes: true }))).toBe('shared')
     expect(botChannelMode(decl({ direct: true, pairing: true }))).toBe('legacy')
   })
+
+  it('parses optional capabilities.proactiveSend boolean and rejects non-boolean values', () => {
+    const enabled = parseBotChannels(
+      [{ id: 'tg', title: 'Telegram', capabilities: { direct: true, proactiveSend: true } }],
+      'botChannels',
+      [],
+    )[0]!
+    expect(enabled.capabilities?.proactiveSend).toBe(true)
+
+    const disabled = parseBotChannels(
+      [{ id: 'tg', title: 'Telegram', capabilities: { proactiveSend: false } }],
+      'botChannels',
+      [],
+    )[0]!
+    expect(disabled.capabilities?.proactiveSend).toBe(false)
+
+    expect(() =>
+      parseBotChannels(
+        [{ id: 'tg', title: 'Telegram', capabilities: { proactiveSend: 'yes' } }],
+        'botChannels',
+        [],
+      ),
+    ).toThrow()
+  })
 })
 
 describe('syncBackend and remote.* permissions validation', () => {
@@ -1218,5 +1253,50 @@ describe('manifest catalog metadata parity (category, tags, locales, i18n, nativ
     ['sh.kettu.native number', kettu({ native: 1 })],
   ])('refuses %s', (_, text) => {
     expect(() => read(text)).toThrowError(expect.objectContaining({ code: 'invalid_params' }))
+  })
+})
+
+describe('sh.kettu quotaSource and providers.read', () => {
+  it('parses quotaSource declaration and providers.read permission', () => {
+    const parsed = read(
+      kettu({
+        script: './sh.kettu/main.js',
+        api: 1,
+        permissions: ['providers.read', 'network.custom'],
+        quotaSource: {
+          id: 'my-gateway',
+          title: { en: 'My Gateway', 'zh-CN': '我的网关' },
+          description: 'Reads read-only plan limits.',
+          minRefreshSeconds: 120,
+        },
+      }),
+    )
+    expect(parsed.kettu?.permissions).toEqual(['providers.read', 'network.custom'])
+    expect(parsed.kettu?.quotaSource).toEqual({
+      id: 'my-gateway',
+      title: { en: 'My Gateway', 'zh-CN': '我的网关' },
+      description: { en: 'Reads read-only plan limits.' },
+      minRefreshSeconds: 120,
+    })
+  })
+
+  it('refuses quotaSource without a script or with an invalid id', () => {
+    expect(() =>
+      read(
+        kettu({
+          quotaSource: { id: 'my-gateway', title: 'My Gateway' },
+        }),
+      ),
+    ).toThrowError(expect.objectContaining({ code: 'invalid_params' }))
+
+    expect(() =>
+      read(
+        kettu({
+          script: './sh.kettu/main.js',
+          api: 1,
+          quotaSource: { id: 'Bad_ID!', title: 'Bad' },
+        }),
+      ),
+    ).toThrowError(expect.objectContaining({ code: 'invalid_params' }))
   })
 })

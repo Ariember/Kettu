@@ -4,6 +4,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { AgentStatus, HostEvent } from '@shared/agent-host'
+import { encodeProviderModelChoice } from '@shared/agent-providers'
+import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
+import { buildSshRevokeLeaseParams, type SshRevokeLeaseParams } from '@shared/ssh-vault'
 import { startTestHost, type TestHost, TestPort } from '../testing/harness'
 import { tempFolder } from '../testing/temp'
 import { CLINE } from '../agents/cline'
@@ -16,7 +19,7 @@ import { withFreshModels } from '../agent-options'
 import { randomBytes } from 'node:crypto'
 import type { PortDevice } from '@shared/remote/device'
 import { PortHub, type Handlers, type Validators } from '../rpc'
-import { FakeAppServer, turn } from '../testing/fake-app-server'
+import { FakeAppServer, threadResponse, turn } from '../testing/fake-app-server'
 
 vi.setConfig({ testTimeout: 60_000 })
 
@@ -1108,5 +1111,473 @@ describe('tool-output-append', () => {
 
       await second.stop()
     })
+  })
+
+  describe('agentProviders.setOfficialDisabled limit cleanup (#6702)', () => {
+    it('clears cached official limits in agent.status and state/agents.json on toggle and startup restore', async () => {
+      const dir = await tempFolder('kettu-official-disabled-')
+      const stateDir = path.join(dir, 'state')
+      const agentsJsonPath = path.join(stateDir, 'agents.json')
+      await mkdir(stateDir, { recursive: true })
+      await writeFile(
+        agentsJsonPath,
+        JSON.stringify({
+          version: 1,
+          agents: {
+            codex: {
+              account: { kind: 'account', label: 'ChatGPT Plus', email: 'dev@example.com' },
+              limits: [
+                {
+                  window: 'seven_day',
+                  label: 'Weekly',
+                  usedPercent: 95,
+                  resetsAt: 1_770_600_000_000,
+                  state: 'warning',
+                  observedAt: 1_770_000_000_000,
+                },
+              ],
+            },
+          },
+        }),
+      )
+
+      const host1 = await startTestHost({
+        userDataPath: dir,
+        fakeAs: ['codex'],
+        protocols: { codex: 'codex-app-server' },
+      })
+      hosts.push(host1)
+      const port = host1.connect()
+
+      const beforeList = await port.request('agents.list', undefined)
+      const beforeCodex = beforeList.find((agent) => agent.id === 'codex')
+      expect(beforeCodex?.officialDisabled).toBeUndefined()
+      expect(beforeCodex?.limits).toHaveLength(1)
+
+      port.events.length = 0
+      await port.request('agentProviders.setOfficialDisabled', {
+        agentId: 'codex',
+        disabled: true,
+      })
+
+      await port.until(() =>
+        port.events.some(
+          (event) =>
+            event.type === 'agent.status' &&
+            event.status.id === 'codex' &&
+            event.status.officialDisabled === true &&
+            event.status.limits.length === 0,
+        ),
+      )
+
+      const afterList = await port.request('agents.list', undefined)
+      const afterCodex = afterList.find((agent) => agent.id === 'codex')
+      expect(afterCodex?.officialDisabled).toBe(true)
+      expect(afterCodex?.limits).toEqual([])
+
+      await host1.stop()
+      hosts.pop()
+
+      const savedAfterToggle = JSON.parse(await readFile(agentsJsonPath, 'utf8')) as {
+        agents: { codex?: { limits: unknown[] } }
+      }
+      expect(savedAfterToggle.agents.codex?.limits).toEqual([])
+
+      // Simulate an upgraded host starting with pre-existing stale limits while officialDisabled is true.
+      await writeFile(
+        agentsJsonPath,
+        JSON.stringify({
+          version: 1,
+          agents: {
+            codex: {
+              account: { kind: 'account', label: 'ChatGPT Plus', email: 'dev@example.com' },
+              limits: [
+                {
+                  window: 'seven_day',
+                  label: 'Weekly',
+                  usedPercent: 95,
+                  resetsAt: 1_770_600_000_000,
+                  state: 'warning',
+                  observedAt: 1_770_000_000_000,
+                },
+              ],
+            },
+          },
+        }),
+      )
+
+      const host2 = await startTestHost({
+        userDataPath: dir,
+        fakeAs: ['codex'],
+        protocols: { codex: 'codex-app-server' },
+      })
+      hosts.push(host2)
+      const port2 = host2.connect()
+      const restartedList = await port2.request('agents.list', undefined)
+      const restartedCodex = restartedList.find((agent) => agent.id === 'codex')
+      expect(restartedCodex?.officialDisabled).toBe(true)
+      expect(restartedCodex?.limits).toEqual([])
+
+      await host2.stop()
+      hosts.pop()
+
+      const savedAfterRestart = JSON.parse(await readFile(agentsJsonPath, 'utf8')) as {
+        agents: { codex?: { limits: unknown[] } }
+      }
+      expect(savedAfterRestart.agents.codex?.limits).toEqual([])
+    })
+
+    it('exposes Pi as ready with custom provider MiniMax-M4 in sessions.toolCatalog when official source is disabled (#6793)', async () => {
+      const dir = await tempFolder('kettu-pi-custom-provider-6793-')
+      const host = await startTestHost({
+        userDataPath: dir,
+        fakeAs: ['pi'],
+      })
+      hosts.push(host)
+      const port = host.connect()
+
+      // Simulate Pi having no official/native sign-in while official source is disabled.
+      await port.request('agentProviders.setOfficialDisabled', {
+        agentId: 'pi',
+        disabled: true,
+      })
+
+      const beforeCatalog = await port.request('sessions.toolCatalog', { agentId: 'pi' })
+      expect(beforeCatalog.agents).toEqual([
+        expect.objectContaining({
+          id: 'pi',
+          status: 'needs_sign_in',
+          models: null,
+        }),
+      ])
+
+      const created = await port.request('providers.create', {
+        name: 'MiniMax Gateway',
+        endpoints: { chat: 'https://gateway.example.com/v1' },
+        authKind: 'none',
+        models: [
+          {
+            id: 'MiniMax-M4',
+            name: 'MiniMax-M4',
+            contextWindow: 200_000,
+            price: null,
+            enabled: true,
+            source: 'custom',
+          },
+        ],
+      })
+
+      await port.request('agentProviders.setSelected', {
+        agentId: 'pi',
+        selections: [{ providerId: created.id }],
+      })
+
+      const listWithProvider = await port.request('agents.list', undefined)
+      const piWithProvider = listWithProvider.find((agent) => agent.id === 'pi')
+      expect(piWithProvider?.officialDisabled).toBe(true)
+      expect(piWithProvider?.hasUsableProvider).toBe(true)
+
+      const encoded = encodeProviderModelChoice(created.id, 'MiniMax-M4')
+      const readyCatalog = await port.request('sessions.toolCatalog', { agentId: 'pi' })
+      expect(readyCatalog.agents).toEqual([
+        expect.objectContaining({
+          id: 'pi',
+          status: 'ready',
+          effortOptionId: 'thought_level',
+          models: [
+            {
+              id: encoded,
+              name: 'MiniMax Gateway · MiniMax-M4',
+              efforts: ['off', 'minimal', 'low', 'medium', 'high'],
+            },
+          ],
+        }),
+      ])
+
+      await port.request('agentProviders.disconnect', {
+        agentId: 'pi',
+        providerId: created.id,
+      })
+
+      const listAfterDisconnect = await port.request('agents.list', undefined)
+      const piAfterDisconnect = listAfterDisconnect.find((agent) => agent.id === 'pi')
+      expect(piAfterDisconnect?.hasUsableProvider).toBeUndefined()
+
+      const unboundCatalog = await port.request('sessions.toolCatalog', { agentId: 'pi' })
+      expect(unboundCatalog.agents).toEqual([
+        expect.objectContaining({
+          id: 'pi',
+          status: 'needs_sign_in',
+          models: null,
+        }),
+      ])
+    })
+  })
+})
+
+describe('ssh.revokeLease', () => {
+  const hosts: TestHost[] = []
+
+  afterEach(async () => {
+    for (const host of hosts.splice(0)) await host.stop()
+  })
+
+  it('rejects empty or ambiguous payloads with invalid_params instead of returning revoked: 0', async () => {
+    const host = await startTestHost()
+    hosts.push(host)
+    const port = host.connect()
+
+    await expect(
+      port.request('ssh.revokeLease', {} as unknown as SshRevokeLeaseParams),
+    ).rejects.toMatchObject({ code: 'invalid_params' })
+    await expect(
+      port.request('ssh.revokeLease', { all: false } as unknown as SshRevokeLeaseParams),
+    ).rejects.toMatchObject({ code: 'invalid_params' })
+    await expect(
+      port.request('ssh.revokeLease', {
+        all: true,
+        leaseId: 'lease-1',
+      } as unknown as SshRevokeLeaseParams),
+    ).rejects.toMatchObject({ code: 'invalid_params' })
+
+    await expect(port.request('ssh.revokeLease', buildSshRevokeLeaseParams())).resolves.toEqual({
+      revoked: 0,
+    })
+    await expect(
+      port.request('ssh.revokeLease', buildSshRevokeLeaseParams({ id: 'missing-lease' })),
+    ).resolves.toEqual({ revoked: 0 })
+  })
+})
+
+describe('Follow Codex permission mode end-to-end (#7378)', () => {
+  const hosts: TestHost[] = []
+
+  afterEach(async () => {
+    for (const host of hosts.splice(0)) await host.stop()
+  })
+
+  it('inherits local Codex config when startModes.codex is unset and preserves explicit overrides and restricted ceilings', async () => {
+    const server = new FakeAppServer()
+    let threadCount = 0
+    server.on('thread/start', (params) => {
+      const id = `thread-7378-${++threadCount}`
+      const sandbox: ReturnType<typeof threadResponse>['sandbox'] =
+        params.sandbox === 'read-only'
+          ? { type: 'readOnly', networkAccess: false }
+          : params.sandbox === 'workspace-write'
+            ? {
+                type: 'workspaceWrite',
+                writableRoots: [],
+                networkAccess: false,
+                excludeTmpdirEnvVar: false,
+                excludeSlashTmp: false,
+              }
+            : { type: 'dangerFullAccess' }
+      const approvalPolicy =
+        params.approvalPolicy !== undefined
+          ? (params.approvalPolicy as 'on-request' | 'never')
+          : 'never'
+      const approvalsReviewer =
+        typeof params.approvalsReviewer === 'string'
+          ? (params.approvalsReviewer as 'user' | 'auto_review')
+          : 'user'
+      return threadResponse(id, {
+        cwd: params.cwd as string,
+        approvalPolicy,
+        approvalsReviewer,
+        sandbox,
+        thread: {
+          ...threadResponse('x').thread,
+          id,
+          ephemeral: !!params.ephemeral,
+        },
+      })
+    })
+    server.on('config/read', () => ({
+      config: {
+        sandbox_mode: 'danger-full-access',
+        approval_policy: 'never',
+      },
+      layers: [
+        {
+          name: { type: 'user', file: '/home/.codex/config.toml' },
+          config: {
+            sandbox_mode: 'danger-full-access',
+            approval_policy: 'never',
+          },
+        },
+      ],
+    }))
+
+    const baseSettings: HostSettings = {
+      locale: 'en',
+      agents: { 'fake-agent': { enabled: true }, codex: { enabled: true } },
+      addedAgents: DEFAULT_SETTINGS.addedAgents,
+      disabledAgents: DEFAULT_SETTINGS.disabledAgents,
+      proxy: DEFAULT_SETTINGS.proxy,
+      git: DEFAULT_SETTINGS.git,
+      mcp: DEFAULT_SETTINGS.mcp,
+      marketplace: DEFAULT_SETTINGS.marketplace,
+      startModes: {},
+      idleSessions: DEFAULT_SETTINGS.idleSessions,
+      workflow: DEFAULT_SETTINGS.workflow,
+      startedSessions: DEFAULT_SETTINGS.startedSessions,
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      localizeUpstreamTitles: true,
+      sessionTitleConstraints: '',
+      thinkingTranslationModel: { mode: 'follow' },
+      initialSetupDone: true,
+      defaultAgent: null,
+      computerUse: DEFAULT_SETTINGS.computerUse,
+      downloadService: false,
+    }
+    const host = await startTestHost({
+      fakeAppServer: server,
+      settings: baseSettings,
+      sessionTimings: { flushMs: 0 },
+    })
+    hosts.push(host)
+    const window = host.connect()
+
+    const codexOptions = async () => {
+      const list = await window.request('agents.options', undefined)
+      return list.find((entry) => entry.agentId === 'codex')
+    }
+
+    // 1. "Follow Codex" (default empty startModes) omits overrides and reflects dangerFullAccess + never.
+    const followSession = await window.request('sessions.create', {
+      agentId: 'codex',
+      projectPath: host.project,
+    })
+    await window.open(followSession.id)
+    await window.untilStatus(followSession.id, 'ready')
+
+    const followThreadStart = server.sent('thread/start').find((req) => req.ephemeral === false)
+    expect(followThreadStart).toBeDefined()
+    expect(followThreadStart).not.toHaveProperty('approvalPolicy')
+    expect(followThreadStart).not.toHaveProperty('approvalsReviewer')
+    expect(followThreadStart).not.toHaveProperty('sandbox')
+    expect(window.thread(followSession.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent-full-access',
+    )
+    expect((await codexOptions())?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent-full-access',
+    )
+    expect((await codexOptions())?.startMode).toBeUndefined()
+
+    // 2. Explicit settings.startModes.codex = 'read-only' passes explicit overrides without clobbering
+    // the cached native default observed from local Codex config.
+    await host.host.updateSettings({
+      ...baseSettings,
+      startModes: { codex: 'read-only' },
+    })
+    const beforeExplicit = server.sent('thread/start').length
+    const explicitSession = await window.request('sessions.create', {
+      agentId: 'codex',
+      projectPath: host.project,
+    })
+    await window.open(explicitSession.id)
+    await window.untilStatus(explicitSession.id, 'ready')
+
+    const explicitStart = server
+      .sent('thread/start')
+      .slice(beforeExplicit)
+      .find((r) => !r.ephemeral)
+    expect(explicitStart).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    })
+    expect(
+      window.thread(explicitSession.id).session.config.find((o) => o.id === 'mode')?.value,
+    ).toBe('read-only')
+    expect((await codexOptions())?.startMode).toBe('read-only')
+    expect((await codexOptions())?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent-full-access',
+    )
+
+    // 3. Clearing startModes.codex back to "Follow Codex" restores the cached native default
+    // without letting explicit overrides poison it, while restricted sub-sessions, cross-scope
+    // starts, and scope-gated sessions NEVER escalate via permissive local config.
+    await host.host.updateSettings({
+      ...baseSettings,
+      startModes: {},
+    })
+    expect((await codexOptions())?.startMode).toBeUndefined()
+    expect((await codexOptions())?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent-full-access',
+    )
+
+    const beforeSub = server.sent('thread/start').length
+    const restrictedSub = await host.host.sessions.create({
+      agentId: 'codex',
+      projectPath: host.project,
+      parentId: explicitSession.id,
+      startedBy: explicitSession.id,
+      startedMode: { starter: 1, wanted: null },
+    })
+    await window.open(restrictedSub.id)
+    await window.untilStatus(restrictedSub.id, 'ready')
+
+    const restrictedStart = server
+      .sent('thread/start')
+      .slice(beforeSub)
+      .find((r) => !r.ephemeral)
+    expect(restrictedStart).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    })
+    expect(window.thread(restrictedSub.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'read-only',
+    )
+
+    const beforeCross = server.sent('thread/start').length
+    const crossScopeSub = await host.host.sessions.create({
+      agentId: 'codex',
+      projectPath: host.project,
+      startedBy: 'plugin:test',
+      startedMode: { starter: null, wanted: null },
+    })
+    await window.open(crossScopeSub.id)
+    await window.untilStatus(crossScopeSub.id, 'ready')
+    const crossStart = server
+      .sent('thread/start')
+      .slice(beforeCross)
+      .find((r) => !r.ephemeral)
+    expect(crossStart).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'auto_review',
+      sandbox: 'workspace-write',
+    })
+    expect(window.thread(crossScopeSub.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'agent',
+    )
+
+    const beforeScoped = server.sent('thread/start').length
+    const scopedSession = await host.host.sessions.create({
+      agentId: 'codex',
+      projectPath: host.project,
+      scope: { level: 'read', web: false },
+    })
+    await window.open(scopedSession.id)
+    await window.untilStatus(scopedSession.id, 'ready')
+    const scopedStart = server
+      .sent('thread/start')
+      .slice(beforeScoped)
+      .find((r) => !r.ephemeral)
+    expect(scopedStart).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    })
+    expect(window.thread(scopedSession.id).session.config.find((o) => o.id === 'mode')?.value).toBe(
+      'read-only',
+    )
   })
 })

@@ -9,15 +9,20 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
 import type { Answers } from './answers'
 import {
+  DEFAULT_CACHE_SCOPE,
+  DEFAULT_TTL_MS,
   earlierVersion,
   errorResponse,
   INTERNAL_ERROR,
   INVALID_PARAMS,
+  isCacheableMethod,
   isListMethod,
   isNotification,
   isRecord,
   isRequest,
   isResponse,
+  isValidCacheScope,
+  isValidTtlMs,
   LEGACY_VERSION,
   LIST_CHANGED,
   META_CAPABILITIES,
@@ -35,6 +40,7 @@ import {
   SERVER_UNAVAILABLE,
   sharedMethod,
   stripModernMeta,
+  UNSUPPORTED_PROTOCOL_VERSION,
   type Era,
   type Id,
   type Message,
@@ -109,7 +115,7 @@ export interface InstanceOptions {
   lazy: boolean
   idleMs: number | null
   startMs: number
-  open(): Promise<Upstream>
+  open(signal?: AbortSignal): Promise<Upstream>
   answers: Answers
   client: { name: string; version: string }
   log(level: 'info' | 'warn' | 'error', message: string): void
@@ -128,6 +134,8 @@ interface Forwarded {
   params: Record<string, unknown> | undefined
   /** The request was for a list's first page, whose answer is kept. */
   keeps: boolean
+  /** The instance-scoped progress token active for the current upstream attempt. */
+  progressToken?: string
 }
 
 interface Opening {
@@ -160,6 +168,58 @@ function withToolListChanged(capabilities: unknown): Record<string, unknown> {
   return { ...capabilities, tools: { ...capabilities.tools, listChanged: true } }
 }
 
+function serverInfoOf(
+  era: Era | null,
+  init: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!init) return null
+  const info = era === 'modern' ? metaOf(init)[META_SERVER] : init.serverInfo
+  return isRecord(info) ? info : null
+}
+
+/**
+ * Normalizes a result payload for a modern 2026-07-28 client: ensures `resultType`, attaches
+ * required `CacheableResult` fields (`ttlMs`, `cacheScope`) on complete cacheable results, and
+ * fills `io.modelcontextprotocol/serverInfo` when known.
+ */
+export function modernResult(
+  method: string,
+  result: Record<string, unknown>,
+  options: {
+    serverInfo?: Record<string, unknown> | null
+    /** Force conservative cache hints when Kettu filtered or synthesized the payload. */
+    forcePrivateNoCache?: boolean
+  } = {},
+): Record<string, unknown> {
+  const resultType = typeof result.resultType === 'string' ? result.resultType : 'complete'
+  const out: Record<string, unknown> = { ...result, resultType }
+  if (resultType === 'complete' && isCacheableMethod(method)) {
+    out.ttlMs =
+      !options.forcePrivateNoCache && isValidTtlMs(result.ttlMs) ? result.ttlMs : DEFAULT_TTL_MS
+    out.cacheScope =
+      !options.forcePrivateNoCache && isValidCacheScope(result.cacheScope)
+        ? result.cacheScope
+        : DEFAULT_CACHE_SCOPE
+  }
+  const existingMeta = metaOf(result)
+  if (isRecord(options.serverInfo) && existingMeta[META_SERVER] === undefined) {
+    out._meta = { [META_SERVER]: options.serverInfo, ...existingMeta }
+  }
+  return out
+}
+
+/** Strips 2026-07-28-only result envelope fields when answering a legacy client. */
+export function legacyResult(result: Record<string, unknown>): Record<string, unknown> {
+  if (!('resultType' in result) && !('ttlMs' in result) && !('cacheScope' in result)) {
+    return result
+  }
+  const out = { ...result }
+  delete out.resultType
+  delete out.ttlMs
+  delete out.cacheScope
+  return out
+}
+
 /** What an old client's `initialize` is answered with, from what the server opened with. */
 export function legacyInit(
   era: Era,
@@ -172,7 +232,7 @@ export function legacyInit(
     const version = typeof init.protocolVersion === 'string' ? init.protocolVersion : asked
     return {
       ...init,
-      protocolVersion: earlierVersion(asked, version),
+      protocolVersion: earlierVersion(earlierVersion(asked, version), LEGACY_VERSION),
       capabilities: withToolListChanged(init.capabilities),
     }
   }
@@ -215,17 +275,27 @@ function isMethodNotFoundError(error: Response['error'] | undefined, reason?: st
 
 /** What a new client's `server/discover` is answered with. */
 export function modernDiscover(era: Era, init: Record<string, unknown>): Record<string, unknown> {
+  const capabilities = withToolListChanged(init.capabilities)
   if (era === 'modern') {
-    const capabilities = withToolListChanged(init.capabilities)
-    return capabilities === init.capabilities ? init : { ...init, capabilities }
+    return modernResult(
+      'server/discover',
+      {
+        ...init,
+        supportedVersions: [MODERN_VERSION],
+        capabilities,
+      },
+      { serverInfo: serverInfoOf(era, init) },
+    )
   }
-  return {
-    resultType: 'complete',
-    supportedVersions: [MODERN_VERSION],
-    capabilities: withToolListChanged(init.capabilities),
-    ...(typeof init.instructions === 'string' ? { instructions: init.instructions } : {}),
-    ...(isRecord(init.serverInfo) ? { _meta: { [META_SERVER]: init.serverInfo } } : {}),
-  }
+  return modernResult(
+    'server/discover',
+    {
+      supportedVersions: [MODERN_VERSION],
+      capabilities,
+      ...(typeof init.instructions === 'string' ? { instructions: init.instructions } : {}),
+    },
+    { serverInfo: serverInfoOf(era, init), forcePrivateNoCache: true },
+  )
 }
 
 export class Instance {
@@ -234,12 +304,20 @@ export class Instance {
   init: Record<string, unknown> | null = null
   private upstream: Upstream | null = null
   private starting: Promise<void> | null = null
+  private generation = 0
+  private disposed = false
+  private endedNotified = false
+  private stopReason = 'The server stopped'
+  private startAbort: AbortController | null = null
+  private readonly pendingStarts = new Set<Promise<void>>()
+  private readonly pendingCloses = new Set<Promise<void>>()
+  private readonly closedTransports = new WeakMap<Transport, Promise<void>>()
   private nextId = 1
   private nextToken = 1
   private readonly forwarded = new Map<Id, Forwarded>()
   private readonly opening = new Map<Id, Opening>()
-  /** Progress tokens as the server sees them, to the link and token they stand for. */
-  private readonly tokens = new Map<string, { link: Link; token: Id }>()
+  /** Progress tokens as the server sees them, to the link, client token and request id they stand for. */
+  private readonly tokens = new Map<string, { link: Link; token: Id; requestId: Id }>()
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private lastActive = 0
   /** When the running process or connection started. */
@@ -256,7 +334,7 @@ export class Instance {
   constructor(readonly options: InstanceOptions) {}
 
   get running(): boolean {
-    return this.upstream !== null && this.starting === null
+    return !this.disposed && this.upstream !== null && this.starting === null
   }
 
   get sharing(): Sharing {
@@ -292,6 +370,7 @@ export class Instance {
     for (const [id, forwarded] of this.forwarded) {
       if (forwarded.link !== link) continue
       this.forwarded.delete(id)
+      this.releaseToken(forwarded)
       this.send({
         jsonrpc: '2.0',
         method: 'notifications/cancelled',
@@ -307,28 +386,83 @@ export class Instance {
 
   /** Starts the server for `link` unless it runs; failures reject with a reason to show. */
   ensure(link: Link | null): Promise<void> {
+    if (this.disposed) return Promise.reject(new Error(this.stopReason))
     if (this.running) return Promise.resolve()
-    this.starting ??= this.start(link).finally(() => {
-      this.starting = null
-    })
+    if (!this.starting) {
+      const generation = this.generation
+      const abort = new AbortController()
+      this.startAbort = abort
+      const attempt = this.start(link, generation, abort.signal).finally(() => {
+        this.pendingStarts.delete(attempt)
+        if (this.starting === attempt) this.starting = null
+        if (this.startAbort === abort) this.startAbort = null
+      })
+      this.starting = attempt
+      this.pendingStarts.add(attempt)
+    }
     return this.starting
   }
 
-  private async start(link: Link | null): Promise<void> {
+  private isCurrent(generation: number): boolean {
+    return !this.disposed && this.generation === generation
+  }
+
+  private closeTransport(transport: Transport): Promise<void> {
+    const existing = this.closedTransports.get(transport)
+    if (existing) return existing
+    let promise: Promise<void>
+    try {
+      promise = Promise.resolve(transport.close()).catch(() => undefined)
+    } catch {
+      promise = Promise.resolve()
+    }
+    const closing = promise.finally(() => {
+      this.pendingCloses.delete(closing)
+    })
+    this.closedTransports.set(transport, closing)
+    this.pendingCloses.add(closing)
+    return closing
+  }
+
+  private notifyEnded(): void {
+    if (this.endedNotified) return
+    this.endedNotified = true
+    this.disposed = true
+    this.options.ended(this)
+  }
+
+  /** Resolves once every in-flight start and transport close on this instance has settled. */
+  async drain(): Promise<void> {
+    while (this.pendingStarts.size > 0 || this.pendingCloses.size > 0) {
+      await Promise.allSettled([...this.pendingStarts, ...this.pendingCloses])
+    }
+  }
+
+  private async start(link: Link | null, generation: number, signal: AbortSignal): Promise<void> {
     const { startMs, serverName } = this.options
+    const stoppedReason = (): string =>
+      typeof signal.reason === 'string' ? signal.reason : this.stopReason
     let upstream: Upstream
     try {
-      upstream = await this.options.open()
+      upstream = await this.options.open(signal)
     } catch (error) {
+      if (this.generation !== generation) throw new Error(stoppedReason(), { cause: error })
       this.error = text(error)
       this.options.status?.(this.error)
       throw error
     }
+    if (!this.isCurrent(generation)) {
+      await this.closeTransport(upstream.transport)
+      throw new Error(stoppedReason())
+    }
     this.upstream = upstream
     this.subscriptionsUnsupported = false
     const transport = upstream.transport
-    transport.onmessage = (message) => this.received(message)
+    transport.onmessage = (message) => {
+      if (this.upstream === upstream) this.received(message)
+    }
     transport.onerror = (error) => {
+      if (this.upstream !== upstream) return
       if (typeof error === 'object' && error !== null) this.reportedErrors.add(error)
       this.options.log('warn', `${serverName}: ${text(error)}`)
     }
@@ -336,32 +470,56 @@ export class Instance {
       if (this.upstream === upstream) this.closed(upstream)
     }
     let timer: ReturnType<typeof setTimeout> | null = null
-    const timeout = new Promise<never>((_, reject) => {
+    let onAbort: (() => void) | null = null
+    const abortRace = new Promise<never>((_, reject) => {
       timer = setTimeout(
         () => reject(new Error(`${serverName} did not answer in ${Math.round(startMs / 1000)} s`)),
         startMs,
       )
+      onAbort = () => reject(new Error(stoppedReason()))
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
     })
+    // Avoid an unhandled rejection if `abortRace` settles before or while another await unwinds.
+    abortRace.catch(() => undefined)
     try {
-      await transport.start()
-      const opening = this.open(link, upstream)
-      // Avoid an unhandled rejection if `timeout` settles the race before `open` unwinds.
+      const started = transport.start()
+      started.catch(() => undefined)
+      await Promise.race([started, abortRace])
+      if (!this.isCurrent(generation) || this.upstream !== upstream) {
+        throw new Error(this.generation !== generation ? stoppedReason() : 'The server exited')
+      }
+      const opening = this.open(link, upstream, generation, stoppedReason)
+      // Avoid an unhandled rejection if `abortRace` settles the race before `open` unwinds.
       opening.catch(() => undefined)
-      await Promise.race([opening, timeout])
+      await Promise.race([opening, abortRace])
+      if (!this.isCurrent(generation) || this.upstream !== upstream) {
+        throw new Error(this.generation !== generation ? stoppedReason() : 'The server exited')
+      }
       this.error = null
+      this.stopReason = 'The server stopped'
       this.startedAt = Date.now()
-      this.options.status?.(null)
       this.touch()
+      this.options.status?.(null)
     } catch (error) {
+      if (this.generation !== generation) {
+        if (this.upstream === upstream) this.upstream = null
+        await this.closeTransport(transport)
+        throw new Error(stoppedReason(), { cause: error })
+      }
       const reason = this.reason(error, upstream)
+      if (this.upstream === upstream) this.upstream = null
       this.error = reason
       this.options.status?.(reason)
-      this.upstream = null
       this.endAll(reason)
-      void transport.close().catch(() => undefined)
+      await this.closeTransport(transport)
       throw new Error(reason, { cause: error })
     } finally {
       if (timer) clearTimeout(timer)
+      if (onAbort) signal.removeEventListener('abort', onAbort)
     }
   }
 
@@ -373,18 +531,33 @@ export class Instance {
   }
 
   /** The opening exchange, in the era the link speaks first and then the other. */
-  private async open(link: Link | null, upstream: Upstream): Promise<void> {
+  private async open(
+    link: Link | null,
+    upstream: Upstream,
+    generation: number,
+    stoppedReason: () => string,
+  ): Promise<void> {
     const shared = this.sharing === 'folder' || this.sharing === 'all'
     const client = shared || !link ? this.options.client : (link.client() ?? this.options.client)
     const capabilities = shared || !link ? {} : link.capabilities()
-    const version = !shared && link?.era === 'legacy' ? link.askedVersion() : LEGACY_VERSION
-    const active = (): boolean => this.upstream === upstream
+    const version =
+      !shared && link?.era === 'legacy'
+        ? earlierVersion(link.askedVersion(), LEGACY_VERSION)
+        : LEGACY_VERSION
+    const active = (): boolean => this.isCurrent(generation) && this.upstream === upstream
+    const ensureActive = (response?: Response): void => {
+      if (active()) return
+      if (this.generation !== generation) throw new Error(stoppedReason())
+      throw new Error(response?.error?.message ?? 'The server exited')
+    }
     const askLegacy = (): { id: Id; promise: Promise<Response> } => {
+      ensureActive()
       // Clear any modern version previously placed on an HTTP transport before `initialize`.
       upstream.transport.setProtocolVersion?.('')
       return this.ask('initialize', { protocolVersion: version, capabilities, clientInfo: client })
     }
     const askModern = (): { id: Id; promise: Promise<Response> } => {
+      ensureActive()
       upstream.transport.setProtocolVersion?.(MODERN_VERSION)
       return this.ask('server/discover', {
         _meta: {
@@ -395,7 +568,7 @@ export class Instance {
       })
     }
     const accept = (era: Era, result: Record<string, unknown>): void => {
-      if (!active()) throw new Error('The server exited')
+      ensureActive()
       this.era = era
       this.init = result
       this.options.answers.opened(this.options.serverId, this.options.spec, era, result)
@@ -407,6 +580,7 @@ export class Instance {
       if (negotiated) upstream.transport.setProtocolVersion?.(negotiated)
       this.send({ jsonrpc: '2.0', method: 'notifications/initialized' })
     }
+    ensureActive()
     if (link?.era === 'modern' && !shared) {
       const kept = this.options.answers.get(this.options.serverId, this.options.spec)
       // A server already known to speak 2026-07-28 gets half the start budget before fallback so
@@ -428,13 +602,7 @@ export class Instance {
       } finally {
         if (probeTimer) clearTimeout(probeTimer)
       }
-      if (!active()) {
-        throw new Error(
-          answer !== 'timeout'
-            ? (answer.error?.message ?? 'The server exited')
-            : 'The server exited',
-        )
-      }
+      ensureActive(answer === 'timeout' ? undefined : answer)
       if (answer === 'timeout') {
         // Keep `server/discover` tracked while trying `initialize`: a slow dual-era stdio server
         // locks modern on the queued `server/discover` and rejects the pipelined `initialize` with
@@ -444,9 +612,11 @@ export class Instance {
           { id: discover.id, era: 'modern', promise: discover.promise },
           { id: init.id, era: 'legacy', promise: init.promise },
         )
+        ensureActive()
         if ('era' in race) return accept(race.era, race.result)
         if (refusesLegacy(race.second.error) && active()) {
           const discovered = await askModern().promise
+          ensureActive(discovered)
           if (discovered.result) return accept('modern', discovered.result)
           throw new Error(
             discovered.error?.message ?? race.first.error?.message ?? 'The server refused to open',
@@ -458,9 +628,11 @@ export class Instance {
       }
       if (answer.result) return accept('modern', answer.result)
       const fallback = await askLegacy().promise
+      ensureActive(fallback)
       if (fallback.result) return accept('legacy', fallback.result)
       if (refusesLegacy(fallback.error) && active()) {
         const discovered = await askModern().promise
+        ensureActive(discovered)
         if (discovered.result) return accept('modern', discovered.result)
         throw new Error(
           discovered.error?.message ?? answer.error?.message ?? 'The server refused to open',
@@ -469,9 +641,11 @@ export class Instance {
       throw new Error(fallback.error?.message ?? 'The server refused to open')
     }
     const answer = await askLegacy().promise
+    ensureActive(answer)
     if (answer.result) return accept('legacy', answer.result)
     if (refusesLegacy(answer.error) && active()) {
       const discovered = await askModern().promise
+      ensureActive(discovered)
       if (discovered.result) return accept('modern', discovered.result)
       throw new Error(discovered.error?.message ?? 'The server refused to open')
     }
@@ -533,6 +707,11 @@ export class Instance {
       link.reply(errorResponse(request.id, SERVER_UNAVAILABLE, text(error)))
       return
     }
+    if (!this.links.has(link) || !link.isWaiting(request.id)) return
+    if (!this.running) {
+      link.reply(errorResponse(request.id, SERVER_UNAVAILABLE, this.stopReason))
+      return
+    }
     const keeps = isListMethod(request.method) && request.params?.cursor === undefined
     if (request.method === 'tools/call') this.lastCallAt = Date.now()
     this.sendForwarded({
@@ -545,10 +724,11 @@ export class Instance {
   }
 
   private sendForwarded(forwarded: Forwarded, extra?: Record<string, unknown>): void {
+    this.releaseToken(forwarded)
     const id = this.nextId++
     this.forwarded.set(id, forwarded)
     let params = forwarded.params ? { ...forwarded.params, ...extra } : extra
-    params = this.ownTokens(forwarded.link, params)
+    params = this.ownTokens(forwarded, params)
     if (this.era === 'modern' && forwarded.link.era !== 'modern') {
       params = { ...params, _meta: { ...metaOf(params), ...forwarded.link.modernMeta() } }
     } else if (this.era === 'legacy') {
@@ -564,15 +744,22 @@ export class Instance {
 
   /** A progress token the link chose, as one of the instance's own. */
   private ownTokens(
-    link: Link,
+    forwarded: Forwarded,
     params: Record<string, unknown> | undefined,
   ): Record<string, unknown> | undefined {
     const meta = metaOf(params)
     const token = meta.progressToken
     if (typeof token !== 'string' && typeof token !== 'number') return params
     const own = `p${this.nextToken++}`
-    this.tokens.set(own, { link, token })
+    forwarded.progressToken = own
+    this.tokens.set(own, { link: forwarded.link, token, requestId: forwarded.id })
     return { ...params, _meta: { ...meta, progressToken: own } }
+  }
+
+  private releaseToken(forwarded: Forwarded): void {
+    if (forwarded.progressToken === undefined) return
+    this.tokens.delete(forwarded.progressToken)
+    forwarded.progressToken = undefined
   }
 
   /** A link's notification, sent on where it means something to the server. */
@@ -583,6 +770,7 @@ export class Instance {
       for (const [id, forwarded] of this.forwarded) {
         if (forwarded.link !== link || forwarded.id !== requestId) continue
         this.forwarded.delete(id)
+        this.releaseToken(forwarded)
         this.send({ ...notification, params: { ...notification.params, requestId: id } })
       }
       return
@@ -601,6 +789,7 @@ export class Instance {
     if (!upstream) return
     this.touch()
     upstream.transport.send(message as JSONRPCMessage).catch((error: unknown) => {
+      if (this.upstream !== upstream) return
       const alreadyReported =
         typeof error === 'object' && error !== null && this.reportedErrors.has(error)
       if (!alreadyReported) {
@@ -620,6 +809,7 @@ export class Instance {
     const forwarded = this.forwarded.get(id)
     if (!forwarded) return
     this.forwarded.delete(id)
+    this.releaseToken(forwarded)
     if (forwarded.method.startsWith('subscriptions/') && isMethodNotFoundError(undefined, reason)) {
       this.subscriptionsUnsupported = true
       forwarded.link.reply(errorResponse(forwarded.id, METHOD_NOT_FOUND, reason))
@@ -648,6 +838,7 @@ export class Instance {
     const forwarded = this.forwarded.get(response.id)
     if (!forwarded) return
     this.forwarded.delete(response.id)
+    this.releaseToken(forwarded)
     if (forwarded.method.startsWith('subscriptions/') && isMethodNotFoundError(response.error)) {
       this.subscriptionsUnsupported = true
     }
@@ -669,28 +860,21 @@ export class Instance {
       )
     }
     const shown = result && forwarded.method === 'tools/list' ? link.filterTools(result) : result
+    const shaped = shown
+      ? link.era === 'modern'
+        ? modernResult(forwarded.method, shown, {
+            serverInfo: serverInfoOf(this.era, this.init),
+            forcePrivateNoCache: this.era !== 'modern' || shown !== result,
+          })
+        : this.era === 'modern'
+          ? legacyResult(shown)
+          : shown
+      : undefined
     link.reply({
       ...response,
-      ...(shown ? { result: shown } : {}),
+      ...(shaped ? { result: shaped } : {}),
       id: forwarded.id,
-      ...this.modernResult(link, shown),
     })
-  }
-
-  /** A result of the old protocol as a new agent reads one: complete, naming the server. */
-  private modernResult(
-    link: Link,
-    result: Record<string, unknown> | undefined,
-  ): { result: Record<string, unknown> } | null {
-    if (!result || link.era !== 'modern' || this.era === 'modern') return null
-    const server = this.init?.serverInfo
-    return {
-      result: {
-        resultType: 'complete',
-        ...result,
-        _meta: { ...(isRecord(server) ? { [META_SERVER]: server } : {}), ...metaOf(result) },
-      },
-    }
   }
 
   /**
@@ -705,11 +889,22 @@ export class Instance {
     const asks = isRecord(result.inputRequests) ? result.inputRequests : {}
     const answers: Record<string, unknown> = {}
     for (const [key, ask] of Object.entries(asks)) {
+      if (!this.links.has(forwarded.link) || !forwarded.link.isWaiting(forwarded.id)) return
+      if (!this.running) {
+        forwarded.link.reply(errorResponse(forwarded.id, SERVER_UNAVAILABLE, 'The server stopped'))
+        return
+      }
       if (!isRecord(ask) || typeof ask.method !== 'string') continue
       const params = isRecord(ask.params) ? ask.params : undefined
       const answer = await forwarded.link.request(ask.method, params, null, forwarded.id)
-      answers[key] = answer.result ?? { action: 'decline' }
+      if (!this.links.has(forwarded.link) || !forwarded.link.isWaiting(forwarded.id)) return
+      if (!this.running) {
+        forwarded.link.reply(errorResponse(forwarded.id, SERVER_UNAVAILABLE, 'The server stopped'))
+        return
+      }
+      answers[key] = answer?.result ?? { action: 'decline' }
     }
+    if (!this.links.has(forwarded.link) || !forwarded.link.isWaiting(forwarded.id)) return
     if (!this.running) {
       forwarded.link.reply(errorResponse(forwarded.id, SERVER_UNAVAILABLE, 'The server stopped'))
       return
@@ -740,8 +935,9 @@ export class Instance {
       this.send(errorResponse(request.id, METHOD_NOT_FOUND, 'No client can answer this request'))
       return
     }
-    void link.request(request.method, request.params, null).then((answer) => {
-      this.send({ ...answer, id: request.id })
+    const upstream = this.upstream
+    void link.request(request.method, request.params, request.id).then((answer) => {
+      if (answer && this.upstream === upstream) this.send({ ...answer, id: request.id })
     })
   }
 
@@ -751,11 +947,14 @@ export class Instance {
       const token = params?.progressToken
       const held = typeof token === 'string' ? this.tokens.get(token) : undefined
       if (!held) return
-      held.link.notify({ ...notification, params: { ...params, progressToken: held.token } })
+      held.link.notify(
+        { ...notification, params: { ...params, progressToken: held.token } },
+        held.requestId,
+      )
       return
     }
     if (method === 'notifications/cancelled') {
-      for (const link of this.links) link.serverCancelled(params?.requestId)
+      for (const link of this.links) link.serverCancelled(params?.requestId, params?.reason)
       return
     }
     const stale = LIST_CHANGED[method]
@@ -770,6 +969,7 @@ export class Instance {
   }
 
   private touch(): void {
+    if (this.disposed || this.upstream === null) return
     this.lastActive = Date.now()
     const { idleMs } = this.options
     if (idleMs === null || this.idleTimer) return
@@ -797,10 +997,11 @@ export class Instance {
     this.upstream = null
     this.startedAt = null
     const reason = line ? `The server exited: ${line}` : 'The server exited'
+    this.stopReason = reason
     this.options.status?.(reason)
     this.endAll(reason)
     this.options.log('info', `${this.options.serverName} exited${line ? `: ${line}` : ''}`)
-    if (this.links.size === 0) this.options.ended(this)
+    if (this.links.size === 0) this.notifyEnded()
   }
 
   private endAll(reason: string): void {
@@ -810,6 +1011,7 @@ export class Instance {
       opening.resolve(errorResponse(id, SERVER_UNAVAILABLE, reason))
     this.opening.clear()
     for (const forwarded of this.forwarded.values()) {
+      forwarded.progressToken = undefined
       forwarded.link.reply(errorResponse(forwarded.id, SERVER_UNAVAILABLE, reason))
     }
     this.forwarded.clear()
@@ -818,15 +1020,27 @@ export class Instance {
 
   /** Ends the connection; links stay, and the next request starts the server again. */
   async stop(why: 'idle' | 'closed' | 'removed'): Promise<void> {
+    this.generation++
+    const reason = why === 'idle' ? 'The server stopped after being idle' : 'The server stopped'
+    this.stopReason = reason
+    const shouldEnd = this.links.size === 0 || why === 'removed'
+    if (shouldEnd) this.disposed = true
+    const abort = this.startAbort
+    this.startAbort = null
+    this.starting = null
     const upstream = this.upstream
     this.upstream = null
     this.startedAt = null
-    this.endAll(why === 'idle' ? 'The server stopped after being idle' : 'The server stopped')
+    abort?.abort(reason)
     if (upstream) {
       if (why === 'idle') this.options.log('info', `${this.options.serverName} stopped while idle`)
-      await upstream.transport.close().catch(() => undefined)
+      void this.closeTransport(upstream.transport)
     }
-    if (this.links.size === 0 || why === 'removed') this.options.ended(this)
+    this.endAll(reason)
+    if (shouldEnd) this.notifyEnded()
+    const pending = [...this.pendingStarts, ...this.pendingCloses]
+    if (pending.length > 0) await Promise.allSettled(pending)
+    if (this.links.size === 0 || why === 'removed') this.notifyEnded()
   }
 }
 
@@ -840,7 +1054,10 @@ export class Link {
   private readonly open = new Set<Id>()
   private nextAsk = 1
   /** Requests sent to the link, by the id it was sent with. */
-  private readonly asked = new Map<Id, { resolve(response: Response): void; serverId: Id | null }>()
+  private readonly asked = new Map<
+    Id,
+    { resolve(response: Response | null): void; serverId: Id | null; related?: Id }
+  >()
   /** The link's tool calls not yet answered, by its own id, for their records. */
   private readonly calls = new Map<Id, { tool: string; at: number; refused?: boolean }>()
   private closed = false
@@ -859,6 +1076,7 @@ export class Link {
   close(): void {
     if (this.closed) return
     this.closed = true
+    this.open.clear()
     for (const id of [...this.calls.keys()]) this.ended(id, null, 'The client disconnected')
     for (const [id, asked] of this.asked) {
       asked.resolve(errorResponse(id, INTERNAL_ERROR, 'The client disconnected'))
@@ -872,6 +1090,11 @@ export class Link {
   /** The requests the link waits on. */
   waiting(): number {
     return this.open.size
+  }
+
+  /** Whether the link is still waiting on a reply to `id`. */
+  isWaiting(id: Id): boolean {
+    return !this.closed && this.open.has(id)
   }
 
   /** The requests sent to the link that it has not answered. */
@@ -952,42 +1175,54 @@ export class Link {
     called(outcome)
   }
 
-  notify(notification: Notification): void {
+  notify(notification: Notification, related?: Id): void {
     // A new client hears of changes only on a stream it asked for, which names its subscription.
     const subscribed = metaOf(notification.params)[META_SUBSCRIPTION] !== undefined
     if (this.era === 'modern' && notification.method !== 'notifications/progress' && !subscribed) {
       return
     }
-    this.deliver(notification, this.related())
+    this.deliver(notification, related ?? this.related())
   }
 
-  /** A request to the link: the server's, or one the instance makes for it. */
+  /**
+   * A request to the link: the server's, or one the instance makes for it. Resolves to null when
+   * cancelled before the client answers.
+   */
   request(
     method: string,
     params: Record<string, unknown> | undefined,
     serverId: Id | null,
     related?: Id,
-  ): Promise<Response> {
+  ): Promise<Response | null> {
     const id = `kettu-ask-${this.nextAsk++}`
     return new Promise((resolve) => {
       if (this.closed) {
         resolve(errorResponse(id, INTERNAL_ERROR, 'The client disconnected'))
         return
       }
-      this.asked.set(id, { resolve, serverId })
-      this.deliver(
-        { jsonrpc: '2.0', id, method, ...(params ? { params } : {}) },
-        related ?? this.related(),
-      )
+      const stream = related ?? this.related()
+      this.asked.set(id, { resolve, serverId, related: stream })
+      this.deliver({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }, stream)
     })
   }
 
   /** The server cancelled a request of its own, which may be one the link was asked. */
-  serverCancelled(serverId: unknown): void {
+  serverCancelled(serverId: unknown, reason?: unknown): void {
+    if (typeof serverId !== 'string' && typeof serverId !== 'number') return
     for (const [id, asked] of this.asked) {
       if (asked.serverId === null || asked.serverId !== serverId) continue
       this.asked.delete(id)
-      this.deliver({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id } })
+      asked.resolve(null)
+      const stream =
+        asked.related !== undefined && this.open.has(asked.related) ? asked.related : this.related()
+      this.deliver(
+        {
+          jsonrpc: '2.0',
+          method: 'notifications/cancelled',
+          params: { requestId: id, ...(typeof reason === 'string' ? { reason } : {}) },
+        },
+        stream,
+      )
     }
   }
 
@@ -1019,6 +1254,17 @@ export class Link {
       return
     }
     if (isRequest(message)) {
+      const requestedVersion = metaOf(message.params)[META_VERSION]
+      if (typeof requestedVersion === 'string' && requestedVersion !== MODERN_VERSION) {
+        this.deliver(
+          errorResponse(message.id, UNSUPPORTED_PROTOCOL_VERSION, 'Unsupported protocol version', {
+            supported: [MODERN_VERSION, LEGACY_VERSION],
+            requested: requestedVersion,
+          }),
+          message.id,
+        )
+        return
+      }
       this.era ??= requestEra(message) ?? 'legacy'
       if (this.era === 'modern') this.modern = { ...this.modern, ...metaOf(message.params) }
       this.open.add(message.id)
@@ -1035,6 +1281,16 @@ export class Link {
         if (typeof requestId === 'string' || typeof requestId === 'number') {
           this.open.delete(requestId)
           this.ended(requestId, null, 'Cancelled')
+          for (const [id, asked] of this.asked) {
+            if (asked.serverId !== null || asked.related !== requestId) continue
+            this.asked.delete(id)
+            asked.resolve(null)
+            this.deliver({
+              jsonrpc: '2.0',
+              method: 'notifications/cancelled',
+              params: { requestId: id, reason: 'The parent request was cancelled' },
+            })
+          }
         }
       }
       this.instance.notify(this, message)
@@ -1062,9 +1318,11 @@ export class Link {
         return this.reply(resultResponse(request.id, modernDiscover(known.era, known.init)))
       }
       case 'ping':
-        return this.reply(resultResponse(request.id, {}))
+        return this.reply(resultResponse(request.id, this.shapeResult(request.method, {})))
       case 'logging/setLevel':
-        if (shared || !instance.running) return this.reply(resultResponse(request.id, {}))
+        if (shared || !instance.running) {
+          return this.reply(resultResponse(request.id, this.shapeResult(request.method, {})))
+        }
         break
     }
     if (request.method.startsWith('subscriptions/')) {
@@ -1090,7 +1348,14 @@ export class Link {
     }
     if (this.policy.serverOff()) {
       const empty = EMPTY_LISTS[request.method]
-      if (empty) return this.reply(resultResponse(request.id, empty))
+      if (empty) {
+        return this.reply(
+          resultResponse(
+            request.id,
+            this.shapeResult(request.method, empty, instance.kept(), true),
+          ),
+        )
+      }
     }
     if (shared && !sharedMethod(request.method)) {
       return this.reply(
@@ -1102,13 +1367,32 @@ export class Link {
       )
     }
     if (isListMethod(request.method) && request.params?.cursor === undefined && !instance.running) {
-      const kept = instance.options.lazy ? instance.kept()?.lists[request.method] : undefined
-      if (isRecord(kept)) {
-        const shown = request.method === 'tools/list' ? this.filterTools(kept) : kept
-        return this.reply(resultResponse(request.id, shown))
+      const kept = instance.options.lazy ? instance.kept() : null
+      const cached = kept?.lists[request.method]
+      if (isRecord(cached)) {
+        const shown = request.method === 'tools/list' ? this.filterTools(cached) : cached
+        return this.reply(
+          resultResponse(request.id, this.shapeResult(request.method, shown, kept, true)),
+        )
       }
     }
     await instance.forward(this, request)
+  }
+
+  /** Adapts a locally produced or cached result to this link's negotiated protocol era. */
+  private shapeResult(
+    method: string,
+    result: Record<string, unknown>,
+    source: { era: Era; init: Record<string, unknown> } | null = this.instance.kept(),
+    forcePrivateNoCache = false,
+  ): Record<string, unknown> {
+    if (this.era === 'modern') {
+      return modernResult(method, result, {
+        serverInfo: serverInfoOf(source?.era ?? null, source?.init ?? null),
+        forcePrivateNoCache,
+      })
+    }
+    return source?.era === 'modern' ? legacyResult(result) : result
   }
 
   /**

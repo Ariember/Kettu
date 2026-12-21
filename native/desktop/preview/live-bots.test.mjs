@@ -730,6 +730,31 @@ export async function verifyLiveBots(BotsService) {
     'Must forward caller expectedRoleHash, never fresh bots.get roleHash',
   )
 
+  // Avatar packs may omit a palette. Renames preserve the pack and never expose its files.
+  const avatar = {
+    kind: 'pack',
+    packId: 'origami',
+    avatarId: 'cat',
+    mode: 'fullBleed',
+    file: 'private-pack.webp',
+  }
+  botStore.set('bot_alpha', { ...botStore.get('bot_alpha'), avatar })
+  const pack = await service.handle(0, 43, {
+    action: 'update',
+    botId: 'bot_alpha',
+    name: 'Pack Bot',
+  })
+  assert.equal(pack.bot.avatar.isImage, true)
+  assert.equal(pack.bot.avatar.palette, 'fox')
+  assert.equal(JSON.stringify(pack.bot).includes(avatar.file), false)
+  assert.deepEqual(botStore.get('bot_alpha').avatar, avatar)
+  const preset = await service.handle(0, 44, {
+    action: 'update',
+    botId: 'bot_alpha',
+    preset: 'fox',
+  })
+  assert.deepEqual(preset.bot.avatar, { kind: 'preset', preset: 'fox', palette: 'fox' })
+
   // 5. Pause blocks sendChat until user explicitly resumes.
   const pauseRes = await service.handle(0, 5, {
     action: 'setPaused',

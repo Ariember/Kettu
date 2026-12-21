@@ -13,7 +13,9 @@ import {
   type BotView,
 } from '@shared/bots'
 import { CONTROL_WAIT_MS } from '@shared/control'
+import { REPORT_DELIVERY } from './delivery'
 import {
+  BOT_AUTO_ALLOW_TOOLS,
   BOT_TOOLS,
   botToolsForRole,
   BotTools,
@@ -22,11 +24,15 @@ import {
   GET_BOT,
   HANDOFF_TO_BOT,
   isBotToolAllowedForRole,
+  LIST_BOT_CHANNEL_TARGETS,
   LIST_BOTS,
+  MAX_BOT_CHANNEL_SENDS_PER_TURN,
   MAX_OPEN_BOT_CHATS_PER_TURN,
   OPEN_BOT_CHAT,
   OPEN_BOT_CHAT_BRIEF_CHARS,
   REQUEST_BOT_TARGET_ACCESS,
+  SEND_BOT_CHANNEL_MESSAGE,
+  UNREGISTER_PROJECT,
   UPDATE_BOT,
   type BotAnswer,
   type BotAsk,
@@ -34,6 +40,8 @@ import {
   type BotTargetAccessAsk,
   type BotToolsDeps,
 } from './tools'
+import { BOT_CHANNEL_SEND_MAX_BODY_CHARS } from './channels/manager'
+import type { ChannelPairedTarget } from './channels/types'
 
 function makeAgent(id: 'claude-code' | 'codex'): AgentStatus {
   return {
@@ -709,10 +717,27 @@ describe('Bot peer handoff and on-request Bot creation (#3905)', () => {
 
     expect(isBotToolAllowedForRole(CREATE_BOT, { origin: 'routine', isDerived: false })).toBe(false)
     expect(isBotToolAllowedForRole(CREATE_BOT, { origin: 'subagent', isDerived: true })).toBe(false)
+    expect(isBotToolAllowedForRole(CREATE_BOT, { origin: 'task', isDerived: false })).toBe(false)
     expect(isBotToolAllowedForRole(CREATE_BOT, { origin: 'user', isDerived: false })).toBe(true)
     expect(isBotToolAllowedForRole(HANDOFF_TO_BOT, { origin: 'bot_main', isDerived: false })).toBe(
       true,
     )
+
+    // Derived and child user sessions expose only create_bot (never update_bot/delete_bot/handoff_to_bot).
+    const derivedUserNames = botToolsForRole({ origin: 'user', isDerived: true }).map((t) => t.name)
+    expect(derivedUserNames).toEqual([CREATE_BOT])
+    const subsessionUserNames = botToolsForRole({
+      origin: 'user',
+      isDerived: false,
+      isSubsession: true,
+    }).map((t) => t.name)
+    expect(subsessionUserNames).toEqual([CREATE_BOT])
+    for (const blocked of [UPDATE_BOT, DELETE_BOT, HANDOFF_TO_BOT, LIST_BOTS, GET_BOT]) {
+      expect(isBotToolAllowedForRole(blocked, { origin: 'user', isDerived: true })).toBe(false)
+      expect(
+        isBotToolAllowedForRole(blocked, { origin: 'user', isDerived: false, isSubsession: true }),
+      ).toBe(false)
+    }
   })
 
   it('refuses self-handoff when a Bot tries to hand off work to itself', async () => {
@@ -1554,6 +1579,14 @@ describe('BotTools update_bot direct self-update fast-path vs confirmation cards
       }),
     )
 
+    let resolveTargetCard: ((answer: BotTargetAccessAnswer) => void) | null = null
+    const targetAsks: BotTargetAccessAsk[] = []
+    const applyUnregisterSpy = vi.fn(async () => ({
+      hostName: 'This Mac',
+      removedProjects: [{ path: '/Users/dev/old-project', name: 'old-project' }],
+      alreadyGone: [],
+      removedGrantCount: 0,
+    }))
     let strict = false
     const tools = new BotTools({
       ...h.deps,
@@ -1612,11 +1645,37 @@ describe('BotTools update_bot direct self-update fast-path vs confirmation cards
           level: 'write',
         },
       }),
+      inspectUnregisterProjects: async () => ({
+        kind: 'ask',
+        card: {
+          botId: 'bot-dev-1',
+          botName: 'Dev Bot',
+          botHandle: 'dev',
+          hostId: null,
+          hostName: 'This Mac',
+          platform: 'darwin',
+          online: true,
+          alreadyAuthorizedHost: false,
+          requestedProjectPath: '/Users/dev/old-project',
+          requestedProjectName: 'old-project',
+          unregisterProjectOnly: true,
+          availableProjects: [{ path: '/Users/dev/old-project', name: 'old-project' }],
+          existingProjects: [],
+          reason: 'Clean up old project',
+        },
+        notRegistered: [],
+      }),
+      applyUnregisterProjects: applyUnregisterSpy,
       applyTargetAccessGrant: applyGrantSpy,
-      askTargetAccess: vi.fn(() => ({
-        entryId: 'target-card-1',
-        answer: new Promise<BotTargetAccessAnswer>(() => {}),
-      })),
+      askTargetAccess: vi.fn((_sid, ask) => {
+        targetAsks.push(ask)
+        return {
+          entryId: `target-card-${targetAsks.length}`,
+          answer: new Promise<BotTargetAccessAnswer>((resolve) => {
+            resolveTargetCard = resolve
+          }),
+        }
+      }),
     })
 
     // 1. create_bot applies directly with receipt when strict is off.
@@ -1670,7 +1729,22 @@ describe('BotTools update_bot direct self-update fast-path vs confirmation cards
       { decision: 'allow_permanent', promotedProject: true },
     ])
 
-    // 5. delete_bot ALWAYS asks in a confirmation card even when strict is off.
+    // 5. delete_bot and unregister_project ALWAYS ask in a confirmation card even when strict is off.
+    const pendingUnregister = tools.call(h.caller, UNREGISTER_PROJECT, {
+      botId: 'bot-dev-1',
+      path: '/Users/dev/old-project',
+      reason: 'Clean up old project',
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(targetAsks).toHaveLength(1)
+    expect(targetAsks[0]?.unregisterProjectOnly).toBe(true)
+    expect(applyUnregisterSpy).not.toHaveBeenCalled()
+    resolveTargetCard!({ decision: 'decline' })
+    const unregRes = await pendingUnregister
+    expect(
+      (unregRes.structuredContent as { unregisteredProjects?: boolean })?.unregisteredProjects,
+    ).toBe(false)
+
     const pendingDelete = tools.call(h.caller, DELETE_BOT, { bot: 'bot-created-1' })
     await new Promise((r) => setTimeout(r, 10))
     expect(h.asks).toHaveLength(1)
@@ -2089,5 +2163,508 @@ describe('get_bot read-only inspection and list_bots model/effort summary (#5527
     })
     expect(resultText(crossRes)).toContain('model -> default')
     expect(resultText(crossRes)).toContain('effort -> default')
+  })
+
+  it('exposes report_delivery only to bot_work sessions that actually hold a worktree (#6622)', () => {
+    const withWorktree = botToolsForRole({
+      origin: 'bot_work',
+      isDerived: false,
+      hasWorktree: true,
+    }).map((tool) => tool.name)
+    const withoutWorktree = botToolsForRole({
+      origin: 'bot_work',
+      isDerived: false,
+      hasWorktree: false,
+    }).map((tool) => tool.name)
+
+    expect(withWorktree).toContain(REPORT_DELIVERY)
+    expect(withoutWorktree).not.toContain(REPORT_DELIVERY)
+    expect(
+      isBotToolAllowedForRole(REPORT_DELIVERY, {
+        origin: 'bot_work',
+        isDerived: false,
+        hasWorktree: true,
+      }),
+    ).toBe(true)
+    expect(
+      isBotToolAllowedForRole(REPORT_DELIVERY, {
+        origin: 'bot_work',
+        isDerived: false,
+        hasWorktree: false,
+      }),
+    ).toBe(false)
+  })
+
+  it('tightens report_delivery rule schema to git delivery workflows and requires null for check/manual-merge rules (#6822)', () => {
+    const tool = botToolsForRole({
+      origin: 'bot_work',
+      isDerived: false,
+      hasWorktree: true,
+    }).find((entry) => entry.name === REPORT_DELIVERY)
+    expect(tool).toBeDefined()
+
+    const properties = tool!.inputSchema.properties as Record<
+      string,
+      { type?: unknown; description?: string }
+    >
+    expect(properties.rule?.type).toEqual(['string', 'null'])
+    expect(properties.rule?.description).toMatch(/ONLY for git delivery workflow/i)
+    expect(properties.rule?.description).toMatch(/auto-push|opening a PR|merge commands/i)
+    expect(properties.rule?.description).toMatch(/MUST be null/i)
+    expect(properties.rule?.description).toMatch(/tests, builds, lint, or reviews/i)
+    expect(properties.rule?.description).toMatch(/manual user merge/i)
+    expect(properties.steps?.description).toMatch(/automated git delivery steps/i)
+    expect(properties.steps?.description).toMatch(/Leave empty when rule is null/i)
+  })
+
+  it('applies delete_bot and unregister_project directly without confirmation cards in Full access', async () => {
+    const h = createHarness()
+    const recordedBotChanges: Array<{ action: string; outcome: string }> = []
+    const recordedTargetAccess: Array<{ decision: string; unregisteredProjects?: boolean }> = []
+    const applyUnregisterSpy = vi.fn(async () => ({
+      hostName: 'This Mac',
+      removedProjects: [{ path: '/Users/dev/old-project', name: 'old-project' }],
+      alreadyGone: [],
+      removedGrantCount: 1,
+    }))
+    const askTargetSpy = vi.fn()
+    const askSpy = vi.fn()
+
+    const tools = new BotTools({
+      ...h.deps,
+      botIdOfSession: () => 'bot-dev-1',
+      fullAccess: () => true,
+      canAutoApplyBotChange: () => false,
+      canAutoApproveTargetAccess: () => false,
+      ask: askSpy,
+      askTargetAccess: askTargetSpy,
+      recordApplied: (_sid, ask, outcome) => {
+        recordedBotChanges.push({ action: ask.action, outcome: outcome.kind })
+      },
+      recordTargetAccessApplied: (_sid, _ask, outcome) => {
+        if ('decision' in outcome) {
+          recordedTargetAccess.push({
+            decision: outcome.decision,
+            ...('unregisteredProjects' in outcome && outcome.unregisteredProjects
+              ? { unregisteredProjects: true }
+              : {}),
+          })
+        }
+      },
+      inspectUnregisterProjects: async () => ({
+        kind: 'ask',
+        notRegistered: [],
+        card: {
+          botId: 'bot-dev-1',
+          botName: 'Dev Bot',
+          botHandle: 'dev',
+          hostId: null,
+          hostName: 'This Mac',
+          platform: 'darwin',
+          online: true,
+          alreadyAuthorizedHost: true,
+          requestedProjectPath: '/Users/dev/old-project',
+          requestedProjectName: 'old-project',
+          availableProjects: [{ path: '/Users/dev/old-project', name: 'old-project' }],
+          existingProjects: [],
+          unregisterProjects: true as const,
+          cleanupGrants: true,
+          reason: 'Remove archived project',
+        },
+      }),
+      applyUnregisterProjects: applyUnregisterSpy,
+    })
+
+    const unregRes = await tools.call({ sessionId: 'main-1', project: '' }, UNREGISTER_PROJECT, {
+      path: '/Users/dev/old-project',
+      reason: 'Remove archived project',
+    })
+    expect(unregRes.isError).toBeUndefined()
+    expect(askTargetSpy).not.toHaveBeenCalled()
+    expect(applyUnregisterSpy).toHaveBeenCalledTimes(1)
+    expect(recordedTargetAccess).toEqual([
+      { decision: 'allow_permanent', unregisteredProjects: true },
+    ])
+
+    const deleteRes = await tools.call({ sessionId: 'main-1', project: '' }, DELETE_BOT, {
+      bot: 'dev',
+    })
+    expect(deleteRes.isError).toBeUndefined()
+    expect(askSpy).not.toHaveBeenCalled()
+    expect(recordedBotChanges).toEqual([{ action: 'delete', outcome: 'done' }])
+  })
+
+  it('always shows a create_bot confirmation card when mustConfirmCreateBot is true, even with Strict permissions off or Full access (#5226)', async () => {
+    const h = createHarness()
+    const createSpy = vi.fn(async (draft: BotDraft) =>
+      makeBotView({ id: 'bot-created-5226', name: draft.name, handle: draft.handle }),
+    )
+    const asks: BotAsk[] = []
+    let answerCard!: (answer: BotAnswer) => void
+    const tools = new BotTools({
+      ...h.deps,
+      create: createSpy,
+      canCreateBot: () => true,
+      mustConfirmCreateBot: () => true,
+      fullAccess: () => true,
+      canAutoApplyBotChange: () => true,
+      ask: (_sid, ask) => {
+        asks.push(ask)
+        return {
+          entryId: 'card-5226',
+          answer: new Promise<BotAnswer>((resolve) => {
+            answerCard = resolve
+          }),
+        }
+      },
+    })
+
+    const pending = tools.call({ sessionId: 'derived-1', project: '/tmp/ws' }, CREATE_BOT, {
+      name: 'Release Helper',
+      handle: 'release-helper',
+      roleMarkdown: 'Coordinate release checklists.',
+    })
+
+    await vi.waitFor(() => expect(asks).toHaveLength(1))
+    expect(asks[0]?.action).toBe('create')
+    expect(asks[0]?.bot.name).toBe('Release Helper')
+    expect(createSpy).not.toHaveBeenCalled()
+
+    answerCard({ decision: 'confirm' })
+    const res = await pending
+    expect(res.isError).toBeUndefined()
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(res.structuredContent).toMatchObject({ outcome: 'done' })
+  })
+
+  it('validates, updates, inspects, and clears flat inactivityLimitMinutes on Bots (#7708)', async () => {
+    const h = createHarness()
+
+    const invalidZero = await h.tools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      inactivityLimitMinutes: 0,
+    })
+    expect(invalidZero.isError).toBe(true)
+    expect(resultText(invalidZero)).toContain('inactivityLimitMinutes must be null or an integer')
+
+    const invalidStr = await h.tools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      inactivityLimitMinutes: '15',
+    })
+    expect(invalidStr.isError).toBe(true)
+    expect(resultText(invalidStr)).toContain('inactivityLimitMinutes must be null or an integer')
+
+    // Setting inactivityLimitMinutes applies cleanly after confirmation.
+    const setPromise = h.tools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      inactivityLimitMinutes: 15,
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(h.asks).toHaveLength(1)
+    expect(h.asks[0]?.bot.limits).toEqual({
+      ...DEFAULT_BOT_LIMITS,
+      inactivityLimitMinutes: 15,
+    })
+    h.resolveCard({ decision: 'confirm' })
+    const setRes = await setPromise
+    expect(setRes.isError).toBeUndefined()
+    expect(h.getBot().limits.inactivityLimitMinutes).toBe(15)
+
+    // get_bot surfaces inactivityLimitMinutes once configured.
+    const inspected = await h.tools.call(h.caller, GET_BOT, { bot: '@dev', includeRole: false })
+    expect(inspected.isError).toBeUndefined()
+    expect(resultText(inspected)).toContain('inactivityLimitMinutes=15')
+    expect(
+      (inspected.structuredContent as { bot: { limits: Record<string, unknown> } }).bot.limits,
+    ).toMatchObject({ inactivityLimitMinutes: 15 })
+
+    // Clearing inactivityLimitMinutes back to null removes the cap.
+    const clearPromise = h.tools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      inactivityLimitMinutes: null,
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(h.asks).toHaveLength(2)
+    expect(h.asks[1]?.bot.limits).toEqual(DEFAULT_BOT_LIMITS)
+    h.resolveCard({ decision: 'confirm' })
+    const clearRes = await clearPromise
+    expect(clearRes.isError).toBeUndefined()
+    expect(h.getBot().limits.inactivityLimitMinutes ?? null).toBeNull()
+  })
+})
+
+describe('list_bot_channel_targets and send_bot_channel_message (#7500)', () => {
+  const sampleTarget: ChannelPairedTarget = {
+    botId: 'bot-dev-1',
+    channelKey: 'plugin:p111111111111:telegram',
+    channelId: 'telegram',
+    channelTitle: 'Telegram',
+    channelShortLabel: 'TG',
+    connectionId: 'bcc_12345678',
+    sendAs: '@dev_bot',
+    chatId: 'dm-owner-1',
+    threadId: null,
+    chatTitle: 'Alice',
+    isDirect: true,
+    active: true,
+    proactiveSend: true,
+  }
+
+  function createChannelPushHarness(options?: {
+    callerBotId?: string | null
+    canSend?: (sessionId: string) => boolean
+    omitCanSend?: boolean
+    targetsByBot?: Record<string, ChannelPairedTarget[]>
+    sendImpl?: BotToolsDeps['sendBotChannelMessage']
+  }) {
+    const devBot = makeBotView({ id: 'bot-dev-1', handle: 'dev', name: 'Dev Bot' })
+    const opsBot = makeBotView({ id: 'bot-ops-2', handle: 'ops', name: 'Ops Bot' })
+    const bots = [devBot, opsBot]
+    const sendSpy = vi.fn(
+      options?.sendImpl ??
+        (async (params) => ({
+          ok: true,
+          messageId: 'tg-msg-1',
+          target: { ...sampleTarget, botId: params.botId, chatId: params.chatId },
+          auditId: 'push_audit1',
+          recordedInChannelChat: params.recordInChannelChat !== false,
+          channelChatSessionId: params.recordInChannelChat !== false ? 'chan-chat-1' : null,
+        })),
+    )
+    const listSpy = vi.fn(
+      async (botId: string) =>
+        options?.targetsByBot?.[botId] ?? (botId === devBot.id ? [sampleTarget] : []),
+    )
+    const deps: BotToolsDeps = {
+      list: async () => ({ bots, requests: [], channels: [] }),
+      get: async (id) => {
+        const found = bots.find((b) => b.id === id)
+        if (!found) throw new Error(`Bot ${id} not found`)
+        return found
+      },
+      findByHandle: (h) => bots.find((b) => b.handle === h) ?? null,
+      create: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+      workOf: async () => [],
+      handoff: vi.fn(),
+      countSessions: () => 0,
+      allowAgentHandoff: () => true,
+      botIdOfSession: () =>
+        options && 'callerBotId' in options ? (options.callerBotId ?? null) : devBot.id,
+      sessionAgent: () => 'claude-code',
+      agents: () => [makeAgent('claude-code')],
+      ask: () => null,
+      settle: () => {},
+      ...(options?.omitCanSend
+        ? {}
+        : { canSendBotChannelMessage: options?.canSend ?? (() => true) }),
+      listBotChannelTargets: listSpy,
+      sendBotChannelMessage: sendSpy,
+    }
+    return { tools: new BotTools(deps), sendSpy, listSpy, devBot, opsBot }
+  }
+
+  it('exposes channel push tools only to bot_main and top-level user roles and excludes send_bot_channel_message from auto-allow', () => {
+    expect(BOT_AUTO_ALLOW_TOOLS).toContain(LIST_BOT_CHANNEL_TARGETS)
+    expect(BOT_AUTO_ALLOW_TOOLS).not.toContain(SEND_BOT_CHANNEL_MESSAGE)
+
+    for (const origin of ['bot_main', 'user'] as const) {
+      const names = botToolsForRole({ origin, isDerived: false }).map((t) => t.name)
+      expect(names).toContain(LIST_BOT_CHANNEL_TARGETS)
+      expect(names).toContain(SEND_BOT_CHANNEL_MESSAGE)
+      expect(isBotToolAllowedForRole(SEND_BOT_CHANNEL_MESSAGE, { origin, isDerived: false })).toBe(
+        true,
+      )
+    }
+
+    for (const origin of ['bot_work', 'routine', 'subagent', 'task'] as const) {
+      const names = botToolsForRole({ origin, isDerived: false }).map((t) => t.name)
+      expect(names).not.toContain(LIST_BOT_CHANNEL_TARGETS)
+      expect(names).not.toContain(SEND_BOT_CHANNEL_MESSAGE)
+      expect(isBotToolAllowedForRole(SEND_BOT_CHANNEL_MESSAGE, { origin, isDerived: false })).toBe(
+        false,
+      )
+    }
+
+    expect(
+      isBotToolAllowedForRole(SEND_BOT_CHANNEL_MESSAGE, { origin: 'user', isDerived: true }),
+    ).toBe(false)
+    expect(
+      isBotToolAllowedForRole(SEND_BOT_CHANNEL_MESSAGE, {
+        origin: 'user',
+        isDerived: false,
+        isSubsession: true,
+      }),
+    ).toBe(false)
+  })
+
+  it('fails closed when caller authorization denies or is omitted', async () => {
+    const denied = createChannelPushHarness({ canSend: () => false })
+    const deniedList = await denied.tools.call(
+      { sessionId: 'ext-chan-1', project: '' },
+      LIST_BOT_CHANNEL_TARGETS,
+      {},
+    )
+    expect(deniedList.isError).toBe(true)
+    expect(deniedList.structuredContent).toMatchObject({ code: 'unauthorized' })
+
+    const deniedSend = await denied.tools.call(
+      { sessionId: 'ext-chan-1', project: '' },
+      SEND_BOT_CHANNEL_MESSAGE,
+      { channelKey: sampleTarget.channelKey, chatId: sampleTarget.chatId, body: 'hi' },
+    )
+    expect(deniedSend.isError).toBe(true)
+    expect(deniedSend.structuredContent).toMatchObject({ code: 'unauthorized' })
+    expect(denied.sendSpy).not.toHaveBeenCalled()
+
+    const omitted = createChannelPushHarness({ omitCanSend: true })
+    const omittedRes = await omitted.tools.call(
+      { sessionId: 'bot-main-1', project: '' },
+      SEND_BOT_CHANNEL_MESSAGE,
+      { channelKey: sampleTarget.channelKey, chatId: sampleTarget.chatId, body: 'hi' },
+    )
+    expect(omittedRes.isError).toBe(true)
+    expect(omittedRes.structuredContent).toMatchObject({ code: 'unauthorized' })
+    expect(omitted.sendSpy).not.toHaveBeenCalled()
+  })
+
+  it('scopes Bot sessions to own Bot, requires bot in top-level user sessions, and validates arguments', async () => {
+    const botH = createChannelPushHarness({ callerBotId: 'bot-dev-1' })
+    const caller = { sessionId: 'bot-main-1', project: '' }
+
+    // Bot session lists its own targets without naming bot, and refuses another Bot.
+    const listed = await botH.tools.call(caller, LIST_BOT_CHANNEL_TARGETS, {})
+    expect(listed.isError).toBeUndefined()
+    expect(resultText(listed)).toContain('dm-owner-1')
+    expect(botH.listSpy).toHaveBeenCalledWith('bot-dev-1')
+
+    const crossList = await botH.tools.call(caller, LIST_BOT_CHANNEL_TARGETS, { bot: '@ops' })
+    expect(crossList.isError).toBe(true)
+    expect(crossList.structuredContent).toMatchObject({ code: 'unauthorized' })
+
+    const crossSend = await botH.tools.call(caller, SEND_BOT_CHANNEL_MESSAGE, {
+      bot: '@ops',
+      channelKey: sampleTarget.channelKey,
+      chatId: sampleTarget.chatId,
+      body: 'Spoofed',
+    })
+    expect(crossSend.isError).toBe(true)
+    expect(crossSend.structuredContent).toMatchObject({ code: 'unauthorized' })
+    expect(botH.sendSpy).not.toHaveBeenCalled()
+
+    // Invalid payloads are refused before hitting sendBotChannelMessage.
+    for (const badArgs of [
+      { channelKey: 'bad\nkey', chatId: 'dm-1', body: 'hi' },
+      { channelKey: sampleTarget.channelKey, chatId: 'bad\rid', body: 'hi' },
+      { channelKey: sampleTarget.channelKey, chatId: 'dm-1', body: '   ' },
+      {
+        channelKey: sampleTarget.channelKey,
+        chatId: 'dm-1',
+        body: 'x'.repeat(BOT_CHANNEL_SEND_MAX_BODY_CHARS + 1),
+      },
+      { channelKey: sampleTarget.channelKey, chatId: 'dm-1', body: 'hi', extra: 1 },
+    ]) {
+      const res = await botH.tools.call(caller, SEND_BOT_CHANNEL_MESSAGE, badArgs)
+      expect(res.isError).toBe(true)
+    }
+    expect(botH.sendSpy).not.toHaveBeenCalled()
+
+    // Top-level Owner user session requires bot for send_bot_channel_message and accepts @handle.
+    const userH = createChannelPushHarness({ callerBotId: null })
+    const userCaller = { sessionId: 'user-top-1', project: '/repo' }
+    const missingBot = await userH.tools.call(userCaller, SEND_BOT_CHANNEL_MESSAGE, {
+      channelKey: sampleTarget.channelKey,
+      chatId: sampleTarget.chatId,
+      body: 'Owner push',
+    })
+    expect(missingBot.isError).toBe(true)
+    expect(resultText(missingBot)).toMatch(/bot \(id or @handle\) is required/i)
+
+    const userSend = await userH.tools.call(userCaller, SEND_BOT_CHANNEL_MESSAGE, {
+      bot: '@dev',
+      channelKey: sampleTarget.channelKey,
+      chatId: sampleTarget.chatId,
+      title: 'Status',
+      body: 'All services healthy.',
+    })
+    expect(userSend.isError).toBeUndefined()
+    expect(userSend.structuredContent).toMatchObject({
+      ok: true,
+      botId: 'bot-dev-1',
+      messageId: 'tg-msg-1',
+      recordedInChannelChat: true,
+    })
+  })
+
+  it('enforces per-turn burst cap including concurrent calls, resets on turnEnded, and refunds unsupported responses', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const h = createChannelPushHarness({
+      sendImpl: async (params) => {
+        if (params.body.startsWith('slow')) await gate
+        if (params.body === 'unsupported-plugin') {
+          return {
+            ok: false,
+            messageId: null,
+            unsupported: true,
+            code: 'unsupported',
+            error: 'Plugin does not support botChannel.send',
+            recordedInChannelChat: false,
+            channelChatSessionId: null,
+          }
+        }
+        return {
+          ok: true,
+          messageId: `id-${params.body}`,
+          target: sampleTarget,
+          auditId: 'push_1',
+          recordedInChannelChat: false,
+          channelChatSessionId: null,
+        }
+      },
+    })
+    const caller = { sessionId: 'bot-main-rate', project: '' }
+
+    // Unsupported responses do not burn the per-turn quota.
+    const unsup = await h.tools.call(caller, SEND_BOT_CHANNEL_MESSAGE, {
+      channelKey: sampleTarget.channelKey,
+      chatId: sampleTarget.chatId,
+      body: 'unsupported-plugin',
+    })
+    expect(unsup.isError).toBe(true)
+    expect(unsup.structuredContent).toMatchObject({
+      ok: false,
+      code: 'unsupported',
+      unsupported: true,
+    })
+
+    // Fire MAX + 1 parallel sends in one turn: exactly MAX succeed and the extra one is rate-limited.
+    const calls = Array.from({ length: MAX_BOT_CHANNEL_SENDS_PER_TURN + 1 }, (_, i) =>
+      h.tools.call(caller, SEND_BOT_CHANNEL_MESSAGE, {
+        channelKey: sampleTarget.channelKey,
+        chatId: sampleTarget.chatId,
+        body: `slow-${i}`,
+      }),
+    )
+    release()
+    const results = await Promise.all(calls)
+    for (let i = 0; i < MAX_BOT_CHANNEL_SENDS_PER_TURN; i++) {
+      expect(results[i]?.isError).toBeUndefined()
+    }
+    const overflow = results[MAX_BOT_CHANNEL_SENDS_PER_TURN]!
+    expect(overflow.isError).toBe(true)
+    expect(overflow.structuredContent).toMatchObject({ ok: false, code: 'rate_limited' })
+
+    // Ending the turn resets the per-turn quota.
+    h.tools.turnEnded(caller.sessionId)
+    const nextTurn = await h.tools.call(caller, SEND_BOT_CHANNEL_MESSAGE, {
+      channelKey: sampleTarget.channelKey,
+      chatId: sampleTarget.chatId,
+      body: 'next-turn',
+    })
+    expect(nextTurn.isError).toBeUndefined()
   })
 })

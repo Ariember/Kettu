@@ -39,10 +39,15 @@ function levelOf(limit: PlanLimit): Level {
   return limitLevel(limit) === 'bad' ? 'near' : 'ok'
 }
 
-/** The account the agent is signed in to, the same text on every host. */
+/**
+ * The account the agent is signed in to, the same text on every host when email is known.
+ * Agents without a confirmed email stay keyed by their own agent id so distinct unidentified
+ * agents never collide or suppress each other's plan-limit notices.
+ */
 function accountKey(status: AgentStatus): string {
   const account = status.account
-  return `${harnessOf(status.id)}:${account?.email ?? account?.label ?? status.id}`
+  const email = account?.kind === 'account' ? account.email?.trim().toLowerCase() : null
+  return `${harnessOf(status.id)}:${email || status.id}`
 }
 
 export class LimitNotices {
@@ -53,10 +58,24 @@ export class LimitNotices {
    * says nothing, so starting Kettu with a window already full stays quiet.
    */
   observe(status: AgentStatus, now: number): LimitNotice[] {
+    if (status.officialDisabled === true) return []
     const notices: LimitNotice[] = []
     const account = status.account?.label || status.name
     for (const limit of status.limits) {
       const key = `${accountKey(status)}:${limit.window}`
+      if (limit.extraUsage) {
+        // Extra usage covers this window: suppress "reached" notices without falsely announcing "reset".
+        const before = this.seen.get(key)
+        if (before) {
+          before.level = 'near'
+          before.resetsAt = limit.resetsAt
+          before.said.delete('reached')
+          before.said.add('near')
+        } else {
+          this.seen.set(key, { level: 'near', resetsAt: limit.resetsAt, said: new Set(['near']) })
+        }
+        continue
+      }
       const level = levelOf(limit)
       const before = this.seen.get(key)
       if (!before) {

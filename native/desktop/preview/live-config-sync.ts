@@ -3336,7 +3336,9 @@ export class LiveConfigSync {
         problem: 'generation',
       })
     }
-    if (result.status === 'error') {
+    // The manager can now return an error when a conditional upload exhausts its retries.
+    // Keep the backend's typed reason even when the manager reports a generic failure.
+    if (result.status === 'error' || telemetry.unresolvedPutFailures.size > 0) {
       if (telemetry.storageError instanceof CipherUnavailableError) {
         throw telemetry.storageError
       }
@@ -3359,31 +3361,22 @@ export class LiveConfigSync {
               : 'storage'
       } else {
         problem = classifyManagerErrorString(result.error)
+        if (problem === 'sync' && telemetry.unresolvedPutFailures.size > 0) {
+          const reasons = [...telemetry.unresolvedPutFailures.values()]
+          problem = reasons.includes('generation')
+            ? 'generation'
+            : reasons.includes('permissions')
+              ? 'permissions'
+              : reasons.includes('conflict')
+                ? 'conflict'
+                : reasons[0]!
+        }
       }
       return this.issueSnapshot(opGen, accountId, true, {
         state: 'error',
         hasKey: true,
         ...finalMeta,
-        problem,
-      })
-    }
-
-    // Never report a fake success if push retries exhausted on 412 conflict or quota_exceeded.
-    if (telemetry.unresolvedPutFailures.size > 0) {
-      const reasons = [...telemetry.unresolvedPutFailures.values()]
-      const problem: WireSyncProblem = reasons.includes('generation')
-        ? 'generation'
-        : reasons.includes('permissions')
-          ? 'permissions'
-          : reasons.includes('conflict')
-            ? 'conflict'
-            : reasons[0]!
-      return this.issueSnapshot(opGen, accountId, true, {
-        state: 'error',
-        hasKey: true,
-        ...finalMeta,
-        pulled: result.pulled,
-        pushed: result.pushed,
+        ...(result.status === 'error' ? {} : { pulled: result.pulled, pushed: result.pushed }),
         problem,
       })
     }

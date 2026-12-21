@@ -112,11 +112,13 @@ export async function verifyLiveTerminal(TerminalService, signInMethods) {
     }
   }
   let selectedShell = execPath
+  let officialDisabled = false
   const service = new TestService(
     {
       port: {
         async request(method, params) {
           if (method === 'agents.list') return [login]
+          if (method === 'agentProviders.get') return { officialDisabled }
           assert.equal(method, 'sessions.summary')
           if (delaySummary) {
             const wait = delaySummary
@@ -943,6 +945,10 @@ export async function verifyLiveTerminal(TerminalService, signInMethods) {
     await assert.rejects(send(1, { ...create, signIn: selected }), { code: 'create_failed' })
     assert.equal(ptys.length, beforeLogin)
     const fresh = { ...selected, key: signInMethods(login)[0].key }
+    officialDisabled = true
+    await assert.rejects(send(1, { ...create, signIn: fresh }), { code: 'create_failed' })
+    assert.equal(ptys.length, beforeLogin)
+    officialDisabled = false
     const loginTab = await send(1, { ...create, signIn: fresh })
     assert.equal(ptys.length, beforeLogin + 1)
     const pty = ptys.at(-1)

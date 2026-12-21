@@ -2,7 +2,7 @@
 // the user, and what a dropped event stream leaves to catch up on. The server here is scripted,
 // and sends the events OpenCode 2.3.2 sent for the same work.
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Platform } from '@shared/platform'
 import {
   AgentRequestError,
@@ -20,8 +20,9 @@ import {
   promptInput,
   questionAnswer,
 } from './connection'
+import { OpenCodeFolders } from './folders'
 import type { FormInfo, MessageInfo, ServerEvent } from './protocol'
-import { ServerError, type RunningServer } from './server'
+import { ServerError, type RunningServer, type ServerApi } from './server'
 import { CWD, FakeServer, MODEL, TestThread, recorded, rootOf, storedMessages } from './testing'
 
 const SES = 'ses_1'
@@ -133,6 +134,340 @@ describe('starting', () => {
     exit()
     await connection.closed
     expect(connection.isClosed).toBe(true)
+  })
+
+  it('rejects initialize promptly when the server exits before server.connected arrives', async () => {
+    let exit = (): void => {}
+    let streamSignal: AbortSignal | undefined
+    let startSignal: AbortSignal | undefined
+    const stop = vi.fn()
+    const silentApi: ServerApi = {
+      request: async () => undefined as never,
+      events: (_onEvent, signal) =>
+        new Promise<void>((resolve) => {
+          streamSignal = signal
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        }),
+    }
+    const connection = new OpenCodeConnection(
+      {
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      } as unknown as HostedContext,
+      async (_context, signal) => {
+        startSignal = signal
+        return {
+          api: silentApi,
+          version: '2.3.2',
+          exited: new Promise<void>((resolve) => (exit = resolve)),
+          stop,
+        }
+      },
+    )
+    open.push(connection)
+    const init = connection.initialize('0.0.0')
+    await settle()
+    exit()
+
+    await expect(init).rejects.toMatchObject({
+      kind: 'closed',
+      message: 'OpenCode stopped',
+    })
+    await connection.closed
+    expect(connection.isClosed).toBe(true)
+    expect(streamSignal?.aborted).toBe(true)
+    expect(stop).toHaveBeenCalledOnce()
+    // Server crashed on its own, so startSignal stays unaborted for crash diagnostics.
+    expect(startSignal?.aborted).toBe(false)
+  })
+
+  it('rejects initialize when close() is called before server.connected or while starting', async () => {
+    let streamSignal: AbortSignal | undefined
+    const stop = vi.fn()
+    const silentApi: ServerApi = {
+      request: async () => undefined as never,
+      events: (_onEvent, signal) =>
+        new Promise<void>((resolve) => {
+          streamSignal = signal
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        }),
+    }
+    const connection = new OpenCodeConnection(
+      {
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      } as unknown as HostedContext,
+      async () => ({
+        api: silentApi,
+        version: '2.3.2',
+        exited: new Promise(() => {}),
+        stop,
+      }),
+    )
+    open.push(connection)
+    const init = connection.initialize('0.0.0')
+    await settle()
+    connection.close()
+
+    await expect(init).rejects.toMatchObject({
+      kind: 'closed',
+      message: 'OpenCode stopped',
+    })
+    expect(streamSignal?.aborted).toBe(true)
+    expect(stop).toHaveBeenCalledOnce()
+
+    // Also handles close() while start() is still pending and stops a late-resolving server.
+    let resolveLate!: (server: RunningServer) => void
+    const lateStop = vi.fn()
+    const pending = new OpenCodeConnection(
+      {
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      } as unknown as HostedContext,
+      () =>
+        new Promise<RunningServer>((resolve) => {
+          resolveLate = resolve
+        }),
+    )
+    open.push(pending)
+    const pendingInit = pending.initialize('0.0.0')
+    await settle()
+    pending.close()
+    await expect(pendingInit).rejects.toMatchObject({
+      kind: 'closed',
+      message: 'OpenCode stopped',
+    })
+    resolveLate({
+      api: silentApi,
+      version: '2.3.2',
+      exited: new Promise(() => {}),
+      stop: lateStop,
+    })
+    await settle()
+    expect(lateStop).toHaveBeenCalledOnce()
+  })
+
+  it('rejects initialize when the caller AbortSignal aborts before server.connected arrives', async () => {
+    let streamSignal: AbortSignal | undefined
+    let startSignal: AbortSignal | undefined
+    const stop = vi.fn()
+    const silentApi: ServerApi = {
+      request: async () => undefined as never,
+      events: (_onEvent, signal) =>
+        new Promise<void>((resolve) => {
+          streamSignal = signal
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        }),
+    }
+    const connection = new OpenCodeConnection(
+      {
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      } as unknown as HostedContext,
+      async (_context, signal) => {
+        startSignal = signal
+        return {
+          api: silentApi,
+          version: '2.3.2',
+          exited: new Promise(() => {}),
+          stop,
+        }
+      },
+    )
+    open.push(connection)
+    const abort = new AbortController()
+    const reason = new Error('startup cancelled')
+    const init = connection.initialize('0.0.0', abort.signal)
+    await settle()
+    abort.abort(reason)
+
+    await expect(init).rejects.toBe(reason)
+    await connection.closed
+    expect(connection.isClosed).toBe(true)
+    expect(startSignal?.aborted).toBe(true)
+    expect(streamSignal?.aborted).toBe(true)
+    expect(stop).toHaveBeenCalledOnce()
+
+    // Already-aborted signal rejects without spawning a server.
+    const start = vi.fn()
+    const preAborted = new AbortController()
+    preAborted.abort(new Error('already aborted'))
+    const skipped = new OpenCodeConnection(
+      {
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      } as unknown as HostedContext,
+      start,
+    )
+    open.push(skipped)
+    await expect(skipped.initialize('0.0.0', preAborted.signal)).rejects.toThrow('already aborted')
+    expect(start).not.toHaveBeenCalled()
+    expect(skipped.isClosed).toBe(true)
+  })
+
+  it('rejects initialize on stream startup timeout and stops the hung server', async () => {
+    let streamSignal: AbortSignal | undefined
+    let startSignal: AbortSignal | undefined
+    const stop = vi.fn()
+    const silentApi: ServerApi = {
+      request: async () => undefined as never,
+      events: (_onEvent, signal) =>
+        new Promise<void>((resolve) => {
+          streamSignal = signal
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        }),
+    }
+    const connection = new OpenCodeConnection(
+      {
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      } as unknown as HostedContext,
+      async (_context, signal) => {
+        startSignal = signal
+        return {
+          api: silentApi,
+          version: '2.3.2',
+          exited: new Promise(() => {}),
+          stop,
+        }
+      },
+      { streamWaitMs: 30 },
+    )
+    open.push(connection)
+
+    await expect(connection.initialize('0.0.0')).rejects.toMatchObject({
+      kind: 'agent_error',
+    })
+    await connection.closed
+    expect(connection.isClosed).toBe(true)
+    expect(startSignal?.aborted).toBe(true)
+    expect(streamSignal?.aborted).toBe(true)
+    expect(stop).toHaveBeenCalledOnce()
+  })
+
+  it('releases OpenCodeFolders opening lock and recovers after trusted server early exit or timeout', async () => {
+    let trustedAttempts = 0
+    const stops: ReturnType<typeof vi.fn>[] = []
+    const folders = new OpenCodeFolders(
+      {
+        def: { id: 'opencode', name: 'OpenCode' },
+        env: { PATH: '/usr/bin' },
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      } as unknown as HostedContext,
+      async (given) => {
+        const stop = vi.fn()
+        stops.push(stop)
+        if (given.env.OPENCODE_DISABLE_PROJECT_CONFIG === '1') {
+          const heldServer = new FakeServer()
+          return {
+            api: heldServer.api,
+            version: '2.3.2',
+            exited: new Promise(() => {}),
+            stop,
+          }
+        }
+        trustedAttempts++
+        if (trustedAttempts === 1) {
+          // First trusted attempt: process exits right after /api/info, before server.connected.
+          let exit = (): void => {}
+          const exited = new Promise<void>((resolve) => (exit = resolve))
+          const silentApi: ServerApi = {
+            request: async () => undefined as never,
+            events: (_onEvent, signal) =>
+              new Promise<void>((resolve) => {
+                signal.addEventListener('abort', () => resolve(), { once: true })
+                queueMicrotask(exit)
+              }),
+          }
+          return { api: silentApi, version: '2.3.2', exited, stop }
+        }
+        if (trustedAttempts === 2) {
+          // Second trusted attempt: process stays alive but SSE never emits server.connected.
+          const silentApi: ServerApi = {
+            request: async () => undefined as never,
+            events: (_onEvent, signal) =>
+              new Promise<void>((resolve) => {
+                signal.addEventListener('abort', () => resolve(), { once: true })
+              }),
+          }
+          return { api: silentApi, version: '2.3.2', exited: new Promise(() => {}), stop }
+        }
+        const healthyServer = new FakeServer()
+        return {
+          api: healthyServer.api,
+          version: '2.3.2',
+          exited: new Promise(() => {}),
+          stop,
+        }
+      },
+      { streamWaitMs: 30 },
+    )
+
+    try {
+      await folders.initialize('0.0.0')
+
+      // Attempt 1 (early exit): concurrent trusted callers both reject, held stays alive.
+      const [firstA, firstB] = await Promise.all([
+        folders.newSession(CWD, { projectTrusted: true }).catch((error: unknown) => error),
+        folders.newSession(CWD, { projectTrusted: true }).catch((error: unknown) => error),
+      ])
+      expect(firstA).toBeInstanceOf(AgentRequestError)
+      expect(firstB).toBeInstanceOf(AgentRequestError)
+      expect(folders.isClosed).toBe(false)
+      expect(stops[1]).toHaveBeenCalledOnce()
+
+      // Attempt 2 (stream timeout): rejects cleanly and stops the hung server.
+      await expect(folders.newSession(CWD, { projectTrusted: true })).rejects.toMatchObject({
+        kind: 'agent_error',
+      })
+      expect(folders.isClosed).toBe(false)
+      expect(stops[2]).toHaveBeenCalledOnce()
+
+      // Attempt 3 (recovery): opening lock was released, so the next trusted session succeeds.
+      const recovered = await folders.newSession(CWD, { projectTrusted: true })
+      expect(recovered.sessionId).toBe('ses_1')
+      expect(trustedAttempts).toBe(3)
+    } finally {
+      folders.close()
+    }
+  })
+
+  it('rejects a prompt waiting for a dropped event stream immediately when close() is called', async () => {
+    const server = new FakeServer()
+    let dropAndHold = false
+    const baseApi = server.api
+    const flakyApi: ServerApi = {
+      request: baseApi.request.bind(baseApi),
+      events: (onEvent, signal) => {
+        if (!dropAndHold) return baseApi.events(onEvent, signal)
+        return new Promise<void>((resolve) => {
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+      },
+    }
+    const connection = new OpenCodeConnection(
+      {
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      } as unknown as HostedContext,
+      async () => ({
+        api: flakyApi,
+        version: '2.3.2',
+        exited: new Promise(() => {}),
+        stop: () => {},
+      }),
+      { streamWaitMs: 30_000 },
+    )
+    open.push(connection)
+    await connection.initialize('0.0.0')
+    const { sessionId } = await connection.newSession(CWD)
+    dropAndHold = true
+    server.drop()
+    await settle()
+
+    const startedAt = Date.now()
+    const waitingPrompt = connection.prompt(sessionId, text('hello while down'))
+    await settle()
+    connection.close()
+
+    await expect(waitingPrompt).rejects.toMatchObject({
+      kind: 'closed',
+      message: 'OpenCode stopped',
+    })
+    expect(Date.now() - startedAt).toBeLessThan(2_000)
   })
 })
 
@@ -1066,6 +1401,78 @@ describe('a command that starts no turn', () => {
     await setup.connection.cancel(id)
     expect((await turn).stopReason).toBe('cancelled')
   })
+
+  it('cancels a prompt awaiting event-stream reconnection without sending it (#7114)', async () => {
+    const setup = await connect()
+    const { id } = await session(setup)
+
+    // Drop the SSE stream so prompt() blocks in streaming() while reconnect backs off.
+    setup.server.drop()
+    await settle()
+
+    const turn = setup.connection.prompt(id, text('cancelled before stream returns'))
+    await expect(setup.connection.prompt(id, text('second'))).rejects.toThrow('already running')
+    await setup.connection.cancel(id)
+
+    expect(await turn).toEqual({ stopReason: 'cancelled', tokens: null, models: [] })
+    expect(setup.server.posts(/\/prompt$/)).toEqual([])
+    expect(setup.server.posts(/\/interrupt$/)).toEqual([])
+
+    // Wait for reconnect and confirm the cancelled prompt was never sent and a new turn works.
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    expect(setup.server.posts(/\/prompt$/)).toEqual([])
+
+    setup.server.on('POST', /\/prompt$/, () => {
+      queueMicrotask(() =>
+        setup.server.push(
+          { type: 'session.execution.started', data: { sessionID: id } },
+          { type: 'session.execution.succeeded', data: { sessionID: id } },
+        ),
+      )
+      return { data: {} }
+    })
+    expect((await setup.connection.prompt(id, text('fresh prompt'))).stopReason).toBe('end_turn')
+    expect(setup.server.posts(/\/prompt$/).map((sent) => sent.body)).toEqual([
+      { text: 'fresh prompt' },
+    ])
+  })
+
+  it('cancels a prompt while preparing folder offers before posting /prompt (#7114)', async () => {
+    const setup = await connect()
+    const { id } = await session(setup)
+
+    let releaseOffer = (): void => {}
+    setup.connection.invalidateOffers(CWD)
+    setup.server.on('GET', /^\/api\/model\?/, async () => {
+      await new Promise<void>((resolve) => {
+        releaseOffer = resolve
+      })
+      return { data: [{ ...MODEL, name: 'DeepSeek Flash' }] }
+    })
+    setup.server.on('POST', /\/interrupt$/, () => ({ interrupted: false }))
+
+    // Slash text triggers offer() inside send() before POST /prompt.
+    const turn = setup.connection.prompt(id, text('apply /unknown-skill'))
+    await settle()
+    await setup.connection.cancel(id)
+    releaseOffer()
+
+    expect(await turn).toEqual({ stopReason: 'cancelled', tokens: null, models: [] })
+    expect(setup.server.posts(/\/(prompt|command|compact)$/)).toEqual([])
+  })
+
+  it('rejects a prompt waiting on stream reconnection when the connection closes (#7114)', async () => {
+    const setup = await connect()
+    const { id } = await session(setup)
+
+    setup.server.drop()
+    await settle()
+
+    const turn = setup.connection.prompt(id, text('closed while reconnecting'))
+    setup.connection.close()
+    await expect(turn).rejects.toMatchObject({ kind: 'closed' })
+    expect(setup.server.posts(/\/prompt$/)).toEqual([])
+  })
 })
 
 describe('steering', () => {
@@ -1796,6 +2203,185 @@ describe('forks', () => {
       { method: 'DELETE', path: '/api/session/ses_suggest_fork', body: undefined },
     ])
   })
+
+  it('switches a forked session to providerLaunch.opencodeProviderEntry.modelRef without mutating its parent', async () => {
+    const setup = await connect()
+    setup.server.on('GET', /^\/api\/model\?/, () => ({
+      data: [
+        {
+          ...MODEL,
+          name: 'DeepSeek Flash',
+          variants: [{ id: 'low' }, { id: 'high' }],
+          limit: { context: 1000 },
+        },
+        {
+          id: 'model-a',
+          providerID: 'kettu_provider_a',
+          name: 'Model A',
+          variants: [{ id: 'high' }],
+          limit: { context: 32_000 },
+        },
+        {
+          id: 'model-b',
+          providerID: 'kettu_provider_b',
+          name: 'Model B',
+          variants: [{ id: 'low' }, { id: 'max' }],
+          limit: { context: 64_000 },
+        },
+      ],
+    }))
+    const { id: parentId } = await session(setup)
+    const parentPostsBefore = setup.server.posts(
+      new RegExp(`^/api/session/${parentId}/model$`),
+    ).length
+
+    setup.server.on('POST', /\/fork$/, () => ({
+      data: {
+        ...setup.server.info('ses_side_fork'),
+        agent: 'plan',
+        model: { id: 'model-a', providerID: 'kettu_provider_a', variant: 'high' },
+      },
+    }))
+
+    const targetRef = { providerID: 'kettu_provider_b', id: 'model-b' }
+    const fork = await setup.connection.forkSession(parentId, CWD, {
+      hidden: 'side',
+      providerLaunch: {
+        env: {},
+        opencodeProviderEntry: {
+          providerKey: 'kettu_provider_b',
+          modelRef: targetRef,
+          config: {},
+        },
+      },
+    })
+
+    expect(fork.sessionId).toBe('ses_side_fork')
+    expect(setup.server.posts(/^\/api\/session\/ses_side_fork\/model$/)).toEqual([
+      {
+        method: 'POST',
+        path: '/api/session/ses_side_fork/model',
+        body: { model: targetRef },
+      },
+    ])
+    expect(setup.server.posts(new RegExp(`^/api/session/${parentId}/model$`))).toHaveLength(
+      parentPostsBefore,
+    )
+
+    const modelOpt = fork.config.find((o) => o.id === 'model')
+    expect(modelOpt?.value).toBe('kettu_provider_b/model-b')
+    expect(modelOpt?.choices?.map((c) => c.value)).toEqual(['deepseek/deepseek-flash'])
+    const effortOpt = fork.config.find((o) => o.id === 'effort')
+    expect(effortOpt?.value).toBe('default')
+    expect(effortOpt?.choices?.map((c) => c.value)).toEqual(['low', 'max', 'default'])
+    expect(fork.config.find((o) => o.id === 'mode')?.value).toBe('plan')
+
+    const updated = await setup.connection.setConfigOption(fork.sessionId, 'effort', 'max')
+    expect(updated.find((o) => o.id === 'effort')?.value).toBe('max')
+    expect(setup.server.posts(/^\/api\/session\/ses_side_fork\/model$/).at(-1)).toEqual({
+      method: 'POST',
+      path: '/api/session/ses_side_fork/model',
+      body: { model: { ...targetRef, variant: 'max' } },
+    })
+  })
+
+  it('switches an official-model parent fork to the custom provider model on visible forks', async () => {
+    const setup = await connect()
+    setup.server.on('GET', /^\/api\/model\?/, () => ({
+      data: [
+        { ...MODEL, name: 'DeepSeek Flash', variants: [{ id: 'high' }] },
+        { id: 'custom-reasoner', providerID: 'kettu_custom', name: 'Custom Reasoner' },
+      ],
+    }))
+    setup.server.on('POST', /\/fork$/, () => ({
+      data: {
+        ...setup.server.info('ses_custom_fork'),
+        model: { ...MODEL, variant: 'high' },
+      },
+    }))
+
+    const targetRef = { providerID: 'kettu_custom', id: 'custom-reasoner' }
+    const fork = await setup.connection.forkSession(SES, CWD, {
+      providerLaunch: {
+        env: {},
+        opencodeProviderEntry: {
+          providerKey: 'kettu_custom',
+          modelRef: targetRef,
+          config: {},
+        },
+      },
+    })
+
+    expect(setup.server.posts(/^\/api\/session\/ses_custom_fork\/model$/)).toEqual([
+      {
+        method: 'POST',
+        path: '/api/session/ses_custom_fork/model',
+        body: { model: targetRef },
+      },
+    ])
+    expect(fork.config.find((o) => o.id === 'model')?.value).toBe('kettu_custom/custom-reasoner')
+  })
+
+  it('keeps the inherited or default model when forkSession has no opencodeProviderEntry modelRef', async () => {
+    const setup = await connect()
+    setup.server.on('POST', /\/fork$/, () => ({
+      data: {
+        ...setup.server.info('ses_inherited_fork'),
+        model: { id: 'gpt', providerID: 'openai', variant: 'high' },
+      },
+    }))
+
+    const inherited = await setup.connection.forkSession(SES, CWD, {})
+    expect(setup.server.posts(/^\/api\/session\/ses_inherited_fork\/model$/)).toEqual([])
+    expect(inherited.config.find((o) => o.id === 'model')?.value).toBe('openai/gpt')
+    expect(inherited.config.find((o) => o.id === 'effort')?.value).toBe('high')
+
+    setup.server.on('POST', /\/fork$/, () => ({
+      data: setup.server.info('ses_default_fork'),
+    }))
+
+    const fallback = await setup.connection.forkSession(SES, CWD, {
+      providerLaunch: { env: {} },
+    })
+    expect(setup.server.posts(/^\/api\/session\/ses_default_fork\/model$/)).toEqual([])
+    expect(fallback.config.find((o) => o.id === 'model')?.value).toBe('deepseek/deepseek-flash')
+  })
+
+  it('keeps the forked session model and logs a warning if switching to providerLaunch modelRef fails', async () => {
+    const setup = await connect()
+    setup.server.on('POST', /\/fork$/, () => ({
+      data: {
+        ...setup.server.info('ses_failed_switch'),
+        model: { id: 'gpt', providerID: 'openai', variant: 'high' },
+      },
+    }))
+    setup.server.on('POST', /^\/api\/session\/ses_failed_switch\/model$/, () => {
+      throw new ServerError(400, 'ModelNotFoundError', 'Unknown model')
+    })
+
+    const fork = await setup.connection.forkSession(SES, CWD, {
+      hidden: 'side',
+      providerLaunch: {
+        env: {},
+        opencodeProviderEntry: {
+          providerKey: 'kettu_missing',
+          modelRef: { providerID: 'kettu_missing', id: 'missing-model' },
+          config: {},
+        },
+      },
+    })
+
+    expect(setup.server.posts(/^\/api\/session\/ses_failed_switch\/model$/)).toEqual([
+      {
+        method: 'POST',
+        path: '/api/session/ses_failed_switch/model',
+        body: { model: { providerID: 'kettu_missing', id: 'missing-model' } },
+      },
+    ])
+    expect(fork.config.find((o) => o.id === 'model')?.value).toBe('openai/gpt')
+    expect(fork.config.find((o) => o.id === 'effort')?.value).toBe('high')
+    expect(setup.log.some((entry) => entry.includes('kettu_missing/missing-model'))).toBe(true)
+  })
 })
 
 describe('edit from a message', () => {
@@ -2222,5 +2808,326 @@ describe('a dropped event stream', () => {
         promptText: 'Second question',
       },
     ])
+  })
+})
+
+describe('forgetting an active turn', () => {
+  it('settles an active prompt, releases leases, withdraws requests, and is idempotent on closeSession', async () => {
+    const setup = await connect()
+    const { id, thread } = await session(setup)
+    let permissionSignal: AbortSignal | undefined
+    const origRequestPermission = thread.requestPermission.bind(thread)
+    thread.requestPermission = (request, signal) => {
+      permissionSignal = signal
+      return origRequestPermission(request, signal)
+    }
+    thread.answer = () => new Promise(() => {})
+
+    const bridgeLease = { release: vi.fn() }
+    const turn = (async () => {
+      try {
+        return await setup.connection.prompt(id, text('still running'))
+      } finally {
+        bridgeLease.release()
+      }
+    })()
+    const outcome = turn.then(
+      () => null,
+      (error: unknown) => error,
+    )
+    await settle()
+    setup.server.push(
+      { type: 'session.execution.started', data: { sessionID: id } },
+      {
+        type: 'permission.asked',
+        data: { id: 'per_close_1', sessionID: id, action: 'shell', resources: ['ls'] },
+      },
+    )
+    await settle()
+    expect(permissionSignal?.aborted).toBe(false)
+
+    // Concurrent and repeated closeSession calls stay idempotent.
+    await Promise.all([setup.connection.closeSession(id), setup.connection.closeSession(id)])
+    await setup.connection.closeSession(id)
+
+    expect(await outcome).toMatchObject({
+      kind: 'agent_error',
+      code: -32002,
+    })
+    expect(bridgeLease.release).toHaveBeenCalledTimes(1)
+    expect(setup.connection.has(id)).toBe(false)
+    expect(permissionSignal?.aborted).toBe(true)
+
+    // Late completion events after forget are ignored cleanly without double settling.
+    setup.server.push(
+      { type: 'session.execution.interrupted', data: { sessionID: id } },
+      { type: 'session.execution.succeeded', data: { sessionID: id } },
+    )
+    await settle()
+  })
+
+  it('settles an active prompt on deleteSession, 404 delete, and session.deleted events', async () => {
+    const setup = await connect()
+
+    // 1. deleteSession succeeds without a preceding execution end event.
+    const first = await session(setup)
+    const firstOutcome = setup.connection.prompt(first.id, text('delete while running')).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    await settle()
+    setup.server.push({ type: 'session.execution.started', data: { sessionID: first.id } })
+    await setup.connection.deleteSession(first.id)
+    expect(await firstOutcome).toMatchObject({
+      kind: 'agent_error',
+      code: -32002,
+    })
+    expect(setup.connection.has(first.id)).toBe(false)
+
+    // 2. deleteSession gets 404 SessionNotFoundError: still forgets the local session and settles turn.
+    const second = await session(setup)
+    const secondOutcome = setup.connection.prompt(second.id, text('already gone on server')).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    await settle()
+    setup.server.push({ type: 'session.execution.started', data: { sessionID: second.id } })
+    setup.server.on('DELETE', new RegExp(`^/api/session/${second.id}$`), () => {
+      throw new ServerError(404, 'SessionNotFoundError', `Session not found: ${second.id}`)
+    })
+    await expect(setup.connection.deleteSession(second.id)).rejects.toMatchObject({
+      kind: 'agent_error',
+      code: -32002,
+    })
+    expect(await secondOutcome).toMatchObject({
+      kind: 'agent_error',
+      code: -32002,
+    })
+    expect(setup.connection.has(second.id)).toBe(false)
+
+    // 3. Server-initiated session.deleted event settles the active prompt; repeated forget is a no-op.
+    const third = await session(setup)
+    const thirdOutcome = setup.connection.prompt(third.id, text('deleted remotely')).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    await settle()
+    setup.server.push(
+      { type: 'session.execution.started', data: { sessionID: third.id } },
+      { type: 'session.deleted', data: { sessionID: third.id } },
+    )
+    expect(await thirdOutcome).toMatchObject({
+      kind: 'agent_error',
+      code: -32002,
+    })
+    expect(setup.connection.has(third.id)).toBe(false)
+    await setup.connection.closeSession(third.id)
+    await setup.connection.deleteSession(third.id)
+  })
+
+  it('settles collectWithUsage on removeHidden so caller finally blocks release bridgeLease', async () => {
+    const setup = await connect()
+    const opened = await setup.connection.newSession(CWD, { hidden: 'titles' })
+    const bridgeLease = { release: vi.fn() }
+    let activityCalls = 0
+
+    const run = (async () => {
+      try {
+        return await setup.connection.collectWithUsage(opened.sessionId, 'Summarize this', {
+          onActivity: () => {
+            activityCalls++
+          },
+        })
+      } finally {
+        bridgeLease.release()
+      }
+    })()
+    const outcome = run.then(
+      () => null,
+      (error: unknown) => error,
+    )
+
+    await settle()
+    setup.server.push(
+      { type: 'session.execution.started', data: { sessionID: opened.sessionId } },
+      {
+        type: 'session.text.delta',
+        data: { sessionID: opened.sessionId, assistantMessageID: 'msg_1', ordinal: 0, delta: 'Hi' },
+      },
+    )
+    expect(activityCalls).toBe(1)
+
+    await setup.connection.removeHidden(opened.sessionId, () => {})
+    // Repeating removeHidden is idempotent.
+    await setup.connection.removeHidden(opened.sessionId, () => {})
+
+    expect(await outcome).toMatchObject({
+      kind: 'agent_error',
+      code: -32002,
+    })
+    expect(bridgeLease.release).toHaveBeenCalledTimes(1)
+    expect(setup.connection.has(opened.sessionId)).toBe(false)
+
+    setup.server.push({
+      type: 'session.text.delta',
+      data: { sessionID: opened.sessionId, assistantMessageID: 'msg_1', ordinal: 0, delta: '!' },
+    })
+    expect(activityCalls).toBe(1)
+  })
+
+  it('settles prompt immediately without unhandled rejection if forgotten while send() is in flight', async () => {
+    const setup = await connect()
+    const { id } = await session(setup)
+    let rejectPost!: (error: Error) => void
+    setup.server.on(
+      'POST',
+      new RegExp(`^/api/session/${id}/prompt$`),
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPost = reject
+        }),
+    )
+
+    const heard = vi.fn()
+    const outcome = setup.connection.prompt(id, text('slow dispatch'), heard).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    await settle()
+
+    await setup.connection.closeSession(id)
+    expect(await outcome).toMatchObject({
+      kind: 'agent_error',
+      code: -32002,
+    })
+    expect(heard).not.toHaveBeenCalled()
+
+    // Rejecting the abandoned POST request afterward must not surface an unhandled rejection.
+    rejectPost(new ServerError(404, 'SessionNotFoundError', `Session not found: ${id}`))
+    await settle()
+  })
+
+  it('unblocks prompt if forgotten after turn already ended while POST /prompt is still pending', async () => {
+    const setup = await connect()
+    const { id } = await session(setup)
+    let resolvePost!: (value: unknown) => void
+    setup.server.on(
+      'POST',
+      new RegExp(`^/api/session/${id}/prompt$`),
+      () =>
+        new Promise((resolve) => {
+          resolvePost = resolve
+        }),
+    )
+
+    const turn = setup.connection.prompt(id, text('finishes before http response'))
+    await settle()
+    setup.server.push(
+      { type: 'session.execution.started', data: { sessionID: id } },
+      { type: 'session.execution.succeeded', data: { sessionID: id } },
+    )
+    await settle()
+
+    await setup.connection.closeSession(id)
+    expect((await turn).stopReason).toBe('end_turn')
+    expect(setup.connection.has(id)).toBe(false)
+
+    resolvePost({ data: {} })
+    await settle()
+  })
+
+  it('keeps an already-finished turn resolved when closeSession runs afterward', async () => {
+    const setup = await connect()
+    const { id } = await session(setup)
+    const turn = setup.connection.prompt(id, text('already done'))
+    await settle()
+    setup.server.push(
+      { type: 'session.execution.started', data: { sessionID: id } },
+      { type: 'session.execution.succeeded', data: { sessionID: id } },
+    )
+
+    expect((await turn).stopReason).toBe('end_turn')
+    await setup.connection.closeSession(id)
+    await setup.connection.closeSession(id)
+    expect(setup.connection.has(id)).toBe(false)
+  })
+
+  it('rejects a prompt waiting on stream reconnection when closeSession forgets the session', async () => {
+    const setup = await connect()
+    const { id } = await session(setup)
+
+    setup.server.drop()
+    await settle()
+
+    const outcome = setup.connection.prompt(id, text('closed while reconnecting')).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    await setup.connection.closeSession(id)
+    expect(await outcome).toMatchObject({
+      kind: 'agent_error',
+      code: -32002,
+    })
+    expect(setup.connection.has(id)).toBe(false)
+    expect(setup.server.posts(/\/prompt$/)).toEqual([])
+  })
+
+  it('does not forget a newly resumed session when a stale closeSession interrupt resolves late', async () => {
+    const setup = await connect()
+    const { id } = await session(setup)
+    let releaseInterrupt!: () => void
+    setup.server.on(
+      'POST',
+      new RegExp(`^/api/session/${id}/interrupt$`),
+      () =>
+        new Promise((resolve) => {
+          releaseInterrupt = () => resolve({ interrupted: true })
+        }),
+    )
+
+    const firstOutcome = setup.connection.prompt(id, text('first run')).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    await settle()
+    setup.server.push({ type: 'session.execution.started', data: { sessionID: id } })
+
+    const closing = setup.connection.closeSession(id)
+    await settle()
+
+    // The server deletes and Kettu resumes the same session id before the old interrupt returns.
+    setup.server.push({ type: 'session.deleted', data: { sessionID: id } })
+    expect(await firstOutcome).toMatchObject({ kind: 'agent_error', code: -32002 })
+    expect(setup.connection.has(id)).toBe(false)
+
+    await setup.connection.resumeSession(id, CWD)
+    expect(setup.connection.has(id)).toBe(true)
+
+    releaseInterrupt()
+    await closing
+    expect(setup.connection.has(id)).toBe(true)
+  })
+
+  it('fails an OpenCode-owned turn once even if the target re-entrantly closes the session', async () => {
+    const setup = await connect()
+    const { id, thread } = await session(setup)
+    const baseApply = thread.apply.bind(thread)
+    thread.apply = (output) => {
+      baseApply(output)
+      if (
+        output.effects.some((effect) => effect.kind === 'agentTurn' && effect.phase === 'failed')
+      ) {
+        void setup.connection.closeSession(id)
+      }
+    }
+
+    setup.server.push({ type: 'session.execution.started', data: { sessionID: id } })
+    setup.server.push({ type: 'session.deleted', data: { sessionID: id } })
+    await settle()
+
+    expect(
+      thread.effects.flatMap((effect) => (effect.kind === 'agentTurn' ? [effect.phase] : [])),
+    ).toEqual(['started', 'failed'])
+    expect(setup.connection.has(id)).toBe(false)
   })
 })

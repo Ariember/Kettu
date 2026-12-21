@@ -7,7 +7,7 @@ import type { DeviceEvent, DeviceInput } from '@shared/device-host'
 import type { DeviceHostToMain, MainToDeviceHost } from '@shared/host-control'
 import type { FromPort } from '@shared/port-rpc'
 import type { PortDevice } from '@shared/remote/device'
-import type { DriverEvents } from './driver'
+import { DriverError, type DriverEvents } from './driver'
 import type { FoundDevice } from './discovery'
 import { DeviceError, DeviceManager } from './devices'
 import { startDeviceHost, type StartedDeviceHost } from './start'
@@ -16,7 +16,12 @@ import { ValidationError, validators } from './validate'
 const fake = vi.hoisted(() => {
   const fake = {
     devices: [] as FoundDevice[],
-    drivers: [] as Array<{ events: DriverEvents | null; sent: DeviceInput[]; stopped: boolean }>,
+    drivers: [] as Array<{
+      target?: string
+      events: DriverEvents | null
+      sent: DeviceInput[]
+      stopped: boolean
+    }>,
     /** While set, a stream does not finish starting. */
     starting: null as Promise<void> | null,
     boots: [] as string[],
@@ -213,10 +218,40 @@ vi.mock('./android', () => ({
     return 'emulator-5556'
   },
   AndroidDriver: class {
+    target: string
     events: DriverEvents | null = null
     sent: DeviceInput[] = []
     stopped = false
-    constructor() {
+    constructor(target: string) {
+      this.target = target
+      fake.drivers.push(this)
+    }
+    async start(events: DriverEvents): Promise<void> {
+      this.events = events
+      await fake.starting
+    }
+    stop(): Promise<void> {
+      this.stopped = true
+      return Promise.resolve()
+    }
+    send(input: DeviceInput): void {
+      this.sent.push(input)
+    }
+    requestKeyframe(): void {}
+    screenshot(): Promise<Uint8Array> {
+      return Promise.resolve(new Uint8Array([1]))
+    }
+  },
+}))
+
+vi.mock('./ios-device', () => ({
+  IosDeviceDriver: class {
+    target: string
+    events: DriverEvents | null = null
+    sent: DeviceInput[] = []
+    stopped = false
+    constructor(target: string) {
+      this.target = target
       fake.drivers.push(this)
     }
     async start(events: DriverEvents): Promise<void> {
@@ -671,6 +706,36 @@ describe('device streams', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('stops the driver and broadcasts an error when starting a stream fails', async () => {
+    const devices = manager()
+    await devices.open(EMULATOR.id, 's1')
+    let failStart!: (error: Error) => void
+    fake.starting = new Promise<void>((_resolve, reject) => (failStart = reject))
+
+    const watching = devices.watch('p1', EMULATOR.id, 's1')
+    for (let i = 0; i < 50 && fake.drivers.length === 0; i++) {
+      await Promise.resolve()
+    }
+    expect(fake.drivers).toHaveLength(1)
+    failStart(new DriverError('connect', 'connect failed'))
+
+    await expect(watching).rejects.toMatchObject({
+      code: 'unavailable',
+      data: { reason: 'connect' },
+    })
+    expect(fake.drivers[0]!.stopped).toBe(true)
+    expect(
+      events.some(
+        (sent) =>
+          sent.port === 'p1' &&
+          sent.event.type === 'device.stream' &&
+          sent.event.deviceId === EMULATOR.id &&
+          sent.event.state === 'error' &&
+          sent.event.error === 'connect failed',
+      ),
+    ).toBe(true)
   })
 })
 
@@ -1571,7 +1636,17 @@ describe('device list polling with remote capabilities', () => {
 })
 
 describe('DeviceManager per-provider failure backoff and log deduplication (#6523)', () => {
+  // Step one 5s interval at a time and drain the full async chain of runList() -> refresh() ->
+  // finally { this.listing = null } before the next tick or assertion inspects call counts/logs.
+  const advancePollTicks = async (ticks = 1): Promise<void> => {
+    for (let i = 0; i < ticks; i++) {
+      await vi.advanceTimersByTimeAsync(5_000)
+      for (let j = 0; j < 16; j++) await Promise.resolve()
+    }
+  }
+
   afterEach(() => {
+    vi.clearAllTimers()
     vi.useRealTimers()
   })
 
@@ -1592,33 +1667,33 @@ describe('DeviceManager per-provider failure backoff and log deduplication (#652
     devices.setPolling(true)
 
     // Tick 1 at t=5s: simulators fails (failure #1 -> 10s backoff, nextAttemptAt = 15s), logs once.
-    await vi.advanceTimersByTimeAsync(5_000)
+    await advancePollTicks(1)
     expect(fake.listCalls).toBe(1)
     expect(fake.androidCalls).toBe(1)
     expect(fake.physicalIosCalls).toBe(1)
     expect(logs).toEqual(['Cannot list simulators: Error: CoreSimulatorService unavailable'])
 
     // Tick 2 at t=10s: simulators is skipped due to backoff, while android & physicalIos keep polling.
-    await vi.advanceTimersByTimeAsync(5_000)
+    await advancePollTicks(1)
     expect(fake.listCalls).toBe(1)
     expect(fake.androidCalls).toBe(2)
     expect(fake.physicalIosCalls).toBe(2)
     expect(logs).toHaveLength(1)
 
     // Tick 3 at t=15s: simulators retries (failure #2 -> 20s backoff, nextAttemptAt = 35s), identical error deduplicated.
-    await vi.advanceTimersByTimeAsync(5_000)
+    await advancePollTicks(1)
     expect(fake.listCalls).toBe(2)
     expect(fake.androidCalls).toBe(3)
     expect(logs).toHaveLength(1)
 
     // Ticks at t=20s, 25s, 30s: simulators remains backed off.
-    await vi.advanceTimersByTimeAsync(15_000)
+    await advancePollTicks(3)
     expect(fake.listCalls).toBe(2)
     expect(fake.androidCalls).toBe(6)
 
     // Tick at t=35s: simulators retries with a DIFFERENT error -> logged once, failure #3 -> 40s backoff (nextAttemptAt = 75s).
     fake.simulatorsError = new Error('Xcode license agreement required')
-    await vi.advanceTimersByTimeAsync(5_000)
+    await advancePollTicks(1)
     expect(fake.listCalls).toBe(3)
     expect(logs).toEqual([
       'Cannot list simulators: Error: CoreSimulatorService unavailable',
@@ -1627,17 +1702,17 @@ describe('DeviceManager per-provider failure backoff and log deduplication (#652
 
     // Recovery at t=75s: simulators succeeds -> logs recovery and resets backoff to normal 5s polling.
     fake.simulatorsError = null
-    await vi.advanceTimersByTimeAsync(40_000)
+    await advancePollTicks(8)
     expect(fake.listCalls).toBe(4)
     expect(logs.at(-1)).toBe('Listed simulators again after 3 failures')
 
     // Next 5s tick polls simulators normally again.
-    await vi.advanceTimersByTimeAsync(5_000)
+    await advancePollTicks(1)
     expect(fake.listCalls).toBe(5)
 
     // A later failure after recovery logs once again (dedup state was reset).
     fake.simulatorsError = new Error('Xcode license agreement required')
-    await vi.advanceTimersByTimeAsync(5_000)
+    await advancePollTicks(1)
     expect(fake.listCalls).toBe(6)
     expect(logs.at(-1)).toBe('Cannot list simulators: Error: Xcode license agreement required')
   })
@@ -1659,7 +1734,7 @@ describe('DeviceManager per-provider failure backoff and log deduplication (#652
     devices.setPolling(true)
 
     // First poll fails -> enters 10s backoff.
-    await vi.advanceTimersByTimeAsync(5_000)
+    await advancePollTicks(1)
     expect(fake.listCalls).toBe(1)
 
     // Service recovers and user triggers explicit list() before backoff expires.
@@ -1670,8 +1745,259 @@ describe('DeviceManager per-provider failure backoff and log deduplication (#652
     expect(logs.at(-1)).toBe('Listed simulators again after 1 failure')
 
     // Subsequent 5s poll runs without backoff.
-    await vi.advanceTimersByTimeAsync(5_000)
+    await advancePollTicks(1)
     expect(fake.listCalls).toBe(3)
+  })
+})
+
+describe('DeviceManager provider failure state preservation (#7609)', () => {
+  const IPHONE: FoundDevice = {
+    id: 'ios:00008150-000125C03AE2401C',
+    platform: 'ios',
+    kind: 'physical',
+    name: 'My iPhone',
+    osVersion: '26.3.1',
+    model: 'iPhone Air',
+    state: 'connected',
+    connection: 'usb',
+    problems: [],
+    target: '00008150-000125C03AE2401C',
+  }
+
+  const advancePollTicks = async (ticks = 1): Promise<void> => {
+    for (let i = 0; i < ticks; i++) {
+      await vi.advanceTimersByTimeAsync(5_000)
+      for (let j = 0; j < 16; j++) await Promise.resolve()
+    }
+  }
+
+  afterEach(() => {
+    vi.clearAllTimers()
+    vi.useRealTimers()
+  })
+
+  it('preserves cached devices, active streams, host-booted state and verified iOS runner across transient failures and backoff windows', async () => {
+    vi.useFakeTimers()
+    fake.devices.push({ ...IPHONE })
+    let findTeamCalls = 0
+    let probeCalls = 0
+    const devices = new DeviceManager({
+      platform: 'darwin',
+      dataDir: null,
+      env: async () => ({}),
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      findIosSigningTeam: async () => {
+        findTeamCalls += 1
+        return 'TEAM123456'
+      },
+      probeIosRunner: async () => {
+        probeCalls += 1
+        return { ok: true }
+      },
+      log: () => undefined,
+    })
+    managers.push(devices)
+
+    // Discover devices, boot a simulator, open & stream both physical iOS and Android devices.
+    await devices.open(SIMULATOR.id, 's1')
+    await devices.open(IPHONE.id, 's1')
+    await devices.open(EMULATOR.id, 's1')
+    await devices.watch('p1', IPHONE.id, 's1')
+    await devices.watch('p1', EMULATOR.id, 's1')
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+
+    const iphoneDriver = fake.drivers.find((driver) => driver.target === IPHONE.target)!
+    const androidDriver = fake.drivers.find((driver) => driver.target === EMULATOR.target)!
+    expect(iphoneDriver.stopped).toBe(false)
+    expect(androidDriver.stopped).toBe(false)
+    expect(probeCalls).toBe(1)
+    expect(devices.info(IPHONE.id)?.problems).toEqual([])
+    expect(devices.info(SIMULATOR.id)?.bootedByHost).toBe(true)
+
+    const baselineListCalls = fake.listCalls
+    const baselinePhysicalCalls = fake.physicalIosCalls
+    const baselineAndroidCalls = fake.androidCalls
+    const baselineTeamCalls = findTeamCalls
+    const baselineEvents = events.length
+
+    fake.simulatorsError = new Error('simctl timed out')
+    fake.physicalIosError = new Error('devicectl timed out')
+    fake.androidError = new Error('adb timed out')
+    devices.setPolling(true)
+
+    // Tick 1 (t=5s): transient failure enters 10s backoff without clearing devices, streams, or runner state.
+    await advancePollTicks(1)
+    expect(fake.listCalls).toBe(baselineListCalls + 1)
+    expect(fake.physicalIosCalls).toBe(baselinePhysicalCalls + 1)
+    expect(fake.androidCalls).toBe(baselineAndroidCalls + 1)
+    expect(findTeamCalls).toBe(baselineTeamCalls)
+    expect(devices.info(SIMULATOR.id)).toMatchObject({ state: 'booted', bootedByHost: true })
+    expect(devices.info(USERS_SIMULATOR.id)).not.toBeNull()
+    expect(devices.info(IPHONE.id)).toMatchObject({ state: 'connected', problems: [] })
+    expect(devices.info(EMULATOR.id)).toMatchObject({ state: 'booted' })
+    expect(devices.info(AVD.id)).not.toBeNull()
+    expect(iphoneDriver.stopped).toBe(false)
+    expect(androidDriver.stopped).toBe(false)
+    expect(events.slice(baselineEvents)).toEqual([])
+
+    // Tick 2 (t=10s): active backoff skips providers while continuing to preserve cached state.
+    await advancePollTicks(1)
+    expect(fake.listCalls).toBe(baselineListCalls + 1)
+    expect(fake.physicalIosCalls).toBe(baselinePhysicalCalls + 1)
+    expect(fake.androidCalls).toBe(baselineAndroidCalls + 1)
+    expect(findTeamCalls).toBe(baselineTeamCalls)
+    expect(devices.info(SIMULATOR.id)).toMatchObject({ state: 'booted', bootedByHost: true })
+    expect(devices.info(IPHONE.id)).toMatchObject({ state: 'connected', problems: [] })
+    expect(devices.info(EMULATOR.id)).toMatchObject({ state: 'booted' })
+    expect(iphoneDriver.stopped).toBe(false)
+    expect(androidDriver.stopped).toBe(false)
+    expect(events.slice(baselineEvents)).toEqual([])
+
+    // Explicit list() during outage still preserves cached devices, streams and runner state on failure.
+    const explicitDuringOutage = await devices.list()
+    expect(fake.listCalls).toBe(baselineListCalls + 2)
+    expect(fake.physicalIosCalls).toBe(baselinePhysicalCalls + 2)
+    expect(fake.androidCalls).toBe(baselineAndroidCalls + 2)
+    expect(explicitDuringOutage.map((device) => device.id)).toEqual(
+      expect.arrayContaining([SIMULATOR.id, USERS_SIMULATOR.id, IPHONE.id, EMULATOR.id, AVD.id]),
+    )
+    expect(iphoneDriver.stopped).toBe(false)
+    expect(androidDriver.stopped).toBe(false)
+    expect(devices.info(IPHONE.id)?.problems).toEqual([])
+
+    // Recovery: providers succeed again without interrupting streams or re-probing verified runner.
+    fake.simulatorsError = null
+    fake.physicalIosError = null
+    fake.androidError = null
+    await devices.list()
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+    expect(iphoneDriver.stopped).toBe(false)
+    expect(androidDriver.stopped).toBe(false)
+    expect(devices.info(IPHONE.id)?.problems).toEqual([])
+    expect(probeCalls).toBe(1)
+  })
+
+  it('does not abort an in-flight physical iOS runner probe during devicectl failure or backoff', async () => {
+    vi.useFakeTimers()
+    fake.devices.push({ ...IPHONE })
+    let probeSignal: AbortSignal | null = null
+    let resolveProbe!: (result: { ok: true }) => void
+    const devices = new DeviceManager({
+      platform: 'darwin',
+      dataDir: null,
+      env: async () => ({}),
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      findIosSigningTeam: async () => 'TEAM123456',
+      probeIosRunner: (_device, signal) => {
+        probeSignal = signal
+        return new Promise((resolve) => {
+          resolveProbe = resolve
+        })
+      },
+      log: () => undefined,
+    })
+    managers.push(devices)
+
+    await devices.open(IPHONE.id, 's1')
+    expect(probeSignal).not.toBeNull()
+    expect(probeSignal!.aborted).toBe(false)
+
+    fake.physicalIosError = new Error('devicectl busy')
+    devices.setPolling(true)
+
+    // Failure tick + backoff tick must leave the in-flight probe untouched.
+    await advancePollTicks(2)
+    expect(probeSignal!.aborted).toBe(false)
+    expect(devices.info(IPHONE.id)).not.toBeNull()
+
+    resolveProbe({ ok: true })
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+    expect(devices.info(IPHONE.id)?.problems).toEqual([])
+
+    // Subsequent retry failure and backoff ticks preserve the newly verified runner state.
+    await advancePollTicks(2)
+    expect(devices.info(IPHONE.id)?.problems).toEqual([])
+  })
+
+  it('distinguishes genuine empty provider results from transient failure and isolates partial failures', async () => {
+    vi.useFakeTimers()
+    fake.devices.push({ ...IPHONE })
+    let probeCalls = 0
+    const devices = new DeviceManager({
+      platform: 'darwin',
+      dataDir: null,
+      env: async () => ({}),
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      findIosSigningTeam: async () => 'TEAM123456',
+      probeIosRunner: async () => {
+        probeCalls += 1
+        return { ok: true }
+      },
+      log: () => undefined,
+    })
+    managers.push(devices)
+
+    await devices.open(IPHONE.id, 's1')
+    await devices.open(EMULATOR.id, 's1')
+    await devices.watch('p1', IPHONE.id, 's1')
+    await devices.watch('p1', EMULATOR.id, 's1')
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+
+    const iphoneDriver = fake.drivers.find((driver) => driver.target === IPHONE.target)!
+    const androidDriver = fake.drivers.find((driver) => driver.target === EMULATOR.target)!
+    expect(probeCalls).toBe(1)
+
+    // Partial failure: physicalIos fails while simulators & android genuinely return empty lists.
+    fake.physicalIosError = new Error('devicectl timed out')
+    fake.devices = fake.devices.filter((device) => device.id === IPHONE.id)
+    devices.setPolling(true)
+
+    await advancePollTicks(1)
+    // Healthy providers' genuine empty results remove devices and stop Android's live stream.
+    expect(devices.info(SIMULATOR.id)).toBeNull()
+    expect(devices.info(USERS_SIMULATOR.id)).toBeNull()
+    expect(devices.info(EMULATOR.id)).toBeNull()
+    expect(devices.info(AVD.id)).toBeNull()
+    expect(androidDriver.stopped).toBe(true)
+    expect(
+      events.some(
+        (sent) =>
+          sent.port === 'p1' &&
+          sent.event.type === 'device.stream' &&
+          sent.event.deviceId === EMULATOR.id &&
+          sent.event.state === 'stopped',
+      ),
+    ).toBe(true)
+    // Failing physicalIos provider preserves iPhone, its stream, and its verified runner state.
+    expect(devices.info(IPHONE.id)).toMatchObject({ state: 'connected', problems: [] })
+    expect(iphoneDriver.stopped).toBe(false)
+
+    // Genuine empty result after physicalIos recovers unplugs iPhone, stops stream, and resets runner state.
+    fake.physicalIosError = null
+    fake.devices = []
+    await devices.list()
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+    expect(devices.info(IPHONE.id)).toBeNull()
+    expect(iphoneDriver.stopped).toBe(true)
+    expect(
+      events.some(
+        (sent) =>
+          sent.port === 'p1' &&
+          sent.event.type === 'device.stream' &&
+          sent.event.deviceId === IPHONE.id &&
+          sent.event.state === 'stopped',
+      ),
+    ).toBe(true)
+
+    // Reconnecting iPhone triggers a fresh runner verification probe since runner state was legitimately cleared.
+    fake.devices.push({ ...IPHONE })
+    await devices.list()
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+    expect(devices.info(IPHONE.id)?.problems).toEqual([])
+    expect(probeCalls).toBe(2)
   })
 })
 

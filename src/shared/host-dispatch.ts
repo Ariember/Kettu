@@ -1,18 +1,28 @@
 // Cross-session and cross-host dispatch types: bridge calls between the agent host and main,
 // remote targets and catalogs, remote session reads and manual delegation parameters.
 
-import type { SessionAttention, SessionSummary } from './agent-host'
-import type { AgentId, HarnessId } from './agents'
-import type { BotWorkVisibility } from './bots'
+import type {
+  AgentStatus,
+  Project,
+  RunningWork,
+  SessionAttention,
+  SessionSummary,
+  StillRunning,
+} from './agent-host'
+import { supportsModelProviders } from './agent-providers'
+import { harnessOf, type AgentId, type HarnessId } from './agents'
+import type { BotGrantLevel, BotWorkVisibility } from './bots'
+import type { PermissionScope } from './routines'
 import type {
   ComputerScreenToolName,
   ComputerToolName,
   RemoteComputerCaller,
   RemoteComputerControlAction,
 } from './computer-use'
+import { WORKTREE_DEFAULT_REPO_LIMIT, type ProjectWorktreeSettings } from './git'
 import type { Platform } from './platform'
 import type { PortErrorCode } from './port-rpc'
-import type { WorkflowPermissionMode } from './permission-modes'
+import type { ModeRank, WorkflowPermissionMode } from './permission-modes'
 import type { FromSession, SessionStatus, UserContent } from './thread'
 
 /** The session on another host that started this one, so the target allows no further hop. */
@@ -22,10 +32,367 @@ export interface RemoteStarterRef {
   sessionId: string
 }
 
-/** A project in the cross-host target list. */
+/**
+ * Default worktree repository selection hint for a multi-repo target project:
+ * - `'all'`: all discovered repositories are selected by default (`<= 8` repos or configured `'all'`).
+ * - `'explicit_required'`: `> 8` repos without a configured default (or empty configured default);
+ *   callers creating a worktree must pass `repositories` explicitly to `start_session`.
+ * - `string[]`: project-configured default repositories (formatted relative to project root, or full
+ *   when outside the project root).
+ */
+export type HostTargetDefaultWorktreeRepos = 'all' | 'explicit_required' | string[]
+
+/** A project in the cross-host or Bot target list. */
 export interface HostTargetProject {
   path: string
   name: string
+  /** True when the project contains multiple Git repositories (omitted for single-repo/non-Git projects). */
+  multiRepo?: true
+  /** Relative (or full, if outside project root) Git repository paths discovered in a multi-repo project. */
+  repositories?: string[]
+  /** Default worktree repository hint for multi-repo projects. */
+  defaultWorktreeRepositories?: HostTargetDefaultWorktreeRepos
+}
+
+function stripWinExtendedPrefix(value: string): string {
+  if (value.startsWith('\\\\?\\UNC\\')) return `\\\\${value.slice(8)}`
+  if (value.startsWith('\\\\?\\')) return value.slice(4)
+  return value
+}
+
+function normalizePathSegments(
+  rawSegments: readonly string[],
+  allowLeadingParent: boolean,
+): string[] {
+  const out: string[] = []
+  for (const part of rawSegments) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') {
+        out.pop()
+      } else if (allowLeadingParent) {
+        out.push('..')
+      }
+      continue
+    }
+    out.push(part)
+  }
+  return out
+}
+
+interface ParsedTargetPath {
+  root: string
+  segments: string[]
+  absolute: boolean
+  unc: boolean
+}
+
+function parseTargetPath(rawPath: string, platform: Platform): ParsedTargetPath {
+  const trimmed = rawPath.trim()
+  if (platform === 'win32') {
+    const cleaned = stripWinExtendedPrefix(trimmed).replace(/\//g, '\\')
+    const uncMatch = cleaned.match(/^\\\\([^\\]+)\\([^\\]+)(?:\\(.*))?$/)
+    if (uncMatch) {
+      return {
+        root: `\\\\${uncMatch[1]!}\\${uncMatch[2]!}`,
+        segments: uncMatch[3] ? normalizePathSegments(uncMatch[3].split('\\'), false) : [],
+        absolute: true,
+        unc: true,
+      }
+    }
+    const driveMatch = cleaned.match(/^([A-Za-z]:)(?:\\(.*))?$/)
+    if (driveMatch) {
+      return {
+        root: `${driveMatch[1]!}\\`,
+        segments:
+          driveMatch[2] !== undefined
+            ? normalizePathSegments(driveMatch[2].split('\\'), false)
+            : [],
+        absolute: true,
+        unc: false,
+      }
+    }
+    if (cleaned.startsWith('\\')) {
+      return {
+        root: '\\',
+        segments: normalizePathSegments(cleaned.slice(1).split('\\'), false),
+        absolute: true,
+        unc: false,
+      }
+    }
+    return {
+      root: '',
+      segments: normalizePathSegments(cleaned.split('\\'), true),
+      absolute: false,
+      unc: false,
+    }
+  }
+  if (trimmed.startsWith('/')) {
+    return {
+      root: '/',
+      segments: normalizePathSegments(trimmed.slice(1).split('/'), false),
+      absolute: true,
+      unc: false,
+    }
+  }
+  return {
+    root: '',
+    segments: normalizePathSegments(trimmed.split('/'), true),
+    absolute: false,
+    unc: false,
+  }
+}
+
+function targetPathKey(rawPath: string, platform: Platform): string {
+  const parsed = parseTargetPath(rawPath, platform)
+  if (platform === 'win32') {
+    const joined = parsed.unc
+      ? parsed.segments.length > 0
+        ? `${parsed.root}\\${parsed.segments.join('\\')}`
+        : parsed.root
+      : `${parsed.root}${parsed.segments.join('\\')}`
+    return joined.toLowerCase()
+  }
+  return `${parsed.root}${parsed.segments.join('/')}`
+}
+
+function joinRelativeTargetPath(projectRoot: string, rawEntry: string, platform: Platform): string {
+  const parsed = parseTargetPath(rawEntry, platform)
+  if (parsed.absolute) return rawEntry.trim()
+  const sep = platform === 'win32' ? '\\' : '/'
+  const cleanRoot = projectRoot.trim().replace(/[\\/]+$/, '')
+  const rel = parsed.segments.join(sep)
+  if (!rel) return cleanRoot || projectRoot.trim()
+  return `${cleanRoot}${sep}${rel}`
+}
+
+/**
+ * Formats a Git repository path relative to `projectRoot` for `list_targets` output and
+ * `start_session(repositories: ...)` arguments: `.` for the root itself, forward-slash relative
+ * paths for nested repositories, or the original full path for repositories outside `projectRoot`.
+ */
+export function formatTargetRepoLabel(
+  repoPath: string,
+  projectRoot: string,
+  platform: Platform,
+): string {
+  const trimmedRepo = repoPath.trim()
+  const repo = parseTargetPath(trimmedRepo, platform)
+  if (!repo.absolute) {
+    return repo.segments.length === 0 ? '.' : repo.segments.join('/')
+  }
+  const root = parseTargetPath(projectRoot, platform)
+  if (!root.absolute) return trimmedRepo
+  const fold = (value: string): string => (platform === 'win32' ? value.toLowerCase() : value)
+  if (fold(repo.root) !== fold(root.root)) return trimmedRepo
+  if (repo.segments.length < root.segments.length) return trimmedRepo
+  for (let i = 0; i < root.segments.length; i++) {
+    if (fold(repo.segments[i]!) !== fold(root.segments[i]!)) return trimmedRepo
+  }
+  const rel = repo.segments.slice(root.segments.length)
+  return rel.length === 0 ? '.' : rel.join('/')
+}
+
+function uniqueGitRepositories(
+  project: Pick<Project, 'repositories'>,
+  platform: Platform,
+): { path: string; key: string }[] {
+  const out: { path: string; key: string }[] = []
+  const seen = new Set<string>()
+  for (const repo of project.repositories ?? []) {
+    if (!repo.git || repo.missing) continue
+    const key = targetPathKey(repo.path, platform)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    out.push({ path: repo.path, key })
+  }
+  return out
+}
+
+/**
+ * Builds a `HostTargetProject` from a host `Project`, attaching multi-repo metadata and default
+ * worktree repository hints only when the project contains more than one non-missing Git repo.
+ */
+export function toHostTargetProject(
+  project: Pick<Project, 'path' | 'name' | 'repositories' | 'worktreeRepositories'>,
+  platform: Platform,
+  worktreeRepositoriesOverride?: 'all' | readonly string[],
+): HostTargetProject {
+  const gitRepos = uniqueGitRepositories(project, platform)
+  if (gitRepos.length <= 1) {
+    return { path: project.path, name: project.name }
+  }
+  const labelByKey = new Map<string, string>()
+  const labelSet = new Set<string>()
+  for (const repo of gitRepos) {
+    const label = formatTargetRepoLabel(repo.path, project.path, platform)
+    labelByKey.set(repo.key, label)
+    labelSet.add(label)
+  }
+  const repositories = [...labelSet].sort((a, b) => a.localeCompare(b))
+  const setting =
+    worktreeRepositoriesOverride !== undefined
+      ? worktreeRepositoriesOverride
+      : project.worktreeRepositories
+
+  let defaultWorktreeRepositories: HostTargetDefaultWorktreeRepos
+  if (setting === 'all') {
+    defaultWorktreeRepositories = 'all'
+  } else if (Array.isArray(setting)) {
+    const matched = new Set<string>()
+    for (const raw of setting) {
+      if (typeof raw !== 'string' || raw.trim() === '') continue
+      const resolved = joinRelativeTargetPath(project.path, raw, platform)
+      const label = labelByKey.get(targetPathKey(resolved, platform))
+      if (label !== undefined) matched.add(label)
+    }
+    const configured = [...matched].sort((a, b) => a.localeCompare(b))
+    defaultWorktreeRepositories = configured.length > 0 ? configured : 'explicit_required'
+  } else {
+    defaultWorktreeRepositories =
+      repositories.length <= WORKTREE_DEFAULT_REPO_LIMIT ? 'all' : 'explicit_required'
+  }
+
+  return {
+    path: project.path,
+    name: project.name,
+    multiRepo: true,
+    repositories,
+    defaultWorktreeRepositories,
+  }
+}
+
+/**
+ * Whether a remote project needs a fallback `projects.worktreeSettings` probe to distinguish an
+ * older host's configured default worktree repositories from an unconfigured `> 8` repo project.
+ */
+export function needsRemoteWorktreeSettingsProbe(
+  project: Pick<Project, 'repositories' | 'worktreeRepositories'>,
+  platform: Platform,
+): boolean {
+  if (project.worktreeRepositories !== undefined) return false
+  return uniqueGitRepositories(project, platform).length > WORKTREE_DEFAULT_REPO_LIMIT
+}
+
+/**
+ * Maps remote `Project[]` into `HostTargetProject[]`, probing `projects.worktreeSettings` only for
+ * projects with `> 8` Git repos whose `worktreeRepositories` field was not returned by `projects.list`
+ * (e.g. older remote hosts). Strictly bounded by `timeoutMs` and never throws.
+ */
+export async function resolveRemoteHostTargetProjects(params: {
+  hostId: string
+  platform: Platform
+  projects: readonly Project[]
+  callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
+  timeoutMs: number
+}): Promise<HostTargetProject[]> {
+  const { hostId, platform, projects, callHost, timeoutMs } = params
+  const probeTargets = projects.filter((project) =>
+    needsRemoteWorktreeSettingsProbe(project, platform),
+  )
+  if (probeTargets.length === 0 || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return projects.map((project) => toHostTargetProject(project, platform))
+  }
+
+  const overrides = new Map<string, 'all' | readonly string[]>()
+  await new Promise<void>((resolve) => {
+    let remaining = probeTargets.length
+    let done = false
+    const finish = (): void => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(finish, timeoutMs)
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      ;(timer as { unref: () => void }).unref()
+    }
+
+    for (const project of probeTargets) {
+      const key = targetPathKey(project.path, platform)
+      let req: Promise<unknown>
+      try {
+        req = Promise.resolve(callHost(hostId, 'projects.worktreeSettings', { path: project.path }))
+      } catch {
+        req = Promise.reject(new Error('probe_failed'))
+      }
+      req.then(
+        (value) => {
+          if (!done && value && typeof value === 'object') {
+            const repos = (value as Partial<ProjectWorktreeSettings>).repositories
+            if (repos === 'all' || Array.isArray(repos)) {
+              overrides.set(key, repos)
+            }
+          }
+          remaining -= 1
+          if (remaining === 0) finish()
+        },
+        () => {
+          remaining -= 1
+          if (remaining === 0) finish()
+        },
+      )
+    }
+  })
+
+  return projects.map((project) =>
+    toHostTargetProject(project, platform, overrides.get(targetPathKey(project.path, platform))),
+  )
+}
+
+/** Optional Model API provider state overriding `AgentStatus` flags when resolving readiness. */
+export interface AgentToolProviderReadiness {
+  officialDisabled?: boolean
+  hasUsableProvider?: boolean
+}
+
+/**
+ * Resolves whether an agent can be started by session tools, Bots, or cross-host dispatch.
+ * Returns null for unregistered, disabled, or hidden agents; aligns Model API readiness with
+ * normal new sessions so agents with a usable bound custom provider are ready without official
+ * sign-in while agents with no usable source stay `needs_sign_in`.
+ */
+export function resolveToolAgentStatus(
+  status: Pick<
+    AgentStatus,
+    | 'id'
+    | 'registered'
+    | 'disabled'
+    | 'hidden'
+    | 'state'
+    | 'uninstalled'
+    | 'package'
+    | 'cli'
+    | 'signIn'
+    | 'officialDisabled'
+    | 'hasUsableProvider'
+  > & { harnessId?: HarnessId },
+  providerState?: AgentToolProviderReadiness,
+): HostTargetAgent['status'] | null {
+  if (status.registered === false || status.disabled || status.hidden) return null
+  switch (status.state) {
+    case 'not-installed':
+    case 'node-missing':
+    case 'node-outdated':
+      return 'not_installed'
+    case 'installing':
+      return 'installing'
+    case 'failed':
+      return 'failed'
+  }
+  if (status.uninstalled || (status.package && !status.package.installed && !status.cli)) {
+    return 'not_installed'
+  }
+  const harnessId = status.harnessId ?? harnessOf(status.id)
+  const providerCapable = supportsModelProviders(harnessId)
+  const officialDisabled =
+    providerCapable && (providerState?.officialDisabled ?? status.officialDisabled === true)
+  const hasUsableProvider =
+    providerCapable && (providerState?.hasUsableProvider ?? status.hasUsableProvider === true)
+  if (hasUsableProvider) return 'ready'
+  if (officialDisabled) return 'needs_sign_in'
+  return status.signIn === 'required' ? 'needs_sign_in' : 'ready'
 }
 
 /** An agent in the cross-host target list. */
@@ -72,6 +439,8 @@ export interface RemoteAgentCatalogEntry {
   modes?: { id: string; name: string; description: string }[]
   models: { id: string; name: string; efforts: string[] | null }[] | null
   efforts: string[] | null
+  /** Underlying config option id for `thought_level` (e.g. `effort` or `reasoning_effort`). */
+  effortOptionId?: string
   /** Optional speed tiers offered by this agent (e.g. Codex fast-mode or proxy service_tier). */
   serviceTiers?: { id: string; name: string; description?: string }[] | null
   /** Underlying config option id for `serviceTiers` (`service_tier` or `fast-mode`). */
@@ -102,16 +471,114 @@ export interface RemoteToolOption {
   name: string
 }
 
+/** Effective Bot work permission ceiling enforced on a session alongside its native harness mode. */
+export interface RemoteSessionPermission {
+  level: BotGrantLevel
+  scopeLevel: PermissionScope['level']
+  requestedMode?: string | null
+}
+
 /** One session's details and full latest reply, from `sessions.toolInspect`. */
 export interface RemoteSessionInspect {
   summary: SessionSummary
   lastReply: string | null
   mode: RemoteToolOption | null
+  /** Effective Bot work permission ceiling when enforced by Kettu; omitted/null otherwise. */
+  permission?: RemoteSessionPermission | null
   choices: {
     model: RemoteToolOption | null
     effort: RemoteToolOption | null
   }
   held: boolean
+  /** Live pending user requests and active background work for this session and its descendants. */
+  runningWork?: RunningWork[]
+}
+
+/**
+ * Count-only summary of pending user requests and active background work attached to a child
+ * session when its turn ends. Carries no untrusted titles, commands, or agent prose so it can be
+ * included safely in parent completion reports.
+ */
+export interface ReportPendingWork {
+  waitingRequests: number
+  descendantTurns?: number
+  commands?: number
+  tasks?: number
+  subagents?: number
+  monitors?: number
+  scheduled?: number
+  unnamed?: boolean
+}
+
+/**
+ * Aggregates live `RunningWork` entries (or fallback `SessionSummary` metadata) into a count-only
+ * `ReportPendingWork` snapshot for parent turn-end reports. Returns null when nothing remains.
+ */
+export function summarizeReportPendingWork(
+  targetId: string,
+  work?: readonly RunningWork[],
+  fallback?: { waitingRequests?: number; stillRunning?: StillRunning | null },
+): ReportPendingWork | null {
+  let waitingRequests = 0
+  let descendantTurns = 0
+  let commands = 0
+  let tasks = 0
+  let subagents = 0
+  let monitors = 0
+  let scheduled = 0
+  let unnamed = false
+
+  if (work !== undefined) {
+    let ownWaiting = 0
+    for (const item of work) {
+      const own = item.sessionId === targetId
+      if (!own && item.turn) descendantTurns++
+      if (item.waiting > 0) {
+        waitingRequests += item.waiting
+        if (own) ownWaiting += item.waiting
+      }
+      commands += item.commands.length
+      tasks += item.tasks.length
+      subagents += item.subagents.length
+      scheduled += item.scheduled
+      if (item.unnamed) unnamed = true
+    }
+    const extraOwnWaiting = Math.max(0, (fallback?.waitingRequests ?? 0) - ownWaiting)
+    waitingRequests += extraOwnWaiting
+  } else {
+    waitingRequests = Math.max(0, fallback?.waitingRequests ?? 0)
+    const still = fallback?.stillRunning
+    if (still) {
+      commands += still.commands
+      subagents += still.subagents
+      monitors += still.monitors ?? 0
+      scheduled += still.scheduled ?? 0
+      if (still.unnamed) unnamed = true
+    }
+  }
+
+  if (
+    waitingRequests === 0 &&
+    descendantTurns === 0 &&
+    commands === 0 &&
+    tasks === 0 &&
+    subagents === 0 &&
+    monitors === 0 &&
+    scheduled === 0 &&
+    !unnamed
+  ) {
+    return null
+  }
+  return {
+    waitingRequests,
+    ...(descendantTurns > 0 ? { descendantTurns } : {}),
+    ...(commands > 0 ? { commands } : {}),
+    ...(tasks > 0 ? { tasks } : {}),
+    ...(subagents > 0 ? { subagents } : {}),
+    ...(monitors > 0 ? { monitors } : {}),
+    ...(scheduled > 0 ? { scheduled } : {}),
+    ...(unnamed ? { unnamed: true } : {}),
+  }
 }
 
 /** One formatted turn of history, from `sessions.toolHistory`. */
@@ -150,10 +617,23 @@ export interface RemoteToolUnarchiveResult {
   unarchived: boolean
 }
 
+/** Result of `sessions.toolSwitchAgent`: updated session state after an in-place agent/model switch. */
+export interface RemoteToolSwitchAgentResult {
+  summary: SessionSummary
+  previousAgentId: AgentId
+  switched: boolean
+  mode: RemoteToolOption | null
+  choices: {
+    model: RemoteToolOption | null
+    effort: RemoteToolOption | null
+  }
+  delivery?: RemoteToolDelivery
+}
+
 /** Parameters of `sessions.dispatchRemote`, manual cross-host delegation run on the host. */
 export interface RemoteDispatchParams {
   originSessionId: string
-  /** Null for the local host: another local project, or back from a remote origin session. */
+  /** Null for this host itself (another local project); remote callers targeting another computer must pass its paired host id. */
   targetHostId: string | null
   targetHostName?: string
   targetHostPlatform?: Platform
@@ -194,6 +674,10 @@ export interface HostBridgeCreateSessionParams {
   remoteStartedBy?: RemoteStarterRef
   /** Optional cross-harness permission mode propagated to the remote session. */
   permissionMode?: WorkflowPermissionMode | null
+  /** Optional relative file/folder allowlist constraining auto-approved edits on the remote session. */
+  allowedPaths?: string[]
+  /** Optional authorized grant roots that must contain the resolved `projectPath` via realpath. */
+  authorizedRoots?: string[]
 }
 
 /** A cross-host bridge call from the agent host to main or the daemon. */
@@ -225,6 +709,20 @@ export type HostBridgeCall =
       visibility: BotWorkVisibility
     }
   | { kind: 'mark_session_read'; hostId: string; sessionId: string }
+  | {
+      kind: 'switch_session_agent'
+      hostId: string
+      sessionId: string
+      agentId: AgentId
+      options?: Record<string, string | boolean>
+      mode?: string
+      maxRank?: ModeRank
+      summarize?: boolean
+      text?: string
+      from?: FromSession
+      /** True when a Bot writes a follow-up into one of the user's own sessions (enforces Bot clamping). */
+      botUserSession?: boolean
+    }
   | {
       kind: 'computer_call'
       hostId: string

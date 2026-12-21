@@ -142,6 +142,7 @@
     "localizeUpstreamTitles": {
       "name": "Auto-localize upstream English titles",
       "description": "In non-English interfaces, uses the lightweight model on demand to localize English session titles pushed by agents such as Antigravity, Claude Code, or OpenCode without overriding manual renames.",
+      "descriptionDisabled": "Only applies when \"Generate titles for new sessions\" is on above.",
       "keywords": "title localize translate upstream English session light model Antigravity Claude Code OpenCode"
     },
     "sessionTitleConstraints": {
@@ -233,13 +234,20 @@
       "keywords": "kettu cloud account sign in relay anywhere push notifications web app sharing publish reports local self-hosted offline",
       "signedIn": "Signed in as {{email}}.",
       "signedOut": "Not signed in.",
-      "off": "Off. Nothing goes to Kettu’s servers: devices reach this computer over your own network, and artifacts publish to your own Cloudflare.",
+      "off": "Off. Nothing goes to Kettu’s servers but what you allow below: devices reach this computer over your own network, and artifacts publish to your own Cloudflare.",
       "offTitle": "Turn off Kettu cloud?",
-      "offBody": "Everything on this computer keeps working.",
-      "offSignOut": "You’ll be signed out of {{email}} on this computer.",
+      "offBody": "Everything else keeps working; devices can only reach this computer over Wi-Fi, Tailscale, or SSH.",
+      "offSignOut": "Sign-in {{email}} on this computer",
       "offDevices": "Your devices reach this computer only over your own network: Wi-Fi, Tailscale or SSH.",
       "offSharing": "New artifacts stop publishing to Kettu. Pages you already published stay online until you unpublish them at kettu.sh.",
-      "offConfirm": "Turn off"
+      "offConfirm": "Turn off",
+      "offNewSharing": "Publishing new artifacts to Kettu",
+      "offPublishedStays": "Published pages, which can be unpublished at kettu.sh"
+    },
+    "marketplaceCatalog": {
+      "name": "Marketplace catalog",
+      "description": "Browse and install what’s published on Kettu, with no account. Requests carry no account and no id for this computer. Turn it off and the Marketplace lists only GitHub and the MCP Registry.",
+      "keywords": "marketplace catalog local mode anonymous public read-only browse install workflows themes avatar packs"
     },
     "others": {
       "name": "Other connections",
@@ -264,7 +272,18 @@
         }
       }
     },
+    "webLock": {
+      "name": "Browser lock password",
+      "description": "Require a password to open Kettu in this browser after locking, inactivity, or closing the tab. Stored host records are encrypted locally and only affect this browser.",
+      "keywords": "lock screen password passcode pin privacy security away browser relay"
+    },
+    "webLockTimeout": {
+      "name": "Auto-lock after inactivity",
+      "description": "Automatically disconnect and lock this browser after no activity for the chosen duration.",
+      "keywords": "auto lock idle timeout inactivity security screen lock"
+    },
     "groups": {
+      "security": "Lock screen",
       "input": "Language and input",
       "sessions": "Sessions",
       "thread": "Thread",
@@ -330,8 +349,8 @@
     },
     "autoSwitchAccountOnLimit": {
       "name": "Auto-switch to a same-model backup account on limit",
-      "description": "Off by default. When a plan limit is reached, automatically hands off only to a ready account on the same harness with the same model ID and posts a notice in the thread.",
-      "keywords": "plan limit quota backup account auto switch handoff relay multi-account same model retry"
+      "description": "Off by default. Before sending or when a plan limit is reached, automatically switches only to a ready account on the same harness with the same model ID if the current account is exhausted, disabled, or needs sign-in, and posts a notice in the thread.",
+      "keywords": "plan limit quota backup account auto switch handoff relay multi-account same model retry disabled revoked"
     },
     "autoArchiveFinishedBotWork": {
       "name": "Auto-archive finished Bot work sessions",
@@ -355,7 +374,8 @@
       "more": "More for “{{name}}”",
       "export": "Export…",
       "exported": "Saved {{file}} to {{folder}}",
-      "remove": "Remove…",
+      "remove": "Uninstall…",
+      "removeImmediate": "Uninstall",
       "install": "Install file…",
       "installFolder": "Install folder...",
       "moreThemes": "More themes",
@@ -368,13 +388,13 @@
       "lowContrastNotice": "Some text or controls don’t stand out enough from their background and may be hard to see.",
       "gotIt": "Got it",
       "installFailed": "Couldn’t install {{file}}: {{reason}}.",
-      "replaceTitle": "Replace the theme “{{name}}”?",
-      "replaceDescription": "“{{name}}” takes the place of the installed file.",
+      "replaceTitle": "Replace theme “{{name}}”?",
+      "replaceDescription": "Replaces the installed theme with files from “{{name}}”.",
       "replace": "Replace",
-      "removeTitle": "Remove the theme “{{name}}”?",
-      "removeDescription": "Its installed file is deleted. If you’re using it, Kettu’s theme takes its place.",
-      "removeConfirm": "Remove",
-      "removed": "{{name}} is removed",
+      "removeTitle": "Uninstall theme {{name}}?",
+      "removeDescription": "Installed files will be deleted; if it’s active, Kettu switches back to the default theme.",
+      "removeConfirm": "Uninstall",
+      "removed": "Uninstalled theme {{name}}",
       "loadFailed": "The theme “{{id}}” couldn’t load",
       "loadFailedDescription": "Kettu’s theme shows instead: {{reason}}.",
       "pluginLoadFailed": "The plugin theme \"{{id}}\" from {{plugin}} could not load",
@@ -427,9 +447,19 @@
     },
     "appIcon": {
       "name": "App icon",
-      "description": "Shown in the Dock and inside Kettu.",
+      "description": "Shown in the Dock and inside Kettu. By default the signed .app bundle stays untouched; opt in below to sync Finder and Applications too.",
       "descriptionWindows": "Shown on the taskbar, window and inside Kettu.",
       "descriptionLinux": "Shown on the taskbar, window and inside Kettu.",
+      "syncBundleTitle": "Also sync to Finder and Applications",
+      "syncBundleDescription": "Writes custom icon metadata to Kettu.app so Finder, Applications, and Spotlight show the chosen icon. Breaks strict signature checks (codesign --strict) until reset, reapplies on launch after auto-updates, and resets when turned off or returned to default. System icon caches may take a moment to refresh.",
+      "syncBundleKeywords": "finder applications launchpad spotlight app bundle icon sync",
+      "bundleUnwritableTitle": "Could not write the app bundle icon — Dock only",
+      "bundleUnwritableHint": "Kettu.app is on a read-only volume (such as a mounted disk image) or is not writable by this user. Move Kettu to a writable Applications folder and try again.",
+      "bundleFailedTitle": "Could not update the app bundle icon — Dock only",
+      "bundleFailedHint": "macOS did not accept the app bundle icon update. Try toggling this option again or restarting Kettu.",
+      "legacyDockPinTitle": "Re-pin Kettu to the Dock to keep this icon after quitting",
+      "legacyDockPinHint": "Your current Dock pin was created by an older version before the icon plug-in was added. Right-click Kettu in the Dock, uncheck Options › Keep in Dock, then pin it again.",
+      "recheckDockPin": "Re-check",
       "keywords": "app icon dock taskbar window logo kettu ink paper orange flat sheets origami warm night sage indigo rose",
       "groups": {
         "classic": "Classic",
@@ -610,15 +640,34 @@
       "description": "Keep the Kettu window above other apps. {{shortcut}} toggles it from anywhere.",
       "keywords": "always on top pin float window topmost sticky overlay"
     },
+    "sidebarStyle": {
+      "name": "Sidebar style",
+      "description": "Choose how pages appear in the sidebar.",
+      "keywords": "sidebar style activity bar icon column classic",
+      "classic": {
+        "name": "Classic",
+        "description": "Pages listed at the top of the sidebar"
+      },
+      "activity": {
+        "name": "Activity bar",
+        "description": "Pages as an icon column on the left; sidebar keeps Bots and projects"
+      }
+    },
     "sidebarHover": {
       "name": "Show the sidebar on hover",
       "description": "With the sidebar collapsed, pointing at its button shows it over the page until the pointer leaves.",
+      "descriptionActivity": "With the sidebar collapsed, pointing at its button floats the panel beside the activity bar until the pointer leaves.",
       "keywords": "sidebar collapse expand peek reveal hover"
     },
     "sidebarAutoFollow": {
       "name": "Auto-follow active session",
       "description": "Reveal and scroll to the active session in the sidebar when switching via search, history, or links. Turn off to keep your sidebar scroll and fold state.",
       "keywords": "sidebar auto follow reveal locate active session scroll expand sync"
+    },
+    "sidebarActivityTime": {
+      "name": "Show last activity time on session rows",
+      "description": "Show compact times like 5m or 2h at the end of idle session rows; hidden when a status mark is shown.",
+      "keywords": "sidebar session last activity time relative timestamp compact ago row"
     },
     "closeSidePanelWithLastTab": {
       "name": "Close the side panel with its last tab",
@@ -633,6 +682,10 @@
       "global": "Global top"
     },
     "sidebarPages": {
+      "headingClassic": "Pages in sidebar",
+      "headingActivity": "Pages in Activity bar",
+      "descriptionClassic": "Listed at the top of the sidebar; drag to reorder. Hidden pages still open from Search.",
+      "descriptionActivity": "Shown as icons in the Activity bar; drag to reorder. Hidden pages still open from Search. New session stays at the top.",
       "overview": "Overview",
       "artifacts": "Artifacts",
       "routines": "Routines",
@@ -922,10 +975,12 @@
       }
     },
     "alsoSent": {
-      "description": "Channels plugins add. Which notices each one gets is chosen on its plugin’s page in the Marketplace.",
+      "description": "Channels plugins add. Each channel picks its own notices on its plugin’s page in the Marketplace, independent of the switches above.",
       "keywords": "plugin channel webhook chat",
       "none": "No notices yet",
-      "open": "Open {{plugin}}, which sends to {{channel}}"
+      "open": "Open {{plugin}}, which sends to {{channel}}",
+      "mismatchBadge": "Extra notices on",
+      "mismatchNote": "Still sends {{kinds}}, which are off in system notifications above."
     },
     "footer": "Shows only while no Kettu window is in front. While one is, a session you are not looking at says in the window when its turn ends or it needs you.",
     "groups": {
@@ -956,7 +1011,8 @@
     "refreshFailed": "Refresh failed",
     "refreshProblems": {
       "socks-proxy-auth": "Account refresh failed because SOCKS proxies with a username or password are unsupported. Update Settings › Advanced › Proxy to use Environment & system, an HTTP/HTTPS proxy, or a local unauthenticated SOCKS bridge.",
-      "proxy": "Account refresh failed through the current proxy. Check Settings › Advanced › Proxy or switch to Environment & system."
+      "proxy": "Account refresh failed through the current proxy. Check Settings › Advanced › Proxy or switch to Environment & system.",
+      "keychain": "The system keychain could not decrypt the saved sign-in right now. Unlock your system keychain and try again, or sign in again."
     },
     "reasons": {
       "account-page": "This computer was signed out from your account page.",
@@ -1016,8 +1072,12 @@
     "clear": {
       "button": "Sign out and clear…",
       "title": "Sign out and clear this browser?",
-      "body": "The computers this browser is connected to remove it first. Then it signs out and deletes everything Kettu keeps here: its key, its computers, drafts and settings. Using Kettu here again means pairing again. Choose this on a computer that is not yours.",
-      "confirm": "Sign out and clear"
+      "body": "Connected computers remove this browser first, then you sign out. Pair again to use Kettu here later.",
+      "confirm": "Sign out and clear",
+      "sub": "Use this on a computer that isn’t yours.",
+      "goesKey": "Device keys",
+      "goesHosts": "Computer list",
+      "goesDrafts": "Drafts and settings"
     },
     "groups": {
       "storage": "Cloud storage"
@@ -1437,8 +1497,9 @@
       "copy": "Copy {{name}}",
       "confirm": {
         "title": "Restart in debug mode?",
-        "body": "Until Kettu restarts again, it opens debugging ports on this computer. They have no password: any program here, the agents in your sessions included, can control Kettu, answer permission requests for you and reach the sites you are signed in to in the built-in browser.",
-        "action": "Restart in debug mode"
+        "body": "Kettu opens unauthenticated debugging ports until the next restart.",
+        "action": "Restart",
+        "warning": "Any program on this computer (including agents in sessions) can control Kettu, answer permission requests for you, and access signed-in sites in the built-in browser."
       }
     },
     "scratchRoot": {
@@ -1507,11 +1568,12 @@
       "description": "Clears the list. Agents keep their own transcripts.",
       "keywords": "delete clear",
       "button": "Remove all sessions…",
-      "dialogTitle_one": "Remove the only session from Kettu?",
-      "dialogTitle_other": "Remove all {{count}} sessions from Kettu?",
-      "dialogDescription": "The sidebar starts empty. The agents keep their transcripts, so you can import the sessions again from each project’s menu in the sidebar.",
-      "confirm": "Remove all",
-      "removed": "Every session is removed from Kettu"
+      "dialogTitle_one": "Remove {{count}} session?",
+      "dialogTitle_other": "Remove all {{count}} sessions?",
+      "dialogDescription": "Clears the sidebar. Agents keep their own transcripts, which you can re-import from each project’s sidebar menu.",
+      "removed": "Every session is removed from Kettu",
+      "confirm_one": "Remove {{count}} session",
+      "confirm_other": "Remove {{count}} sessions"
     },
     "groups": {
       "network": "Network",
@@ -1590,6 +1652,15 @@
       "not-yet-supported": "Kettu does not read this agent's plan usage yet.",
       "console-managed": "With this sign-in, its usage is in Google AI Studio or Google Cloud."
     },
+    "modelApiReasons": {
+      "vendor-models-only": "{{name}} only runs {{vendor}}'s own models, so it cannot use a model API.",
+      "approved-partners": "{{name}} only takes custom models from partners its vendor has approved, so it cannot use a model API.",
+      "vendor-cloud": "{{name}} sends every request through its vendor's cloud and the account connected to it, so it cannot use a model API.",
+      "vendor-gateway": "{{name}} sends every request to its vendor's own gateway, so it cannot use a model API.",
+      "vendor-account": "{{name}} keeps your own keys on its vendor account and runs them on the vendor's servers, so it cannot use a model API here.",
+      "stored-key-first": "{{name}} uses a {{vendor}} key stored on this computer ahead of any custom endpoint, so a model API cannot be guaranteed.",
+      "test-switch-only": "{{name}} reaches a custom endpoint only through a switch meant for testing, so it cannot use a model API."
+    },
     "verifyAccount": {
       "antigravityTitle": "Verify your Google account",
       "antigravityBody": "Google requires account verification before using Antigravity or reading plan limits. After verifying, click \"Check plan limits\" again.",
@@ -1625,7 +1696,7 @@
       "description": "The permission mode a new session starts in, whatever a project’s own settings say. Sessions an agent starts never get Full access.",
       "follow": {
         "claude-code": "Follow Claude Code",
-        "codex": "Follow Codex (Auto review)",
+        "codex": "Follow Codex",
         "deepseek": "Follow DeepSeek Harness",
         "antigravity": "Follow Antigravity (Default)",
         "grok": "Follow Grok (Ask before edits)",
@@ -1845,7 +1916,7 @@
       "terminalRow": "Isolated terminal command",
       "terminalRowHint": "Run agy in an external terminal scoped strictly to this account's folder and file token.",
       "openTerminalButton": "Open terminal",
-      "removeSafeHint": "Safety guard: any shared ~/.gemini/config symlink is unlinked before trashing, leaving your local config and system keyring untouched.",
+      "removeSafeHint": "Unlinks the shared <code>~/.gemini/config</code> symlink before moving to Trash; your computer’s config and system keychain stay untouched.",
       "loginDialog": {
         "title": "Connect Google account · {{name}}",
         "descriptionIsolated": "Credentials are written only to this account's isolated folder (0600) and never touch the system keyring.",
@@ -1886,12 +1957,17 @@
       "description": "Its sessions stay, but can’t continue.",
       "button": "Remove",
       "title": "Remove {{name}}?",
-      "body": "Its sessions stay in the list and say the agent was removed; they cannot continue.",
-      "trash": "Move its folder to the trash",
-      "trashHint": "Kettu made the folder; it holds the agent’s sign-in and the harness’s own session records.",
+      "body": "You won’t be able to start new sessions or continue its sessions after removing it.",
+      "trash": "Also move its config folder to Trash",
+      "trashHint": "Created by Kettu, holding its sign-in and session transcripts. You can restore it from Trash.",
       "keepsFolder": "You picked its folder, so it stays as it is.",
       "keepsDefault": "It uses {{name}}’s configuration in your terminal, which stays as it is. The harness is not uninstalled.",
-      "buttonEllipsis": "Remove…"
+      "buttonEllipsis": "Remove…",
+      "bodyCreated": "You won’t be able to start new sessions or continue its sessions; existing sessions stay in the list to read.",
+      "keepsSessions": "Its sessions, marked “removed”, still readable",
+      "keepsDefaultConfig": "{{name}}’s settings and sign-in in Terminal",
+      "keepsDefaultProgram": "{{name}} itself won’t be uninstalled",
+      "keepsOwnFolder": "Its config folder, which you picked, stays untouched"
     },
     "turnedOff": "Turned off",
     "enable": {
@@ -1900,8 +1976,8 @@
       "off": "Turned off: it never starts and is not offered where an agent is chosen. Its sessions, login and configuration stay.",
       "switch": "Enable {{name}}",
       "confirmTitle": "Turn off {{name}}?",
-      "confirmBody_one": "{{count}} session of this agent has a turn running. Turning it off stops that turn.",
-      "confirmBody_other": "{{count}} sessions of this agent have a turn running. Turning it off stops those turns.",
+      "confirmBody_one": "It has {{count}} session running a turn. Disabling stops it.",
+      "confirmBody_other": "It has {{count}} sessions running turns. Disabling stops them.",
       "confirm": "Turn off"
     },
     "rename": {
@@ -1952,7 +2028,21 @@
         "effectBoth_one": "Both the official source and {{count}} selected Model API will be enabled.",
         "effectBoth_other": "Both the official source and {{count}} selected Model APIs will be enabled."
       },
-      "submit": "Add agent"
+      "submit": "Add agent",
+      "retrySetup": "Retry setup",
+      "openCreated": "Open agent",
+      "removeCreated": "Remove agent",
+      "partialCreatedTitle": "“{{name}}” was created, but finishing setup failed",
+      "partialAddedTitle": "“{{name}}” was added, but finishing setup failed",
+      "partialCreatedHint": "Retry setup to finish only the remaining steps without creating a duplicate agent.",
+      "partialFailedProxy": "Couldn’t save proxy settings: {{error}}",
+      "partialFailedListed": "Timed out waiting for the host to list this agent: {{error}}",
+      "partialFailedProviders": "Couldn’t bind selected Model APIs: {{error}}",
+      "partialFailedOfficialDisabled": "Couldn’t turn off the official source: {{error}}",
+      "partialFailedNativeDisabled": "Couldn’t turn off CLI native models: {{error}}",
+      "partialFailedCodebuddySite": "Couldn’t set the Codebuddy site: {{error}}",
+      "partialFailedApiKey": "Couldn’t save the API key: {{error}}",
+      "removeCreatedFailed": "Couldn’t remove “{{name}}”: {{error}}"
     },
     "key": {
       "row": "API key",
@@ -2226,7 +2316,7 @@
     },
     "signOutShared": {
       "title": "Sign out of {{name}}?",
-      "body": "{{name}} shares its sign-in with the Antigravity app and CLI, so they are signed out too.",
+      "body": "It shares its sign-in with the Antigravity app and CLI; all three will be signed out.",
       "confirm": "Sign out"
     },
     "modelProviders": {
@@ -2382,7 +2472,8 @@
         "limitsVendorDisallows": "Vendor does not allow third-party apps to read plan usage",
         "noSilentSessionDelete": "Harness cannot delete temporary side-chat sessions silently",
         "piExtensionRequired": "Wired through Kettu's Pi extension (requires Pi 1.0+)",
-        "sideChatHiddenCopyOnly": "Answers in a hidden session with a copied conversation summary"
+        "sideChatHiddenCopyOnly": "Answers in a hidden session with a copied conversation summary",
+        "zcodeMcpMinVersion": "Requires ZCode CLI 0.16.9 or newer"
       }
     }
   },
@@ -2604,22 +2695,22 @@
     "deletedCount": "Deleted {{count}} sessions",
     "deletedSome": "Deleted {{done}} of {{total}} sessions: {{error}}",
     "deleteOneTitle": "Delete “{{title}}”?",
-    "deleteOneBody": "Its conversation goes from this computer. This cannot be undone.",
-    "deleteOneBodyWithSubs_one": "Its conversation goes from this computer, with the {{count}} sub-session archived along with it. This cannot be undone.",
-    "deleteOneBodyWithSubs_other": "Its conversation goes from this computer, with the {{count}} sub-sessions archived along with it. This cannot be undone.",
-    "deleteOneConfirm": "Delete session",
+    "deleteOneBody": "Permanently deletes this conversation from this computer.",
+    "deleteOneBodyWithSubs_one": "Permanently deletes this conversation and its {{count}} sub-session from this computer.",
+    "deleteOneBodyWithSubs_other": "Permanently deletes this conversation and its {{count}} sub-sessions from this computer.",
+    "deleteOneConfirm": "Delete",
     "deleteManyTitle": "Delete {{count}} sessions?",
-    "deleteManyBody": "Their conversations go from this computer, with the sub-sessions archived along with them. This cannot be undone.",
+    "deleteManyBody": "Permanently deletes these conversations and their sub-sessions from this computer.",
     "deleteManyConfirm": "Delete {{count}} sessions",
     "deleteBotWorkRunning": "Running Bot work sessions cannot be deleted. Stop the session first.",
-    "deleteBotWorkRunningSkipped_one": "Skipped {{count}} Bot work session that is still running.",
-    "deleteBotWorkRunningSkipped_other": "Skipped {{count}} Bot work sessions that are still running.",
-    "deleteOneBotWorkBody": "This work session belongs to Bot “{{bot}}”. Deleting it removes the conversation from this computer and also deletes the corresponding work record from that Bot. This cannot be undone.",
+    "deleteBotWorkRunningSkipped_one": "{{count}} Bot work session is still running and was skipped.",
+    "deleteBotWorkRunningSkipped_other": "{{count}} Bot work sessions are still running and were skipped.",
+    "deleteOneBotWorkBody": "This is a work session of Bot “{{bot}}” and will be permanently deleted.",
     "deleteOneBotWorkBodyWithSubs_one": "This work session belongs to Bot “{{bot}}”. Deleting it removes the conversation along with the {{count}} sub-session archived with it, and also deletes the corresponding work record from that Bot. This cannot be undone.",
     "deleteOneBotWorkBodyWithSubs_other": "This work session belongs to Bot “{{bot}}”. Deleting it removes the conversation along with the {{count}} sub-sessions archived with it, and also deletes the corresponding work record from that Bot. This cannot be undone.",
-    "deleteManyBotWorkSingleBotBody": "These work sessions belong to Bot “{{bot}}”. Deleting them removes the conversations and any archived sub-sessions, and also deletes the corresponding work records from that Bot. This cannot be undone.",
-    "deleteManyBotWorkMixedBody_one": "Their conversations and archived sub-sessions go from this computer. The {{count}} work session belonging to {{bots}} will also have its corresponding Bot work record deleted. This cannot be undone.",
-    "deleteManyBotWorkMixedBody_other": "Their conversations and archived sub-sessions go from this computer. The {{count}} work sessions belonging to {{bots}} will also have their corresponding Bot work records deleted. This cannot be undone.",
+    "deleteManyBotWorkSingleBotBody": "These are work sessions of Bot “{{bot}}” and will be permanently deleted along with their sub-sessions and Bot work records.",
+    "deleteManyBotWorkMixedBody_one": "Permanently deletes these conversations and sub-sessions from this computer, along with the Bot work record for {{count}} Bot work session.",
+    "deleteManyBotWorkMixedBody_other": "Permanently deletes these conversations and sub-sessions from this computer, along with the Bot work records for {{count}} Bot work sessions.",
     "openBotRecord": "Work record",
     "openBotRecordAria": "Open {{bot}}’s work record",
     "botOwnerListSep": ", ",
@@ -2640,12 +2731,20 @@
     "removeProject": "Remove project…",
     "projectRestored": "Restored {{name}} to the sidebar",
     "projectNoSessions": "No saved sessions",
+    "projectShowingOf": "Showing {{shown}} of {{total}} sessions",
+    "projectShowingMore_one": "Showing {{count}} session · more available",
+    "projectShowingMore_other": "Showing {{count}} sessions · more available",
+    "projectLoadMore": "Load more",
     "projectSessionArchived": "Archived",
     "expandProject": "Show sessions in {{name}}",
     "collapseProject": "Hide sessions in {{name}}",
     "projectArchivedAt": "Archived {{when}}",
     "projectMissing": "Missing",
-    "keywords": "archive restore project"
+    "keywords": "archive restore project",
+    "deleteOneBotWorkGoesChat": "This conversation",
+    "deleteOneBotWorkGoesSubs_one": "{{count}} sub-session archived with it",
+    "deleteOneBotWorkGoesSubs_other": "{{count}} sub-sessions archived with it",
+    "deleteOneBotWorkGoesRecord": "Its matching work record in “{{bot}}”"
   },
   "artifacts": {
     "group": "Artifact page permissions",
@@ -2741,8 +2840,8 @@
       "noSubdomain": "No workers.dev subdomain",
       "connected": "Connected",
       "remove": "Remove",
-      "removeTitle": "Remove the Cloudflare account?",
-      "removeBody": "Kettu forgets the token. Published pages stay online; unpublishing them needs the account again.",
+      "removeTitle": "Remove Cloudflare account?",
+      "removeBody": "Kettu deletes the saved API token. Published pages stay live; connect this account again to unpublish them.",
       "removed": "The Cloudflare account is removed",
       "plainText": "This system has no keyring, so the token is stored without the system’s encryption.",
       "dashboard": "Choose a subdomain in Cloudflare",
@@ -2783,12 +2882,13 @@
       "description": "Enable Remote access on this computer to show a QR code you can scan with Kettu on your phone.",
       "enableAction": "Enable & show QR code",
       "starting": "Starting Remote access…",
-      "failed": "Could not start Remote access. Open Remote access settings to inspect or retry.",
-      "openRemote": "Open Remote access"
+      "failed": "Could not start Remote access. Open Remote control settings to inspect or retry.",
+      "openRemote": "Open Remote control"
     },
     "away": {
       "reconnect": "Reconnect",
-      "switchAccount": "Switch account"
+      "switchAccount": "Switch account",
+      "wakeWsl": "Wake & connect"
     },
     "self": {
       "badge": "Local",
@@ -2811,6 +2911,8 @@
       "lanAt": "Local network · {{address}}",
       "ssh": "SSH",
       "sshAt": "SSH · {{target}}",
+      "wsl": "WSL",
+      "wslAt": "WSL · {{distro}}",
       "relay": "Kettu relay",
       "relayAt": "Kettu relay · {{region}}",
       "officialRelay": "Quality Relay Pool",
@@ -2830,9 +2932,11 @@
       "multiRelayCount": "{{count}} relays configured"
     },
     "relayNodes": {
-      "group": "Kettu relay routing",
-      "description": "Used when connecting to other computers. Local network is always preferred; automatically picks the fastest Kettu relay region when relaying (per-computer own relay is configured on each computer’s page).",
-      "keywords": "relay node region speed latency test auto quality sponsor routing",
+      "group": "Relay region for other computers",
+      "groupWeb": "Preferred relay region",
+      "description": "Only pins a preferred Kettu cloud relay region when connecting to other computers; it does not change how other devices reach this computer. Local network is always preferred, and self-hosted relays are configured on each computer’s page.",
+      "descriptionWeb": "Only pins a preferred Kettu cloud relay region for this browser; it does not change the host’s own relay combination.",
+      "keywords": "relay node region preference outbound speed latency test auto quality sponsor routing",
       "note": "Local network connections are always preferred over relays when available.",
       "ownLabel": "Your relay",
       "changeRegion": "Change region…",
@@ -2840,13 +2944,14 @@
       "reprobe": "Test again",
       "recommended": "Recommended",
       "manualMode": "Pinned region",
-      "modalTitle": "Kettu relay regions",
-      "modalDescription": "Choose which Kettu relay region to prefer when connecting to other computers. Self-hosted relays are configured per computer and never mixed here.",
+      "modalTitle": "Preferred Kettu relay region",
+      "modalDescription": "Choose which Kettu cloud relay region to prefer when connecting to other computers. This does not change how other devices reach this computer, and self-hosted relays are configured per computer.",
+      "modalDescriptionWeb": "Choose which Kettu cloud relay region this browser prefers when relaying to the host. This does not change the host’s own relay combination.",
       "modalPerHostNote": "If a computer also has a self-hosted relay, open that computer’s detail page to set its relay preference.",
-      "unavailableNote": "Your previously selected region is not in the current list. Using Automatic for now; your saved choice will resume when it is available again.",
+      "unavailableNote": "Your previously selected region is not in the current list. Using Automatic region for now; your saved choice will resume when it is available again.",
       "auto": {
         "name": "Automatic",
-        "summaryTitle": "Automatic",
+        "summaryTitle": "Automatic region",
         "description": "Automatically picks the fastest Kettu relay region by measured latency",
         "descriptionBoth": "Automatically picks the fastest Kettu relay region by measured latency"
       },
@@ -2890,9 +2995,14 @@
         "unreachable": "Offline · cannot reach the Kettu relay",
         "wrong_account": "Offline · sign in with the host owner’s account",
         "signed_out": "Offline · sign in to reach it from anywhere"
+      },
+      "wsl": {
+        "idle": "Ready to wake",
+        "disconnected": "Disconnected",
+        "stopped_externally": "Stopped externally"
       }
     },
-    "note": "To reach this computer from a phone or another computer, click “Connect phone…” above or open <link>Remote access</link>. “Add computer…” is for pairing links and SSH.",
+    "note": "To reach this computer from a phone or another computer, click “Connect phone…” above or use <link>Remote access</link> at the top of this page. “Add computer…” is for pairing links and SSH.",
     "plainTextKey": "The key this computer connects to other hosts with is kept in a file only you can read, because the system has no keyring.",
     "otherAccount": {
       "title_one": "{{count}} computer of another account",
@@ -2904,7 +3014,7 @@
     "add": {
       "button": "Add computer…",
       "title": "Add computer",
-      "hint": "In Kettu on that host, open Settings › Remote access › Add device, or run <code>kettu pair</code> on a Linux server, and enter the 8-character code or paste the link it shows here.",
+      "hint": "In Kettu on that host, open Settings › Remote control › Add device, or run <code>kettu pair</code> on a Linux server, and enter the 8-character code or paste the link it shows here.",
       "label": "Pairing link or 8-character code",
       "placeholder": "K7M9-P4X2 or https://kettu.sh/pair#…",
       "add": "Add",
@@ -2936,12 +3046,13 @@
       "updated": "Updated {{name}}",
       "updatedBody": "{{name}} was already paired. Its relay and addresses have been updated and it is connected again.",
       "nameLabel": "Name shown on {{name}}",
-      "nameHint": "Shown in {{name}}’s Settings › Remote access › Devices.",
+      "nameHint": "Shown in {{name}}’s Settings › Remote control › Devices.",
       "done": "Done",
       "tabs": {
         "label": "How to connect",
         "link": "Pairing link",
-        "ssh": "SSH"
+        "ssh": "SSH",
+        "wsl": "WSL"
       },
       "ssh": {
         "label": "SSH address",
@@ -2985,7 +3096,7 @@
           "via": "via {{jump}}",
           "pick": "Add {{alias}}",
           "added": "Added",
-          "openHost": "Open {{alias}} in Settings › Hosts",
+          "openHost": "Open {{alias}} in Settings › Remote control",
           "waiting": "Waiting",
           "addCount": "Add {{count}}"
         },
@@ -3006,6 +3117,51 @@
           "choose": "Choose…",
           "keyInvalid": "Choose a key file, or type its full path.",
           "add": "Add"
+        }
+      },
+      "wsl": {
+        "defaultBadge": "Default",
+        "note": "Connects directly via wsl.exe without sshd or port forwarding. Already-paired WSL hosts link in place without duplicating projects or sessions.",
+        "state": {
+          "running": "Running",
+          "stopped": "Stopped",
+          "installing": "Installing…"
+        },
+        "startup": {
+          "label": "Startup behavior"
+        },
+        "steps": {
+          "waking": "Waking WSL distribution…",
+          "connecting": "Checking WSL environment…",
+          "installing": "Install Kettu {{version}}",
+          "updating": "Update Kettu from {{from}} to {{to}}",
+          "adding": "Link this computer",
+          "opening": "Open encrypted channel"
+        },
+        "list": {
+          "label": "Local WSL distributions",
+          "refresh": "Refresh distributions",
+          "filter": "Filter distributions",
+          "clearFilter": "Clear filter",
+          "loading": "Reading local WSL distributions",
+          "empty": "No WSL distributions found. Install one in PowerShell with <code>wsl --install</code> and refresh.",
+          "noMatch": "No distribution matches “{{query}}”.",
+          "failed": "Could not list WSL distributions: {{detail}}",
+          "pick": "Add {{distro}}",
+          "added": "Added",
+          "openHost": "Open {{distro}} in Settings › Remote control",
+          "waiting": "Waiting",
+          "addCount": "Add {{count}}",
+          "linkedExisting": "Linked to existing host “{{name}}” with all projects and sessions preserved."
+        },
+        "errors": {
+          "missing": "WSL is not installed on this computer. Install it in PowerShell with <code>wsl --install</code> and try again.",
+          "wsl1Inline": "Requires WSL 2. Upgrade in PowerShell with <code>wsl --set-version {{distro}} 2</code>.",
+          "uninitialized": "{{distro}} has not finished its first-time Linux user setup. Open it once in a terminal, create a user, and try again.",
+          "unsupported": "{{distro}} is not supported by the Kettu daemon (requires x64/arm64 Linux with glibc 2.28+, musl/Alpine is unsupported).",
+          "install": "Installing Kettu inside {{distro}} failed.",
+          "notRunning": "Kettu is installed in {{distro}}, but its daemon did not start. Run <code>kettu status</code> in WSL to inspect its log.",
+          "failed": "Could not add {{distro}}."
         }
       },
       "busy": "That computer is asking about another device. Try again in a moment.",
@@ -3030,7 +3186,7 @@
         "official": "Kettu relay only",
         "noteAuto": "Direct LAN is always tried first. Otherwise Kettu picks the fastest path between Kettu relay and own relays with automatic failover.",
         "noteOwn": "Prefer {{name}}’s own relay; automatically falls back to the Kettu relay if unreachable (direct LAN always comes first).",
-        "noteOfficial": "Route through the Kettu relay instead of its own relay (follows your region preference under Computers › Kettu relay routing).",
+        "noteOfficial": "Route through the Kettu relay instead of its own relay (follows your region preference under Remote control › Relay region for other computers).",
         "descriptionMulti": "This computer advertises multiple relays. Choose whether to follow its host priority, pick the fastest path, or prefer a specific relay.",
         "follow": "Follow host",
         "prefer": "Prefer",
@@ -3047,11 +3203,39 @@
       "updateRelay": {
         "button": "Update relay…",
         "title": "Update {{name}}’s relay",
-        "hint": "In Kettu on {{name}}, open Settings › Remote access › Add device, or run <code>kettu pair</code> on it, and paste the link here. This updates {{name}}’s relay and addresses without removing it.",
+        "hint": "In Kettu on {{name}}, open Settings › Remote control › Add device, or run <code>kettu pair</code> on it, and paste the link here. This updates {{name}}’s relay and addresses without removing it.",
         "submit": "Update"
       },
       "sshTarget": "SSH address",
       "sshNote": "Kettu reaches {{name}} with your own SSH config and agent, as ssh {{target}} does in a terminal.",
+      "wsl": {
+        "distro": "WSL distribution",
+        "modeSystemd": "systemd service",
+        "modeDirect": "managed directly by Kettu (no systemd)",
+        "wake": "Wake & connect",
+        "disconnect": "Disconnect",
+        "updating": "Updating to {{version}} in WSL…",
+        "otherHost": "The Kettu daemon inside {{distro}} has a different host key than {{name}}.",
+        "note": "Kettu connects to {{distro}} through a local wsl.exe encrypted bridge and keeps it alive while connected. Quitting Kettu or clicking Disconnect only releases Kettu’s own keepalive handle and never runs wsl --shutdown.",
+        "startup": {
+          "name": "Startup behavior",
+          "on_launch": "On launch",
+          "on_demand": "On demand",
+          "manual": "Manual",
+          "hint": {
+            "on_launch": "Automatically wakes and connects when Kettu starts, and stays alive after WSL terminals close.",
+            "on_demand": "Stays idle at launch to save memory; wakes and stays alive when you switch to it or click Wake.",
+            "manual": "Never wakes automatically; stays offline until you explicitly click Wake & connect."
+          }
+        },
+        "failed": {
+          "update": "Could not update Kettu inside {{distro}}.",
+          "wake": "Could not wake and connect {{distro}}.",
+          "disconnect": "Could not disconnect {{distro}}.",
+          "startup": "Could not save startup setting for {{distro}}.",
+          "uninstall": "Could not uninstall Kettu from {{distro}}."
+        }
+      },
       "self": "This computer on {{name}}",
       "name": "Name",
       "nameDescription": "{{name}} lists this computer under this name.",
@@ -3078,9 +3262,11 @@
         "name": "Remove from this computer",
         "description": "This computer stops connecting to {{name}}; the sessions and projects on {{name}} stay as they are. To use it again, add it again.",
         "button": "Remove…",
-        "title": "Remove “{{name}}” from this computer?",
-        "body": "This computer disconnects from {{name}} at once. Nothing changes on {{name}}, which lists this computer among its devices until it is removed there. To use it again, add it again.",
-        "confirm": "Remove"
+        "title": "Remove {{name}} from this computer?",
+        "body": "This computer disconnects right away and stops connecting to {{name}}. Add it again to reconnect later.",
+        "confirm": "Remove",
+        "keepsHost": "Everything on {{name}}",
+        "keepsList": "This computer in {{name}}’s device list, until removed there"
       },
       "removed": {
         "title": "{{name}} removed this computer",
@@ -3108,12 +3294,12 @@
         "waitingIdle": "Will update to {{version}} once running sessions and terminals finish",
         "failedTitle": "Could not update Kettu on {{name}} to {{version}}",
         "foreground": "Kettu on {{name}} is running in the foreground without a service, so it cannot be restarted over SSH. Run <code>kettu update</code> there and restart <code>kettu run</code>, or stop it and run <code>kettu service install</code>.",
-        "confirmTitle": "Update Kettu on {{name}} to {{version}}?",
-        "confirmBody": "Updating restarts Kettu on {{name}}, which stops what runs there now:",
-        "confirmBackgroundWarning": "Background processes started from built-in terminals will be terminated when Kettu restarts.",
-        "confirmCgroupWarning": "On Linux, kettu.service uses KillMode=mixed, so restarting immediately terminates all processes remaining in its cgroup (including nohup and setsid background jobs).",
-        "confirm": "Update and restart",
-        "confirmTerminate": "Terminate and update"
+        "confirmTitle": "Update Kettu on {{name}}?",
+        "confirmBody": "Updating to {{version}} restarts Kettu there and stops the following:",
+        "confirmBackgroundWarning": "Background processes started from built-in terminals will also be stopped.",
+        "confirmCgroupWarning": "Restarting stops these processes right away, including ones started with nohup or setsid.",
+        "confirm": "Update",
+        "confirmTerminate": "Update"
       },
       "ssh": {
         "reconnect": "Reconnect now",
@@ -3148,7 +3334,7 @@
         "optionHint": "Stops and removes its service and deletes the program. Agents’ own sign-ins, such as ~/.claude, and your projects stay.",
         "data": "Also delete its sessions and settings",
         "dataHint": "Deletes {{folder}} and the logs on {{name}}, with the sessions, settings and identity of Kettu there.",
-        "body": "Kettu is uninstalled from {{name}} and this computer forgets it. The other devices paired with {{name}} can no longer reach it either.",
+        "body": "Uninstalls Kettu from {{name}} and removes it from this computer. Other devices paired with it will also lose access.",
         "turns_one": "This turn runs on {{name}} and stops:",
         "turns_other": "These turns run on {{name}} and stop:",
         "activeWork": "The following sessions, built-in terminals, or background processes run on {{name}} and will stop:",
@@ -3157,7 +3343,9 @@
         "removeOnly": "Remove without uninstalling",
         "foreign": "{{path}} on {{name}} was not installed by Kettu’s install script, so Kettu there was left as it is.",
         "running": "A Kettu daemon still runs on {{name}} outside its service, as kettu run does. Its service was removed; stop that daemon there and try again.",
-        "failed": "Could not uninstall Kettu from {{name}}."
+        "failed": "Could not uninstall Kettu from {{name}}.",
+        "title": "Uninstall and remove {{name}}?",
+        "retry": "Retry uninstall"
       },
       "channelOfficialPro": "Quality Relay Pool",
       "channelCommunity": "Sponsor Relay Pool",
@@ -3187,7 +3375,7 @@
       "computer": {
         "added": "Added",
         "remoteOff": "Remote access off",
-        "remoteOffHint": "Remote access is off on it, it is hidden from this account’s devices, or it uses only a self-hosted relay. Check its Settings › Remote access.",
+        "remoteOffHint": "Remote access is off on it, it is hidden from this account’s devices, or it uses only a self-hosted relay. Check its Settings › Remote control.",
         "lastSeen": "Last seen {{ago}}"
       },
       "refresh": "Refresh",
@@ -3227,7 +3415,7 @@
       "connectAllLabel": "Connect to all {{count}} computers",
       "reverse": "Also let {{name}} use this computer",
       "reverseAdded": "{{name}} can use this computer too.",
-      "reverseFailed": "Could not let {{name}} use this computer. You can still add it in Settings › Remote access.",
+      "reverseFailed": "Could not let {{name}} use this computer. You can still add it in Settings › Remote control.",
       "reverseUnsupported": "{{name}} runs Kettu without a window, so it cannot use other computers.",
       "pairAll": {
         "title": "Connect to {{count}} computers",
@@ -3350,7 +3538,9 @@
         "copied": "Copied {{url}}",
         "copyUrl": "Copy local URL",
         "openBrowser": "Open in browser",
-        "close": "Close tunnel"
+        "close": "Close tunnel",
+        "refreshFailed": "Could not refresh the tunnel list. Showing the last known tunnels, which may be out of date.",
+        "refreshFailedReason": "Could not refresh the tunnel list: {{error}}"
       }
     },
     "inbox": {
@@ -3388,8 +3578,8 @@
       "noteDaemonGeneric": "Remote access settings, device pairing, and device management can only be changed on that host (for example with kettu pair).",
       "noteDaemonPairable": "You can add new devices to {{host}} right from here. Other remote access settings and removing other devices can only be changed on {{host}}.",
       "noteDaemonPairableGeneric": "You can add new devices to this server right from here. Other remote access settings and removing other devices can only be changed on that host.",
-      "devicesNote": "To add or remove other devices, open Settings › Remote access on {{host}}.",
-      "devicesNoteGeneric": "To add or remove other devices, open Settings › Remote access on that computer.",
+      "devicesNote": "To add or remove other devices, open Settings › Remote control on {{host}}.",
+      "devicesNoteGeneric": "To add or remove other devices, open Settings › Remote control on that computer.",
       "devicesNoteDaemon": "To add or remove other devices, run kettu pair or manage devices on {{host}}.",
       "devicesNoteDaemonGeneric": "To add or remove other devices, run kettu pair or manage devices on that host.",
       "devicesNoteDaemonPairable": "You can pair new devices to {{host}} here. To remove other devices, use the kettu CLI on {{host}}.",
@@ -3407,8 +3597,8 @@
       "copy": "Copy",
       "relayDaemon": "Relay settings can only be changed on {{host}}. Run these commands in its terminal:",
       "relayDaemonGeneric": "Relay settings can only be changed on this host. Run these commands in its terminal:",
-      "relayDesktop": "Relay settings stay read-only for desktop hosts. Open Settings › Remote access on {{host}} to change them.",
-      "relayDesktopGeneric": "Relay settings stay read-only for desktop hosts. Open Settings › Remote access on that computer to change them.",
+      "relayDesktop": "Relay settings stay read-only for desktop hosts. Open Settings › Remote control on {{host}} to change them.",
+      "relayDesktopGeneric": "Relay settings stay read-only for desktop hosts. Open Settings › Remote control on that computer to change them.",
       "pairDaemon": "Run kettu pair in the terminal on {{host}} to add a new device:",
       "pairDaemonGeneric": "Run kettu pair in the terminal on this host to add a new device:",
       "discoverableHost": "Discovery can only be changed on {{host}}.",
@@ -3478,7 +3668,7 @@
     "devices": {
       "group": "Devices",
       "emptyTitle": "No devices yet",
-      "emptyHint": "Scan the code with Kettu on an iPhone, an iPad or an Android phone, or paste the link in Settings › Hosts › Add host… in Kettu on another computer.",
+      "emptyHint": "Scan the code with Kettu on an iPhone, an iPad or an Android phone, or paste the link in Settings › Remote control › Add computer… in Kettu on another computer.",
       "add": "Add device…",
       "addOff": "Turn on remote access to add a device.",
       "online": "Online",
@@ -3512,7 +3702,7 @@
         "unset": "Automatic",
         "invalid": "Use a port from 1024 to 65535",
         "confirmTitle": "Change the port to {{port}}?",
-        "confirmBody": "Devices online now learn the new port. Devices that are not connected only know the old one and cannot connect until you add them again. A port you forward has to change too.",
+        "confirmBody": "Online devices pick up the new port; offline devices must be added again. Update any port forwarding you set up too.",
         "confirm": "Change port"
       },
       "found": {
@@ -3561,7 +3751,7 @@
       "title": "Add device",
       "titleFor": "Add device to {{host}}",
       "scan": "Scan this code with Kettu on an iPhone, iPad, Android phone, or HarmonyOS device.",
-      "otherComputer": "Or enter the 8-character code or paste the link in the app or Settings › Computers › Add computer.",
+      "otherComputer": "Or enter the 8-character code or paste the link in the app or Settings › Remote control › Add computer.",
       "shortCodeLabel": "8-character pairing code {{code}}",
       "copyCode": "Copy code",
       "target": "Open with",
@@ -3572,8 +3762,6 @@
       "browserScan": "Scan this code with the device’s camera to open Kettu in its browser.",
       "browserHint": "Or open the link in a browser on a device on the same network or VPN.",
       "browserHintHosted": "Or open the link in a browser on any network, signed in to the Kettu account this computer uses.",
-      "browserHintOwnRelay": "Or open the link in a browser on any network: your relay serves the web client.",
-      "browserUnavailable": "Browser pairing over cleartext LAN HTTP is off by default. Enable a relay for encrypted HTTPS browser access, or turn on “LAN HTTP web client” under Settings › Remote access › Direct connections on a trusted private network or VPN.",
       "address": "Address",
       "copy": "Copy",
       "copied": "Copied",
@@ -3610,21 +3798,24 @@
       },
       "confirm": {
         "title": "Add this device?",
-        "titleFor": "Add this device to {{host}}?",
-        "body": "Add it only if it is the one in your hand that just scanned the code: someone who photographs the code cannot connect unless you choose Add here. Rejecting it voids the code.",
-        "bodyFor": "Add it to {{host}} only if it is the device that just used the code: someone who photographs the code cannot connect unless you choose Add here. Rejecting it voids the code.",
+        "titleFor": "Add to {{host}}?",
+        "body": "Make sure it is the device in your hand and its verification code matches this one. Anyone with a photo of the code still can’t connect unless you tap Add here.",
+        "bodyFor": "Make sure it is the device that used this code and its verification code matches this one. Anyone with a photo of the code still can’t connect unless you tap Add here.",
         "justNow": "Just connected with this code",
         "again": "Added before; just connected with this code again",
         "name": "Name",
         "nameHint": "It can be changed on the device too.",
         "codeHint": "Check that the device shows the same 6-digit code before choosing Add.",
         "reject": "Reject",
-        "add": "Add"
+        "add": "Add",
+        "rejectNote": "Rejecting invalidates this code."
       },
       "added": "“{{name}}” is added",
       "description": "It adds one device. Anyone who sees the code before then could use it.",
       "expiresIn": "Expires in {{time}}",
       "ownRelay": "It goes through {{host}}: the code carries your relay, so the device needs no account and nothing set up.",
+      "browserHintOwnRelay": "Or open the link in a browser on any network: your relay serves the web client.",
+      "browserUnavailable": "Browser pairing over cleartext LAN HTTP is off by default. Enable a relay for encrypted HTTPS browser access, or turn on “LAN HTTP web client” under Settings › Remote control › Direct connections on a trusted private network or VPN.",
       "ownRelaysMany": "Pairing also includes your {{count}} enabled self-hosted relays."
     },
     "device": {
@@ -3673,8 +3864,10 @@
         "description": "Its key stops working and it disconnects at once; what it cached of this computer is cleared the next time it connects. To use it again, add it again.",
         "button": "Remove…",
         "title": "Remove “{{name}}”?",
-        "body": "It disconnects at once and can no longer reach this computer; the session list it cached is cleared the next time it connects. To use it again, scan a code to add it again.",
-        "confirm": "Remove"
+        "body": "It disconnects right away. Scan a code again to reconnect it later.",
+        "confirm": "Remove",
+        "goesKey": "Its key, invalidated right away",
+        "goesCache": "Its cached session list, cleared next time it connects"
       },
       "joinedSsh": "{{date}}, over SSH",
       "joinedReverse": "{{date}}, when this computer was added to it"
@@ -3687,7 +3880,7 @@
     "other": {
       "offBody": "Every device disconnects at once, this computer too. It connects again only once remote access is turned on again on {{host}}.",
       "resetBody": "This computer is one of them, so it has to be added to {{host}} again.",
-      "portBody": "This computer reaches {{host}} at the old port too, so it may disconnect; if it does not connect again, change the address on {{host}}’s page in Settings > Hosts."
+      "portBody": "This computer reaches {{host}} at the old port too, so it may disconnect; if it does not connect again, change the address on {{host}}’s page in Settings › Remote control."
     },
     "groups": {
       "permissions": "Permissions",
@@ -3724,11 +3917,13 @@
       "failed": "Cannot reach the Kettu relay",
       "authFailed": {
         "socks-proxy-auth": "Cannot reach the Kettu relay (unsupported proxy)",
-        "proxy": "Cannot reach the Kettu relay (proxy error)"
+        "proxy": "Cannot reach the Kettu relay (proxy error)",
+        "keychain": "Cannot reach the Kettu relay (keychain locked)"
       },
       "authFailedHint": {
         "socks-proxy-auth": "SOCKS proxies with a username or password are not supported, so account tokens cannot refresh and the Kettu relay cannot connect. Switch Settings › Advanced › Proxy to Environment & system, an HTTP/HTTPS proxy, or a local unauthenticated SOCKS bridge.",
-        "proxy": "Account tokens could not be refreshed through the current proxy, so the Kettu relay cannot connect. Check Settings › Advanced › Proxy; devices on your own network can still connect directly."
+        "proxy": "Account tokens could not be refreshed through the current proxy, so the Kettu relay cannot connect. Check Settings › Advanced › Proxy; devices on your own network can still connect directly.",
+        "keychain": "The system keychain could not decrypt your saved sign-in right now, so account tokens cannot refresh and the Kettu relay cannot connect. Unlock your system keychain and retry, or sign in again in Settings › Account."
       },
       "conflict": "Another copy of Kettu uses this identity",
       "conflictHint": "Another copy of Kettu signs in to the relay as this computer, as one started from a copied data folder. Quit it, then retry.",
@@ -3775,19 +3970,19 @@
         "multi": "Devices on your local network always connect directly first. Online devices receive relay updates immediately; offline devices follow next time they reconnect."
       },
       "confirm": {
-        "offTitle": "Switch to no relay?",
-        "offBody_one": "Your paired device will only be able to connect to this computer directly on the same network, over a VPN or SSH. Offline devices won’t automatically follow later relay changes.",
-        "offBody_other": "Your {{count}} paired devices will only be able to connect to this computer directly on the same network, over a VPN or SSH. Offline devices won’t automatically follow later relay changes.",
-        "offConfirm": "Switch to no relay",
+        "offTitle": "Turn off “{{name}}”?",
+        "offBody_one": "This is the last enabled relay. Your paired device will only connect directly on the same network, over VPN, or over SSH.",
+        "offBody_other": "This is the last enabled relay. Your {{count}} paired devices will only connect directly on the same network, over VPN, or over SSH.",
+        "offConfirm": "Turn off",
         "kettuTitle": "Turn off your own relay?",
-        "kettuBody_one": "1 offline device won’t automatically follow the switch to the Kettu relay. It will need to reconnect on your local network to sync, or get a new pairing link.",
-        "kettuBody_other": "{{count}} offline devices won’t automatically follow the switch to the Kettu relay. They will need to reconnect on your local network to sync, or get a new pairing link.",
-        "kettuConfirm": "Turn off anyway",
-        "ownOnlyTitle": "Turning off the Kettu relay may affect offline devices",
-        "ownOnlyBody_one": "1 offline device may only know the Kettu relay and won’t follow automatically. It will need to reconnect on your local network to sync, or get a new pairing link.",
-        "ownOnlyBody_other": "{{count}} offline devices may only know the Kettu relay and won’t follow automatically. They will need to reconnect on your local network to sync, or get a new pairing link.",
-        "ownOnlyConfirm": "Turn off anyway",
-        "ownOffTitle": "Turning off your own relay may affect offline devices",
+        "kettuBody_one": "Kettu relay stays on. Offline {{names}} may not reconnect to this computer if it only knows your own relay, until it syncs or gets a new pairing link.",
+        "kettuBody_other": "Kettu relay stays on. Offline {{names}} may not reconnect to this computer if they only know your own relay, until they sync or get a new pairing link.",
+        "kettuConfirm": "Turn off",
+        "ownOnlyTitle": "Turn off Kettu relay?",
+        "ownOnlyBody_one": "Your own relay stays on. Offline {{names}} may not reconnect to this computer until it syncs or gets a new pairing link.",
+        "ownOnlyBody_other": "Your own relay stays on. Offline {{names}} may not reconnect to this computer until they sync or get a new pairing link.",
+        "ownOnlyConfirm": "Turn off",
+        "ownOffTitle": "Turn off your own relay?",
         "offlineNamed_one": "1 paired device ({{names}}) is currently offline.",
         "offlineNamed_other": "{{count}} paired devices ({{names}}) are currently offline.",
         "dualOffWarningOfficial": "Although your own relay stays on, offline devices may temporarily lose access until they reconnect to sync or you update their pairing link.",
@@ -3795,7 +3990,9 @@
         "offlineTitle_one": "1 offline device won’t follow automatically",
         "offlineTitle_other": "{{count}} offline devices won’t follow automatically",
         "offlineBody_one": "Only devices online now learn the new relay right away. Offline devices will need a direct connection to this computer on the same network, or a new pairing link pasted on the device.",
-        "offlineBody_other": "Only devices online now learn the new relay right away. Offline devices will need a direct connection to this computer on the same network, or a new pairing link pasted on each device."
+        "offlineBody_other": "Only devices online now learn the new relay right away. Offline devices will need a direct connection to this computer on the same network, or a new pairing link pasted on each device.",
+        "offTitleGeneric": "Turn off relay?",
+        "offSub": "Offline devices won’t automatically follow later relay changes."
       },
       "own": {
         "toggleName": "Use your own relay",
@@ -3851,7 +4048,7 @@
         }
       },
       "comboGroup": "Relay combination & failover",
-      "comboDescription": "Combine Quality Relay Pool, Sponsor Relay Pool, and your own self-hosted relays. Drag to set failover priority.",
+      "comboDescription": "Used when other devices connect to this computer. Combine Quality Relay Pool, Sponsor Relay Pool, and your own self-hosted relays, then drag to set failover priority.",
       "measureAll": "Test all speeds",
       "drawerRegions": "Active & standby regions",
       "combo": {
@@ -3911,14 +4108,20 @@
         "aliasLabel": "Display name (optional)",
         "aliasPlaceholder": "e.g. Home VPS",
         "aliasHint": "Friendly label shown in your relay chain and paired devices (up to 64 characters).",
-        "disableOneTitle": "Turn off this relay?",
-        "disableOneBody_one": "{{count}} paired device is offline and will keep trying this relay until it reconnects through another active relay or your local network.",
-        "disableOneBody_other": "{{count}} paired devices are offline and will keep trying this relay until they reconnect through another active relay or your local network.",
+        "disableOneTitle": "Turn off “{{name}}”?",
+        "disableOneBody_one": "Other relays stay connected and online devices sync right away. Offline devices keep trying this one until they connect over another relay or your local network.",
+        "disableOneBody_other": "Other relays stay connected and online devices sync right away. Offline devices keep trying this one until they connect over another relay or your local network.",
         "disableOneWarning": "Other enabled relays stay connected. Online devices update immediately; offline devices sync automatically after reconnecting.",
-        "disableOneConfirm": "Turn off relay",
-        "removeTitle": "Remove self-hosted relay?",
-        "removeBody": "Remove “{{name}}” and delete its saved access key from this computer. You can add it again later with its relay link.",
-        "removeConfirm": "Remove relay"
+        "disableOneConfirm": "Turn off",
+        "disabledOwnToast": "Turned off “{{name}}”",
+        "disabledBuiltinToast": "Turned off {{name}}",
+        "removeTitle": "Remove “{{name}}”?",
+        "removeBody": "Deletes its saved access key. You can still paste its link to add it again later.",
+        "removeConfirm": "Remove",
+        "disableOneOfflineBody": "Other relays stay connected and online devices sync right away. Offline {{names}} will keep trying this one until they connect over another relay or your local network.",
+        "removeLastBody_one": "Deletes its access key. This is the last enabled relay, so your paired device will only connect on the same network, over VPN, or over SSH.",
+        "removeLastBody_other": "Deletes its access key. This is the last enabled relay, so your {{count}} paired devices will only connect on the same network, over VPN, or over SSH.",
+        "removeOfflineBody": "Deletes its access key. Offline {{names}} will keep trying it until they connect over another relay or your local network."
       }
     },
     "discoverable": {
@@ -3972,6 +4175,8 @@
       "installed": "Installed",
       "notInstalled": "Not installed"
     },
+    "searchPlaceholder": "Search harnesses",
+    "noMatches": "No matching harnesses",
     "keywords": "install update program binary cli node npm",
     "methods": {
       "archive": "Download",
@@ -4113,8 +4318,12 @@
       "description": "Removes what Kettu installed for it. Your own program and configuration stay.",
       "button": "Uninstall…",
       "title": "Uninstall {{name}}?",
-      "body": "Kettu deletes its installed package for {{name}} and removes the agents you added here. Any turn still running stops; their sessions stay and can still be read. Your own program, its sign-in and configuration folders are not touched.",
-      "program": "Also uninstall the program with this command"
+      "body": "Kettu deletes the packages it installed for {{name}} and removes agents you added for it. Any running turns stop.",
+      "program": "Also uninstall the program with this command",
+      "confirm": "Uninstall",
+      "keepsSessions": "Sessions from those agents, still readable",
+      "keepsConfig": "Your own sign-ins and config folders",
+      "keepsAll": "Your own program, sign-ins, and config folders"
     }
   },
   "memory": {
@@ -4275,7 +4484,7 @@
       "remove": {
         "button": "Delete…",
         "title": "Delete “{{title}}”?",
-        "body": "It is removed from Kettu’s memory, and agents are not handed it again.",
+        "body": "Removes it from Kettu’s memory; agents won’t receive it anymore.",
         "confirm": "Delete",
         "done": "Deleted"
       },
@@ -4490,6 +4699,13 @@
       "user": "User",
       "password": "Password",
       "saveAndCheck": "Save and check",
+      "retryBindAndCheck": "Retry binding",
+      "updateAndBind": "Update and bind",
+      "saveFailedTitle": "Couldn’t save credential",
+      "updateFailedTitle": "Couldn’t update saved credential “{{name}}”",
+      "bindFailedTitle": "Credential “{{name}}” was saved, but couldn’t be bound to this server",
+      "savedReuseNote": "Credential “{{name}}” is already saved. Retrying will bind it without creating a duplicate.",
+      "savedUpdateNote": "Credential “{{name}}” is already saved. Submitting will update it in place and retry binding.",
       "keepMacKeychain": "Kept in the macOS Keychain on this Mac. Agents never see it.",
       "keepKeychain": "Kept in this computer’s keychain. Agents never see it.",
       "keepFile": "Kept in a private 0600 file in Kettu’s data folder. Agents never see it."
@@ -4518,7 +4734,7 @@
     },
     "add": {
       "title": "Add servers",
-      "descConfig": "Kettu signs in to these the way <code>ssh</code> does in Terminal. Nothing to set up.",
+      "descConfig": "Kettu signs in to these the way <code>ssh</code> does in Terminal with nothing to set up; each server is checked after it is added.",
       "descManual": "Enter a server by hand. Kettu checks it after it is added.",
       "descCsv": "Paste one server per line. Kettu checks each one after it is added.",
       "tabs": {
@@ -4581,6 +4797,9 @@
       "keyFilePathLabel": "Local key file path",
       "optional": "Optional",
       "keepExistingPlaceholder": "Leave blank to keep existing secret",
+      "clearPassphraseAction": "Clear saved passphrase",
+      "keepPassphraseAction": "Keep saved passphrase",
+      "passphraseWillClearPlaceholder": "Saved passphrase will be removed on save",
       "localFileWarning": "Local key files remain readable on disk by processes running as your user. Import the key into Kettu for full isolation.",
       "plainTextNote": "OS keychain encryption is unavailable on this host; secrets are stored in a 0600 file in Kettu’s data folder.",
       "emptyTitle": "No shared credentials yet",
@@ -4684,9 +4903,9 @@
     },
     "tier": {
       "standard": "Standard",
-      "standardDesc": "Dev, test, or staging. Small batches (≤3) can run under an exec lease in Auto / Full Access.",
+      "standardDesc": "Dev, test, or staging. Small batches (≤3) run directly under an exec lease in Auto; Full access runs everything directly.",
       "production": "Production",
-      "productionDesc": "Always requires explicit command approval — even in Full Access mode — with canary rollout support."
+      "productionDesc": "Requires explicit command approval with canary rollout support outside Full access mode."
     },
     "fields": {
       "alias": "Alias",
@@ -5048,6 +5267,14 @@
         "noBalanceApi": "{{name}} does not provide a balance API.",
         "openDashboard": "Open {{name}}"
       },
+      "quota": {
+        "group": "Plan quota",
+        "cardsCount_one": "{{count}} quota card",
+        "cardsCount_other": "{{count}} quota cards",
+        "openUsage": "Open in Usage",
+        "refresh": "Refresh plan quota",
+        "notConfigured": "Off"
+      },
       "models": {
         "group": "Models",
         "description": "Only enabled models appear in the model menu.",
@@ -5077,10 +5304,10 @@
       "remove": {
         "group": "Remove",
         "label": "Remove this provider",
-        "description": "Agents connected to it stop using it immediately; conversations and usage history stay.",
+        "description": "Agents using it stop right away; conversations and usage records are kept.",
         "button": "Remove",
         "namedButton": "Remove {{name}}",
-        "confirmTitle": "Remove “{{name}}”?",
+        "confirmTitle": "Remove {{name}}?",
         "confirmAction": "Remove"
       }
     },
@@ -5126,6 +5353,18 @@
       "balancePathLabel": "Balance field path",
       "balancePathPlaceholder": "data.balance",
       "balanceScaleLabel": "Divisor (optional)",
+      "quotaLabel": "Plan quota query",
+      "quotaHint": "Read-only GET endpoint returning the Kettu external quota v1 JSON format.",
+      "quotaAutoHint": "Queries {{url}} using this provider’s auth and headers.",
+      "quotaModeOff": "Off",
+      "quotaModeAuto": "Standard (/v1/kettu/quotas)",
+      "quotaModeCustom": "Custom read-only GET URL",
+      "quotaUrlLabel": "Plan quota URL",
+      "quotaUrlHint": "Read-only HTTP(S) GET endpoint; embedded URL credentials are not allowed.",
+      "quotaUrlPlaceholder": "http://127.0.0.1:8317/v1/kettu/quotas",
+      "quotaProbeOk_one": "Quota endpoint responded with {{count}} card.",
+      "quotaProbeOk_other": "Quota endpoint responded with {{count}} cards.",
+      "quotaProbeError": "Quota endpoint check failed: {{error}}",
       "optionalEndpointPlaceholder": "Optional — leave blank to auto-detect",
       "nextFromAgent": "Adding enables {{provider}} in {{agent}} right away.",
       "nextFromSettings": "After adding, turn it on inside any agent’s settings page to show its models in the menu.",
@@ -5135,14 +5374,23 @@
       "disableOfficialSignedOutDesc": "Official account is not signed in. Hides all official native models and runs only with Model APIs (your terminal sign-in stays intact and can be turned back on anytime).",
       "disableNativeDesc": "Hide all CLI native models and run only with Model APIs. Your terminal configuration stays intact and can be turned back on anytime.",
       "submitNamed": "Add {{name}}",
+      "retryBind": "Retry binding",
+      "bindFailed": "{{provider}} was created, but binding it to {{agent}} failed: {{error}}. Click Retry binding to finish without creating a duplicate.",
+      "disableOfficialFailed": "{{provider}} was created and enabled for {{agent}}, but turning off {{agent}}’s official account failed: {{error}}. Retry or close this dialog.",
+      "disableNativeFailed": "{{provider}} was created and enabled for {{agent}}, but turning off {{agent}}’s CLI native models failed: {{error}}. Retry or close this dialog.",
       "importLink": {
         "placeholder": "Paste a kettu://provider/import?... link",
         "action": "Import",
         "bannerTitle": "Prefilled from an external link",
+        "bannerTitlePartner": "Prefilled from partner preset",
+        "bannerTitlePreset": "Prefilled from built-in preset",
         "bannerDesc": "Verify the target host below before clicking Test or Add.",
         "bannerDescNoHost": "Verify the endpoint address below before clicking Test or Add.",
+        "bannerDescPartner": "Matched a signed Kettu partner preset. Endpoints are verified; click Test or Add to continue.",
+        "bannerDescPreset": "Matched a signed Kettu catalog preset. Endpoints are verified; click Test or Add to continue.",
         "bannerTargetHost": "Target host",
         "bannerKeyPrefilled": "API key prefilled (masked)",
+        "bannerCustomHeadersHint": "This link includes custom headers, expanded under Advanced below.",
         "bannerDuplicateHint": "A similar provider already exists. Saving creates a separate entry without overwriting it.",
         "bannerUnknownPresetFallback": "Preset “{{preset}}” is not in this catalog; using the custom address from the link instead.",
         "errorInvalid": "This import link is invalid. Check that the full link was copied.",
@@ -5274,7 +5522,10 @@
       "group": "Cloud sync status",
       "masterName": "End-to-end encrypted cloud sync",
       "syncNow": "Sync now",
+      "syncNowPausedHint": "Turn on cloud sync to sync now",
       "syncing": "Syncing encrypted workspace…",
+      "paused": "Paused · Local settings and sync master key are kept; turn back on anytime",
+      "generationMismatch": "Cloud vault was reset on another device · Open “View recovery code” to replace this computer’s key",
       "neverSynced": "Not synced yet",
       "syncedWithRelay": "Synced · {{age}} · Live push over relay · Official cloud for offline",
       "syncedCloudOnly": "Synced · {{age}} · Synced via encrypted cloud vault",
@@ -5424,7 +5675,10 @@
       "ownRelayStorageDescStateful": "Encrypted vault is bound to {{relay}}. Changing relay routing order or failing over never moves your sync vault.",
       "ownRelayStatefulNote": "E2EE Cloud Sync stays bound to the specific self-hosted relay you choose and will not drift automatically during relay failover.",
       "syncSupportedBadge": "Sync supported",
-      "syncUnsupportedBadge": "Sync unavailable"
+      "syncUnsupportedBadge": "Sync unavailable",
+      "pluginUnavailableBadge": "Plugin unavailable",
+      "pluginUnavailableDesc": "The configured storage backend plugin is no longer installed or enabled. Choose another backend or re-enable the plugin.",
+      "selectBackendPlaceholder": "Choose a backend"
     },
     "danger": {
       "group": "Danger zone",
@@ -5432,14 +5686,15 @@
       "resetDesc": "Erase all encrypted data in the cloud vault and rotate the vault generation. Use only if all synced devices and your recovery code are lost; local settings remain untouched.",
       "resetButton": "Reset vault",
       "confirmTitle": "Reset the cloud vault?",
-      "confirmDescription": "This permanently erases all encrypted config data stored in the cloud vault and invalidates previous recovery codes. Your local files and settings will not be deleted.",
-      "confirmAction": "Reset cloud vault"
+      "confirmDescription": "Clears all settings in your encrypted cloud vault and invalidates old recovery codes. Local settings and files are not affected.",
+      "confirmAction": "Reset"
     },
     "onboarding": {
       "heroGroup": "Enable cloud sync",
       "title": "Enable end-to-end encrypted workspace sync",
       "description": "Bring your preferences, themes, skills, memories, E2EE credentials vault, MCP definitions, workflows, slash commands, agent roles, hosts and plugins automatically across devices.",
       "startFresh": "Start new cloud sync",
+      "masterKeyExistsToast": "A sync master key already exists on this computer. Refreshed to the sync management page.",
       "handoffFromPeer": "Transfer key from online computer",
       "restoreWithCode": "Restore with recovery code",
       "syncedTitle": "Synced with end-to-end encryption",
@@ -5508,6 +5763,12 @@
         "copied": "Copied",
         "loadingCode": "Reading recovery code from your OS keychain…",
         "zeroKnowledgeWarn": "Save this in your password manager. Kettu stores ciphertext only and can never recover this code; if all synced devices and this code are lost, you must reset the cloud vault.",
+        "replaceWithRecoveryCode": "Replace local key with another recovery code",
+        "replaceLabel": "Replace this computer’s master key with another recovery code",
+        "replaceWarn": "If another device reset the cloud vault with a new key, enter the new 256-bit recovery code here to replace this computer’s old key and resume syncing. Local files will not be deleted.",
+        "replaceSubmit": "Verify & replace key",
+        "backToRecovery": "Back to recovery code",
+        "replaceSuccessToast": "Replaced local sync master key and resumed syncing.",
         "restoreLabel": "Enter 256-bit sync recovery code",
         "restorePlaceholder": "e.g. KTSK-7N4P-9W2K-...",
         "restoreSubmit": "Verify & restore sync",
@@ -5550,8 +5811,8 @@
         "snapshotCount": "{{count}} / {{max}} local snapshots kept",
         "close": "Close",
         "confirmRestoreTitle": "Restore this local snapshot?",
-        "confirmRestoreDesc": "Your local configuration will be restored to the state before “{{reason}}”, replacing current local edits. Continue?",
-        "confirmRestoreAction": "Restore snapshot"
+        "confirmRestoreDesc": "Reverts local settings to before “{{reason}}” and overwrites current local changes.",
+        "confirmRestoreAction": "Restore"
       }
     }
   },
@@ -5775,7 +6036,7 @@
     },
     "deleteConfirm": {
       "title": "Delete role “{{title}}”?",
-      "description": "This removes the Markdown file from this host. Existing sessions already using it keep their current title until switched.",
+      "description": "Removes its Markdown file from this computer. Sessions using it keep showing this role name until switched.",
       "confirm": "Delete"
     },
     "toast": {

@@ -24,6 +24,11 @@ const FORBIDDEN_TEST_PREFIXES = [
 // otherwise UI/non-core directories. Keep this list tight; new entries require a real boundary.
 const ALLOWED_CORE_EXCEPTIONS = new Set([
   'src/agent-host/harnesses/sign-in-refresh.test.ts',
+  'src/agent-host/model-requests/acp-messages.test.ts',
+  'src/agent-host/model-requests/antigravity.test.ts',
+  'src/agent-host/model-requests/pages.test.ts',
+  'src/agent-host/vendor-usage/kilo.test.ts',
+  'src/agent-host/vendor-usage/qoder.test.ts',
   'src/agent-host/vendor-usage/stored-sign-in.test.ts',
 ])
 

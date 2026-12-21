@@ -110,20 +110,257 @@ export interface AdapterCli {
   minimum?(dir: string, adapterPackage: string, files: CliFiles): Promise<string | null>
   /** The oldest version that runs, for a harness that runs the CLI itself. */
   oldest?: string
+  /** Optional harness-specific version probe strategy for custom launchers/wrappers. */
+  versionProbe?: CliProbeStrategy
 }
 
 const PRERELEASE_TEXT = String.raw`(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)`
 const BUILD_TEXT = String.raw`(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)`
 const VERSION_TEXT = String.raw`\d+\.\d+\.\d+${PRERELEASE_TEXT}?${BUILD_TEXT}?`
 const FIRST_VERSION = new RegExp(String.raw`\b[vV]?(${VERSION_TEXT})`)
+const CLAUDE_CODE_VERSION_LINE = new RegExp(
+  String.raw`^[vV]?(${VERSION_TEXT})\s*\(Claude Code\)$`,
+  'i',
+)
 
 /** The first `x.y.z` in what `--version` printed, with or without a leading `v`/`V`. */
 export function parseCliVersion(output: string): string | null {
   return FIRST_VERSION.exec(output)?.[1] ?? null
 }
 
+/**
+ * Parses official Claude Code `--version` output (`<semver> (Claude Code)`). Returns null for
+ * third-party wrapper/launcher outputs such as bare `1.9.0` so detection can verify the underlying
+ * Claude Code version instead of mistaking the launcher version for Claude Code.
+ */
+export function parseClaudeCodeVersion(output: string): string | null {
+  for (const raw of output.split(/\r?\n/)) {
+    const match = CLAUDE_CODE_VERSION_LINE.exec(raw.trim())
+    if (match?.[1]) return match[1]
+  }
+  return null
+}
+
+export const CLAUDE_INIT_REQUEST_ID = 'kettu-version-probe'
+export const CLAUDE_INIT_PROBE_ARGS = [
+  '--output-format',
+  'stream-json',
+  '--verbose',
+  '--input-format',
+  'stream-json',
+  '--setting-sources=',
+  '--strict-mcp-config',
+  '--no-session-persistence',
+] as const
+
+const CLAUDE_INIT_REQUEST = `${JSON.stringify({
+  type: 'control_request',
+  request_id: CLAUDE_INIT_REQUEST_ID,
+  request: { subtype: 'initialize' },
+})}\n`
+
+export type ClaudeInitProbeMessage =
+  { kind: 'version'; version: string } | { kind: 'error'; reason: string }
+
+/** Parses one NDJSON line from Claude Code's stream-json initialize handshake. */
+export function parseClaudeInitLine(line: string): ClaudeInitProbeMessage | null {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith('{')) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object') return null
+  const msg = parsed as Record<string, unknown>
+  if (msg.type === 'control_response' && msg.response && typeof msg.response === 'object') {
+    const response = msg.response as Record<string, unknown>
+    if (typeof response.request_id === 'string' && response.request_id !== CLAUDE_INIT_REQUEST_ID) {
+      return null
+    }
+    if (
+      response.subtype === 'success' &&
+      response.response &&
+      typeof response.response === 'object'
+    ) {
+      const body = response.response as Record<string, unknown>
+      if (typeof body.claude_code_version === 'string') {
+        const version = parseCliVersion(body.claude_code_version)
+        if (version) return { kind: 'version', version }
+      }
+      return { kind: 'error', reason: '' }
+    }
+    if (response.subtype === 'error') {
+      const reason = typeof response.error === 'string' ? response.error.trim() : ''
+      return { kind: 'error', reason }
+    }
+  }
+  if (
+    msg.type === 'system' &&
+    msg.subtype === 'init' &&
+    typeof msg.claude_code_version === 'string'
+  ) {
+    const version = parseCliVersion(msg.claude_code_version)
+    if (version) return { kind: 'version', version }
+  }
+  return null
+}
+
+/** Parses Claude Code's runtime version from buffered stream-json stdout. */
+export function parseClaudeInitVersion(output: string): string | null {
+  for (const line of output.split(/\r?\n/)) {
+    const parsed = parseClaudeInitLine(line)
+    if (parsed?.kind === 'version') return parsed.version
+  }
+  return null
+}
+
 const RUNTIME_BIN_RE = /^(?:node|bun)(?:\.exe)?$/i
 const MAX_SHIM_DEPTH = 3
+
+/**
+ * When `file` points inside an Electron `.asar` archive (e.g. `...\app.asar\...\cli.js`),
+ * returns the `.asar` archive file path on disk; otherwise null.
+ */
+export function asarArchiveOf(file: string, platform: Platform): string | null {
+  const sep = platform === 'win32' ? '[\\\\/]' : '/'
+  const match = new RegExp(`^(.*?\\.asar)${sep}.+$`, 'i').exec(file)
+  return match?.[1] ?? null
+}
+
+function expandCmdVars(raw: string, dp0: string, vars: ReadonlyMap<string, string>): string {
+  let out = raw.replace(/%~dp0/gi, dp0)
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false
+    out = out.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (full, name: string) => {
+      const val = vars.get(name.toUpperCase())
+      if (val === undefined) return full
+      changed = true
+      return val
+    })
+    if (!changed) break
+  }
+  return out
+}
+
+function splitCmdTokens(line: string): string[] {
+  const tokens: string[] = []
+  let i = 0
+  while (i < line.length) {
+    while (i < line.length && /\s/.test(line[i]!)) i++
+    if (i >= line.length) break
+    let token = ''
+    let inQuotes = false
+    while (i < line.length) {
+      const ch = line[i]!
+      if (ch === '"') {
+        inQuotes = !inQuotes
+        i++
+        continue
+      }
+      if (!inQuotes && /\s/.test(ch)) break
+      token += ch
+      i++
+    }
+    if (token) tokens.push(token)
+  }
+  return tokens
+}
+
+/**
+ * Parses a Windows `.cmd` / `.bat` wrapper that sets `ELECTRON_RUN_AS_NODE=1` and invokes an
+ * Electron desktop executable against a JS entry script (including entries inside `app.asar`),
+ * such as DeepSeek Harness Desktop's `dsh.cmd`.
+ */
+export function electronCmdShim(
+  text: string,
+  shim: string,
+  env?: Env,
+): (ResolvedCli & { runner: string }) | null {
+  const lines = text.split(/\r?\n/)
+  const shimDir = path.win32.dirname(shim)
+  const dp0 = shimDir.endsWith('\\') ? shimDir : `${shimDir}\\`
+  const vars = new Map<string, string>()
+  if (env) {
+    for (const [key, value] of Object.entries(env)) {
+      if (typeof value === 'string') vars.set(key.toUpperCase(), value)
+    }
+  }
+  vars.set('DP0', dp0)
+  let electronRunAsNode = false
+
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (!line || /^@?rem\b/i.test(line) || line.startsWith('::')) continue
+    if (/^@?set\s+"?ELECTRON_RUN_AS_NODE\s*=\s*1"?$/i.test(line)) {
+      electronRunAsNode = true
+      continue
+    }
+    const forSet =
+      /^@?for\s+%%[A-Za-z]\s+in\s+\(\s*"([^"\r\n]+)"\s*\)\s+do\s+@?set\s+"?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*%%~f[A-Za-z]"?$/i.exec(
+        line,
+      )
+    if (forSet) {
+      const expanded = expandCmdVars(forSet[1]!, dp0, vars)
+      if (!expanded.includes('%')) {
+        vars.set(forSet[2]!.toUpperCase(), path.win32.resolve(shimDir, expanded))
+      }
+      continue
+    }
+    const assign =
+      /^@?set\s+(?:"([A-Za-z_][A-Za-z0-9_]*)=([^"\r\n]*)"|([A-Za-z_][A-Za-z0-9_]*)=([^\r\n]*))$/i.exec(
+        line,
+      )
+    if (assign) {
+      const name = (assign[1] ?? assign[3] ?? '').toUpperCase()
+      const value = expandCmdVars((assign[2] ?? assign[4] ?? '').trim(), dp0, vars)
+      if (name && !value.includes('%')) vars.set(name, value)
+    }
+  }
+
+  if (!electronRunAsNode) return null
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i]!.trim()
+    if (!raw || /^@?rem\b/i.test(raw) || raw.startsWith('::')) continue
+    if (!raw.includes('%*')) continue
+    const stripped = raw
+      .replace(/^@+/, '')
+      .replace(/^call\s+/i, '')
+      .trim()
+    const expanded = expandCmdVars(stripped, dp0, vars)
+    const tokens = splitCmdTokens(expanded)
+    const starIndex = tokens.indexOf('%*')
+    if (starIndex < 2) continue
+    const beforeStar = tokens.slice(0, starIndex)
+    const runnerToken = beforeStar[0]!
+    if (
+      runnerToken.includes('%') ||
+      !/\.exe$/i.test(runnerToken) ||
+      RUNTIME_BIN_RE.test(path.win32.basename(runnerToken))
+    ) {
+      continue
+    }
+    const scriptToken = beforeStar.at(-1)!
+    if (scriptToken.includes('%') || !/\.(?:cjs|mjs|js)$/i.test(scriptToken)) continue
+    const runnerArgs = beforeStar.slice(1, -1)
+    if (runnerArgs.some((arg) => arg.includes('%'))) continue
+    const runner = path.win32.isAbsolute(runnerToken)
+      ? path.win32.normalize(runnerToken)
+      : path.win32.resolve(shimDir, runnerToken)
+    const script = path.win32.isAbsolute(scriptToken)
+      ? path.win32.normalize(scriptToken)
+      : path.win32.resolve(shimDir, scriptToken)
+    return {
+      path: script,
+      runner,
+      ...(runnerArgs.length > 0 ? { runnerArgs } : {}),
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+    }
+  }
+  return null
+}
 
 /** 检查脚本是否包含除常规 shim 临时变量外的自定义 SET 赋值，避免误拆解带环境变量逻辑的自定义 wrapper。 */
 function hasCustomSet(lines: readonly string[]): boolean {
@@ -143,7 +380,9 @@ function hasCustomSet(lines: readonly string[]): boolean {
  * 2. 若未命中且不含自定义 SET 环境赋值，再识别 Yarn Classic / Scoop 等通过绝对路径透传 `%*` 的转发脚本。
  */
 export function shimTarget(text: string, shim: string): string | null {
-  const quoted = [...text.matchAll(/"%~?dp0%?\\([^"%]+)"/g)].map((match) => match[1] ?? '')
+  const quoted = [...text.matchAll(/"%~?dp0%?[\\/]*([^"%\\/][^"%]*)"/gi)].map(
+    (match) => match[1] ?? '',
+  )
   const relativeTarget = quoted
     .filter((file) => !RUNTIME_BIN_RE.test(path.win32.basename(file)))
     .at(-1)
@@ -210,6 +449,7 @@ export const CLAUDE_CLI: AdapterCli = {
   pinsVersion: false,
   requiresNativeWindowsBinary: true,
   oldest: '2.1.50',
+  versionProbe: 'claude-code',
   installedAt: (env, platform) => {
     if (platform !== 'win32') {
       const home = getEnv(env, 'HOME', platform) ?? os.homedir()
@@ -239,16 +479,31 @@ export const CODEX_CLI: AdapterCli = {
   oldest: '0.166.0',
   installedAt: (env, platform) => {
     if (platform !== 'win32') return [localBin(env, platform, 'codex')]
+    const paths: string[] = []
     const local = getEnv(env, 'LOCALAPPDATA', platform)
-    return local ? [path.win32.join(local, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex')] : []
+    if (local) {
+      paths.push(path.win32.join(local, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex'))
+    }
+    const codexHome = getEnv(env, 'CODEX_HOME', platform)?.trim()
+    const profile = getEnv(env, 'USERPROFILE', platform)
+    const standaloneBase = codexHome || (profile ? path.win32.join(profile, '.codex') : null)
+    if (standaloneBase) {
+      paths.push(
+        path.win32.join(standaloneBase, 'packages', 'standalone', 'current', 'bin', 'codex'),
+        path.win32.join(standaloneBase, 'packages', 'standalone', 'current', 'codex'),
+      )
+    }
+    return paths
   },
   resolve: async (found, platform, files) => {
-    const file = await startable(found, platform, files)
+    const file =
+      platform === 'win32' && /\.js$/i.test(found) ? found : await startable(found, platform, files)
     if (!file) return null
     // npm's codex.js only finds the platform's binary and starts it, so Kettu runs that.
     const real = await files.realpath(file).catch(() => file)
     const p = platform === 'win32' ? path.win32 : path.posix
-    if (real.split(/[\\/]/).slice(-4).join('/') === '@openai/codex/bin/codex.js') {
+    const tail = real.split(/[\\/]/).slice(-4).join('/')
+    if ((platform === 'win32' ? tail.toLowerCase() : tail) === '@openai/codex/bin/codex.js') {
       const root = p.dirname(p.dirname(real))
       const binary = await codexBinary(root, platform, null, files.isFile)
       if (binary) return { path: binary, env: npmCodexEnv(root) }
@@ -360,7 +615,17 @@ export function packageCli(command: string, installedAt: readonly string[] = [])
   return {
     command,
     pinsVersion: false,
-    resolve: async (found, platform, files, node) => {
+    resolve: async (found, platform, files, node, env) => {
+      if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(found)) {
+        const text = await files.readText(found, SHIM_LIMIT).catch(() => null)
+        const electron = text === null ? null : electronCmdShim(text, found, env)
+        if (electron && (await files.isFile(electron.runner))) {
+          const asar = asarArchiveOf(electron.path, platform)
+          const scriptExists =
+            (await files.isFile(electron.path)) || (asar !== null && (await files.isFile(asar)))
+          if (scriptExists) return electron
+        }
+      }
       const file = await startable(found, platform, files)
       if (!file || platform !== 'win32' || isWindowsProgram(file)) {
         return file ? { path: file, env: {} } : null
@@ -386,9 +651,41 @@ export function packageCli(command: string, installedAt: readonly string[] = [])
   }
 }
 
-export type CliVersion = { version: string } | { error: string }
+export type CliProbeStrategy = 'claude-code'
+
+export interface CliProbeOptions {
+  strategy?: CliProbeStrategy
+}
+
+export type CliVersion =
+  | {
+      version: string
+      /**
+       * True when `<program> --version` did not identify as the harness's own CLI and the real
+       * version came from a runtime/subcommand fallback (e.g. a custom launcher/proxy).
+       */
+      customLauncher?: true
+    }
+  | { error: string }
 /** Asks `<program> <words> --version`; `words` name the script a runner such as Node.js runs. */
-export type CliProbe = (program: string, env: Env, words?: readonly string[]) => Promise<CliVersion>
+export type CliProbe = (
+  program: string,
+  env: Env,
+  words?: readonly string[],
+  options?: CliProbeOptions,
+) => Promise<CliVersion>
+
+type TransientFailure = 'timeout' | 'start' | 'signal' | null
+
+function transientOf(result: ProgramRun): TransientFailure {
+  return result.timedOut
+    ? 'timeout'
+    : result.error
+      ? 'start'
+      : result.signal || result.aborted
+        ? 'signal'
+        : null
+}
 
 export interface CliVersionsOptions {
   platform: Platform
@@ -416,12 +713,21 @@ export class CliVersions {
     this.answers.clear()
   }
 
-  async probe(program: string, env: Env, words: readonly string[] = []): Promise<CliVersion> {
-    // A script changes, not the runner that runs it.
+  async probe(
+    program: string,
+    env: Env,
+    words: readonly string[] = [],
+    options?: CliProbeOptions,
+  ): Promise<CliVersion> {
+    // A script changes, not the runner that runs it. For entries packed inside an Electron `.asar`
+    // archive (which Node's `stat` cannot descend into), stat the archive file itself.
     const file = words.at(-1) ?? program
-    const info = await (this.options.stat ?? ((file) => stat(file).catch(() => null)))(file)
+    const statFile = this.options.stat ?? ((target: string) => stat(target).catch(() => null))
+    const asar = asarArchiveOf(file, this.options.platform)
+    const info = (await statFile(file)) ?? (asar ? await statFile(asar) : null)
     if (!info) return { error: t('agent.program.fileNotFound', { file }) }
-    const key = [program, ...words, info.size, info.mtimeMs].join('\0')
+    const strategy = options?.strategy
+    const key = [strategy ?? '', program, ...words, info.size, info.mtimeMs].join('\0')
     let answer = this.answers.get(key)
     if (!answer) {
       const checkDesktopApp =
@@ -432,9 +738,13 @@ export class CliVersions {
         if (words.length === 0 && (await checkDesktopApp(program))) {
           return { error: t('agent.program.desktopApp', { file: program }) }
         }
-        const first = await this.ask(program, words, env)
+        const askOnce = () =>
+          strategy === 'claude-code'
+            ? this.askClaude(program, words, env)
+            : this.ask(program, words, env)
+        const first = await askOnce()
         if (!first.transient) return first.answer
-        const second = await this.ask(program, words, env)
+        const second = await askOnce()
         const kept = !second.transient || second.transient === first.transient
         if (!kept && this.answers.get(key) === asked) this.answers.delete(key)
         return second.answer
@@ -450,7 +760,7 @@ export class CliVersions {
     program: string,
     words: readonly string[],
     env: Env,
-  ): Promise<{ answer: CliVersion; transient: 'timeout' | 'start' | 'signal' | null }> {
+  ): Promise<{ answer: CliVersion; transient: TransientFailure }> {
     const timeoutMs = this.options.timeoutMs ?? 10_000
     const name = path.basename(words.at(-1) ?? program).replace(/\.(?:exe|com)$/i, '')
     const result = await (this.options.run ?? runProgram)({
@@ -462,17 +772,148 @@ export class CliVersions {
       timeoutMs,
     })
     const failure = programFailure(name, result, timeoutMs)
-    const transient = result.timedOut
-      ? 'timeout'
-      : result.error
-        ? 'start'
-        : result.signal || result.aborted
-          ? 'signal'
-          : null
+    const transient = transientOf(result)
     if (failure) return { answer: { error: failure }, transient }
     const version = parseCliVersion(result.stdout)
     const answer = version ? { version } : { error: t('agent.program.noVersion', { name }) }
     return { answer, transient: null }
+  }
+
+  /**
+   * Resolves a Claude Code executable's version. Official Claude Code prints `<ver> (Claude Code)`
+   * directly on `--version` (fast path). Custom launchers/proxies print their own version or reject
+   * `--version`, so we fall back to Claude Code's stream-json `initialize` handshake (matching the
+   * Agent SDK) and then `cli --version` (only accepting official `(Claude Code)` output).
+   */
+  private async askClaude(
+    program: string,
+    words: readonly string[],
+    env: Env,
+  ): Promise<{ answer: CliVersion; transient: TransientFailure }> {
+    const timeoutMs = this.options.timeoutMs ?? 10_000
+    const name = path.basename(words.at(-1) ?? program).replace(/\.(?:exe|com)$/i, '')
+    const run = this.options.run ?? runProgram
+    const flagResult = await run({
+      program,
+      args: [...words, '--version'],
+      cwd: os.homedir(),
+      env,
+      platform: this.options.platform,
+      timeoutMs,
+    })
+    const flagFailure = programFailure(name, flagResult, timeoutMs)
+    const flagTransient = transientOf(flagResult)
+    if (flagTransient) return { answer: { error: flagFailure! }, transient: flagTransient }
+    if (!flagFailure) {
+      const direct = parseClaudeCodeVersion(flagResult.stdout)
+      if (direct) return { answer: { version: direct }, transient: null }
+    }
+
+    const init = await this.askClaudeInit(program, words, env, name, timeoutMs)
+    if (init.version) {
+      return { answer: { version: init.version, customLauncher: true }, transient: null }
+    }
+
+    if (!init.startError) {
+      const cliResult = await run({
+        program,
+        args: [...words, 'cli', '--version'],
+        cwd: os.homedir(),
+        env,
+        platform: this.options.platform,
+        timeoutMs,
+      })
+      if (!programFailure(name, cliResult, timeoutMs)) {
+        const forwarded = parseClaudeCodeVersion(cliResult.stdout)
+        if (forwarded) {
+          return { answer: { version: forwarded, customLauncher: true }, transient: null }
+        }
+      }
+    }
+
+    const reason = init.error ?? flagFailure ?? t('agent.program.noVersion', { name })
+    return { answer: { error: reason }, transient: init.transient }
+  }
+
+  /**
+   * Performs a minimal Claude Code stream-json `initialize` handshake with settings, hooks, MCP
+   * servers, and session persistence disabled, terminating the child as soon as `claude_code_version`
+   * arrives.
+   */
+  private async askClaudeInit(
+    program: string,
+    words: readonly string[],
+    env: Env,
+    name: string,
+    timeoutMs: number,
+  ): Promise<{
+    version: string | null
+    error: string | null
+    transient: TransientFailure
+    startError: boolean
+  }> {
+    const run = this.options.run ?? runProgram
+    const abort = new AbortController()
+    let pending = ''
+    let detected: string | null = null
+    let initError: string | null = null
+    let selfAborted = false
+    const inspectLine = (line: string): void => {
+      if (detected || selfAborted) return
+      const parsed = parseClaudeInitLine(line)
+      if (!parsed) return
+      if (parsed.kind === 'version') {
+        detected = parsed.version
+        selfAborted = true
+        abort.abort()
+      } else {
+        initError = parsed.reason || null
+        selfAborted = true
+        abort.abort()
+      }
+    }
+    const result = await run({
+      program,
+      args: [...words, ...CLAUDE_INIT_PROBE_ARGS],
+      cwd: os.homedir(),
+      env,
+      platform: this.options.platform,
+      timeoutMs,
+      signal: abort.signal,
+      input: CLAUDE_INIT_REQUEST,
+      keepStdinOpen: true,
+      onStdout: (chunk) => {
+        pending += chunk
+        const lines = pending.split('\n')
+        pending = lines.pop() ?? ''
+        for (const line of lines) inspectLine(line)
+      },
+    })
+    if (!detected && pending) inspectLine(pending)
+    if (!detected && result.stdout) {
+      for (const line of result.stdout.split(/\r?\n/)) {
+        const parsed = parseClaudeInitLine(line)
+        if (parsed?.kind === 'version') {
+          detected = parsed.version
+          break
+        }
+        if (parsed?.kind === 'error' && parsed.reason) {
+          initError ??= parsed.reason
+        }
+      }
+    }
+    if (detected) {
+      return { version: detected, error: null, transient: null, startError: false }
+    }
+    if (selfAborted) {
+      return { version: null, error: initError, transient: null, startError: false }
+    }
+    return {
+      version: null,
+      error: initError ?? programFailure(name, result, timeoutMs),
+      transient: transientOf(result),
+      startError: Boolean(result.error),
+    }
   }
 }
 
@@ -484,6 +925,11 @@ export interface FoundCli {
   runner?: string
   /** Extra runtime arguments passed to `runner` before the CLI script path. */
   runnerArgs?: string[]
+  /**
+   * True when the executable is a custom launcher/wrapper whose `--version` did not identify as the
+   * harness's own CLI, so harness self-update commands must not be run against it.
+   */
+  customLauncher?: true
 }
 
 export interface FindCliContext {
@@ -508,6 +954,23 @@ function answered(
     return { ...found, version: null, problem: { kind: 'failed', reason: answer.error } }
   }
   return { ...found, version: answer?.version ?? null, problem: null }
+}
+
+function isCustomLauncher(answer: CliVersion | null): boolean {
+  return !!answer && !('error' in answer) && answer.customLauncher === true
+}
+
+function probeForCli(
+  cli: AdapterCli,
+  ctx: Pick<FindCliContext, 'probe'>,
+  program: string,
+  env: Env,
+  words?: readonly string[],
+): Promise<CliVersion> {
+  if (cli.versionProbe) {
+    return ctx.probe(program, env, words, { strategy: cli.versionProbe })
+  }
+  return words ? ctx.probe(program, env, words) : ctx.probe(program, env)
 }
 
 const SCRIPT_EXT_RE = /\.(?:cjs|mjs|js)$/i
@@ -565,19 +1028,29 @@ export async function findInstalledCli(
         const env = { ...ctx.env, ...resolved.env }
         const runnerArgs = resolved.runnerArgs?.length ? resolved.runnerArgs : undefined
         const answer = resolved.runner
-          ? await ctx.probe(resolved.runner, env, [...(runnerArgs ?? []), resolved.path])
-          : await ctx.probe(resolved.path, env)
+          ? await probeForCli(cli, ctx, resolved.runner, env, [
+              ...(runnerArgs ?? []),
+              resolved.path,
+            ])
+          : await probeForCli(cli, ctx, resolved.path, env)
         return {
           installed: answered({ path: resolved.path, variable: cli.variable }, answer),
           env: resolved.env,
           ...(resolved.runner ? { runner: resolved.runner } : {}),
           ...(runnerArgs ? { runnerArgs } : {}),
+          ...(isCustomLauncher(answer) ? { customLauncher: true as const } : {}),
         }
       }
     }
     // A `.cmd` would need a shell to ask; the adapter still runs it as it likes.
-    const answer = needsShell(named, ctx.platform) ? null : await ctx.probe(named, ctx.env)
-    return { installed: answered({ path: named, variable: cli.variable }, answer), env: {} }
+    const answer = needsShell(named, ctx.platform)
+      ? null
+      : await probeForCli(cli, ctx, named, ctx.env)
+    return {
+      installed: answered({ path: named, variable: cli.variable }, answer),
+      env: {},
+      ...(isCustomLauncher(answer) ? { customLauncher: true as const } : {}),
+    }
   }
   const chosen = ctx.binaryOverride
   if (chosen) {
@@ -657,14 +1130,15 @@ async function askCli(
   }
   const env = { ...ctx.env, ...resolved.env }
   const answer = runner
-    ? await ctx.probe(runner, env, [...(runnerArgs ?? []), resolved.path])
-    : await ctx.probe(resolved.path, env)
+    ? await probeForCli(cli, ctx, runner, env, [...(runnerArgs ?? []), resolved.path])
+    : await probeForCli(cli, ctx, resolved.path, env)
   return {
     found: {
       installed: answered({ path: resolved.path, variable: null }, answer),
       env: resolved.env,
       ...(runner ? { runner } : {}),
       ...(runnerArgs ? { runnerArgs } : {}),
+      ...(isCustomLauncher(answer) ? { customLauncher: true as const } : {}),
     },
     desktopApp: false,
   }

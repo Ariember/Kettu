@@ -377,6 +377,21 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           }
         }
         break
+      case 'host:storage-prune-bot-work-request':
+        if (Number.isSafeInteger(message.requestId)) {
+          const dispatched = withHost(
+            (h) => void h.pruneArchivedBotWork(message.requestId, message.options),
+          )
+          if (!dispatched) {
+            send({
+              type: 'host:storage-prune-bot-work',
+              requestId: message.requestId,
+              ok: false,
+              error: 'Agent host is not ready',
+            })
+          }
+        }
+        break
       case 'host:sync-apply-request':
         if (
           Number.isSafeInteger(message.requestId) &&
@@ -574,6 +589,16 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
             sessions[id] = tabs
           }
           if (valid) withHost((h) => h.browserTabsSynced(sessions))
+        }
+        break
+      }
+      case 'host:browser-bound': {
+        if (
+          Array.isArray(message.sessionIds) &&
+          message.sessionIds.every((id): id is string => typeof id === 'string' && id.length > 0)
+        ) {
+          const sessionIds = [...message.sessionIds]
+          withHost((h) => h.browserBound(sessionIds))
         }
         break
       }

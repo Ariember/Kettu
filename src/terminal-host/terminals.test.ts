@@ -3,7 +3,7 @@ import type { TerminalCall, TerminalCallAnswer } from '@shared/terminal-agent'
 import { TERMINAL_FLOW, type TerminalInfo } from '@shared/terminal-host'
 import { ProjectRegistry } from './projects'
 import type { TtyModes } from './password'
-import { type PtyProcess, TerminalManager } from './terminals'
+import { type PtyProcess, TerminalManager, WINDOWS_DISPOSE_TIMEOUT_MS } from './terminals'
 import type { WindowsProcess } from './windows-busy'
 
 class FakePty implements PtyProcess {
@@ -785,10 +785,230 @@ describe('a terminal waiting for a password', () => {
     const { manager, ptys } = host({ echo: false, icanon: true })
     const id = terminalOf(await replyRun(manager, ptys))
     await prompts(ptys[0]!, 'sudo', '[sudo] password for me: ')
-    expect((await manager.list())[0]).toMatchObject({ id, waiting: 'password' })
+    expect((await manager.list())[0]).toMatchObject({
+      id,
+      waiting: 'password',
+      waitingSource: 'user',
+    })
     ptys[0]!.emit('\r\n')
     await vi.advanceTimersByTimeAsync(10)
-    expect((await manager.list())[0]).toMatchObject({ waiting: null })
+    expect((await manager.list())[0]).toMatchObject({ waiting: null, waitingSource: null })
+  })
+
+  it('distinguishes user-triggered password prompts from agent-awaited prompts (#6709)', async () => {
+    const { manager, ptys } = host({ echo: false, icanon: true })
+
+    // 1. User-created terminal (unauthorized) running sudo is marked waitingSource: 'user'.
+    const userTerm = await manager.create('win', {
+      projectPath: '/work/app',
+      sessionId: 's1',
+      cols: 80,
+      rows: 24,
+    })
+    const userPty = ptys[0]!
+    userPty.emit('% ')
+    await vi.advanceTimersByTimeAsync(10)
+    manager.input(userTerm.id, 'sudo -k && sudo true\r')
+    await prompts(userPty, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+    manager.input(userTerm.id, '\x03')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: null,
+      waitingSource: null,
+    })
+
+    // 2. Project script run initiated by the user is also marked waitingSource: 'user'.
+    const scriptId = terminalOf(await scriptRun(manager, ptys, { command: 'sudo true' }))
+    await prompts(ptys[1]!, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === scriptId)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+
+    // 3. Reply code block run is initially 'user' and promotes to 'agent' once terminal_wait observes it.
+    const replyId = terminalOf(await replyRun(manager, ptys, { command: 'sudo true' }))
+    await prompts(ptys[2]!, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === replyId)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+    expect(
+      await manager.agentCall({ kind: 'wait', sessionId: 's1', terminalId: replyId, lines: 5 }),
+    ).toMatchObject({
+      result: { kind: 'output', reason: 'password', terminal: { password: true } },
+    })
+    expect((await manager.list()).find((info) => info.id === replyId)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+  })
+
+  it('tracks agent password source across allowed user terminals, turn end, retries, takeover, and revocation (#6709)', async () => {
+    const { manager, ptys } = host({ echo: false, icanon: true })
+
+    // User creates a terminal and allows the agent to use it.
+    const userTerm = await manager.create('win', {
+      projectPath: '/work/app',
+      sessionId: 's1',
+      cols: 80,
+      rows: 24,
+    })
+    const userPty = ptys[0]!
+    userPty.emit('% ')
+    await vi.advanceTimersByTimeAsync(10)
+    await manager.agentCall({
+      kind: 'allow',
+      sessionId: 's1',
+      terminalId: userTerm.id,
+      allowed: true,
+    })
+
+    // User running sudo themselves in an allowed terminal stays waitingSource: 'user'.
+    manager.input(userTerm.id, 'sudo true\r')
+    await prompts(userPty, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+    manager.input(userTerm.id, '\x03')
+    userPty.process = 'zsh'
+    userPty.emit('\r\n% ')
+    await vi.advanceTimersByTimeAsync(150)
+
+    // Agent runs a command in the allowed terminal -> waitingSource becomes 'agent'.
+    const runRes = await manager.agentCall({
+      kind: 'run',
+      sessionId: 's1',
+      agentId: 'claude-code',
+      folder: '/work/app',
+      command: 'sudo true',
+      terminalId: userTerm.id,
+    })
+    expect(runRes).toMatchObject({ result: { kind: 'terminal', reused: true } })
+    await prompts(userPty, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+
+    // Ending the agent turn while waiting keeps waitingSource: 'agent' until the user answers.
+    manager.turnEnded('s1')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      control: { kind: 'idle' },
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+
+    // Wrong password retry and xterm focus/DSR protocol replies keep waitingSource: 'agent'.
+    manager.input(userTerm.id, 'wrong\r')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: null,
+      waitingSource: null,
+    })
+    manager.input(userTerm.id, '\x1b[O\x1b[I\x1b[12;1R')
+    await prompts(userPty, 'sudo', 'Sorry, try again.\r\n[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+
+    // Revoking agent permission downgrades active prompt back to waitingSource: 'user'.
+    await manager.agentCall({
+      kind: 'allow',
+      sessionId: 's1',
+      terminalId: userTerm.id,
+      allowed: false,
+    })
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      agentAllowed: false,
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+
+    // Re-allow and trigger via terminal_input -> waitingSource: 'agent'.
+    manager.input(userTerm.id, '\x03')
+    userPty.process = 'zsh'
+    userPty.emit('\r\n% ')
+    await vi.advanceTimersByTimeAsync(150)
+    await manager.agentCall({
+      kind: 'allow',
+      sessionId: 's1',
+      terminalId: userTerm.id,
+      allowed: true,
+    })
+    await manager.agentCall({
+      kind: 'input',
+      sessionId: 's1',
+      terminalId: userTerm.id,
+      text: 'sudo ls',
+      enter: true,
+    })
+    await prompts(userPty, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+
+    // Once finished and back at the prompt, user manually typing sudo resets to 'user'.
+    manager.input(userTerm.id, 'ok\r')
+    manager.turnEnded('s1')
+    userPty.process = 'zsh'
+    userPty.emit('\r\n% ')
+    await vi.advanceTimersByTimeAsync(150)
+    manager.input(userTerm.id, 'sudo id\r')
+    await prompts(userPty, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+
+    // User taking over an agent-owned terminal produces waitingSource: 'user'.
+    const agentId = terminalOf(await manager.agentCall(RUN))
+    const agentPty = ptys[1]!
+    await promptShown(agentPty)
+    expect(manager.takeOver(agentId)).toBe(true)
+    manager.input(agentId, 'sudo true\r')
+    await prompts(agentPty, 'sudo', 'Password: ')
+    expect((await manager.list()).find((info) => info.id === agentId)).toMatchObject({
+      control: { kind: 'you' },
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+
+    // Restarting clears waitingSource cleanly.
+    const restarted = await manager.restart(agentId)
+    expect(restarted).toMatchObject({ waiting: null, waitingSource: null })
+
+    // Auto-reusing an idle agent terminal where the user previously ran a manual command restores 'agent'.
+    const reuseId = terminalOf(await manager.agentCall({ ...RUN, command: 'echo ok' }))
+    const reusePty = ptys.at(-1)!
+    await promptShown(reusePty)
+    reusePty.process = 'zsh'
+    reusePty.emit('ok\r\n% ')
+    await vi.advanceTimersByTimeAsync(2000)
+    manager.turnEnded('s1')
+    manager.input(reuseId, 'sudo true\r')
+    await prompts(reusePty, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === reuseId)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+    manager.input(reuseId, '\x03')
+    reusePty.process = 'zsh'
+    reusePty.emit('\r\n% ')
+    await vi.advanceTimersByTimeAsync(2000)
+    const reused = await manager.agentCall({ ...RUN, command: 'sudo whoami' })
+    expect(reused).toMatchObject({
+      result: { kind: 'terminal', terminal: { id: reuseId }, reused: true },
+    })
+    await prompts(reusePty, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === reuseId)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
   })
 
   it('is not a full-screen program, the shell at its prompt or a line that ended', async () => {
@@ -893,6 +1113,45 @@ describe('a terminal waiting for a password', () => {
         output: '% [sudo] password for me:',
       },
     })
+    expect((await manager.list())[0]).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+  })
+
+  it('detects raw-mode remote TTY password prompts (e.g. ssh -t / python PTY sudo) and reports password reason instead of held (#7956)', async () => {
+    const { manager, ptys } = host({ echo: false, icanon: false })
+    const id = terminalOf(
+      await manager.agentCall({
+        ...RUN,
+        command: 'python3 remote_sudo.py',
+      }),
+    )
+    const pty = ptys[0]!
+    await promptShown(pty)
+
+    // Non-password raw-mode output (e.g. interactive TUI) must NOT trigger password wait.
+    await prompts(pty, 'python3', 'Connected to host, ready > ')
+    expect((await manager.list())[0]).toMatchObject({ waiting: null, waitingSource: null })
+
+    // Remote sudo password prompt over raw-mode TTY (-echo -icanon) triggers password wait.
+    await prompts(pty, 'python3', 'Password: ')
+    expect((await manager.list())[0]).toMatchObject({
+      id,
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+
+    // terminal_wait reports reason: 'password' (never 'held') when the user has not taken over.
+    expect(
+      await manager.agentCall({ kind: 'wait', sessionId: 's1', terminalId: id, lines: 10 }),
+    ).toMatchObject({
+      result: {
+        kind: 'output',
+        reason: 'password',
+        terminal: { id, password: true },
+      },
+    })
   })
 
   it('keeps Windows password waiting state intact across ConPTY resize redraw bursts and trailing blanks (#5786)', async () => {
@@ -929,7 +1188,10 @@ describe('a terminal waiting for a password', () => {
     const pty = ptys[0]!
     pty.emit("PS C:\\work\\app> ssh root@probe-host\r\nroot@probe-host's password: ")
     await vi.advanceTimersByTimeAsync(350)
-    expect((await manager.list())[0]?.waiting).toBe('password')
+    expect((await manager.list())[0]).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
 
     // Redundant resize with identical dimensions is a no-op.
     manager.resize(created.id, 88, 31)
@@ -951,7 +1213,10 @@ describe('a terminal waiting for a password', () => {
     // Second burst with pure ANSI / blank padding still keeps waiting active once settled.
     pty.emit(`\x1b[?25l${blankLines}\x1b[?25h`)
     await vi.advanceTimersByTimeAsync(500)
-    expect((await manager.list())[0]?.waiting).toBe('password')
+    expect((await manager.list())[0]).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
     expect(infos.some((info) => info.waiting === null)).toBe(false)
 
     // Typing secret password characters keeps the prompt strip visible; pressing Enter dismisses it at once.
@@ -959,8 +1224,8 @@ describe('a terminal waiting for a password', () => {
     manager.input(created.id, 'ecret')
     expect((await manager.list())[0]?.waiting).toBe('password')
     manager.input(created.id, '\r')
-    expect((await manager.list())[0]?.waiting).toBeNull()
-    expect(infos.at(-1)?.waiting).toBeNull()
+    expect((await manager.list())[0]).toMatchObject({ waiting: null, waitingSource: null })
+    expect(infos.at(-1)).toMatchObject({ waiting: null, waitingSource: null })
   })
 
   it('clears Windows password waiting immediately on Ctrl+C, or after resize settles onto non-prompt output (#5786)', async () => {
@@ -1363,8 +1628,18 @@ describe('Windows terminal shutdown and process tree teardown (#3326)', () => {
     expect(warnings).toHaveLength(1)
   })
 
-  it('starts process-tree kill and invokes pty.kill synchronously during dispose()', async () => {
-    const killWindowsTree = vi.fn(() => new Promise<void>(() => {}))
+  it('awaits killWindowsTree before invoking pty.kill during dispose() (#7049)', async () => {
+    const order: string[] = []
+    let releaseTreeKill: (() => void) | null = null
+    const killWindowsTree = vi.fn((pid: number) => {
+      order.push(`tree-start:${pid}`)
+      return new Promise<void>((resolve) => {
+        releaseTreeKill = () => {
+          order.push(`tree-end:${pid}`)
+          resolve()
+        }
+      })
+    })
     const { manager, ptys } = windowsKillHost(killWindowsTree)
     await manager.create('window', {
       projectPath: 'C:\\work\\app',
@@ -1372,11 +1647,201 @@ describe('Windows terminal shutdown and process tree teardown (#3326)', () => {
       cols: 80,
       rows: 24,
     })
+    const originalKill = ptys[0]!.kill.bind(ptys[0]!)
+    ptys[0]!.kill = () => {
+      order.push(`pty-kill:${ptys[0]!.pid}`)
+      originalKill()
+    }
 
-    manager.dispose()
+    let settled = false
+    const disposing = manager.dispose().then(() => {
+      settled = true
+    })
 
+    expect(killWindowsTree).toHaveBeenCalledTimes(1)
     expect(killWindowsTree).toHaveBeenCalledWith(ptys[0]!.pid)
+    expect(ptys[0]!.killCalls).toBe(0)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(settled).toBe(false)
+
+    releaseTreeKill!()
+    await disposing
+
+    expect(settled).toBe(true)
     expect(ptys[0]!.killCalls).toBe(1)
+    expect(order).toEqual([
+      `tree-start:${ptys[0]!.pid}`,
+      `tree-end:${ptys[0]!.pid}`,
+      `pty-kill:${ptys[0]!.pid}`,
+    ])
+  })
+
+  it('cleans up active and in-flight Windows terminals in parallel during dispose() and deduplicates concurrent dispose calls (#7049)', async () => {
+    const resolvers = new Map<number, () => void>()
+    const killWindowsTree = vi.fn(
+      (pid: number) =>
+        new Promise<void>((resolve) => {
+          resolvers.set(pid, resolve)
+        }),
+    )
+    const { manager, ptys } = windowsKillHost(killWindowsTree)
+    const first = await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      sessionId: 's1',
+      cols: 80,
+      rows: 24,
+    })
+    await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      sessionId: 's2',
+      cols: 80,
+      rows: 24,
+    })
+    await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      sessionId: 's3',
+      cols: 80,
+      rows: 24,
+    })
+
+    // Start an in-flight kill before dispose() so dispose() must await both in-flight and active PTYs.
+    manager.kill(first.id)
+    expect(killWindowsTree).toHaveBeenCalledTimes(1)
+    expect(ptys[0]!.killCalls).toBe(0)
+
+    let settled = false
+    const firstDispose = manager.dispose()
+    const secondDispose = manager.dispose()
+    expect(secondDispose).toBe(firstDispose)
+    void firstDispose.then(() => {
+      settled = true
+    })
+
+    // All three process trees start killing in parallel with no duplicate invocation for the first.
+    expect(killWindowsTree).toHaveBeenCalledTimes(3)
+    expect(killWindowsTree.mock.calls.map(([pid]) => pid)).toEqual([
+      ptys[0]!.pid,
+      ptys[1]!.pid,
+      ptys[2]!.pid,
+    ])
+    expect(ptys.map((p) => p.killCalls)).toEqual([0, 0, 0])
+
+    // Resolve out of order; dispose() stays pending until the slowest tree kill finishes.
+    resolvers.get(ptys[1]!.pid)!()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(ptys.map((p) => p.killCalls)).toEqual([0, 1, 0])
+    expect(settled).toBe(false)
+
+    resolvers.get(ptys[0]!.pid)!()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(ptys.map((p) => p.killCalls)).toEqual([1, 1, 0])
+    expect(settled).toBe(false)
+
+    resolvers.get(ptys[2]!.pid)!()
+    await firstDispose
+    expect(settled).toBe(true)
+    expect(ptys.map((p) => p.killCalls)).toEqual([1, 1, 1])
+  })
+
+  it('falls back to pty.kill within the shutdown timeout budget when killWindowsTree hangs (#7049)', async () => {
+    vi.useFakeTimers()
+    try {
+      expect(WINDOWS_DISPOSE_TIMEOUT_MS).toBeLessThan(6000)
+      let rejectHung: ((error: Error) => void) | null = null
+      const killWindowsTree = vi.fn((pid: number) => {
+        if (pid === 4000) {
+          return new Promise<void>((resolve) => {
+            setTimeout(resolve, 100)
+          })
+        }
+        return new Promise<void>((_, reject) => {
+          rejectHung = reject
+        })
+      })
+      const { manager, ptys, warnings } = windowsKillHost(killWindowsTree)
+      await manager.create('window', {
+        projectPath: 'C:\\work\\app',
+        sessionId: 's-fast',
+        cols: 80,
+        rows: 24,
+      })
+      await manager.create('window', {
+        projectPath: 'C:\\work\\app',
+        sessionId: 's-hung',
+        cols: 80,
+        rows: 24,
+      })
+
+      let settled = false
+      const disposing = manager.dispose().then(() => {
+        settled = true
+      })
+
+      await vi.advanceTimersByTimeAsync(100)
+      expect(ptys[0]!.killCalls).toBe(1)
+      expect(ptys[1]!.killCalls).toBe(0)
+      expect(settled).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(WINDOWS_DISPOSE_TIMEOUT_MS - 101)
+      expect(ptys[1]!.killCalls).toBe(0)
+      expect(settled).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(1)
+      await disposing
+      expect(settled).toBe(true)
+      expect(ptys[0]!.killCalls).toBe(1)
+      expect(ptys[1]!.killCalls).toBe(1)
+      expect(warnings.some((w) => w.includes('Timed out waiting'))).toBe(true)
+
+      // A late rejection from the hung taskkill must not cause an unhandled rejection or double kill.
+      rejectHung!(new Error('late taskkill failure'))
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(ptys[1]!.killCalls).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('settles dispose() cleanly and still calls pty.kill when killWindowsTree rejects or throws (#7049)', async () => {
+    let callCount = 0
+    const killWindowsTree = vi.fn(() => {
+      callCount += 1
+      if (callCount === 1) throw new Error('sync taskkill spawn error')
+      return Promise.reject(new Error('async taskkill failure'))
+    })
+    const { manager, ptys, warnings } = windowsKillHost(killWindowsTree)
+    await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      sessionId: 's1',
+      cols: 80,
+      rows: 24,
+    })
+    await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      sessionId: 's2',
+      cols: 80,
+      rows: 24,
+    })
+
+    await manager.dispose()
+
+    expect(ptys.map((p) => p.killCalls)).toEqual([1, 1])
+    expect(warnings).toHaveLength(2)
+  })
+
+  it('kills non-Windows PTYs synchronously and resolves dispose() immediately (#7049)', async () => {
+    const { manager, ptys } = host()
+    await manager.create('window', { projectPath: '/work/app', cols: 80, rows: 24 })
+    await manager.create('window', { projectPath: '/work/app', cols: 80, rows: 24 })
+
+    const disposing = manager.dispose()
+    expect(ptys.map((p) => p.killCalls)).toEqual([1, 1])
+    await disposing
+    expect(await manager.list()).toEqual([])
   })
 })
 
@@ -1461,7 +1926,7 @@ describe('Windows auth terminal completion tracking and custom proxy passthrough
       await vi.advanceTimersByTimeAsync(300)
       expect(snapshot.mock.calls.length).toBe(callsAfterDone)
 
-      manager.dispose()
+      await manager.dispose()
     } finally {
       vi.useRealTimers()
     }
@@ -1524,7 +1989,7 @@ describe('Windows auth terminal completion tracking and custom proxy passthrough
       expect(ptys[1]!.written.join('')).toBe(`${loginCmd}\r`)
       expect(ptys[1]!.written.join('')).not.toContain('alice:secret')
 
-      manager.dispose()
+      await manager.dispose()
     } finally {
       vi.useRealTimers()
     }
@@ -2273,8 +2738,8 @@ describe('agent terminal reuse, caps, idle control release, shell caching and de
     manager.ack('reconnected-window', terminal.id, chars)
     expect(ptys[0]!.resumeCalls).toBe(2)
 
-    manager.dispose()
-    manager2.dispose()
+    await manager.dispose()
+    await manager2.dispose()
   })
 })
 
@@ -2482,6 +2947,35 @@ describe('SSH password takeover leak protection (#6235)', () => {
 
     expect(await waitCall).toEqual({ result: { kind: 'held' } })
   })
+
+  it('marks held terminal_wait and terminal_read with waiting password when user explicitly takes over a password prompt without leaking output (#7956)', async () => {
+    const { manager, ptys } = host({ echo: false, icanon: false })
+    const id = terminalOf(await manager.agentCall(SSH_RUN))
+    const pty = ptys[0]!
+    await promptShown(pty)
+
+    await prompts(pty, 'ssh', "root@prod's password: ")
+    expect((await manager.list())[0]).toMatchObject({ waiting: 'password', waitingSource: 'agent' })
+
+    // Explicit user takeover while password prompt is still active.
+    expect(manager.takeOver(id)).toBe(true)
+
+    expect(
+      await manager.agentCall({ kind: 'read', sessionId: 's1', terminalId: id, lines: 20 }),
+    ).toEqual({ result: { kind: 'held', waiting: 'password' } })
+
+    const waitCall = manager.agentCall({ kind: 'wait', sessionId: 's1', terminalId: id, lines: 20 })
+    await vi.advanceTimersByTimeAsync(25_000)
+    expect(await waitCall).toEqual({ result: { kind: 'held', waiting: 'password' } })
+
+    // Once user submits password (clearing waiting) but keeps takeover, held omits waiting: 'password'.
+    manager.input(id, 'TopSecret\r')
+    pty.emit('\r\nroot@prod:~# ')
+    await vi.advanceTimersByTimeAsync(50)
+    expect(
+      await manager.agentCall({ kind: 'read', sessionId: 's1', terminalId: id, lines: 20 }),
+    ).toEqual({ result: { kind: 'held' } })
+  })
 })
 
 describe('restart lifecycle races and spawn failure rollback (#6156, #6157)', () => {
@@ -2542,7 +3036,7 @@ describe('restart lifecycle races and spawn failure rollback (#6156, #6157)', ()
     expect(await manager.list()).toEqual([])
     expect(events.at(-1)).toEqual({ kind: 'removed', id })
 
-    manager.dispose()
+    await manager.dispose()
     expect(ptys.filter((pty) => pty.killCalls === 0)).toEqual([])
   })
 
@@ -2562,7 +3056,7 @@ describe('restart lifecycle races and spawn failure rollback (#6156, #6157)', ()
     expect(ptys[1]!.killCalls).toBe(1)
 
     manager.kill(id)
-    manager.dispose()
+    await manager.dispose()
     expect(ptys.map((pty) => pty.killCalls)).toEqual([1, 1, 1])
   })
 
@@ -2583,7 +3077,7 @@ describe('restart lifecycle races and spawn failure rollback (#6156, #6157)', ()
     expect(recovered.exitCode).toBeNull()
     manager.input(id, 'echo recovered\r')
     expect(ptys[1]!.written).toEqual(['echo recovered\r'])
-    manager.dispose()
+    await manager.dispose()
   })
 
   it('marks a previously running terminal as exited when replacement spawn fails (#6157)', async () => {
@@ -2604,6 +3098,85 @@ describe('restart lifecycle races and spawn failure rollback (#6156, #6157)', ()
     expect(recovered.exitCode).toBeNull()
     manager.input(id, 'echo back\r')
     expect(ptys[1]!.written).toEqual(['echo back\r'])
-    manager.dispose()
+    await manager.dispose()
+  })
+})
+
+describe('terminal attach dimensions and pending flush', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+
+  it('returns the current PTY cols and rows alongside replay across resizes (#6359)', async () => {
+    const { manager, ptys } = host()
+    const { id } = await manager.create('win:1', {
+      projectPath: '/work/app',
+      cols: 62,
+      rows: 28,
+    })
+    ptys[0]!.emit('\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m' + ' '.repeat(61) + '\r \rprompt % ')
+
+    const initial = manager.attach('win:1', id)
+    expect(initial.cols).toBe(62)
+    expect(initial.rows).toBe(28)
+    expect(initial.replay).toContain('prompt % ')
+
+    manager.resize(id, 90, 34)
+    const resized = manager.attach('win:2', id)
+    expect(resized.cols).toBe(90)
+    expect(resized.rows).toBe(34)
+    expect(resized.replay).toBe(initial.replay)
+    await manager.dispose()
+  })
+
+  it('flushes pending bytes into replay without duplicating terminal.data to the attaching port (#6359)', async () => {
+    const ptys: FakePty[] = []
+    const delivered: Array<{ id: string; data: string; ports: string[] }> = []
+    const projects = new ProjectRegistry('darwin', async (p) => p)
+    projects.set(['/work/app'])
+    const manager = new TerminalManager({
+      platform: 'darwin',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/zsh' },
+      projects,
+      findOnPath: async () => null,
+      loadPty: async () => () => {
+        const pty = new FakePty()
+        ptys.push(pty)
+        return pty
+      },
+      sink: {
+        data: (id, data, ports) => delivered.push({ id, data, ports: [...ports] }),
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+    })
+
+    const { id } = await manager.create('win:1', {
+      projectPath: '/work/app',
+      cols: 80,
+      rows: 24,
+    })
+    // Subscribe a second observer port so we can verify it still receives the flushed burst.
+    manager.attach('win:2', id)
+
+    // First chunk flushes immediately; second chunk within batchMs stays in `pending`.
+    ptys[0]!.emit('first-')
+    delivered.length = 0
+    ptys[0]!.emit('second-\x1b[6n')
+
+    const snapshot = manager.attach('win:1', id)
+    expect(snapshot).toEqual({ replay: 'first-second-\x1b[6n', cols: 80, rows: 24 })
+    // `win:1` must not also receive `second-` via `terminal.data`, while `win:2` still does.
+    expect(delivered).toEqual([{ id, data: 'second-\x1b[6n', ports: ['win:2'] }])
+    // Frontends are subscribed, so terminal-host must not synthesize a headless DSR reply.
+    expect(ptys[0]!.written).toEqual([])
+
+    // Subsequent output resumes normal delivery to `win:1`.
+    delivered.length = 0
+    await vi.advanceTimersByTimeAsync(TERMINAL_FLOW.batchMs + 1)
+    ptys[0]!.emit('third')
+    expect(delivered).toEqual([{ id, data: 'third', ports: ['win:1', 'win:2'] }])
+    await manager.dispose()
   })
 })

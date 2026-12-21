@@ -29,7 +29,15 @@ export interface RunningWork {
 /** Navigation targets for notifications, push messages and problem recordings. */
 export type AppCommand =
   | { kind: 'open-settings'; section?: string; row?: string }
-  | { kind: 'open-session'; sessionId: string; entryId?: string }
+  | {
+      kind: 'open-session'
+      sessionId: string
+      entryId?: string
+      hostId?: string
+      fromDeepLink?: boolean
+    }
+  /** Read-only navigation to an already-registered project from a `kettu://project` deep link. */
+  | { kind: 'open-project-target'; path?: string; id?: string; hostId?: string }
   | { kind: 'open-task'; taskId: string }
   | { kind: 'open-routines' }
   | { kind: 'open-usage' }

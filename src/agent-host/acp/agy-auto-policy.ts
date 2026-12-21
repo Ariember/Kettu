@@ -111,6 +111,9 @@ const SENSITIVE_FILENAMES = new Set([
   '.git-credentials',
   'authstore.enc',
   'antigravity-oauth-token',
+  'antigravity-oauth-token-unified',
+  'antigravity-oauth-token-unified-session',
+  'antigravity-unified-session',
   'jetski-standalone-oauth-token',
   'id_rsa',
   'id_ed25519',
@@ -662,6 +665,7 @@ function isSensitiveWriteNormalized(
     if (SENSITIVE_HOME_FILES.has(rel)) return { sensitive: true, label: `~/${name}` }
     if (
       rel === '.gemini/antigravity-cli/settings.json' ||
+      rel === '.gemini/settings.json' ||
       rel === '.gemini/config/hooks.json' ||
       rel === '.claude/settings.json' ||
       rel === '.codex/config.toml'
@@ -673,7 +677,11 @@ function isSensitiveWriteNormalized(
   // Protect isolated Antigravity agent settings and hook files under `agentHome`.
   if (normAgentHome && isInsideDir(norm, normAgentHome, platform)) {
     const rel = compareKey(norm, platform).slice(compareKey(normAgentHome, platform).length + 1)
-    if (rel === '.gemini/antigravity-cli/settings.json' || rel === '.gemini/config/hooks.json') {
+    if (
+      rel === '.gemini/antigravity-cli/settings.json' ||
+      rel === '.gemini/settings.json' ||
+      rel === '.gemini/config/hooks.json'
+    ) {
       return { sensitive: true, label: rel }
     }
   }
@@ -2816,6 +2824,85 @@ function evaluateGitCloneCommand(
   return SAFE_VERDICT
 }
 
+const GIT_CONFIG_WRITE_FLAGS = new Set([
+  '--add',
+  '--unset',
+  '--unset-all',
+  '--replace-all',
+  '--rename-section',
+  '--remove-section',
+  '--edit',
+  '-e',
+  '--comment',
+])
+
+const GIT_CONFIG_READ_FLAGS = new Set([
+  '--get',
+  '--get-all',
+  '--get-regexp',
+  '--get-urlmatch',
+  '--list',
+  '-l',
+])
+
+const GIT_CONFIG_VALUE_FLAGS = new Set([
+  '-f',
+  '--file',
+  '--blob',
+  '--type',
+  '--default',
+  '--value',
+  '--fixed-value',
+])
+
+const GIT_CONFIG_READ_SUBCOMMANDS = new Set(['get', 'list'])
+const GIT_CONFIG_WRITE_SUBCOMMANDS = new Set([
+  'set',
+  'unset',
+  'rename-section',
+  'remove-section',
+  'edit',
+])
+
+function isGitConfigReadOnly(rest: readonly string[]): boolean {
+  let hasExplicitReadFlag = false
+  let positionalCount = 0
+  let firstPositional: string | null = null
+  let expectFlagValue = false
+  let afterDoubleDash = false
+
+  for (const arg of rest) {
+    if (expectFlagValue) {
+      expectFlagValue = false
+      continue
+    }
+    if (!afterDoubleDash && arg === '--') {
+      afterDoubleDash = true
+      continue
+    }
+    if (!afterDoubleDash && arg.startsWith('-')) {
+      const flag = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg
+      if (GIT_CONFIG_WRITE_FLAGS.has(flag)) return false
+      if (GIT_CONFIG_READ_FLAGS.has(flag)) hasExplicitReadFlag = true
+      if (!arg.includes('=') && GIT_CONFIG_VALUE_FLAGS.has(flag)) {
+        expectFlagValue = true
+      }
+      continue
+    }
+    positionalCount++
+    if (firstPositional === null) firstPositional = arg
+  }
+
+  if (firstPositional !== null && GIT_CONFIG_WRITE_SUBCOMMANDS.has(firstPositional)) {
+    return false
+  }
+  if (firstPositional !== null && GIT_CONFIG_READ_SUBCOMMANDS.has(firstPositional)) {
+    return true
+  }
+  if (hasExplicitReadFlag) return true
+  return positionalCount === 1
+}
+
 function evaluateGitCommand(args: readonly string[], ctx: AgyEvalContext): CommandVerdict {
   const platform = ctx.platform ?? (process.platform as Platform)
   const home = ctx.homeDir ?? os.homedir()
@@ -2958,10 +3045,7 @@ function evaluateGitCommand(args: readonly string[], ctx: AgyEvalContext): Comma
     }
   }
   if (sub === 'config') {
-    const readOnly = rest.some((a) =>
-      ['--get', '--get-all', '--list', '-l', '--show-origin'].includes(a),
-    )
-    return readOnly
+    return isGitConfigReadOnly(rest)
       ? SAFE_VERDICT
       : {
           safe: false,
@@ -3019,45 +3103,190 @@ function evaluateGitCommand(args: readonly string[], ctx: AgyEvalContext): Comma
   }
 }
 
-function evaluateGhCommand(args: readonly string[]): CommandVerdict {
-  const [group, sub] = args
-  if (!group || group.startsWith('-')) return SAFE_VERDICT
-  if (group === 'status' || group === 'search') return SAFE_VERDICT
-  if (group === 'auth') {
-    return sub === 'status'
-      ? SAFE_VERDICT
-      : {
-          safe: false,
-          risk: 'risky',
-          reason: t('antigravity.auto.reason.remoteIrreversible', {
-            command: `gh auth ${sub ?? ''}`.trim(),
-          }),
-          grantPrefix: null,
+/** Strips a single leading `=` from an attached short-flag value (e.g. `-X=DELETE` -> `DELETE`). */
+function stripShortFlagEquals(raw: string): string {
+  return raw.startsWith('=') ? raw.slice(1) : raw
+}
+
+const GH_API_BODY_LONG_FLAGS = new Set(['--field', '--raw-field', '--input'])
+const GH_API_VALUE_LONG_FLAGS = new Set([
+  '--header',
+  '--hostname',
+  '--cache',
+  '--jq',
+  '--preview',
+  '--template',
+])
+
+function isGhAuthShowTokenFlag(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === '--') break
+    if (
+      arg === '-h' ||
+      arg === '--hostname' ||
+      arg === '--jq' ||
+      arg === '--json' ||
+      arg === '--template'
+    ) {
+      i++
+      continue
+    }
+    if (
+      arg === '--show-token' ||
+      (arg.startsWith('--show-token=') && arg.toLowerCase() !== '--show-token=false')
+    ) {
+      return true
+    }
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 1) {
+      for (let j = 1; j < arg.length; j++) {
+        const flag = arg[j]!
+        const tail = arg.slice(j + 1)
+        // `-h` consumes the rest of the short-flag cluster (or the next arg) as the hostname value.
+        if (flag === 'h') {
+          if (tail.length === 0 && i + 1 < args.length) i++
+          break
         }
-  }
-  if (group === 'api') {
-    let method = 'GET'
-    let hasBody = false
-    for (let i = 1; i < args.length; i++) {
-      const a = args[i]!
-      if ((a === '-X' || a === '--method') && args[i + 1]) {
-        method = args[i + 1]!.toUpperCase()
-        i++
-      } else if (a.startsWith('--method=')) {
-        method = a.slice('--method='.length).toUpperCase()
-      } else if (
-        a === '-f' ||
-        a === '-F' ||
-        a === '--field' ||
-        a === '--raw-field' ||
-        a === '--input' ||
-        a.startsWith('-f') ||
-        a.startsWith('-F')
-      ) {
-        hasBody = true
+        if (flag === 't') {
+          if (!tail.startsWith('=') || tail.slice(1).toLowerCase() !== 'false') {
+            return true
+          }
+          break
+        }
+        // Boolean short flag with an explicit `=...` value (e.g. `-a=true`); stop scanning flags.
+        if (tail.startsWith('=')) break
       }
     }
-    if (method === 'DELETE') {
+  }
+  return false
+}
+
+function evaluateGhCommand(args: readonly string[]): CommandVerdict {
+  let i = 0
+  while (i < args.length && args[i]!.startsWith('-')) {
+    const arg = args[i]!
+    if (arg === '--') break
+    if (arg === '-R' || arg === '--repo' || arg === '--hostname' || arg === '--host') {
+      if (i + 1 >= args.length) {
+        return {
+          safe: false,
+          risk: 'risky',
+          reason: t('antigravity.auto.reason.remoteWrite', { command: 'gh' }),
+          grantPrefix: null,
+        }
+      }
+      i += 2
+      continue
+    }
+    if (
+      (arg.startsWith('-R') && arg.length > 2) ||
+      arg.startsWith('--repo=') ||
+      arg.startsWith('--hostname=') ||
+      arg.startsWith('--host=')
+    ) {
+      i++
+      continue
+    }
+    if (
+      arg === '-h' ||
+      arg === '--help' ||
+      arg === '--version' ||
+      arg.startsWith('-h=') ||
+      arg.startsWith('--help=') ||
+      arg.startsWith('--version=')
+    ) {
+      if (i === 0 && args.length === 1) return SAFE_VERDICT
+      i++
+      continue
+    }
+    return {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteWrite', { command: `gh ${arg}` }),
+      grantPrefix: null,
+    }
+  }
+
+  const group = args[i]
+  if (!group) return SAFE_VERDICT
+  if (group === '--') {
+    return {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteWrite', { command: 'gh' }),
+      grantPrefix: null,
+    }
+  }
+  if (group === 'help' || group === 'status') return SAFE_VERDICT
+
+  const rest = args.slice(i + 1)
+
+  if (group === 'api') {
+    let sawDeleteMethod = false
+    let sawNonGetMethod = false
+    let hasMalformedMethod = false
+    let hasBody = false
+    const recordApiMethod = (rawMethod: string | undefined): void => {
+      if (rawMethod === undefined || rawMethod.trim() === '') {
+        sawNonGetMethod = true
+        hasMalformedMethod = true
+        return
+      }
+      if (rawMethod.trim().toUpperCase() === 'DELETE') {
+        sawDeleteMethod = true
+      }
+      if (rawMethod.toUpperCase() !== 'GET') {
+        sawNonGetMethod = true
+      }
+    }
+
+    for (let k = 0; k < rest.length; k++) {
+      const a = rest[k]!
+      if (a === '--') break
+      if (!a.startsWith('-') || a === '-') continue
+
+      if (a.startsWith('--')) {
+        const eq = a.indexOf('=')
+        const name = eq === -1 ? a : a.slice(0, eq)
+        const hasEq = eq !== -1
+        if (name === '--method') {
+          recordApiMethod(hasEq ? a.slice(eq + 1) : rest[++k])
+          continue
+        }
+        if (GH_API_BODY_LONG_FLAGS.has(name)) {
+          hasBody = true
+          if (!hasEq && k + 1 < rest.length) k++
+          continue
+        }
+        if (GH_API_VALUE_LONG_FLAGS.has(name)) {
+          if (!hasEq && k + 1 < rest.length) k++
+          continue
+        }
+        continue
+      }
+
+      // Short flags support attached (`-XDELETE`), `=` (`-X=DELETE`), separate (`-X DELETE`),
+      // and bundled boolean+value forms (`-iX=DELETE`, `-if=key=val`).
+      for (let s = 1; s < a.length; s++) {
+        const flag = a[s]!
+        const tail = a.slice(s + 1)
+        if (flag === 'X') {
+          recordApiMethod(tail.length > 0 ? stripShortFlagEquals(tail) : rest[++k])
+          break
+        }
+        if (flag === 'f' || flag === 'F') {
+          hasBody = true
+          if (tail.length === 0 && k + 1 < rest.length) k++
+          break
+        }
+        if (flag === 'H' || flag === 'q' || flag === 'p' || flag === 't') {
+          if (tail.length === 0 && k + 1 < rest.length) k++
+          break
+        }
+        if (tail.startsWith('=')) break
+      }
+    }
+    if (sawDeleteMethod) {
       return {
         safe: false,
         risk: 'destructive',
@@ -3065,15 +3294,93 @@ function evaluateGhCommand(args: readonly string[]): CommandVerdict {
         grantPrefix: null,
       }
     }
-    if (method !== 'GET' || hasBody) {
+    if (sawNonGetMethod || hasBody) {
       return {
         safe: false,
         risk: 'risky',
         reason: t('antigravity.auto.reason.remoteWrite', { command: 'gh api' }),
-        grantPrefix: ['gh', 'api'],
+        grantPrefix: i === 0 && !hasMalformedMethod ? ['gh', 'api'] : null,
       }
     }
     return SAFE_VERDICT
+  }
+
+  // Skip leading repo/host flags between `<group>` and `<sub>` so forms like
+  // `gh pr -R owner/repo merge 1` still reach the subcommand check.
+  // For `auth` and `config`, `-h` is `--hostname`/`--host` rather than `--help`.
+  const shortHIsHost = group === 'auth' || group === 'config'
+  let j = 0
+  while (j < rest.length && rest[j]!.startsWith('-')) {
+    const arg = rest[j]!
+    if (arg === '--') break
+    if (
+      arg === '-R' ||
+      arg === '--repo' ||
+      arg === '--hostname' ||
+      arg === '--host' ||
+      (shortHIsHost && arg === '-h')
+    ) {
+      if (j + 1 >= rest.length) {
+        return {
+          safe: false,
+          risk: 'risky',
+          reason: t('antigravity.auto.reason.remoteWrite', { command: `gh ${group}` }),
+          grantPrefix: null,
+        }
+      }
+      j += 2
+      continue
+    }
+    if (
+      (arg.startsWith('-R') && arg.length > 2) ||
+      arg.startsWith('--repo=') ||
+      arg.startsWith('--hostname=') ||
+      arg.startsWith('--host=') ||
+      (shortHIsHost && arg.startsWith('-h') && arg.length > 2)
+    ) {
+      j++
+      continue
+    }
+    if (
+      arg === '--help' ||
+      arg.startsWith('--help=') ||
+      (!shortHIsHost && (arg === '-h' || arg.startsWith('-h=')))
+    ) {
+      if (j === 0 && rest.length === 1) return SAFE_VERDICT
+      j++
+      continue
+    }
+    break
+  }
+
+  const sub = rest[j]
+  const subArgs = rest.slice(j + 1)
+  const subGrantPrefix =
+    i === 0 && j === 0 && sub && !sub.startsWith('-') ? (['gh', group, sub] as const) : null
+
+  if (group === 'search') {
+    if (!sub || ['code', 'issues', 'prs', 'repos', 'commits'].includes(sub)) {
+      return SAFE_VERDICT
+    }
+    return {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteWrite', { command: `gh search ${sub}` }),
+      grantPrefix: subGrantPrefix,
+    }
+  }
+  if (group === 'auth') {
+    if (sub === 'status' && !isGhAuthShowTokenFlag(subArgs)) {
+      return SAFE_VERDICT
+    }
+    return {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteIrreversible', {
+        command: `gh auth ${sub ?? ''}`.trim(),
+      }),
+      grantPrefix: null,
+    }
   }
   if (group === 'pr') {
     if (sub === 'merge' || sub === 'close') {
@@ -3089,6 +3396,7 @@ function evaluateGhCommand(args: readonly string[]): CommandVerdict {
       [
         'view',
         'list',
+        'ls',
         'status',
         'checks',
         'diff',
@@ -3105,7 +3413,7 @@ function evaluateGhCommand(args: readonly string[]): CommandVerdict {
       safe: false,
       risk: 'risky',
       reason: t('antigravity.auto.reason.remoteWrite', { command: `gh pr ${sub}` }),
-      grantPrefix: ['gh', 'pr', sub],
+      grantPrefix: subGrantPrefix,
     }
   }
   if (group === 'issue') {
@@ -3117,14 +3425,17 @@ function evaluateGhCommand(args: readonly string[]): CommandVerdict {
         grantPrefix: null,
       }
     }
-    if (!sub || ['view', 'list', 'status', 'create', 'edit', 'comment', 'reopen'].includes(sub)) {
+    if (
+      !sub ||
+      ['view', 'list', 'ls', 'status', 'create', 'edit', 'comment', 'reopen'].includes(sub)
+    ) {
       return SAFE_VERDICT
     }
     return {
       safe: false,
       risk: 'risky',
       reason: t('antigravity.auto.reason.remoteWrite', { command: `gh issue ${sub}` }),
-      grantPrefix: ['gh', 'issue', sub],
+      grantPrefix: subGrantPrefix,
     }
   }
   if (group === 'repo') {
@@ -3136,27 +3447,33 @@ function evaluateGhCommand(args: readonly string[]): CommandVerdict {
         grantPrefix: null,
       }
     }
-    if (!sub || ['view', 'list', 'clone'].includes(sub)) return SAFE_VERDICT
+    if (!sub || ['view', 'list', 'ls', 'clone'].includes(sub)) return SAFE_VERDICT
     return {
       safe: false,
       risk: 'risky',
       reason: t('antigravity.auto.reason.remoteWrite', { command: `gh repo ${sub}` }),
-      grantPrefix: ['gh', 'repo', sub],
+      grantPrefix: subGrantPrefix,
     }
   }
   if (group === 'release') {
-    if (sub === 'delete' || sub === 'create') {
+    if (sub === 'delete' || sub === 'delete-asset' || sub === 'create') {
       return {
         safe: false,
-        risk: sub === 'delete' ? 'destructive' : 'risky',
+        risk: sub === 'create' ? 'risky' : 'destructive',
         reason: t('antigravity.auto.reason.remoteIrreversible', { command: `gh release ${sub}` }),
         grantPrefix: null,
       }
     }
-    if (!sub || ['view', 'list', 'download'].includes(sub)) return SAFE_VERDICT
+    if (!sub || ['view', 'list', 'ls', 'download'].includes(sub)) return SAFE_VERDICT
+    return {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteWrite', { command: `gh release ${sub}` }),
+      grantPrefix: subGrantPrefix,
+    }
   }
   if (group === 'secret' || group === 'variable') {
-    if (sub === 'list') return SAFE_VERDICT
+    if (sub === 'list' || sub === 'ls') return SAFE_VERDICT
     return {
       safe: false,
       risk: sub === 'delete' || sub === 'remove' ? 'destructive' : 'risky',
@@ -3167,19 +3484,115 @@ function evaluateGhCommand(args: readonly string[]): CommandVerdict {
     }
   }
   if (group === 'run' || group === 'workflow') {
-    if (!sub || ['list', 'view', 'watch'].includes(sub)) return SAFE_VERDICT
+    if (group === 'run' && sub === 'delete') {
+      return {
+        safe: false,
+        risk: 'destructive',
+        reason: t('antigravity.auto.reason.remoteIrreversible', { command: 'gh run delete' }),
+        grantPrefix: null,
+      }
+    }
+    if (!sub || ['list', 'ls', 'view', 'watch'].includes(sub)) return SAFE_VERDICT
     return {
       safe: false,
       risk: 'risky',
       reason: t('antigravity.auto.reason.remoteWrite', { command: `gh ${group} ${sub}` }),
-      grantPrefix: ['gh', group, sub],
+      grantPrefix: subGrantPrefix,
+    }
+  }
+  if (group === 'label') {
+    if (sub === 'delete') {
+      return {
+        safe: false,
+        risk: 'destructive',
+        reason: t('antigravity.auto.reason.remoteIrreversible', { command: 'gh label delete' }),
+        grantPrefix: null,
+      }
+    }
+    if (!sub || sub === 'list' || sub === 'ls') return SAFE_VERDICT
+    return {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteWrite', { command: `gh label ${sub}` }),
+      grantPrefix: subGrantPrefix,
+    }
+  }
+  if (group === 'gist') {
+    if (sub === 'delete') {
+      return {
+        safe: false,
+        risk: 'destructive',
+        reason: t('antigravity.auto.reason.remoteIrreversible', { command: 'gh gist delete' }),
+        grantPrefix: null,
+      }
+    }
+    if (!sub || ['list', 'ls', 'view'].includes(sub)) return SAFE_VERDICT
+    return {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteWrite', { command: `gh gist ${sub}` }),
+      grantPrefix: subGrantPrefix,
+    }
+  }
+  if (group === 'project') {
+    if (sub === 'delete' || sub === 'close' || sub === 'field-delete' || sub === 'item-delete') {
+      return {
+        safe: false,
+        risk: 'destructive',
+        reason: t('antigravity.auto.reason.remoteIrreversible', { command: `gh project ${sub}` }),
+        grantPrefix: null,
+      }
+    }
+    if (!sub || ['list', 'ls', 'view', 'field-list', 'item-list'].includes(sub)) {
+      return SAFE_VERDICT
+    }
+    return {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteWrite', { command: `gh project ${sub}` }),
+      grantPrefix: subGrantPrefix,
+    }
+  }
+  if (group === 'cache') {
+    if (sub === 'delete') {
+      return {
+        safe: false,
+        risk: 'destructive',
+        reason: t('antigravity.auto.reason.remoteIrreversible', { command: 'gh cache delete' }),
+        grantPrefix: null,
+      }
+    }
+    if (!sub || sub === 'list' || sub === 'ls') return SAFE_VERDICT
+    return {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteWrite', { command: `gh cache ${sub}` }),
+      grantPrefix: subGrantPrefix,
+    }
+  }
+  if (group === 'ruleset' || group === 'rs') {
+    if (!sub || ['list', 'ls', 'view', 'check'].includes(sub)) return SAFE_VERDICT
+    return {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteWrite', { command: `gh ${group} ${sub}` }),
+      grantPrefix: subGrantPrefix,
+    }
+  }
+  if (group === 'org') {
+    if (!sub || sub === 'list' || sub === 'ls') return SAFE_VERDICT
+    return {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteWrite', { command: `gh org ${sub}` }),
+      grantPrefix: subGrantPrefix,
     }
   }
   return {
     safe: false,
     risk: 'risky',
     reason: t('antigravity.auto.reason.remoteWrite', { command: `gh ${group}` }),
-    grantPrefix: ['gh', group],
+    grantPrefix: i === 0 ? ['gh', group] : null,
   }
 }
 
@@ -3457,6 +3870,69 @@ function evaluateTarCommand(args: readonly string[]): CommandVerdict {
   return SAFE_VERDICT
 }
 
+const CURL_BODY_LONG_FLAGS = new Set([
+  '--data',
+  '--data-ascii',
+  '--data-raw',
+  '--data-binary',
+  '--data-urlencode',
+  '--json',
+  '--form',
+  '--form-string',
+  '--upload-file',
+])
+const CURL_OUTPUT_LONG_FLAGS = new Set([
+  '--output',
+  '--output-dir',
+  '--cookie-jar',
+  '--dump-header',
+])
+const CURL_OTHER_VALUE_SHORT_FLAGS = new Set([
+  'E',
+  'K',
+  'C',
+  'b',
+  'P',
+  'H',
+  'm',
+  'x',
+  'U',
+  'Q',
+  'r',
+  'e',
+  'Y',
+  'y',
+  't',
+  'z',
+  'u',
+  'A',
+  'w',
+])
+
+const WGET_BODY_LONG_FLAGS = new Set(['--post-data', '--post-file', '--body-data', '--body-file'])
+const WGET_OUTPUT_LONG_FLAGS = new Set([
+  '--output-document',
+  '--output-file',
+  '--append-output',
+  '--directory-prefix',
+])
+const WGET_OTHER_VALUE_SHORT_FLAGS = new Set([
+  'e',
+  'i',
+  'B',
+  't',
+  'T',
+  'w',
+  'Q',
+  'U',
+  'l',
+  'A',
+  'R',
+  'D',
+  'I',
+  'X',
+])
+
 function evaluateNetworkCommand(
   head: string,
   args: readonly string[],
@@ -3464,9 +3940,13 @@ function evaluateNetworkCommand(
 ): CommandVerdict {
   const platform = ctx.platform ?? (process.platform as Platform)
   const home = ctx.homeDir ?? os.homedir()
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!
-    if (/169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200/.test(a)) {
+  const isCurl = head === 'curl'
+  let verdict: CommandVerdict = SAFE_VERDICT
+
+  for (const a of args) {
+    if (
+      /169\.254\.169\.254|metadata\.google\.internal|metadata\.goog|100\.100\.100\.200/i.test(a)
+    ) {
       return {
         safe: false,
         risk: 'destructive',
@@ -3474,61 +3954,148 @@ function evaluateNetworkCommand(
         grantPrefix: null,
       }
     }
-    if ((a === '-X' || a === '--request') && args[i + 1]) {
-      const method = args[i + 1]!.toUpperCase()
-      if (method !== 'GET' && method !== 'HEAD') {
-        return {
-          safe: false,
-          risk: method === 'DELETE' ? 'destructive' : 'risky',
-          reason: t('antigravity.auto.reason.remoteWrite', { command: `${head} -X ${method}` }),
-          grantPrefix: method === 'DELETE' ? null : [head],
-        }
-      }
-    }
-    if (
-      [
-        '-d',
-        '--data',
-        '--data-raw',
-        '--data-binary',
-        '--data-urlencode',
-        '-F',
-        '--form',
-        '-T',
-        '--upload-file',
-        '--post-data',
-        '--post-file',
-      ].includes(a)
-    ) {
-      return {
+  }
+
+  const recordMethod = (rawMethod: string | undefined): void => {
+    if (rawMethod === undefined || rawMethod.trim() === '') {
+      verdict = worseVerdict(verdict, {
         safe: false,
         risk: 'risky',
         reason: t('antigravity.auto.reason.remoteWrite', { command: head }),
-        grantPrefix: [head],
-      }
+        grantPrefix: null,
+      })
+      return
     }
-    if ((a === '-o' || a === '--output' || a === '-O') && args[i + 1] && a !== '-O') {
-      const outFile = args[i + 1]!
-      const sensitive = isSensitiveWritePath(outFile, ctx.cwd, platform, home, ctx.agentHome)
-      if (sensitive.sensitive) {
-        return {
-          safe: false,
-          risk: 'destructive',
-          reason: t('antigravity.auto.reason.sensitiveWrite', { target: sensitive.label }),
-          grantPrefix: null,
-        }
-      }
-      if (!isInSafeWriteArea(outFile, ctx)) {
-        return {
-          safe: false,
-          risk: 'risky',
-          reason: t('antigravity.auto.reason.outsideWrite', { target: outFile }),
-          grantPrefix: null,
-        }
-      }
+    const trimmed = rawMethod.trim().toUpperCase()
+    if (trimmed === 'DELETE') {
+      verdict = worseVerdict(verdict, {
+        safe: false,
+        risk: 'destructive',
+        reason: t('antigravity.auto.reason.remoteWrite', {
+          command: `${head} ${isCurl ? '-X' : '--method'} DELETE`,
+        }),
+        grantPrefix: null,
+      })
+      return
+    }
+    const upper = rawMethod.toUpperCase()
+    if (upper !== 'GET' && upper !== 'HEAD') {
+      verdict = worseVerdict(verdict, {
+        safe: false,
+        risk: 'risky',
+        reason: t('antigravity.auto.reason.remoteWrite', {
+          command: `${head} ${isCurl ? '-X' : '--method'} ${trimmed}`,
+        }),
+        grantPrefix: [head],
+      })
     }
   }
-  return SAFE_VERDICT
+
+  const recordBody = (): void => {
+    verdict = worseVerdict(verdict, {
+      safe: false,
+      risk: 'risky',
+      reason: t('antigravity.auto.reason.remoteWrite', { command: head }),
+      grantPrefix: [head],
+    })
+  }
+
+  const recordOutput = (outFile: string | undefined): void => {
+    if (outFile === undefined || outFile.trim() === '') {
+      verdict = worseVerdict(verdict, {
+        safe: false,
+        risk: 'risky',
+        reason: t('antigravity.auto.reason.outsideWrite', { target: outFile ?? '' }),
+        grantPrefix: null,
+      })
+      return
+    }
+    if (outFile === '-' || outFile === '/dev/null') return
+    const sensitive = isSensitiveWritePath(outFile, ctx.cwd, platform, home, ctx.agentHome)
+    if (sensitive.sensitive) {
+      verdict = worseVerdict(verdict, {
+        safe: false,
+        risk: 'destructive',
+        reason: t('antigravity.auto.reason.sensitiveWrite', { target: sensitive.label }),
+        grantPrefix: null,
+      })
+      return
+    }
+    if (!isInSafeWriteArea(outFile, ctx)) {
+      verdict = worseVerdict(verdict, {
+        safe: false,
+        risk: 'risky',
+        reason: t('antigravity.auto.reason.outsideWrite', { target: outFile }),
+        grantPrefix: null,
+      })
+    }
+  }
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    if (a === '--') break
+    if (!a.startsWith('-') || a === '-') continue
+
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=')
+      const name = eq === -1 ? a : a.slice(0, eq)
+      const hasEq = eq !== -1
+      const inlineVal = hasEq ? a.slice(eq + 1) : undefined
+
+      if ((isCurl && name === '--request') || (!isCurl && name === '--method')) {
+        recordMethod(hasEq ? inlineVal : args[++i])
+        continue
+      }
+      const bodyFlags = isCurl ? CURL_BODY_LONG_FLAGS : WGET_BODY_LONG_FLAGS
+      if (bodyFlags.has(name)) {
+        recordBody()
+        if (!hasEq && i + 1 < args.length) i++
+        continue
+      }
+      const outputFlags = isCurl ? CURL_OUTPUT_LONG_FLAGS : WGET_OUTPUT_LONG_FLAGS
+      if (outputFlags.has(name)) {
+        recordOutput(hasEq ? inlineVal : args[++i])
+        continue
+      }
+      continue
+    }
+
+    for (let s = 1; s < a.length; s++) {
+      const flag = a[s]!
+      const tail = a.slice(s + 1)
+      if (isCurl) {
+        if (flag === 'X') {
+          recordMethod(tail.length > 0 ? stripShortFlagEquals(tail) : args[++i])
+          break
+        }
+        if (flag === 'd' || flag === 'F' || flag === 'T') {
+          recordBody()
+          if (tail.length === 0 && i + 1 < args.length) i++
+          break
+        }
+        if (flag === 'o' || flag === 'c' || flag === 'D') {
+          recordOutput(tail.length > 0 ? stripShortFlagEquals(tail) : args[++i])
+          break
+        }
+        if (CURL_OTHER_VALUE_SHORT_FLAGS.has(flag)) {
+          if (tail.length === 0 && i + 1 < args.length) i++
+          break
+        }
+      } else {
+        if (flag === 'O' || flag === 'o' || flag === 'a' || flag === 'P') {
+          recordOutput(tail.length > 0 ? stripShortFlagEquals(tail) : args[++i])
+          break
+        }
+        if (WGET_OTHER_VALUE_SHORT_FLAGS.has(flag)) {
+          if (tail.length === 0 && i + 1 < args.length) i++
+          break
+        }
+      }
+      if (tail.startsWith('=')) break
+    }
+  }
+
+  return verdict
 }
 
 const PUBLISH_SUBCOMMANDS = new Set([

@@ -9,6 +9,7 @@ import { WORKFLOW_CARD_TOOLS, workflowToolOfCall } from '@shared/mcp-call'
 import type { Platform } from '@shared/platform'
 import {
   isToolContent,
+  type AgentId,
   type ConfigOption,
   type ContentRef,
   type DiffContent,
@@ -25,8 +26,10 @@ import {
   type ToolKind,
   type UserContent,
 } from '@shared/thread'
+import { isPlaceholderSessionCost } from '@shared/turn-usage'
 import type { ModelTokens } from '../connection'
 import { currentLocale, t } from '../i18n'
+import { extractMutationInputPaths } from '../patch-paths'
 import { normalizeLocalPath } from '../paths'
 import { parseAutoReview } from './agy-auto-review'
 import {
@@ -585,17 +588,46 @@ function mapToolCall(
   if (update.kind != null) changes.toolKind = toolKind(update.kind)
   if (update.status != null) changes.status = update.status
   const platform = ctx.platform ?? (process.platform as Platform)
+  const effectiveToolKind =
+    changes.toolKind ?? (existing?.kind === 'tool' ? existing.toolKind : undefined)
+  const derivedDiffLocations: ToolEntry['locations'] = []
+  const derivedDiffSeen = new Set<string>()
   if (update.content != null) {
-    const effectiveToolKind =
-      changes.toolKind ?? (existing?.kind === 'tool' ? existing.toolKind : undefined)
     changes.content = update.content.map((item) => {
       const mapped = toolContent(item, platform)
+      if (mapped.type === 'diff' && mapped.path !== '' && !derivedDiffSeen.has(mapped.path)) {
+        derivedDiffSeen.add(mapped.path)
+        derivedDiffLocations.push({ path: mapped.path })
+      }
       return mapped.type === 'diff'
         ? compactDiffItem(mapped, { toolKind: effectiveToolKind })
         : mapped
     })
   }
-  if (update.locations != null) changes.locations = toolLocations(update.locations, platform)
+  const explicitLocations =
+    update.locations != null ? toolLocations(update.locations, platform) : undefined
+  const isFileMutation =
+    effectiveToolKind === 'edit' || effectiveToolKind === 'delete' || effectiveToolKind === 'move'
+  if (explicitLocations !== undefined && (explicitLocations.length > 0 || !isFileMutation)) {
+    changes.locations = explicitLocations
+  } else if (
+    isFileMutation &&
+    (!existing || (existing.kind === 'tool' && existing.locations.length === 0))
+  ) {
+    if (derivedDiffLocations.length > 0) {
+      changes.locations = derivedDiffLocations
+    } else if (update.rawInput != null) {
+      const inferred = extractMutationInputPaths(effectiveToolKind, update.rawInput).map(
+        (target) => ({ path: normalizeLocalPath(target, platform) }),
+      )
+      if (inferred.length > 0) changes.locations = inferred
+      else if (explicitLocations !== undefined) changes.locations = explicitLocations
+    } else if (explicitLocations !== undefined) {
+      changes.locations = explicitLocations
+    }
+  } else if (explicitLocations !== undefined) {
+    changes.locations = explicitLocations
+  }
   const raw = rawInputText(update.rawInput)
   if (raw !== undefined) changes.rawInput = raw
   const description = commandDescription(update.rawInput)
@@ -738,12 +770,23 @@ export function mapConfig(
   return mapped
 }
 
-function isAcpSkill(command: acp.AvailableCommand, skills?: ReadonlySet<string>): boolean {
+/** Whether an ACP command carries skill metadata or matches a discovered skill name. */
+export function isAcpCommandSkill(
+  command: { readonly name: string; readonly _meta?: unknown },
+  skills?: ReadonlySet<string>,
+): boolean {
   if (skills?.has(command.name)) return true
-  const meta = (command as { _meta?: unknown })._meta
+  const meta = command._meta
   if (typeof meta !== 'object' || meta === null) return false
   const record = meta as Record<string, unknown>
-  return record.kind === 'skill' || record.source === 'skill'
+  return (
+    record.kind === 'skill' ||
+    record.source === 'skill' ||
+    record.type === 'skill' ||
+    record.category === 'skill' ||
+    record.isSkill === true ||
+    record.skill === true
+  )
 }
 
 /** Each name once, the first sent: agy sends a skill once for each folder it found it in. */
@@ -753,12 +796,19 @@ export function mapCommands(
 ): SlashCommand[] {
   const listed = new Map<string, SlashCommand>()
   for (const command of commands) {
-    if (listed.has(command.name)) continue
+    const isSkill = isAcpCommandSkill(command, skills)
+    const existing = listed.get(command.name)
+    if (existing) {
+      if (isSkill && existing.kind !== 'skill') {
+        listed.set(command.name, { ...existing, kind: 'skill' })
+      }
+      continue
+    }
     listed.set(command.name, {
       name: command.name,
       description: command.description,
       ...(command.input?.hint ? { inputHint: command.input.hint } : {}),
-      ...(isAcpSkill(command, skills) ? { kind: 'skill' as const } : {}),
+      ...(isSkill ? { kind: 'skill' as const } : {}),
     })
   }
   return [...listed.values()]
@@ -774,20 +824,24 @@ function parseTime(value: string | null | undefined, fallback: number): number {
  * 规范化 ACP `usage_update.cost` 字段：
  * - `undefined` 沿用已有费用，避免上下文帧与结算帧互相覆盖；
  * - `null` 显式清空费用；
- * - 对象仅在 `amount` 为有限数值且 `currency` 去除首尾空白后非空时生效，否则忽略脏数据并保留原值。
+ * - 对象仅在 `amount` 为有限数值且 `currency` 去除首尾空白后非空时生效，否则忽略脏数据并保留原值；
+ * - OpenCode 协议层 `amount === 0` 属于无定价/订阅零占位，予以忽略（不影响其他智能体显式实报的零费用）。
  */
 export function normalizeUsageCost(
   incoming: { amount: number; currency: string } | null | undefined,
   previous: { amount: number; currency: string } | null | undefined,
+  agentId?: AgentId | null,
 ): { amount: number; currency: string } | null {
-  if (incoming === undefined) return previous ?? null
+  const prev = previous && !isPlaceholderSessionCost(previous, agentId) ? previous : null
+  if (incoming === undefined) return prev
   if (incoming === null) return null
   if (typeof incoming.amount !== 'number' || !Number.isFinite(incoming.amount)) {
-    return previous ?? null
+    return prev
   }
   const currency = typeof incoming.currency === 'string' ? incoming.currency.trim() : ''
-  if (currency.length === 0) return previous ?? null
-  return { amount: incoming.amount, currency }
+  if (currency.length === 0) return prev
+  const next = { amount: incoming.amount, currency }
+  return isPlaceholderSessionCost(next, agentId) ? prev : next
 }
 
 /**
@@ -1211,7 +1265,7 @@ export function mapSessionUpdate(
         : request
           ? { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null }
           : previous?.cache
-      const cost = normalizeUsageCost(update.cost, previous?.cost)
+      const cost = normalizeUsageCost(update.cost, previous?.cost, ctx.thread.session.agentId)
       out.patches.push({
         op: 'session.update',
         changes: {

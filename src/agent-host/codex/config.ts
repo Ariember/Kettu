@@ -4,6 +4,7 @@
 
 import { hasUsableEffortLevels } from '@shared/agent-providers'
 import { carriedEffort, loweredEffort } from '@shared/effort'
+import type { WorkflowPermissionMode } from '@shared/permission-modes'
 import type { ConfigOption } from '@shared/thread'
 import { t } from '../i18n'
 import type {
@@ -92,18 +93,124 @@ export function sandboxPolicyFor(
   }
 }
 
-/** The mode a thread's policy matches, as codex-acp read it back on a resume; else the default. */
+/**
+ * Augments Codex's resolved `workspaceWrite` sandbox with `additionalDirectories` when Kettu is
+ * following Codex's local config. Preserves `networkAccess`, `excludeTmpdirEnvVar`,
+ * `excludeSlashTmp`, and any existing `writableRoots`. Returns `null` when no override is needed.
+ */
+export function sandboxPolicyWithAdditionalDirs(
+  sandbox: SandboxPolicy,
+  additionalDirectories?: readonly string[],
+): SandboxPolicy | null {
+  if (sandbox.type !== 'workspaceWrite') return null
+  const extra = additionalDirectories?.filter((dir) => dir.length > 0) ?? []
+  if (extra.length === 0) return null
+  const existing = sandbox.writableRoots ?? []
+  const merged = [...new Set([...existing, ...extra])]
+  if (merged.length === existing.length) return null
+  return {
+    ...sandbox,
+    writableRoots: merged,
+  }
+}
+
+const CODEX_MODE_RANK: Readonly<Record<ModeId, number>> = {
+  'read-only': 1,
+  'workspace-write': 2,
+  agent: 3,
+  'agent-full-access': 4,
+}
+
+/** Maps a Kettu workflow/enforced permission tier to Codex's corresponding mode (fail-closed to `read-only`). */
+export function codexModeForWorkflowPermission(mode: WorkflowPermissionMode | undefined): ModeId {
+  switch (mode) {
+    case 'full-access':
+      return 'agent-full-access'
+    case 'auto':
+      return 'agent'
+    case 'accept-edits':
+      return 'workspace-write'
+    case 'ask':
+    default:
+      return 'read-only'
+  }
+}
+
+/** Clamps `wanted` so it never exceeds `ceiling`. */
+export function clampCodexMode(wanted: ModeId, ceiling: ModeId): ModeId {
+  return CODEX_MODE_RANK[wanted] <= CODEX_MODE_RANK[ceiling] ? wanted : ceiling
+}
+
+/** The mode a thread's policy matches, as Codex resolved it from local config or overrides. */
 export function modeFromPolicy(
   settings: Pick<ThreadSettings, 'approvalPolicy' | 'approvalsReviewer' | 'sandbox'>,
 ): ModeId {
   const sandbox = settings.sandbox?.type
-  if (settings.approvalPolicy === 'never' && sandbox === 'dangerFullAccess') {
-    return 'agent-full-access'
+  if (sandbox === 'dangerFullAccess' || sandbox === 'externalSandbox') {
+    if (settings.approvalPolicy === 'never') return 'agent-full-access'
+    return settings.approvalsReviewer === 'user' ? 'workspace-write' : 'agent'
   }
-  if (settings.approvalPolicy !== 'on-request') return DEFAULT_MODE
   if (sandbox === 'readOnly') return 'read-only'
   if (sandbox === 'workspaceWrite') {
+    if (settings.approvalPolicy === 'never') return 'agent'
     return settings.approvalsReviewer === 'user' ? 'workspace-write' : 'agent'
+  }
+  return DEFAULT_MODE
+}
+
+function normalizedConfigString(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim().toLowerCase()
+  return trimmed === '' ? null : trimmed
+}
+
+function activeCodexConfigTable(config: Record<string, unknown>): Record<string, unknown> {
+  const profileName =
+    typeof config.profile === 'string' && config.profile.trim() !== ''
+      ? config.profile.trim()
+      : null
+  const profiles =
+    typeof config.profiles === 'object' &&
+    config.profiles !== null &&
+    !Array.isArray(config.profiles)
+      ? (config.profiles as Record<string, unknown>)
+      : null
+  const activeProfile =
+    profileName &&
+    profiles &&
+    typeof profiles[profileName] === 'object' &&
+    profiles[profileName] !== null &&
+    !Array.isArray(profiles[profileName])
+      ? (profiles[profileName] as Record<string, unknown>)
+      : null
+  return activeProfile ? { ...config, ...activeProfile } : config
+}
+
+/**
+ * Maps a parsed Codex `config.toml` (honoring any active `profile`) or `config/read` effective
+ * config object to Kettu's closest Codex permission mode id.
+ */
+export function modeFromCodexConfig(config: Record<string, unknown> | null | undefined): ModeId {
+  if (!config) return DEFAULT_MODE
+  const effective = activeCodexConfigTable(config)
+  const sandbox =
+    normalizedConfigString(effective.sandbox_mode) ?? normalizedConfigString(effective.sandboxMode)
+  const rawApproval =
+    effective.approval_policy !== undefined ? effective.approval_policy : effective.approvalPolicy
+  const approvalPolicy = normalizedConfigString(rawApproval)
+  const approvalsReviewer =
+    normalizedConfigString(effective.approvals_reviewer) ??
+    normalizedConfigString(effective.approvalsReviewer)
+
+  if (sandbox === 'danger-full-access') {
+    if (approvalPolicy === 'never') return 'agent-full-access'
+    return approvalsReviewer === 'user' ? 'workspace-write' : 'agent'
+  }
+  if (sandbox === 'read-only') return 'read-only'
+  if (sandbox === 'workspace-write' || sandbox === null) {
+    if (approvalPolicy === 'never') return 'agent'
+    if (approvalsReviewer === 'user') return 'workspace-write'
+    return DEFAULT_MODE
   }
   return DEFAULT_MODE
 }
@@ -289,7 +396,10 @@ export function initialServiceTier(
 
 /**
  * The `serviceTier` value to send on `turn/start` or `thread/settings/update`, or undefined to omit
- * the field (when the model advertises no speed tiers or does not support the remembered tier).
+ * the field when the model advertises no speed tiers. When the model advertises speed tiers, always
+ * sends the exact tier shown by `buildSpeedOption` (falling back to `STANDARD_SERVICE_TIER` when
+ * unset or unsupported by this model) so Codex's `config.toml` cannot silently override a Standard
+ * or Off display.
  */
 export function serviceTierParam(
   settings: Pick<Settings, 'serviceTier'>,
@@ -297,7 +407,7 @@ export function serviceTierParam(
 ): string | undefined {
   if (modelSpeedTiers(model).length === 0) return undefined
   if (settings.serviceTier === null) return STANDARD_SERVICE_TIER
-  return resolveServiceTier(settings.serviceTier, model) ?? undefined
+  return resolveServiceTier(settings.serviceTier, model) ?? STANDARD_SERVICE_TIER
 }
 
 /**
@@ -369,15 +479,22 @@ export function effortFor(
  * session's settings: preserves `model` for prompt-cache prefix hits, lowers reasoning effort to
  * the model's lowest supported tier, forces the standard service tier, and enforces read-only mode.
  */
-export function suggestionSettings(settings: Settings, models: readonly Model[]): Settings {
+export function suggestionSettings(
+  settings: Settings,
+  models: readonly Model[],
+  customEffortLevels?: readonly string[],
+): Settings {
   const model = findModel(models, settings.model)
-  const supported = model?.supportedReasoningEfforts.map((e) => e.reasoningEffort) ?? []
+  const resolved = resolvedModelEfforts(model, customEffortLevels)
+  const supported = resolved?.levels ?? []
   const lowered = supported.length > 0 ? loweredEffort(supported, settings.effort) : null
   return {
     ...settings,
     mode: 'read-only',
     collaboration: 'default',
-    effort: lowered ?? settings.effort,
+    effort:
+      lowered ??
+      (customEffortLevels !== undefined && supported.length === 0 ? null : settings.effort),
     serviceTier: null,
   }
 }
@@ -394,6 +511,7 @@ export function sideQuestionSettings(
     effort?: string | null
     fast?: boolean | null
   },
+  customEffortLevels?: readonly string[],
 ): Settings {
   const wantedModel =
     typeof overrides.model === 'string' && overrides.model.trim() !== '' ? overrides.model : null
@@ -403,9 +521,9 @@ export function sideQuestionSettings(
     typeof overrides.effort === 'string' && overrides.effort.trim() !== '' ? overrides.effort : null
   const nextEffort =
     wantedEffort !== null
-      ? effortFor(targetModel, wantedEffort)
+      ? effortFor(targetModel, wantedEffort, customEffortLevels)
       : wantedModel !== null
-        ? effortFor(targetModel, settings.effort)
+        ? effortFor(targetModel, settings.effort, customEffortLevels)
         : settings.effort
   let nextServiceTier = settings.serviceTier
   if (overrides.fast === true) {
@@ -545,10 +663,13 @@ export function buildModelLevels(models: readonly Model[]): Record<string, Confi
 }
 
 /** Pre-computed speed options (`fast-mode` / `service-tier`) for every model in Codex's catalog (`null` when a model has no speed tiers). */
-export function buildModelSpeeds(models: readonly Model[]): Record<string, ConfigOption | null> {
+export function buildModelSpeeds(
+  models: readonly Model[],
+  defaultServiceTier: string | null = null,
+): Record<string, ConfigOption | null> {
   const result: Record<string, ConfigOption | null> = {}
   for (const model of models) {
-    result[model.id] = buildSpeedOption(model, null)
+    result[model.id] = buildSpeedOption(model, defaultServiceTier)
   }
   return result
 }

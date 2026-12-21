@@ -63,6 +63,7 @@
     "searching": "正在搜索…",
     "noLine": "没有包含“{{query}}”的行。",
     "partialSearchError": "部分目录无法搜索。",
+    "searchIncomplete": "部分文件未被搜索，结果可能不完整。",
     "truncated_other": "仅显示前 {{count}} 行。"
   },
   "change": {
@@ -135,8 +136,15 @@
     "revert": "撤销改动",
     "save": "保存",
     "changedOnDisk": "这个文件在磁盘上被改动了。",
+    "changedOnDiskBinary": "这个文件在磁盘上变成了二进制文件。",
+    "changedOnDiskTooLarge": "这个文件在磁盘上被改动且超过了读取上限。",
+    "changedOnDiskUnverifiable": "这个文件在磁盘上被改动，当前主机无法校验其版本以直接覆盖。请重新载入，或将当前修改另存为副本。",
+    "changedOnDiskBinaryUnverifiable": "这个文件在磁盘上变成了二进制文件，当前主机无法校验其版本以直接覆盖。请重新载入，或将当前修改另存为副本。",
+    "changedOnDiskTooLargeUnverifiable": "这个文件在磁盘上超过了读取上限，当前主机无法校验其版本以直接覆盖。请重新载入，或将当前修改另存为副本。",
     "reload": "重新载入",
     "keepMine": "保留我的",
+    "saveCopy": "另存副本",
+    "saveCopyTooMany": "此文件夹中已存在过多副本。",
     "saveFailed": "无法保存：{{message}}",
     "readOnly": "只读：这个文件不是有效的 UTF-8，保存可能改变它的字节。",
     "agentFile": "只读：这是 {{agent}} 为这个会话保存的文件，不属于项目。"
@@ -146,7 +154,14 @@
     "stripLabel": "已打开的文件",
     "noneOpen": "暂无打开的文件",
     "closeOthers": "关闭其他",
-    "closeRight": "关闭右侧"
+    "closeRight": "关闭右侧",
+    "closeBlockedOne": "无法关闭 {{name}}",
+    "closeBlocked_other": "无法关闭 {{count}} 个标签页",
+    "closeBlockedItem": "{{name}}：{{reason}}",
+    "closeBlockedMore": "另有 {{count}} 个",
+    "closeConflictReason": "磁盘上已被改动",
+    "closeSaveFailed": "无法保存更改。",
+    "closeSaveFailedReason": "无法保存"
   },
   "note": {
     "title": "为选区写备注",
@@ -238,7 +253,12 @@
     "failed": "无法显示此更改",
     "binaryDescription": "不显示二进制文件的更改。",
     "tooLargeTitle": "文件太大，无法比较",
-    "tooLargeDescription": "此更改有一侧超过 1 MB。",
+    "tooLargeDescription": "此更改有一侧超过 1 MB，且无法生成局部差异预览。",
+    "tooLargeDiffTitle": "改动过大，无法比较",
+    "tooLargeDiffDescription": "本次改动超过 256 KB 预览上限。",
+    "tooLargeLongLinesTitle": "包含超长单行，无法比较",
+    "tooLargeLongLinesDescription": "此更改包含超过 4,000 字符的超长单行（如压缩文件）。",
+    "partialPatchNotice": "文件超过 1 MB，仅展示变更片段。",
     "sameTitle": "没有可显示的更改",
     "sameDescription": "此文件两侧的内容现在相同。",
     "mentionLine": "提及第 {{line}} 行",
@@ -313,6 +333,8 @@
     "nameInvalid": "不能用这个名字。",
     "nameTaken": "这里已经有“{{name}}”了，换个名字吧。",
     "taken": "那里已经有同名的文件或文件夹。",
+    "moveIntoItself": "{{path}} 不能移动到它自己里面",
+    "copyIntoItself": "{{path}} 不能复制到它自己里面",
     "failed": "没能修改文件：{{message}}",
     "readFailed": "没能读取 {{name}}：{{message}}",
     "readTruncated_other": "只显示 {{name}} 里的前 {{count, number}} 项。",
@@ -326,15 +348,18 @@
       "windows": "回收站",
       "linux": "回收站"
     },
-    "deleteOne": "删除“{{name}}”？",
-    "deleteMany": "删除这 {{count}} 项？",
-    "deleteForGoodOne": "永久删除“{{name}}”？",
-    "deleteForGoodMany": "永久删除这 {{count}} 项？",
-    "toTrash": "之后可以从{{trash}}里找回。",
-    "noTrash": "这台电脑上没法放进废纸篓，删除后无法撤销。",
-    "unsavedGo": "{{names}} 里没保存的修改会丢失。",
+    "deleteOne": "把「{{name}}」移到{{trash}}？",
+    "deleteMany": "把 {{count}} 项移到{{trash}}？",
+    "deleteForGoodOne": "永久删除「{{name}}」？",
+    "deleteForGoodMany": "永久删除 {{count}} 项？",
+    "toTrash": "之后可以从{{trash}}放回。",
+    "noTrash": "这台电脑上没法放进废纸篓，删掉后找不回来。",
+    "unsavedGo": "「{{names}}」里没保存的修改会丢失。",
     "moveToTrash": "移到{{trash}}",
-    "deleteForGood": "永久删除"
+    "deleteForGood": "永久删除",
+    "unsavedGoMany": "{{names}} 里没保存的修改会丢失。",
+    "movedToTrashOne": "已把「{{name}}」移到{{trash}}",
+    "movedToTrashMany": "已把 {{count}} 项移到{{trash}}"
   },
   "upload": {
     "choose": "上传文件…",
@@ -354,13 +379,15 @@
     "tooLarge": "超过了 {{limit}}，一次上传最多这么大",
     "unreadable": "没能读取这个文件",
     "hostTooOld": "那台电脑上的 Kettu 版本太旧，还不能上传。请先在那台电脑上更新。",
-    "replaceTitle": "替换“{{name}}”？",
-    "replaceFile": "{{place}} 里已经有“{{name}}”了。替换会覆盖原来的那个。",
-    "replaceFolder": "{{place}} 里已经有文件夹“{{name}}”了。替换会把两个文件夹合在一起：同名的文件被覆盖，其余的都留着。",
+    "replaceTitle": "替换「{{name}}」？",
+    "replaceFile": "{{place}}里已经有同名文件，替换会覆盖它。",
+    "replaceFolder": "{{place}}里已有同名文件夹，合并只覆盖同名文件。",
     "forTheRest": "后面的也这样处理",
     "replace": "替换",
     "skip": "跳过",
-    "stop": "停止上传"
+    "stop": "停止上传",
+    "mergeTitle": "合并到「{{name}}」？",
+    "merge": "合并"
   },
   "reader": {
     "callout": {
@@ -485,6 +512,9 @@
     "selectHint": "点击左侧文件查看或编辑内容，点击文件夹进入下级目录。",
     "saved": "已保存文件",
     "copiedPath": "已复制路径",
-    "confirmDelete": "确定要删除“{{name}}”吗？"
+    "movedToTrash": "已把「{{name}}」移到 {{host}} 的废纸篓",
+    "deletePermanentTitle": "删除「{{name}}」？",
+    "deletePermanentDescription": "会从 {{host}} 上永久删除，不经过废纸篓。",
+    "deletePermanentAction": "永久删除"
   }
 }

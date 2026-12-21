@@ -59,7 +59,7 @@ describe('a turn', () => {
     ])
     expect(root.state.session.usage).toMatchObject({
       used: 119 + 47 + 38 + 12672,
-      cost: { amount: 0, currency: 'USD' },
+      cost: null,
     })
     expect(root.state.session.lastRequest).toMatchObject({
       input: 119,
@@ -135,6 +135,180 @@ describe('tool calls', () => {
       title: 'some_tool',
       toolKind: 'other',
       rawInput: '{\n  "a": 1\n}',
+    })
+  })
+
+  it('extracts target locations from patch and apply_patch inputs and fails closed on unparseable payloads (#8118)', () => {
+    const singleApply = [
+      '*** Begin Patch',
+      '*** Update File: docs/guide.md',
+      '@@',
+      '-old',
+      '+new',
+      '*** End Patch',
+    ].join('\n')
+    expect(toolFacts('apply_patch', { patchText: singleApply }, CWD)).toMatchObject({
+      title: "Edit file 'docs/guide.md'",
+      toolKind: 'edit',
+      locations: [{ path: '/work/app/docs/guide.md' }],
+      content: [{ type: 'diff', path: '/work/app/docs/guide.md', oldText: 'old', newText: 'new' }],
+    })
+
+    const multiAndMove = [
+      '*** Begin Patch',
+      '*** Update File: docs/guide.md',
+      '*** Move to: src/moved.ts',
+      '@@',
+      '-old',
+      '+new',
+      '*** Delete File: src/obsolete.ts',
+      '*** Add File: docs/new.md',
+      '+hi',
+      '*** End Patch',
+    ].join('\n')
+    expect(toolFacts('apply_patch', { input: multiAndMove }, CWD)).toMatchObject({
+      title: 'Editing files',
+      toolKind: 'edit',
+      locations: [
+        { path: '/work/app/docs/guide.md' },
+        { path: '/work/app/src/moved.ts' },
+        { path: '/work/app/src/obsolete.ts' },
+        { path: '/work/app/docs/new.md' },
+      ],
+    })
+
+    const unified = [
+      '--- a/docs/guide.md',
+      '+++ b/docs/guide.md',
+      '@@ -1 +1 @@',
+      '-before',
+      '+after',
+    ].join('\n')
+    expect(toolFacts('patch', { patch: unified }, CWD)).toMatchObject({
+      title: "Edit file 'docs/guide.md'",
+      toolKind: 'edit',
+      locations: [{ path: '/work/app/docs/guide.md' }],
+    })
+
+    expect(
+      toolFacts('apply_patch', { patchText: 'opaque unparseable payload' }, CWD),
+    ).toMatchObject({
+      title: 'Editing files',
+      toolKind: 'edit',
+      locations: [],
+    })
+  })
+
+  it('merges extra concrete permission resources onto known edit calls without rescuing unparseable patches (#8118)', () => {
+    const thread = new TestThread()
+    const mapper = new SessionMapper(CWD)
+
+    // 1. Valid patch row merges an additional concrete path reported by permission.asked.
+    thread.apply(
+      mapper.event(
+        {
+          type: 'session.tool.input.started',
+          data: { sessionID: 's', assistantMessageID: 'm1', id: 'call_p1', name: 'apply_patch' },
+        },
+        thread.context(),
+      )!,
+    )
+    thread.apply(
+      mapper.event(
+        {
+          type: 'session.tool.called',
+          data: {
+            sessionID: 's',
+            assistantMessageID: 'm1',
+            id: 'call_p1',
+            input: {
+              patchText:
+                '*** Begin Patch\n*** Update File: docs/guide.md\n@@\n-a\n+b\n*** End Patch',
+            },
+          },
+        },
+        thread.context(),
+      )!,
+    )
+    const asked1 = mapper.asked(
+      {
+        id: 'per_p1',
+        sessionID: 's',
+        action: 'edit',
+        resources: ['docs/guide.md', 'src/extra.ts'],
+        source: { type: 'tool', messageID: 'm1', id: 'call_p1' },
+      },
+      thread.context(),
+    )
+    thread.apply(asked1.output)
+    expect(thread.tool('call_p1')!.locations).toEqual([
+      { path: '/work/app/docs/guide.md' },
+      { path: '/work/app/src/extra.ts' },
+    ])
+
+    // 2. Unparseable patch stays empty even when permission.asked names a concrete path.
+    thread.apply(
+      mapper.event(
+        {
+          type: 'session.tool.input.started',
+          data: { sessionID: 's', assistantMessageID: 'm1', id: 'call_p2', name: 'apply_patch' },
+        },
+        thread.context(),
+      )!,
+    )
+    thread.apply(
+      mapper.event(
+        {
+          type: 'session.tool.called',
+          data: {
+            sessionID: 's',
+            assistantMessageID: 'm1',
+            id: 'call_p2',
+            input: { patchText: 'unparseable' },
+          },
+        },
+        thread.context(),
+      )!,
+    )
+    const asked2 = mapper.asked(
+      {
+        id: 'per_p2',
+        sessionID: 's',
+        action: 'edit',
+        resources: ['docs/guide.md'],
+        source: { type: 'tool', messageID: 'm1', id: 'call_p2' },
+      },
+      thread.context(),
+    )
+    thread.apply(asked2.output)
+    expect(thread.tool('call_p2')!.locations).toEqual([])
+
+    // 3. Standalone edit permission without a tracked call classifies as edit and fails closed on wildcards.
+    const standaloneWildcard = mapper.asked(
+      {
+        id: 'per_wild',
+        sessionID: 's',
+        action: 'edit',
+        resources: ['*'],
+      },
+      thread.context(),
+    )
+    thread.apply(standaloneWildcard.output)
+    expect(thread.tool('per_wild')).toMatchObject({ toolKind: 'edit', locations: [] })
+
+    const standaloneConcrete = mapper.asked(
+      {
+        id: 'per_concrete',
+        sessionID: 's',
+        action: 'edit',
+        resources: ['src/app.ts'],
+      },
+      thread.context(),
+    )
+    thread.apply(standaloneConcrete.output)
+    expect(thread.tool('per_concrete')).toMatchObject({
+      toolKind: 'edit',
+      locations: [{ path: '/work/app/src/app.ts' }],
     })
   })
 
@@ -458,6 +632,34 @@ describe('a request', () => {
     expect(
       thread.effects.slice(effectsBefore).filter((effect) => effect.kind === 'request'),
     ).toEqual([])
+  })
+
+  it('ignores OpenCode zero-cost placeholders while preserving positive reported costs and clearing legacy zeros', () => {
+    const mapper = new SessionMapper(CWD)
+    const thread = new TestThread()
+    thread.state = {
+      ...thread.state,
+      session: {
+        ...thread.state.session,
+        // Legacy persisted OpenCode session that previously recorded placeholder $0.00.
+        usage: { used: 100, size: 128_000, cost: { amount: 0, currency: 'USD' }, tokens: null },
+      },
+    }
+
+    // OpenCode `cost: 0` updates do not record a confirmed $0.00, and the next step clears legacy $0.
+    step(thread, mapper, [
+      { type: 'session.usage.updated', data: { cost: 0 } },
+      { type: 'session.step.started', data: { assistantMessageID: 'msg_1', model } },
+      { type: 'session.step.ended', data: { assistantMessageID: 'msg_1', tokens } },
+    ])
+    expect(thread.state.session.usage?.cost).toBeNull()
+
+    // A positive reported cost is preserved and is never overwritten by a later zero placeholder.
+    step(thread, mapper, [
+      { type: 'session.usage.updated', data: { cost: 0.12 } },
+      { type: 'session.usage.updated', data: { cost: 0 } },
+    ])
+    expect(thread.state.session.usage?.cost).toEqual({ amount: 0.12, currency: 'USD' })
   })
 })
 

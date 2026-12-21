@@ -277,6 +277,13 @@ export class TestPort implements PortChannel<FromPort<HostEvent>> {
   }
 }
 
+// Tests with several live sessions must not evict each other based on the runner's RAM.
+// Keep the timeouts and exercise the automatic memory cap in the idle policy tests.
+export const TEST_IDLE_SESSIONS: HostSettings['idleSessions'] = {
+  ...DEFAULT_SETTINGS.idleSessions,
+  release: 'custom',
+}
+
 export interface TestHostOptions {
   userDataPath?: string
   agentEnv?: Env
@@ -321,6 +328,8 @@ export interface TestHostOptions {
   pluginHost?: boolean
   /** Optional mock OS system proxy resolver for proxy-fallback integration tests. */
   resolveSystemProxy?: HostOptions['resolveSystemProxy']
+  /** Whether the test host models a desktop app with its own local main browser. */
+  hasMainBrowser?: boolean
   /** The limits on the sessions agents start, the defaults unless given. */
   startedSessions?: HostSettings['startedSessions']
   /** 可选跨主机桥接回调，用于双主机端到端集成测试。 */
@@ -392,7 +401,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
       mcp: DEFAULT_SETTINGS.mcp,
       marketplace: DEFAULT_SETTINGS.marketplace,
       startModes: DEFAULT_SETTINGS.startModes,
-      idleSessions: DEFAULT_SETTINGS.idleSessions,
+      idleSessions: TEST_IDLE_SESSIONS,
       workflow: DEFAULT_SETTINGS.workflow,
       startedSessions: options.startedSessions ?? DEFAULT_SETTINGS.startedSessions,
       usage: { fromComputer: false },
@@ -411,6 +420,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
       downloadService: false,
     },
     baseEnv: { ...process.env, ...options.agentEnv },
+    ...(options.hasMainBrowser !== undefined ? { hasMainBrowser: options.hasMainBrowser } : {}),
     ...(options.resolveSystemProxy ? { resolveSystemProxy: options.resolveSystemProxy } : {}),
     send: (message) => {
       sent.push(structuredClone(message))

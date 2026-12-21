@@ -138,6 +138,8 @@ export interface GitStatus {
   lastFetchedAt: number | null
   updatedAt: number
   stale: boolean // the last refresh failed; the values are the previous ones
+  /** User-facing reason why the last status refresh failed when `stale` is true. */
+  error?: string
 }
 
 /**
@@ -196,6 +198,8 @@ export interface PullRequest {
   crossRepository?: boolean
   checks: {
     state: 'none' | 'pending' | 'passing' | 'failing'
+    /** True when the hosting CLI omitted CI/pipeline status so `'none'` cannot be treated as confirmed no-CI. */
+    unknown?: boolean
     passed: number
     failed: number
     pending: number
@@ -228,6 +232,20 @@ export function pullRequestNumberPrefix(pr: Pick<PullRequest, 'provider'>): '#' 
   return pr.provider === 'gitlab' ? '!' : '#'
 }
 
+/** Open, with nothing failing, nothing pending, CI status known, no conflicts and no review that blocks it. */
+export function isPullRequestReadyToMerge(
+  pr: Pick<PullRequest, 'state' | 'checks' | 'mergeable' | 'review'>,
+): boolean {
+  return (
+    pr.state === 'open' &&
+    !pr.checks.unknown &&
+    (pr.checks.state === 'passing' || pr.checks.state === 'none') &&
+    pr.mergeable === 'clean' &&
+    pr.review !== 'review_required' &&
+    pr.review !== 'changes_requested'
+  )
+}
+
 export interface PullRequestAuthor {
   login: string // a bot's as `<slug>[bot]`, its user name on GitHub
   name: string | null
@@ -243,6 +261,36 @@ export type ChangeStatus =
   | 'typechange'
   | 'untracked'
   | 'conflicted'
+
+const CHANGE_STATUSES: ReadonlySet<string> = new Set<ChangeStatus>([
+  'added',
+  'modified',
+  'deleted',
+  'renamed',
+  'copied',
+  'typechange',
+  'untracked',
+  'conflicted',
+])
+
+/** True when `value` is a known `ChangeStatus`. */
+export function isChangeStatus(value: unknown): value is ChangeStatus {
+  return typeof value === 'string' && CHANGE_STATUSES.has(value)
+}
+
+/** A specific working-tree change entry, disambiguating same-path records (e.g. `D ` + `??`). */
+export interface ChangeSelection {
+  path: string
+  status: ChangeStatus
+}
+
+/** Identifies a working-tree change by path alone (must match unambiguously) or by path and status. */
+export type ChangeTarget = string | ChangeSelection
+
+/** Stable key distinguishing change entries that share the same repository-relative path. */
+export function changeEntryKey(file: Pick<ChangedFile, 'path' | 'status'>): string {
+  return `${file.status}\0${file.path}`
+}
 
 /** A file changed in the working tree or by a commit; paths are relative to the repository root. */
 export interface ChangedFile {
@@ -306,6 +354,9 @@ export const GIT_GRAPH_DEFAULT_LIMIT = 80
 export const GIT_GRAPH_MAX_LIMIT = 200
 export const GIT_GRAPH_MAX_SKIP = 100_000
 
+/** Why a large file diff could not provide a bounded unified patch preview. */
+export type FileDiffTooLargeReason = 'file-too-large' | 'diff-too-large' | 'long-lines'
+
 /** The two sides of one file's change; a side is null where the file does not exist. */
 export interface FileDiff {
   path: string
@@ -313,6 +364,13 @@ export interface FileDiff {
   newText: string | null
   binary: boolean
   tooLarge: boolean
+  /**
+   * Bounded git unified patch (`-U3`) for tracked text modifications whose whole-file size
+   * exceeded the single-side limit, kept alongside `tooLarge: true` for older client compatibility.
+   */
+  patch?: string
+  /** Specific reason why no bounded patch preview could be built when `tooLarge` is true. */
+  tooLargeReason?: FileDiffTooLargeReason
 }
 
 /** A local branch, as the branch switcher lists it. */

@@ -6,16 +6,31 @@ import type { AgentId } from '@shared/thread'
 import type { AgentInit, SessionOptions } from '../connection'
 import { compareVersions } from '../versions'
 import { JUNIE_USAGE_VERSION } from '../vendor-usage/junie'
+import { SESSION_FLAG_META, SESSION_FLAG_PENDING_META } from './agy-access'
+
+/** CodeBuddy CLI flag that keeps hidden probe sessions in memory without writing `.jsonl` files. */
+export const CODEBUDDY_NO_PERSIST_FLAG = '--no-session-persistence'
+
+/**
+ * Whether the session router advertised `flag` in `initialize._meta` (or marked it pending after a
+ * transient `--help` probe timeout; the router still verifies `--help` before launching a child).
+ */
+export function offersSessionFlag(meta: unknown, flag: string): boolean {
+  if (typeof meta !== 'object' || meta === null) return false
+  const record = meta as Record<string, unknown>
+  return record[SESSION_FLAG_META] === flag || record[SESSION_FLAG_PENDING_META] === flag
+}
 
 /**
  * How a hidden session is removed so that none of the agent's history keeps it: `session/delete`,
  * once more after a while as claude-agent-acp needs (DELETE_AGAIN_MS), `session/close`, or
  * `close-and-clean`（先等待 worker 退出再由外部清理命令删除磁盘记录，如 agy 1.5.19+ 的
  * `agy conversations clean --yes`）。
- * `close-unprompted` is a close that leaves no trace only for a session never prompted, so such a
- * session may only be opened and read, as the agent menu's options are.
+ * `close-unprompted` and `delete-unprompted` leave no trace only for a session never prompted, so
+ * such a session may only be opened and read, as the agent menu's options are.
  */
-export type Removal = 'delete' | 'delete-again' | 'close' | 'close-unprompted' | 'close-and-clean'
+export type Removal =
+  'delete' | 'delete-again' | 'delete-unprompted' | 'close' | 'close-unprompted' | 'close-and-clean'
 
 /** agy 引入 `agy conversations clean --yes <id>` 支持静默清理隐藏会话的起始版本。 */
 export const AGY_CLEAN_MIN_VERSION = '1.5.19'
@@ -33,6 +48,15 @@ const REMOVALS: Partial<Record<AgentId, Removal>> = {
   // agy 1.5.19+ 在 close 退出 worker 后调用 `agy conversations clean --yes <id>` 静默清理；
   // 1.5.9–1.5.18 在运行时自动降级为 `close-unprompted`（仅允许打开未提问会话）。
   antigravity: 'close-and-clean',
+  // CodeBuddy writes session transcripts on `session/new` unless launched with
+  // `--no-session-persistence`; unprompted option probes pass that flag through the session router
+  // and close the session child immediately afterwards.
+  codebuddy: 'close-unprompted',
+  // Devin persists sessions on `session/new` (`persistOnCreate`); `session/close` keeps the row
+  // listed, while `session/delete` removes an unprompted probe session completely from its local
+  // session store and `session/list`. Keep it unprompted-only so Kettu never sends background
+  // prompts whose prompt history has not been verified for cleanup.
+  devin: 'delete-unprompted',
   // The fake agent removes a session as claude-agent-acp 0.94 did, which its tests keep.
   'fake-agent': 'delete-again',
 }
@@ -78,6 +102,7 @@ export function hiddenRemoval(
   agentId: AgentId | undefined,
   capabilities: Pick<AgentInit['capabilities'], 'closeSession' | 'deleteSession'>,
   version: string | null = null,
+  meta?: unknown,
 ): Removal | null {
   const harness = agentId ? harnessOf(agentId) : undefined
   const removal = harness ? REMOVALS[harness] : undefined
@@ -86,6 +111,7 @@ export function hiddenRemoval(
   if (checked !== undefined && version !== checked) return null
   const since = REMOVALS_SINCE[harness]
   if (since !== undefined && (version === null || compareVersions(version, since) < 0)) return null
+  if (harness === 'codebuddy' && !offersSessionFlag(meta, CODEBUDDY_NO_PERSIST_FLAG)) return null
   const { closeSession, deleteSession } = capabilities
   const closes =
     removal === 'close' || removal === 'close-unprompted' || removal === 'close-and-clean'
@@ -102,7 +128,7 @@ export function hiddenRemoval(
 
 /** Whether a hidden session removed so may be prompted, rather than only opened and read. */
 export function promptsHidden(removal: Removal | null): boolean {
-  return removal !== null && removal !== 'close-unprompted'
+  return removal !== null && removal !== 'close-unprompted' && removal !== 'delete-unprompted'
 }
 
 // claude-agent-acp 0.94 deletes the transcript without waiting for Claude Code to exit, and

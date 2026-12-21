@@ -304,6 +304,13 @@ export async function verifyLiveProviders(ProvidersService) {
       registered: true,
     },
     {
+      id: 'kiro',
+      name: 'Kiro',
+      harnessId: 'kiro',
+      state: 'ready',
+      registered: true,
+    },
+    {
       id: 'pi',
       name: 'Disabled Pi',
       harnessId: 'pi',
@@ -841,7 +848,7 @@ export async function verifyLiveProviders(ProvidersService) {
     { name: 'PreviewError', code: 'operation_restricted' },
   )
   await assert.rejects(
-    () => send({ action: 'bind', agentId: 'copilot', providerId: 'local-ollama', confirmed: true }),
+    () => send({ action: 'bind', agentId: 'kiro', providerId: 'local-ollama', confirmed: true }),
     { name: 'PreviewError', code: 'operation_restricted' },
   )
   assert.equal(calls.length, 0)
@@ -880,7 +887,7 @@ export async function verifyLiveProviders(ProvidersService) {
   // Fake, unsupported, and disabled agents must be excluded.
   assert.deepEqual(
     initial.agents.map((a) => a.agentId),
-    ['claude-code', 'codex'],
+    ['claude-code', 'codex', 'copilot'],
   )
   const claude = initial.agents[0]
   assert.equal(claude.bindings.length, 1)

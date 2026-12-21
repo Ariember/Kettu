@@ -5,8 +5,11 @@ import { CODEX, parseCodexReleaseVersion } from './agents/codex'
 import { GROK } from './agents/grok'
 import { PI } from './agents/pi'
 import {
+  brewCaskOf,
   installMethodOf,
   installPlans,
+  isAppManagedBinaryPath,
+  packageGlobalInstallOf,
   routeFolder,
   selfUpdatePlan,
   updatePlan,
@@ -573,5 +576,228 @@ describe('CODEX HTTP versionCheck (#6423)', () => {
     expect(parseCodexReleaseVersion('{"tag_name":"v0.179.0"}')).toBe('0.179.0')
     expect(parseCodexReleaseVersion('{"tag_name":"invalid"}')).toBeNull()
     expect(parseCodexReleaseVersion('not-json')).toBeNull()
+  })
+})
+
+describe('CODEX Windows install plans, hoisted packages, and app-managed bundles (#6413)', () => {
+  it('prefers the official PowerShell installer before npm on Windows', async () => {
+    const pwsh = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
+    const plans = await installPlans(
+      CODEX.installs!,
+      planContext({ platform: 'win32', agentId: 'codex', executables: [pwsh] }),
+    )
+
+    expect(plans.map((plan) => plan.id)).toEqual(['script', 'npm'])
+    expect(plans[0]).toMatchObject({
+      id: 'script',
+      label: 'irm https://chatgpt.com/codex/install.ps1 | iex',
+      command: 'irm https://chatgpt.com/codex/install.ps1 | iex',
+      available: true,
+      tool: pwsh,
+    })
+    expect(plans[0]?.run?.args.at(-1)).toContain('https://chatgpt.com/codex/install.ps1')
+    expect(plans[1]).toMatchObject({
+      id: 'npm',
+      command: "npm install -g '@openai/codex'",
+      available: true,
+    })
+  })
+
+  it('recognizes Windows standalone realpaths and nested or hoisted npm/pnpm/yarn/bun platform packages', () => {
+    const installs = CODEX.installs!
+    const winCtx = { platform: 'win32' as const, home: 'C:\\Users\\alice' }
+
+    expect(
+      installMethodOf(
+        installs,
+        'C:\\Users\\alice\\.codex\\packages\\standalone\\releases\\0.178.0-x86_64-pc-windows-msvc\\bin\\codex.exe',
+        winCtx,
+      ),
+    ).toBe('script')
+
+    const nestedNpm =
+      'C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe'
+    expect(installMethodOf(installs, nestedNpm, winCtx)).toBe('npm')
+    expect(packageGlobalInstallOf(installs, nestedNpm, 'win32')).toEqual({
+      manager: 'npm',
+      dir: 'C:\\Users\\alice\\AppData\\Roaming\\npm',
+    })
+
+    const hoistedNpm =
+      'C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe'
+    expect(installMethodOf(installs, hoistedNpm, winCtx)).toBe('npm')
+    expect(packageGlobalInstallOf(installs, hoistedNpm, 'win32')).toEqual({
+      manager: 'npm',
+      dir: 'C:\\Users\\alice\\AppData\\Roaming\\npm',
+    })
+
+    const pnpmWin =
+      'C:\\Users\\alice\\AppData\\Local\\pnpm\\global\\5\\.pnpm\\@openai+codex@0.178.0-win32-x64\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe'
+    expect(installMethodOf(installs, pnpmWin, winCtx)).toBe('pnpm')
+    expect(packageGlobalInstallOf(installs, pnpmWin, 'win32')).toEqual({
+      manager: 'pnpm',
+      dir: 'C:\\Users\\alice\\AppData\\Local\\pnpm\\global',
+    })
+
+    const bunWin =
+      'C:\\Users\\alice\\.bun\\install\\global\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe'
+    expect(installMethodOf(installs, bunWin, winCtx)).toBe('bun')
+
+    const yarnWin =
+      'C:\\Users\\alice\\AppData\\Local\\Yarn\\Data\\global\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe'
+    expect(installMethodOf(installs, yarnWin, winCtx)).toBe('yarn')
+
+    expect(
+      installMethodOf(
+        installs,
+        'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.5370.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe',
+        winCtx,
+      ),
+    ).toBeNull()
+  })
+
+  it('distinguishes app-managed store/bundle binaries from standalone CLI paths', () => {
+    expect(
+      isAppManagedBinaryPath(
+        'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.5370.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe',
+        'win32',
+      ),
+    ).toBe(true)
+    expect(
+      isAppManagedBinaryPath(
+        '\\\\?\\C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.5370.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe',
+        'win32',
+      ),
+    ).toBe(true)
+    expect(
+      isAppManagedBinaryPath(
+        'D:\\WindowsApps\\OpenAI.Codex_26.1212.5370.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe',
+        'win32',
+      ),
+    ).toBe(true)
+    expect(
+      isAppManagedBinaryPath(
+        'C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\codex.exe',
+        'win32',
+      ),
+    ).toBe(true)
+    expect(
+      isAppManagedBinaryPath(
+        'C:\\Users\\alice\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe',
+        'win32',
+      ),
+    ).toBe(false)
+    expect(
+      isAppManagedBinaryPath(
+        'C:\\Users\\alice\\AppData\\Local\\Microsoft\\WinGet\\Packages\\OpenAI.Codex\\codex.exe',
+        'win32',
+      ),
+    ).toBe(false)
+    expect(isAppManagedBinaryPath('D:\\tools\\codex.exe', 'win32')).toBe(false)
+
+    expect(
+      isAppManagedBinaryPath('/Applications/Codex.app/Contents/Resources/codex', 'darwin'),
+    ).toBe(true)
+    expect(
+      isAppManagedBinaryPath(
+        '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+        'darwin',
+      ),
+    ).toBe(true)
+    expect(isAppManagedBinaryPath('/Users/alice/.local/bin/codex', 'darwin')).toBe(false)
+    expect(isAppManagedBinaryPath('/opt/custom/bin/codex', 'linux')).toBe(false)
+  })
+})
+
+describe('Homebrew cask detection and updatePlan (#6829)', () => {
+  it('extracts base and channel-variant cask tokens from /Caskroom/<cask>/', () => {
+    const claudeInstalls = CLAUDE_CODE.installs!
+    expect(
+      brewCaskOf(claudeInstalls, '/opt/homebrew/Caskroom/claude-code/2.1.351/claude', 'darwin'),
+    ).toBe('claude-code')
+    expect(
+      brewCaskOf(
+        claudeInstalls,
+        '/opt/homebrew/Caskroom/claude-code@latest/2.1.351/claude',
+        'darwin',
+      ),
+    ).toBe('claude-code@latest')
+    expect(
+      brewCaskOf(claudeInstalls, '/usr/local/Caskroom/claude-code@latest/2.1.351/claude', 'darwin'),
+    ).toBe('claude-code@latest')
+
+    expect(
+      installMethodOf(claudeInstalls, '/opt/homebrew/Caskroom/claude-code@latest/2.1.351/claude', {
+        platform: 'darwin',
+        home: '/Users/alice',
+      }),
+    ).toBe('brew')
+
+    // Preserves tap prefix when declared on installs.brewCask.
+    expect(
+      brewCaskOf(
+        { brewCask: 'vendor/tap/tool' },
+        '/opt/homebrew/Caskroom/tool@beta/1.2.3/tool',
+        'darwin',
+      ),
+    ).toBe('vendor/tap/tool@beta')
+
+    // Rejects unrelated casks and malformed/flag-like variant suffixes.
+    expect(
+      brewCaskOf(
+        CODEX.installs!,
+        '/opt/homebrew/Caskroom/codex-app/1.0.0/Codex.app/Contents/Resources/codex',
+        'darwin',
+      ),
+    ).toBeNull()
+    expect(
+      installMethodOf(
+        CODEX.installs!,
+        '/opt/homebrew/Caskroom/codex-app/1.0.0/Codex.app/Contents/Resources/codex',
+        { platform: 'darwin', home: '/Users/alice' },
+      ),
+    ).toBeNull()
+    expect(
+      brewCaskOf(claudeInstalls, '/opt/homebrew/Caskroom/claude-code@--evil/1.0/claude', 'darwin'),
+    ).toBeNull()
+    expect(
+      brewCaskOf(claudeInstalls, '/opt/homebrew/Caskroom/claude-code@/1.0/claude', 'darwin'),
+    ).toBeNull()
+    expect(
+      brewCaskOf(claudeInstalls, 'C:\\Caskroom\\claude-code@latest\\2.1.351\\claude.exe', 'win32'),
+    ).toBeNull()
+  })
+
+  it('uses the detected cask token in brew upgrade commands', async () => {
+    const plan = await updatePlan(CLAUDE_CODE.installs!, 'brew', {
+      ...planContext({
+        platform: 'darwin',
+        executables: ['/opt/homebrew/bin/brew'],
+      }),
+      program: '/opt/homebrew/bin/claude',
+      brewCask: 'claude-code@latest',
+    })
+    expect(plan).toEqual({
+      command: 'brew upgrade --cask claude-code@latest',
+      run: {
+        program: '/opt/homebrew/bin/brew',
+        args: ['upgrade', '--cask', 'claude-code@latest'],
+      },
+    })
+
+    const fallbackPlan = await updatePlan(CLAUDE_CODE.installs!, 'brew', {
+      ...planContext({
+        platform: 'darwin',
+        executables: ['/opt/homebrew/bin/brew'],
+      }),
+      program: '/opt/homebrew/bin/claude',
+    })
+    expect(fallbackPlan).toEqual({
+      command: 'brew upgrade --cask claude-code',
+      run: {
+        program: '/opt/homebrew/bin/brew',
+        args: ['upgrade', '--cask', 'claude-code'],
+      },
+    })
   })
 })

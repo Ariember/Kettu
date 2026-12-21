@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest'
+import type { Project } from './agent-host'
+import type { BotGrant } from './bots'
 import {
   buildNfcPathMap,
   classifyReplyProjectRef,
+  collectReplyFileCandidates,
   isBareFileWithLine,
+  lookupReplyPathCheck,
   parseReplyFileRef,
+  resolveBotGrantedFileRoots,
   safeDecodePercent,
   shouldPreserveFileLinkLabel,
+  shouldVerifyReplyLink,
+  type ReplyPathCheck,
   type ReplyProjectIndex,
 } from './reply-file-link'
 
@@ -528,6 +535,146 @@ describe('classifyReplyProjectRef', () => {
       classifyReplyProjectRef(insideIgnoredRef, index, folderReads, true, true, 'linux'),
     ).toBeNull()
   })
+
+  it('resolves unindexed ordinary relative links once verified on disk across Windows and POSIX while rejecting missing targets, bare domains, and out-of-root paths (#6769)', () => {
+    const staleIndex = makeIndex({ known: new Set(['README.md']) })
+    const checks: Record<string, ReplyPathCheck> = {
+      'docs/报告.md': { status: 'exists', kind: 'file', path: 'docs/报告.md' },
+      'docs/报告.docx': { status: 'exists', kind: 'file', path: 'docs/报告.docx' },
+      'docs/报告.pdf': { status: 'exists', kind: 'file', path: 'docs/报告.pdf' },
+      'docs/不存在.md': { status: 'missing' },
+      exports: { status: 'exists', kind: 'folder', path: 'exports' },
+    }
+
+    // Windows & POSIX ordinary relative paths (including backslash and root-relative forms) stay
+    // null before verification and resolve identically to `./` and `file:///` once verified.
+    for (const [root, platform] of [
+      [WIN_ROOT, 'win32'],
+      [MAC_ROOT, 'darwin'],
+      ['/srv/project', 'linux'],
+    ] as const) {
+      for (const href of ['docs/报告.md', 'docs/报告.docx', 'docs/报告.pdf']) {
+        const plainRef = parseReplyFileRef(href, root, true, platform)!
+        expect(shouldVerifyReplyLink(plainRef)).toBe(true)
+        // Before verification, unindexed ordinary relative links must not be guessed.
+        expect(
+          classifyReplyProjectRef(plainRef, undefined, undefined, true, true, platform),
+        ).toBeNull()
+        expect(
+          classifyReplyProjectRef(plainRef, staleIndex, undefined, true, true, platform),
+        ).toBeNull()
+        // Once verified on disk, they resolve identically with or without a loaded index, and even
+        // on secondary multi-root folders (`allowUnindexed = false`).
+        expect(
+          classifyReplyProjectRef(plainRef, undefined, undefined, true, true, platform, checks),
+        ).toEqual({ kind: 'file', path: href })
+        expect(
+          classifyReplyProjectRef(plainRef, staleIndex, undefined, true, false, platform, checks),
+        ).toEqual({ kind: 'file', path: href })
+      }
+
+      const missingRef = parseReplyFileRef('docs/不存在.md', root, true, platform)!
+      expect(shouldVerifyReplyLink(missingRef)).toBe(true)
+      expect(
+        classifyReplyProjectRef(missingRef, undefined, undefined, true, true, platform, checks),
+      ).toBeNull()
+      // A confirmed missing disk check also suppresses false positives on truncated indexes or `./`.
+      expect(
+        classifyReplyProjectRef(
+          missingRef,
+          makeIndex({ truncated: true }),
+          undefined,
+          true,
+          true,
+          platform,
+          checks,
+        ),
+      ).toBeNull()
+      const explicitMissing = parseReplyFileRef('./docs/不存在.md', root, true, platform)!
+      expect(
+        classifyReplyProjectRef(
+          explicitMissing,
+          staleIndex,
+          undefined,
+          true,
+          true,
+          platform,
+          checks,
+        ),
+      ).toBeNull()
+    }
+
+    // Windows backslash relative path and line-targeted reference resolve cleanly once verified.
+    const winBackslash = parseReplyFileRef('docs\\报告.md#L12-L20', WIN_ROOT, true, 'win32')!
+    expect(
+      classifyReplyProjectRef(winBackslash, undefined, undefined, true, true, 'win32', checks),
+    ).toEqual({ kind: 'file', path: 'docs/报告.md' })
+
+    // Verified folders resolve as folders for links, stay null for line targets and inline code,
+    // and trailing-slash links on verified files stay rejected.
+    const folderRef = parseReplyFileRef('exports', WIN_ROOT, true, 'win32')!
+    expect(
+      classifyReplyProjectRef(folderRef, undefined, undefined, true, true, 'win32', checks),
+    ).toEqual({ kind: 'folder', path: 'exports' })
+    const folderSlashRef = parseReplyFileRef('exports/', WIN_ROOT, true, 'win32')!
+    expect(
+      classifyReplyProjectRef(folderSlashRef, undefined, undefined, true, true, 'win32', checks),
+    ).toEqual({ kind: 'folder', path: 'exports' })
+    const folderLineRef = parseReplyFileRef('exports#L1', WIN_ROOT, true, 'win32')!
+    expect(
+      classifyReplyProjectRef(folderLineRef, undefined, undefined, true, true, 'win32', checks),
+    ).toBeNull()
+    const folderInlineRef = parseReplyFileRef('exports', WIN_ROOT, false, 'win32')!
+    expect(
+      classifyReplyProjectRef(folderInlineRef, undefined, undefined, false, true, 'win32', checks),
+    ).toBeNull()
+    const fileWithTrailingSlash = parseReplyFileRef('docs/报告.md/', WIN_ROOT, true, 'win32')!
+    expect(
+      classifyReplyProjectRef(
+        fileWithTrailingSlash,
+        undefined,
+        undefined,
+        true,
+        true,
+        'win32',
+        checks,
+      ),
+    ).toBeNull()
+
+    // Case-insensitive pathCheck lookup applies on Windows/macOS and stays strict on Linux.
+    const upperRef = parseReplyFileRef('DOCS/报告.MD', WIN_ROOT, true, 'win32')!
+    expect(lookupReplyPathCheck(checks, upperRef.path, 'win32')).toEqual(checks['docs/报告.md'])
+    expect(lookupReplyPathCheck(checks, upperRef.path, 'darwin')).toEqual(checks['docs/报告.md'])
+    expect(lookupReplyPathCheck(checks, upperRef.path, 'linux')).toBeUndefined()
+    expect(
+      classifyReplyProjectRef(upperRef, undefined, undefined, true, true, 'win32', checks),
+    ).toEqual({ kind: 'file', path: 'docs/报告.md' })
+    expect(
+      classifyReplyProjectRef(upperRef, undefined, undefined, true, true, 'linux', checks),
+    ).toBeNull()
+
+    // Bare web domains are never eligible for on-demand probing and never resolve unindexed.
+    for (const domain of ['example.com', 'docs.example.com/guide', 'kettu.ai/docs']) {
+      const domainRef = parseReplyFileRef(domain, WIN_ROOT, true, 'win32')!
+      expect(shouldVerifyReplyLink(domainRef)).toBe(false)
+      expect(
+        classifyReplyProjectRef(domainRef, undefined, undefined, true, true, 'win32', checks),
+      ).toBeNull()
+    }
+
+    // Out-of-project paths and unsupported URI schemes stay rejected at parse time.
+    for (const blocked of [
+      '../docs/报告.md',
+      'docs/../../secret.md',
+      'D:\\other\\报告.md',
+      'file:///D:/other/报告.md',
+      'file://evil.example/share/报告.md',
+      'vscode://file/C:/Users/dev/project/docs/报告.md',
+      'javascript:alert(1)',
+    ]) {
+      expect(parseReplyFileRef(blocked, WIN_ROOT, true, 'win32')).toBeNull()
+    }
+  })
 })
 
 describe('shouldPreserveFileLinkLabel', () => {
@@ -658,5 +805,188 @@ describe('shouldPreserveFileLinkLabel', () => {
         rawHref: './docs/',
       }),
     ).toBe(false)
+  })
+})
+
+describe('resolveBotGrantedFileRoots & collectReplyFileCandidates (#7893)', () => {
+  const HOST_B = 'b'.repeat(32)
+  const HOST_C = 'c'.repeat(32)
+  const BOT_WS = '/Users/dev/.kettu/bots/bot-1/workspace'
+  const PROJECT_A = '/Users/dev/ProjectA'
+  const PROJECT_A_EXTRA = '/Users/dev/ProjectA-shared'
+  const REPORTS_DIR = '/Users/dev/Reports'
+  const NESTED_REPORTS = '/Users/dev/Reports/Q4'
+
+  const localProjects: Pick<Project, 'path' | 'folders' | 'missing' | 'missingFolders'>[] = [
+    {
+      path: PROJECT_A,
+      folders: [PROJECT_A_EXTRA, '/Users/dev/ProjectA-missing'],
+      missing: false,
+      missingFolders: ['/Users/dev/ProjectA-missing'],
+    },
+    { path: '/Users/dev/ProjectB', missing: false },
+    { path: '/Users/dev/MissingProj', missing: true },
+    { path: `kettu-host:${HOST_B}:/srv/RemoteProj`, missing: false },
+  ]
+
+  it('resolves Bot project, extra folder, and computer grants on the matching host deepest-first', () => {
+    const grants: BotGrant[] = [
+      { kind: 'project', hostId: null, path: PROJECT_A, level: 'full' },
+      { kind: 'folder', hostId: null, path: REPORTS_DIR, level: 'read' },
+      { kind: 'folder', hostId: null, path: NESTED_REPORTS, level: 'write' },
+      // Mismatched remote host grant must be ignored on local host.
+      { kind: 'folder', hostId: HOST_B, path: '/Users/dev/RemoteOnly', level: 'full' },
+      { kind: 'project', hostId: HOST_B, path: '/srv/RemoteProj', level: 'full' },
+      // Non-place grants must be ignored.
+      { kind: 'ssh', serverId: 'srv-1', level: 'exec' },
+      { kind: 'mcp_tool', server: 'kettu', tool: 'list_targets' },
+    ]
+
+    const roots = resolveBotGrantedFileRoots({
+      sessionHostId: null,
+      botHomeHostId: null,
+      grants,
+      projects: localProjects,
+      platform: 'darwin',
+    })
+
+    expect(roots).toEqual([PROJECT_A_EXTRA, NESTED_REPORTS, PROJECT_A, REPORTS_DIR])
+    expect(roots).not.toContain('/Users/dev/RemoteOnly')
+    expect(roots).not.toContain('/srv/RemoteProj')
+    expect(roots).not.toContain('/Users/dev/ProjectA-missing')
+
+    // Computer grant on matching host expands all non-missing registered projects on that host only.
+    const computerRoots = resolveBotGrantedFileRoots({
+      sessionHostId: null,
+      botHomeHostId: null,
+      grants: [{ kind: 'computer', hostId: null, level: 'commands' }],
+      projects: localProjects,
+      platform: 'darwin',
+    })
+    expect(computerRoots).toContain(PROJECT_A)
+    expect(computerRoots).toContain(PROJECT_A_EXTRA)
+    expect(computerRoots).toContain('/Users/dev/ProjectB')
+    expect(computerRoots).not.toContain('/Users/dev/MissingProj')
+    expect(computerRoots).not.toContain(`kettu-host:${HOST_B}:/srv/RemoteProj`)
+  })
+
+  it('enforces strict hostId matching for remote Bots and cross-host sessions', () => {
+    const remoteGrants: BotGrant[] = [
+      // On HOST_B, hostId === null refers to HOST_B itself.
+      { kind: 'project', hostId: null, path: '/srv/RemoteProj', level: 'full' },
+      { kind: 'folder', hostId: null, path: '/srv/Reports', level: 'read' },
+      // A grant targeting another paired computer HOST_C must NOT match HOST_B.
+      { kind: 'folder', hostId: HOST_C, path: '/srv/OtherHost', level: 'full' },
+    ]
+
+    expect(
+      resolveBotGrantedFileRoots({
+        sessionHostId: HOST_B,
+        botHomeHostId: HOST_B,
+        grants: remoteGrants,
+        projects: localProjects,
+        platform: 'linux',
+      }),
+    ).toEqual([`kettu-host:${HOST_B}:/srv/RemoteProj`, `kettu-host:${HOST_B}:/srv/Reports`])
+
+    // Cross-host session (sessionHostId !== botHomeHostId) returns no Bot-granted roots.
+    expect(
+      resolveBotGrantedFileRoots({
+        sessionHostId: null,
+        botHomeHostId: HOST_B,
+        grants: remoteGrants,
+        projects: localProjects,
+        platform: 'darwin',
+      }),
+    ).toEqual([])
+    expect(
+      resolveBotGrantedFileRoots({
+        sessionHostId: HOST_B,
+        botHomeHostId: null,
+        grants: [{ kind: 'folder', hostId: HOST_B, path: '/srv/Reports', level: 'read' }],
+        projects: localProjects,
+        platform: 'linux',
+      }),
+    ).toEqual([])
+  })
+
+  it('rejects unsafe grant paths (root directories, traversal, relative paths, NUL bytes)', () => {
+    const badGrants: BotGrant[] = [
+      { kind: 'folder', hostId: null, path: '/', level: 'read' },
+      { kind: 'folder', hostId: null, path: 'C:\\', level: 'read' },
+      { kind: 'folder', hostId: null, path: 'relative/dir', level: 'read' },
+      { kind: 'folder', hostId: null, path: '/Users/dev/../etc', level: 'read' },
+      { kind: 'folder', hostId: null, path: '/Users/dev/bad\0dir', level: 'read' },
+    ]
+    expect(
+      resolveBotGrantedFileRoots({
+        sessionHostId: null,
+        botHomeHostId: null,
+        grants: badGrants,
+        projects: [],
+        platform: 'darwin',
+      }),
+    ).toEqual([])
+  })
+
+  it('resolves file:// and absolute links inside Bot grants while blocking outside, relative, traversal, and sibling prefix paths', () => {
+    const grantedRoots = [NESTED_REPORTS, PROJECT_A, REPORTS_DIR]
+    const collect = (text: string, link = true, roots = grantedRoots) =>
+      collectReplyFileCandidates({
+        text,
+        workspaceRoots: [BOT_WS],
+        grantedRoots: roots,
+        link,
+        platformForRoot: () => 'darwin',
+      })
+
+    // file:// URI inside granted project.
+    const projUri = collect(`file://${PROJECT_A}/outputs/%E7%BB%93%E6%9E%9C.xlsx`)
+    expect(projUri).toHaveLength(1)
+    expect(projUri[0]).toMatchObject({
+      root: PROJECT_A,
+      source: 'bot_grant',
+      ref: { path: 'outputs/结果.xlsx', absolute: true, line: null },
+    })
+
+    // Absolute path inside granted extra folder (nested deepest root wins).
+    const nested = collect(`${NESTED_REPORTS}/汇报.pptx`)
+    expect(nested[0]).toMatchObject({
+      root: NESTED_REPORTS,
+      source: 'bot_grant',
+      ref: { path: '汇报.pptx', absolute: true, line: null },
+    })
+
+    // Absolute path with line range inside granted project.
+    const withLines = collect(`${PROJECT_A}/src/index.ts#L12-L24`)
+    expect(withLines[0]).toMatchObject({
+      root: PROJECT_A,
+      source: 'bot_grant',
+      ref: { path: 'src/index.ts', line: 12, endLine: 24, absolute: true },
+    })
+
+    // Workspace file still resolves with source: 'workspace'.
+    const wsFile = collect(`${BOT_WS}/notes/summary.md`)
+    expect(wsFile).toHaveLength(1)
+    expect(wsFile[0]).toMatchObject({ root: BOT_WS, source: 'workspace' })
+
+    // Relative links NEVER bind to Bot-granted roots (only workspace root).
+    const rel = collect('outputs/结果.xlsx')
+    expect(rel).toHaveLength(1)
+    expect(rel[0]).toMatchObject({ root: BOT_WS, source: 'workspace' })
+
+    // Blocked paths: outside workspace & grants, sibling prefix, traversal, encoded traversal, remote file URI.
+    expect(collect('/tmp/secret.txt')).toEqual([])
+    expect(collect('file:///tmp/secret.txt')).toEqual([])
+    expect(collect('/Users/dev/Reports-2/secret.txt')).toEqual([])
+    expect(collect('file:///Users/dev/Reports-2/secret.txt')).toEqual([])
+    expect(collect(`${REPORTS_DIR}/../secret.txt`)).toEqual([])
+    expect(collect(`file://${REPORTS_DIR}/../secret.txt`)).toEqual([])
+    expect(collect(`file://${REPORTS_DIR}/%2e%2e/secret.txt`)).toEqual([])
+    expect(collect('file://evil.example/Users/dev/Reports/a.txt')).toEqual([])
+
+    // Regular (non-Bot) session with no grantedRoots remains strictly restricted to workspace.
+    expect(collect(`file://${PROJECT_A}/outputs/结果.xlsx`, true, [])).toEqual([])
+    expect(collect(`${REPORTS_DIR}/汇报.pptx`, true, [])).toEqual([])
   })
 })

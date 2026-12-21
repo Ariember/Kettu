@@ -82,6 +82,7 @@ import {
   RESPONSE_STREAM_FEATURE,
   RESUME_MS,
   RESUME_VERSION,
+  SESSION_AUTHORIZED_ROOT_FEATURE,
   SESSION_LIST_DELTA_FEATURE,
   SESSION_SCOPE_FEATURE,
   STANDBY_FEATURE,
@@ -143,8 +144,20 @@ import type { DiscoveryRequests, DiscoverySlot } from './discovery'
 import { DeviceTerminal, isTerminalMethod, notAllowed } from './device-terminal'
 import type { DeviceStore, RemovedDevice } from './devices'
 import { bytesSource, chunkStreamSource, Downloads, fileSource } from './downloads'
-import { defaultArchiveFilename, resolveHostPath } from './file-transfer'
-import { collectZipEntries, streamZipEntries, type ZipInputTarget } from './zip-stream'
+import {
+  defaultArchiveFilename,
+  resolveHostPath,
+  verifyProjectScopedRealPath,
+} from './file-transfer'
+import {
+  ZipArchiveError,
+  buildZipInputTargets,
+  collectZipEntries,
+  isZipLimitError,
+  isZipPermissionError,
+  streamZipEntries,
+  type ArchiveTargetSource,
+} from './zip-stream'
 import { HostForwards } from './forwards'
 import type { DeviceNotifications } from './notifications'
 import { isReadMethod, logDeviceDelivery, logDeviceLiveUpdate } from '@shared/log/requests'
@@ -1873,6 +1886,7 @@ class DeviceSession {
         ARCHIVED_SESSIONS_LAZY_FEATURE,
         DEVICE_LIST_WATCH_FEATURE,
         SESSION_SCOPE_FEATURE,
+        SESSION_AUTHORIZED_ROOT_FEATURE,
         RESPONSE_STREAM_FEATURE,
         DATA_LANE_FEATURE,
         FILE_TRANSFER_FEATURE,
@@ -2234,19 +2248,23 @@ class DeviceSession {
     const range = mediaRange(params)
     if (typeof range === 'string') return fail({ code: 'invalid_params', message: range })
     if (this.mediaReads >= MAX_MEDIA_STREAMS) {
-      const message = t('remote.mediaBusy', { max: MAX_MEDIA_STREAMS })
+      const message = t('remote.mediaBusy')
       return fail({ code: 'busy', message })
     }
     this.mediaReads++
     let streaming = false
     try {
-      const { projectPath, path, sessionId } = (params ?? {}) as Record<string, unknown>
+      const { projectPath, path, sessionId, grantSessionId } = (params ?? {}) as Record<
+        string,
+        unknown
+      >
       // The agent host checks these as it checks a window's media.open, or as files.read without
       // a session.
       const answer = await this.ask('media.authorize', {
         projectPath,
         path,
         ...(sessionId === undefined ? {} : { sessionId }),
+        ...(grantSessionId === undefined ? {} : { grantSessionId }),
       })
       if (answer.kind !== 'granted') {
         return reply({ type: 'response', id, result: { kind: answer.kind } })
@@ -2317,8 +2335,16 @@ class DeviceSession {
     if (!resolved) {
       return fail({ code: 'invalid_params', message: 'Invalid file path' })
     }
+    const scoped = await verifyProjectScopedRealPath(resolved, rawPath, projectPath)
+    if (!scoped.ok) {
+      if (scoped.reason === 'outside') {
+        return fail({ code: 'invalid_params', message: 'File path escapes project root' })
+      }
+      return reply({ type: 'response', id, result: { kind: 'not_found' } satisfies FileReadResult })
+    }
+    const targetPath = scoped.fsPath
     if (this.fileReads >= MAX_FILE_STREAMS) {
-      const message = t('remote.mediaBusy', { max: MAX_FILE_STREAMS })
+      const message = t('remote.mediaBusy')
       return fail({ code: 'busy', message })
     }
     this.fileReads++
@@ -2327,7 +2353,7 @@ class DeviceSession {
     try {
       let info
       try {
-        info = await stat(resolved)
+        info = await stat(targetPath)
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | undefined)?.code
         const kind: FileReadResult['kind'] =
@@ -2349,7 +2375,7 @@ class DeviceSession {
         })
       }
       try {
-        handle = await open(resolved, 'r')
+        handle = await open(targetPath, 'r')
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | undefined)?.code
         const kind: FileReadResult['kind'] =
@@ -2427,7 +2453,7 @@ class DeviceSession {
       return fail({ code: 'invalid_params', message: 'paths must be a non-empty array' })
     }
     const projectPath = typeof record.projectPath === 'string' ? record.projectPath : undefined
-    const targets: ZipInputTarget[] = []
+    const targetSources: ArchiveTargetSource[] = []
     for (const raw of record.paths) {
       if (typeof raw !== 'string') {
         return fail({ code: 'invalid_params', message: 'Every path must be a string' })
@@ -2436,10 +2462,18 @@ class DeviceSession {
       if (!resolved) {
         return fail({ code: 'invalid_params', message: `Invalid path: ${raw}` })
       }
-      targets.push({ fsPath: resolved, archiveName: path.basename(resolved) })
+      const scoped = await verifyProjectScopedRealPath(resolved, raw, projectPath)
+      if (!scoped.ok) {
+        if (scoped.reason === 'outside') {
+          return fail({ code: 'invalid_params', message: `Path escapes project root: ${raw}` })
+        }
+        continue
+      }
+      targetSources.push({ fsPath: scoped.fsPath, resolvedPath: resolved })
     }
+    const targets = buildZipInputTargets(targetSources)
     if (this.fileReads >= MAX_FILE_STREAMS) {
-      const message = t('remote.mediaBusy', { max: MAX_FILE_STREAMS })
+      const message = t('remote.mediaBusy')
       return fail({ code: 'busy', message })
     }
     this.fileReads++
@@ -2478,7 +2512,21 @@ class DeviceSession {
       reply({ type: 'response', id, result })
       this.downloads.start(stream)
     } catch (error) {
-      fail(isPortError(error) ? error : { code: 'internal', message: t('remote.fileUnreadable') })
+      if (error instanceof ZipArchiveError) {
+        fail({
+          code: isZipPermissionError(error)
+            ? 'forbidden'
+            : isZipLimitError(error)
+              ? 'invalid_params'
+              : 'internal',
+          message: error.message,
+          data: { archivePath: error.archivePath, errno: error.code },
+        })
+      } else if (isPortError(error)) {
+        fail(error)
+      } else {
+        fail({ code: 'internal', message: t('remote.fileUnreadable') })
+      }
     } finally {
       if (!streaming) this.fileReads--
     }

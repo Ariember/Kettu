@@ -17,6 +17,7 @@ import {
   guidePrompt,
   guideTool,
   guideTopics,
+  isGuideGroupEnabled,
   serviceInstructions,
   type GuideFlags,
   type GuideTopic,
@@ -30,6 +31,7 @@ import {
   type TerminalToolDeps,
 } from '../terminals/tools'
 import { addLogSecret } from '@shared/log/process-log'
+import { CLI_AGENTS_PATH, type CliAgentsSettings } from '@shared/cli-agents'
 import {
   DEFAULT_EXTERNAL_MCP_SETTINGS,
   EXTERNAL_MCP_CLIENT_HEADER,
@@ -87,6 +89,7 @@ import {
   findTools,
   type Findable,
   GATEWAY_TOOL,
+  gatewayHasHidden,
   gatewayInput,
   gatewayList,
   tieredList,
@@ -124,11 +127,14 @@ import {
   isExtensionToolName,
   type ExtensionTools,
 } from '../marketplace/extension-tools'
+import { REPORT_DELIVERY } from '../bots/delivery'
 import {
   BOT_ASKING_TOOLS,
-  BOT_TOOL_NAMES,
+  BOT_AUTO_ALLOW_TOOLS,
   BOT_TOOLS,
+  LIST_BOT_CHANNEL_TARGETS,
   OPEN_BOT_CHAT,
+  SEND_BOT_CHANNEL_MESSAGE,
   botToolsForRole,
   isBotToolAllowedForRole,
   isBotToolName,
@@ -161,6 +167,7 @@ import {
   type SshTools,
 } from '../ssh/tools'
 import type { LogFn } from '../storage'
+import { CliAgentsService, type CliSessionEvent } from '../cli-agents'
 import {
   SessionTools,
   isSessionToolName,
@@ -198,7 +205,9 @@ import {
 } from '../next-message'
 import { DEFAULT_REPORT_TIMEOUT_MS } from '../workflow/engine'
 import {
+  GET_TASK_TOOL,
   isWorkflowToolName,
+  LIST_TASKS_TOOL,
   REPORT_TOOL as WORKFLOW_REPORT_TOOL,
   REVOKE_WORKFLOW_SUGGESTION_TOOL,
   STEP_TOOL_NAMES,
@@ -331,7 +340,7 @@ const TIERED_TOOLS: ReadonlySet<string> = new Set([
   ...SETTINGS_TOOL_NAMES,
   ...ROUTINE_TOOL_NAMES,
   ...MCP_TOOL_NAMES,
-  ...BOT_TOOL_NAMES,
+  ...BOT_AUTO_ALLOW_TOOLS,
 ])
 /** The group of tools each guide topic is about, for the tools it lists to call by the gateway. */
 const TOPIC_GROUPS: Partial<Record<GuideTopic, McpToolGroup>> = {
@@ -384,12 +393,16 @@ const EXTERNAL_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   'suggest_workflow',
   REVOKE_WORKFLOW_SUGGESTION_TOOL,
   'create_workflow',
+  LIST_TASKS_TOOL,
+  GET_TASK_TOOL,
   ...STEP_TOOL_NAMES,
   'answer_work_request',
   'escalate_work_request',
   'report_delivery',
   'handoff_to_bot',
   OPEN_BOT_CHAT,
+  LIST_BOT_CHANNEL_TARGETS,
+  SEND_BOT_CHANNEL_MESSAGE,
   'ssh_read_file',
   SSH_LIST_PORTS,
   SSH_FORWARD_PORT,
@@ -400,16 +413,51 @@ const EXTERNAL_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
 /** 单个外部 HTTP MCP 端点允许同时保留的有状态会话数上限。 */
 const EXTERNAL_HTTP_SESSIONS_LIMIT = 32
 
-/** 外部 MCP 协议的简明能力与安全边界说明，写入 initialize instructions。 */
+/** 外部 MCP 协议的简明能力与安全边界说明，写入 initialize instructions（随内置能力组开关同步裁剪）。 */
 function externalInstructions(flags: GuideFlags): string {
-  const notes = [
-    'You are connected to Kettu over its local external MCP server.',
-    'You can orchestrate coding agents on this computer and paired hosts (list_targets, list_agents, start_session, send_message, get_session, read_session_history, list_sessions, stop_session, rename_session, archive_session, archive_completed_subsessions, unarchive_session), read/write artifacts and project memory, and drive Kettu browser/devices/terminals when available.',
-    'Ownership boundary: send_message, stop_session, rename_session, archive_session, archive_completed_subsessions, and unarchive_session apply only to sessions started through external MCP — never to existing user sessions.',
-    'External MCP callers do not receive push completion callbacks; poll progress with get_session or read_session_history.',
-    'Call read_kettu_guide with a topic name before using specialized tools.',
-  ]
-  if (!flags.memory) {
+  const sessionsOn = isGuideGroupEnabled('sessions', flags)
+  const artifactsOn = isGuideGroupEnabled('artifacts', flags)
+  const memoryOn = isGuideGroupEnabled('memory', flags)
+  const surfaces: string[] = []
+  if (isGuideGroupEnabled('browser', flags)) surfaces.push('browser')
+  if (isGuideGroupEnabled('devices', flags)) surfaces.push('devices')
+  if (isGuideGroupEnabled('terminal', flags)) surfaces.push('terminals')
+
+  const capabilities: string[] = []
+  if (sessionsOn) {
+    capabilities.push(
+      'orchestrate coding agents on this computer and paired hosts (list_targets, list_agents, start_session, send_message, switch_session_agent, get_session, read_session_history, list_sessions, stop_session, rename_session, archive_session, archive_completed_subsessions, unarchive_session)',
+    )
+  }
+  if (artifactsOn && memoryOn) {
+    capabilities.push('read/write artifacts and project memory')
+  } else if (artifactsOn) {
+    capabilities.push('read/write artifacts')
+  } else if (memoryOn) {
+    capabilities.push('read/write project memory')
+  }
+  if (surfaces.length > 0) {
+    capabilities.push(`drive Kettu ${surfaces.join('/')} when available`)
+  }
+
+  const notes = ['You are connected to Kettu over its local external MCP server.']
+  if (capabilities.length > 0) {
+    const joined =
+      capabilities.length === 1
+        ? capabilities[0]!
+        : `${capabilities.slice(0, -1).join(', ')}, and ${capabilities.at(-1)}`
+    notes.push(`You can ${joined}.`)
+  }
+  if (sessionsOn) {
+    notes.push(
+      'Ownership boundary: send_message, switch_session_agent, stop_session, rename_session, archive_session, archive_completed_subsessions, and unarchive_session apply only to sessions started through external MCP — never to existing user sessions.',
+      'External MCP callers do not receive push completion callbacks; poll progress with get_session or read_session_history.',
+    )
+  }
+  if (guideTopics(flags).length > 0) {
+    notes.push('Call read_kettu_guide with a topic name before using specialized tools.')
+  }
+  if (!flags.memory && !flags.disabledGroups?.includes('memory')) {
     notes.push('Memory is currently turned off in Kettu settings.')
   }
   return notes.join(' ')
@@ -543,6 +591,12 @@ export interface ArtifactServiceDeps extends ArtifactToolsDeps {
   builtinFilter?(): BuiltinMcpFilter | undefined
   /** 用户在 Marketplace 中单独关闭的内置 `kettu-*` 技能名称列表（同步裁剪系统提示词）。 */
   disabledBuiltinSkills?(): readonly string[] | undefined
+  /** Optional hooks supporting local `kettu agents` CLI wait and turn accounting. */
+  cliAgents?: {
+    permissionCount?(sessionId: string): number
+    pendingCount?(sessionId: string): number
+    subscribeSessionEvents?(listener: (event: CliSessionEvent) => void): () => void
+  }
 }
 
 /** How a session receives next-message suggestions: via MCP tool, hidden marker, or none. */
@@ -563,6 +617,8 @@ interface SessionGrant {
   toolsRevision: number
   /** Reaches Kettu's own server too, not only the library's: Kettu's server is on for its agent. */
   own: boolean
+  /** Whether the agent process has made at least one authenticated HTTP request to `/mcp`. */
+  connected: boolean
   /** Lists the core tools and the gateway to the rest, for an agent that drops tools. */
   gateway: boolean
   /** Lists all but the tiered groups and a gateway to those, for an agent that declares all. */
@@ -600,6 +656,7 @@ interface FolderGrant {
   /** 目录工具列表修订号；步骤会话加入或离开导致工具集合变化时递增。 */
   toolsRevision: number
   own: boolean
+  connected: boolean
   gateway: boolean
   tiered: boolean
   skills: boolean
@@ -708,7 +765,7 @@ function entry(
         ...SETTINGS_TOOL_NAMES,
         ...ROUTINE_TOOL_NAMES,
         ...MCP_TOOL_NAMES,
-        ...BOT_TOOL_NAMES,
+        ...BOT_AUTO_ALLOW_TOOLS,
         ...GENUI_TOOL_NAMES,
         ...DECISION_TOOL_NAMES,
         ...INBOX_TOOL_NAMES,
@@ -788,6 +845,7 @@ export class ArtifactService {
   private readonly requestAbortStorage = new AsyncLocalStorage<AbortSignal>()
   private readonly tools: ArtifactTools
   private readonly sessionTools: SessionTools
+  private readonly cliAgents: CliAgentsService
   private readonly planTools: PlanTools
   private readonly reportTools: ReportTools
   private readonly suggestTools: SuggestTools | null
@@ -809,6 +867,31 @@ export class ArtifactService {
     this.tools = new ArtifactTools(deps)
     this.dataTools = deps.data ? new DataTools({ data: deps.data }) : null
     this.sessionTools = new SessionTools(deps.sessions)
+    this.cliAgents = new CliAgentsService({
+      sessionTools: this.sessionTools,
+      sessions: {
+        info: (id) => deps.sessions.info(id),
+        list: (projectPath) => deps.sessions.list(projectPath),
+        ...(deps.sessions.listAll ? { listAll: () => deps.sessions.listAll!() } : {}),
+        lastReply: (id) => deps.sessions.lastReply(id),
+        history: (id, before, limit) => deps.sessions.history(id, before, limit),
+        mode: (id) => deps.sessions.mode(id),
+        choices: (id) => deps.sessions.choices(id),
+        held: (id) => deps.sessions.held(id),
+        agentLabel: (agentId) => deps.sessions.agentLabel(agentId),
+        ...(deps.cliAgents?.permissionCount
+          ? { permissionCount: (id) => deps.cliAgents!.permissionCount!(id) }
+          : {}),
+        ...(deps.cliAgents?.pendingCount
+          ? { pendingCount: (id) => deps.cliAgents!.pendingCount!(id) }
+          : {}),
+        ...(deps.sessions.dispatcher ? { dispatcher: deps.sessions.dispatcher } : {}),
+      },
+      platform: this.platform,
+      ...(deps.cliAgents?.subscribeSessionEvents
+        ? { subscribeSessionEvents: deps.cliAgents.subscribeSessionEvents }
+        : {}),
+    })
     this.planTools = new PlanTools(deps.plan)
     this.reportTools = new ReportTools(deps.report)
     this.suggestTools = deps.suggest ? new SuggestTools(deps.suggest) : null
@@ -933,6 +1016,11 @@ export class ArtifactService {
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 
+  /** Updates local `kettu agents` CLI opt-in configuration (independent of external MCP). */
+  configureCliAgents(settings: CliAgentsSettings): void {
+    this.cliAgents.configure(settings)
+  }
+
   /**
    * 同步更新对外开放 Kettu MCP 配置与本地 HTTP 令牌；
    * 仅操作独立外部 HTTP 端点与外部连接，绝不中断任何内部 Kettu 会话。
@@ -1052,12 +1140,15 @@ export class ArtifactService {
     return this.externalBridges.size + this.externalHttpSessions.size
   }
 
-  /** 对外开放给外部 Agent 的工具列表（过滤强会话 UI 与审批卡片工具）。 */
+  /** 对外开放给外部 Agent 的工具列表（过滤强会话 UI、审批卡片工具以及主机全局禁用的内置能力）。 */
   externalTools(): Tool[] {
+    const flags = this.guideFlags
+    const hasGuideTopics = guideTopics(flags).length > 0
+    const devicesOn = this.devicesOn
     const raw: Tool[] = [
-      guideTool(this.guideFlags),
+      ...(hasGuideTopics ? [guideTool(flags)] : []),
       ...(this.skillTools ? SKILL_TOOLS : []),
-      ...this.serviceTools,
+      ...this.serviceTools.filter((tool) => devicesOn || !isDeviceToolName(tool.name)),
       ...(this.memoryOn ? MEMORY_TOOLS : []),
       ...(this.marketOn ? MARKET_TOOLS : []),
       ...(this.deps.extensions ? EXTENSION_TOOLS : []),
@@ -1069,7 +1160,10 @@ export class ArtifactService {
       ...(this.deps.ssh?.listed() ?? []),
     ]
     const base = this.terminalTools?.listed(raw) ?? raw
-    return base.filter((tool) => !EXTERNAL_EXCLUDED_TOOLS.has(tool.name))
+    return base.filter(
+      (tool) =>
+        !EXTERNAL_EXCLUDED_TOOLS.has(tool.name) && !this.isToolDisabledForSession(tool.name, null),
+    )
   }
 
   /**
@@ -1278,6 +1372,23 @@ export class ArtifactService {
     return KETTU_BUILTIN_GROUPS.filter((group) => explicit.has(group))
   }
 
+  /** 计算指定会话的受保护能力组集合（步骤会话保护 workflows；Bot 会话保护 bots 与 sessions）。 */
+  private protectedGroupsFor(sessionId: string | null): ReadonlySet<KettuBuiltinGroup> {
+    const groups = new Set<KettuBuiltinGroup>()
+    if (sessionId === null) return groups
+    if (this.workflowTools?.isStep(sessionId) === true) groups.add('workflows')
+    const { origin, routineAllowSubsessions, isBotRoutine } = this.sessionRoleOf(sessionId)
+    if (
+      origin === 'bot_main' ||
+      origin === 'bot_work' ||
+      (origin === 'routine' && isBotRoutine === true && routineAllowSubsessions === true)
+    ) {
+      groups.add('bots')
+      groups.add('sessions')
+    }
+    return groups
+  }
+
   /** 判断内置 MCP 的 `memory` 能力组是否已整体关闭（显式整组关闭或全部记忆工具已单关）。 */
   isMemoryGroupDisabled(): boolean {
     return this.effectiveDisabledGroups().includes('memory')
@@ -1298,13 +1409,16 @@ export class ArtifactService {
       : null
   }
 
-  /** The features that are on, which decide what agents are told and which skills they get. */
-  get guideFlags(): GuideFlags {
-    return this.guideFlagsFor(null)
-  }
-
+  /** 返回适用于指定会话的 GuideFlags（普通会话与全局一致；步骤/Bot 会话放行受保护能力组）。 */
   private guideFlagsFor(sessionId: string | null): GuideFlags {
-    const disabledGroups = this.effectiveDisabledGroups()
+    const filter = this.deps.builtinFilter?.()
+    const protectedGroups = this.protectedGroupsFor(sessionId)
+    const disabledGroups = this.effectiveDisabledGroups().filter(
+      (group) => !protectedGroups.has(group),
+    )
+    const disabledTools = (filter?.disabledTools ?? []).filter(
+      (name) => !this.isRuntimeProtected(name, sessionId),
+    )
     const disabledSkills = this.deps.disabledBuiltinSkills?.()
     const browserNavigateOff = this.isToolDisabledForSession('browser_navigate', sessionId)
     return {
@@ -1317,10 +1431,17 @@ export class ArtifactService {
       passwords: this.deps.terminals?.passwords?.() === true,
       ssh: (this.deps.ssh?.listed().length ?? 0) > 0,
       devices: this.devicesOn,
+      fileAccess: this.deps.fileAccess !== undefined,
       ...(disabledGroups.length > 0 ? { disabledGroups } : {}),
+      ...(disabledTools.length > 0 ? { disabledTools } : {}),
       ...(disabledSkills && disabledSkills.length > 0 ? { disabledSkills } : {}),
       ...(browserNavigateOff ? { browserNavigateOff: true } : {}),
     }
+  }
+
+  /** The features that are on, which decide what agents are told and which skills they get. */
+  get guideFlags(): GuideFlags {
+    return this.guideFlagsFor(null)
   }
 
   /** Whether Computer use is available on this host and enabled in host settings. */
@@ -1344,10 +1465,33 @@ export class ArtifactService {
     plan = true,
     sessionId?: string,
   ): string {
-    const flags = this.guideFlagsFor(sessionId ?? null)
-    const text = guidePrompt(flags, skills, listing)
+    const resolvedSessionId = sessionId ?? null
+    const flags = this.guideFlagsFor(resolvedSessionId)
+    const key = resolvedSessionId === null ? undefined : this.sessions.get(resolvedSessionId)
+    const grant = key === undefined ? undefined : this.grants.get(key)
+    const tools = this.allTools(grant, resolvedSessionId)
+    const hasGated = (grant?.gated.size ?? 0) > 0
+    const hasTools = tools.length > 0 || hasGated
+    const hasGatewayTools =
+      listing === 'core'
+        ? gatewayHasHidden(tools, hasGated)
+        : listing === 'tiered'
+          ? grant
+            ? tools.some((tool) => this.heldBack(grant, tool.name, resolvedSessionId))
+            : tools.some((tool) => TIERED_TOOLS.has(tool.name))
+          : false
+    const hasSkillsTool =
+      !skills &&
+      (resolvedSessionId !== null
+        ? Boolean(this.skillTools?.listed(resolvedSessionId))
+        : this.skillTools !== null)
+    const text = guidePrompt(flags, skills, listing, {
+      hasTools,
+      hasGatewayTools,
+      hasSkillsTool,
+    })
     // set_plan 的描述不再携带规则，所以凡是列出它的会话都在这里收到完整的 plan 规则（plan 组或 set_plan 关闭时同步省略）。
-    const planActive = plan && !this.isToolDisabledForSession(PLAN_TOOL, sessionId ?? null)
+    const planActive = plan && !this.isToolDisabledForSession(PLAN_TOOL, resolvedSessionId)
     const withPlan = planActive ? `${text}\n\n${PLAN_PROMPT}` : text
     const mode = normalizeSuggestMode(suggests)
     if (mode === 'tool') return this.suggestTools ? `${withPlan}\n\n${SUGGEST_PROMPT}` : withPlan
@@ -1456,6 +1600,8 @@ export class ArtifactService {
   private sessionRoleOf(sessionId: string | null): {
     origin: ToolSessionOrigin | null
     isDerived: boolean
+    isSubsession?: boolean
+    hasWorktree?: boolean
     routineAllowSubsessions?: boolean
     isBotRoutine?: boolean
   } {
@@ -1465,7 +1611,11 @@ export class ArtifactService {
     if (!info) return { origin: null, isDerived: false }
     return {
       origin: info.origin ?? 'user',
-      isDerived: info.startedBy !== null,
+      isDerived: info.startedBy != null,
+      ...(info.parentId != null ? { isSubsession: true } : {}),
+      ...(info.origin === 'bot_work'
+        ? { hasWorktree: typeof info.worktreePath === 'string' && info.worktreePath !== '' }
+        : {}),
       ...(info.origin === 'routine'
         ? {
             routineAllowSubsessions: info.routineAllowSubsessions === true,
@@ -1680,18 +1830,21 @@ export class ArtifactService {
         ? `${url}?scope=${isStepSession ? 'step' : 'session'}&session=${encodeURIComponent(grantSessionId)}`
         : url
     const effectivePlan = plan && !this.isToolDisabledForSession(PLAN_TOOL, grantSessionId)
+    const flags = this.guideFlagsFor(grantSessionId)
+    const hasGuideTopics = guideTopics(flags).length > 0
     const hasTieredHeld =
       grant.tiered &&
       this.allTools(grant).some((tool) => this.heldBack(grant, tool.name, grantSessionId))
     return entry(
       serverUrl,
       grant.token,
-      this.guidePrompt(true, listing, mode, effectivePlan, grantSessionId ?? undefined),
+      this.guidePrompt(skills, listing, mode, effectivePlan, grantSessionId ?? undefined),
       effectivePlan,
       mode,
       hasTieredHeld,
       revision,
       (name) =>
+        (!hasGuideTopics && name === GUIDE_TOOL) ||
         (this.deps.computer?.enabled?.() === false && isComputerToolName(name)) ||
         (this.memoryTools !== null &&
           !this.memoryEnabledForGrant(grant, grantSessionId) &&
@@ -1757,6 +1910,7 @@ export class ArtifactService {
         project,
         toolsRevision: 0,
         own,
+        connected: false,
         gateway: false,
         tiered: false,
         skills: false,
@@ -1821,6 +1975,7 @@ export class ArtifactService {
         workflowExposure: 'ordinary',
         toolsRevision: 0,
         own,
+        connected: false,
         gateway: false,
         tiered: false,
         skills: false,
@@ -1856,6 +2011,17 @@ export class ArtifactService {
       void this.notifyGrantToolsChanged(key!)
     }
     return folderGrant
+  }
+
+  /**
+   * Whether the session's current Kettu HTTP MCP grant has received at least one authenticated
+   * request from its agent process. Returns `null` when no active own-server grant exists.
+   */
+  hasSessionConnected(sessionId: string): boolean | null {
+    const key = this.sessions.get(sessionId)
+    const grant = key === undefined ? undefined : this.grants.get(key)
+    if (!grant || !grant.own) return null
+    return grant.connected
   }
 
   /** The session left memory: it closed, was released or was deleted. */
@@ -2109,6 +2275,7 @@ export class ArtifactService {
     agent: string | null,
     cwd: string | null,
   ): Promise<void> {
+    let cleanup: (() => void) | null = null
     try {
       this.sdk ??= loadSdk().catch((error: unknown) => {
         this.sdk = null
@@ -2121,7 +2288,6 @@ export class ArtifactService {
       }
       const connId = `${EXTERNAL_MCP_CONN_PREFIX}${randomUUID()}`
       const context = this.resolveExternalContext(cwd)
-      this.externalContexts.set(connId, context)
       const label = agent && agent.trim() !== '' ? agent.trim() : 'External MCP'
       const caller: Caller = {
         sessionId: connId,
@@ -2136,15 +2302,17 @@ export class ArtifactService {
       const transport = new LineTransport(socket)
       const server = this.externalMcpServer(sdk, caller)
       const connection: ExternalBridgeConnection = { connId, server, transport }
-      this.externalBridges.set(connId, connection)
       let cleaned = false
-      const cleanup = (): void => {
+      cleanup = (): void => {
         if (cleaned) return
         cleaned = true
         this.externalBridges.delete(connId)
+        void transport.close().catch(() => {})
         void server.close().catch(() => {})
         this.cleanupExternalConnection(connId)
       }
+      this.externalContexts.set(connId, context)
+      this.externalBridges.set(connId, connection)
       transport.onclose = cleanup
       transport.onerror = (error) => {
         this.deps.log('warn', `External MCP bridge stream error: ${error.message}`)
@@ -2155,6 +2323,7 @@ export class ArtifactService {
       )
       transport.push(head)
     } catch (error) {
+      cleanup?.()
       this.deps.log('error', `External MCP bridge failed: ${(error as Error).message}`)
       if (!socket.destroyed) socket.destroy()
     }
@@ -2246,10 +2415,9 @@ export class ArtifactService {
       await this.openExternalHttpSession(sdk, req, res, rawProject, clientLabel, parsed)
       return
     }
-    // 无状态单次 POST 回退（不持久化连接上下文，完成后自动清理）。
+    // Stateless single-POST fallback; does not persist session state and cleans up when done.
     const connId = `${EXTERNAL_MCP_CONN_PREFIX}${randomUUID()}`
     const context = this.resolveExternalContext(rawProject)
-    this.externalContexts.set(connId, context)
     const caller: Caller = {
       sessionId: connId,
       project: context.project,
@@ -2271,25 +2439,25 @@ export class ArtifactService {
     const finishStateless = () => {
       if (finished) return
       finished = true
-      this.externalContexts.delete(connId)
-      this.tools.forget(connId)
-      this.dataTools?.forget(connId)
-      this.deviceTools?.forget(connId)
+      this.cleanupExternalConnection(connId)
       void transport.close().catch(() => {})
       void server.close().catch(() => {})
     }
-    res.once('close', () => {
+    const onClose = () => {
       if (!res.writableEnded && !httpAbort.signal.aborted) {
         httpAbort.abort(new Error('HTTP client disconnected'))
       }
       finishStateless()
-    })
-    await server.connect(transport)
+    }
+    this.externalContexts.set(connId, context)
+    res.once('close', onClose)
     try {
+      await server.connect(transport)
       await this.requestAbortStorage.run(httpAbort.signal, () =>
         transport.handleRequest(req, res, parsed),
       )
     } finally {
+      res.off('close', onClose)
       finishStateless()
     }
   }
@@ -2314,7 +2482,6 @@ export class ArtifactService {
     }
     const connId = `${EXTERNAL_MCP_CONN_PREFIX}${randomUUID()}`
     const context = this.resolveExternalContext(rawProject)
-    this.externalContexts.set(connId, context)
     const caller: Caller = {
       sessionId: connId,
       project: context.project,
@@ -2327,6 +2494,7 @@ export class ArtifactService {
     }
     let opened: string | null = null
     let cleaned = false
+    const server = this.externalMcpServer(sdk, caller)
     const cleanup = (): void => {
       if (cleaned) return
       cleaned = true
@@ -2334,7 +2502,6 @@ export class ArtifactService {
       void server.close().catch(() => {})
       this.cleanupExternalConnection(connId)
     }
-    const server = this.externalMcpServer(sdk, caller)
     const transport = new sdk.StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       enableJsonResponse: true,
@@ -2355,8 +2522,15 @@ export class ArtifactService {
       },
     })
     transport.onclose = cleanup
-    await server.connect(transport)
-    await transport.handleRequest(req, res, parsed)
+    this.externalContexts.set(connId, context)
+    try {
+      await server.connect(transport)
+      await transport.handleRequest(req, res, parsed)
+    } catch (error) {
+      await transport.close().catch(() => {})
+      cleanup()
+      throw error
+    }
     if (opened === null) {
       await transport.close().catch(() => {})
       cleanup()
@@ -2462,6 +2636,63 @@ export class ArtifactService {
     return server
   }
 
+  /** Handles authenticated loopback `/cli/agents` RPC requests from the local `kettu agents` CLI. */
+  private async handleCliAgentsHttp(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    if (req.method !== 'POST') {
+      return refuse(res, 405, 'Method not allowed', { Allow: 'POST' })
+    }
+    if (!this.isTerminalKey(req.headers.authorization)) {
+      return refuse(res, 401, 'A valid local bridge key is required', {
+        'WWW-Authenticate': 'Bearer',
+      })
+    }
+    if (!isJsonContentType(req.headers['content-type'])) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          ok: false,
+          code: 'invalid',
+          message: 'Content-Type must be application/json.',
+        }),
+      )
+      return
+    }
+    let parsed: unknown
+    try {
+      parsed = await readJsonBody(req)
+    } catch (error) {
+      const status = error instanceof RangeError ? 413 : 400
+      res.writeHead(status, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          ok: false,
+          code: 'invalid',
+          message: error instanceof RangeError ? error.message : 'Invalid JSON request body.',
+        }),
+      )
+      return
+    }
+    const abort = new AbortController()
+    const onClose = (): void => {
+      if (!res.writableEnded && !abort.signal.aborted) {
+        abort.abort(new Error('CLI client disconnected'))
+      }
+    }
+    res.once('close', onClose)
+    try {
+      const answer = await this.cliAgents.handle(parsed, abort.signal)
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(answer.httpStatus, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(answer.body))
+      }
+    } finally {
+      res.off('close', onClose)
+    }
+  }
+
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     // A browser sends Origin on every cross-origin request; no agent's MCP client does.
     if (req.headers.origin !== undefined) {
@@ -2472,6 +2703,10 @@ export class ArtifactService {
       return refuse(res, 403, 'Unknown host')
     }
     const path = (req.url ?? '').split('?')[0]!
+    if (path === CLI_AGENTS_PATH) {
+      await this.handleCliAgentsHttp(req, res)
+      return
+    }
     if (McpRouter.owns(path) && this.deps.router) {
       const caller = this.routerCaller(req.headers.authorization)
       if (!caller) {
@@ -2496,6 +2731,7 @@ export class ArtifactService {
     }
     const { key: grantKey, grant } = entry
     if (!grant.own) return refuse(res, 403, "Kettu's own server is off for this agent")
+    grant.connected = true
     const sessionId = req.headers['mcp-session-id']
     if (typeof sessionId === 'string') {
       const held = this.mcpSessions.get(sessionId)
@@ -2650,11 +2886,15 @@ export class ArtifactService {
   private mcpServer(sdk: Sdk, grant: Grant): Server {
     const { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } = sdk
     const grantSessionId = 'sessionId' in grant ? grant.sessionId : null
+    const flags = this.guideFlagsFor(grantSessionId)
     const effectivePlan = grant.plan && !this.isToolDisabledForSession(PLAN_TOOL, grantSessionId)
     const sessionScopeNote = sessionRoleRestrictionNote(this.sessionRoleOf(grantSessionId))
-    const instructions = serviceInstructions(this.guideFlagsFor(grantSessionId), effectivePlan, {
+    const hasTieredHeld =
+      grant.tiered &&
+      this.allTools(grant).some((tool) => this.heldBack(grant, tool.name, grantSessionId))
+    const instructions = serviceInstructions(flags, effectivePlan, {
       skills: grant.skills,
-      tiered: grant.tiered,
+      tiered: hasTieredHeld,
       sessionScopeNote,
     })
     const server = new sdk.Server(
@@ -3042,19 +3282,25 @@ export class ArtifactService {
     if (bots && isBotToolName(name)) {
       const role = this.sessionRoleOf(caller.sessionId)
       if (!isBotToolAllowedForRole(name, role)) {
+        const isNoWorktreeDelivery = name === REPORT_DELIVERY && role.origin === 'bot_work'
+        const noWorktreeMessage =
+          'This work does not change code in a worktree of its own, so it has nothing to deliver.'
         return {
           content: [
             {
               type: 'text',
-              text:
-                `Tool "${name}" is not available in this session. Use the unified session tools ` +
-                '(list_targets, start_session, send_message, get_session, read_session_history, ' +
-                'stop_session, archive_session, unarchive_session) or handoff_to_bot instead.',
+              text: isNoWorktreeDelivery
+                ? noWorktreeMessage
+                : `Tool "${name}" is not available in this session. Use the unified session tools ` +
+                  '(list_targets, start_session, send_message, get_session, read_session_history, ' +
+                  'stop_session, archive_session, unarchive_session) or handoff_to_bot instead.',
             },
           ],
           structuredContent: {
             code: 'not_allowed',
-            message: `Tool "${name}" is not available in this session.`,
+            message: isNoWorktreeDelivery
+              ? noWorktreeMessage
+              : `Tool "${name}" is not available in this session.`,
           },
           isError: true,
         }

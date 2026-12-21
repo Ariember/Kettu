@@ -35,6 +35,7 @@
   },
   "controls": {
     "model": "模型",
+    "modelTriggerTitle": "{{model}} · 推理强度 {{effort}}",
     "modelOutOfCredit": "模型，余额不足",
     "options": "选项",
     "changesBetweenTurns": "仅在两轮对话之间可更改",
@@ -92,9 +93,12 @@
     "summarize": "先总结再接着做",
     "summarizeHint": "{{agent}} 先读完前面的对话写一份总结再接着做，用的是它自己的额度。",
     "undo": "撤销",
-    "stopTitle": "停止后台工作并换成 {{agent}}？",
-    "stopBody": "这些在 {{current}} 里运行，换智能体时会停止：",
-    "stopConfirm": "停止并切换"
+    "stopTitle": "停止后台工作并切换到 {{agent}}？",
+    "stopBody": "这些工作在 {{current}} 里运行，切换智能体时会停止：",
+    "stopConfirm": "停止并切换",
+    "stopUnknownTitle": "切换到 {{agent}}？",
+    "stopUnknownBody": "Kettu 没能确认 {{current}} 是否还有后台工作；如果有，切换智能体会停止它们。",
+    "stopUnknownConfirm": "切换"
   },
   "agentPicker": {
     "label": "智能体和模型：{{agent}}，{{model}}",
@@ -179,12 +183,15 @@
       "tool_calls": "工具调用",
       "tokens": "Token",
       "usage": "用量",
-      "unlimited": "无限制"
+      "unlimited": "无限制",
+      "resource_pack": "资源包",
+      "org_resource_pack": "组织包"
     },
     "context": {
       "title": "上下文",
       "used": "已用上下文",
       "summary": "已使用 {{percent}}% · {{used}} / {{size}}",
+      "autoCompactAt": "{{size}} 后自动压缩",
       "session": "本会话",
       "input": "输入",
       "output": "输出",
@@ -368,6 +375,7 @@
     "announceAdded": "已添加 {{name}}",
     "announceRemoved": "已移除 {{name}}",
     "add": "添加文件、照片或文件夹",
+    "addTextOnly": "添加到输入",
     "addFiles": "添加文件或照片…",
     "uploadFromThisComputer": "从本机上传…",
     "addFilesFromHost": "从 {{host}} 选择文件…",
@@ -389,8 +397,8 @@
     "remoteFilePicker": {
       "title": "从 {{host}} 选择文件",
       "titleUnnamed": "从远端主机选择文件",
-      "description": "浏览 {{host}} 上的文件；所选文件留在 {{host}} 上，不会经本机上传中转。",
-      "descriptionUnnamed": "浏览远端主机上的文件；所选文件留在远端主机上，不会经本机上传中转。",
+      "description": "所选文件留在 {{host}} 上，不会经本机上传中转。",
+      "descriptionUnnamed": "所选文件留在远端主机上，不会经本机上传中转。",
       "up": "上一级",
       "pathLabel": "目录路径",
       "pathPlaceholder": "输入路径并按回车前往…",
@@ -429,7 +437,9 @@
       "hostNote": "文件保留在 {{host}} 上",
       "hostNoteUnnamed": "文件保留在远端主机上",
       "attachEmpty": "附加文件",
-      "attach_other": "附加 {{count}} 个文件"
+      "attach_other": "附加 {{count}} 个文件",
+      "selectedNote_other": "已选 {{count}} 个文件；最多还可添加 {{remaining}} 个",
+      "selectedNoteFull_other": "已选 {{count}} 个文件（已达上限）"
     },
     "attachArtifact": "添加产物…",
     "screenshot": "截取浏览器画面",
@@ -547,6 +557,18 @@
     "botsDirectHint": "句首 @ 直达 Bot",
     "delegateAgents": "智能体委派",
     "delegateAgentsHint": "启动子会话",
+    "assignModelEntry": "指派智能体与模型",
+    "assignModelEntryHint": "选择智能体、模型、思考深度与权限模式",
+    "assignModelGroup": "指派智能体与模型",
+    "assignModelGroupHint": "↵ 直接插入 · → 展开面板",
+    "openModelPicker": "在模型面板中调整",
+    "openModelPickerTooltip": "打开模型面板 (→)",
+    "modelAssignInsert": "插入",
+    "modelAssignUpdate": "更新",
+    "modelAssignFooterHint": "点选模型后可调思考深度与权限模式，按回车或点插入确认",
+    "modelAssignInherited": "继承",
+    "modelAssignModeCeilingNote": "高于当前会话权限上限的模式已禁用",
+    "modelAssignLimit_other": "一条消息最多包含 {{count}} 个智能体与模型指派",
     "projectSessions": "项目会话",
     "projectSessionsHint": "已授权项目",
     "projectSessionsEmpty": "已授权项目下暂无活跃会话",
@@ -615,7 +637,10 @@
     "sessionLabel": "引用的项目会话",
     "sessionId": "会话 ID",
     "sessionProject": "项目",
-    "sessionHost": "电脑"
+    "sessionHost": "电脑",
+    "modelTargetId": "模型 ID",
+    "modelProvider": "服务商",
+    "modelClickToEdit": "点击修改"
   },
   "resize": {
     "label": "调整输入框高度"
@@ -676,6 +701,13 @@
     "empty": "当前没有可委派的 Agent",
     "noMatch": "没有匹配的 Agent",
     "loadFailed": "无法加载可用的 Agent",
+    "unavailable": {
+      "nestedSession": "子会话不能再次把任务委派给其他 Agent",
+      "notUserSession": "只有普通用户会话才能把任务委派给其他 Agent",
+      "archived": "请先恢复当前会话，再委派任务",
+      "projectArchived": "请先恢复当前项目，再委派任务",
+      "generic": "当前会话暂不支持委派任务"
+    },
     "current": "当前",
     "statusSignIn": "需要登录",
     "statusInstalling": "安装中…",
@@ -692,7 +724,7 @@
     "menuItem": "派发到其他电脑…",
     "allOffline": "暂无在线的已配对电脑",
     "dialogTitle": "派发到其他电脑",
-    "dialogDescription": "在同账号下已配对的目标电脑上创建一个正常可见的新会话，执行结果或失败会回到当前会话。",
+    "dialogDescription": "在同账号已配对的电脑上开一个可见的新会话，结果或失败会回到当前会话。",
     "hostLabel": "目标电脑",
     "noPairedHosts": "当前账号下暂无可用的已配对电脑。",
     "hostOnline": "在线",
@@ -722,6 +754,7 @@
     "worktreeLabel": "在独立 Git Worktree 中启动",
     "worktreeHint": "在新分支中隔离修改，不影响主工作区。",
     "startFailed": "未能在目标电脑上启动派发会话",
+    "localHostUnavailable": "请先在本机开启远程访问，其他已配对电脑才能向本机派发任务。",
     "cancel": "取消",
     "confirm": "确认并派发",
     "confirmOnHost": "派发到 {{host}}"

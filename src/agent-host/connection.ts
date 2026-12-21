@@ -16,6 +16,7 @@ import type {
   ConfigOption,
   DeclaredHook,
   FormValues,
+  InterSessionKind,
   PendingElicitation,
   PendingPermission,
   PendingQuestion,
@@ -28,7 +29,7 @@ import type {
   UserContent,
 } from '@shared/thread'
 import type { Shell } from './command-safety'
-import type { AgySuggestMode } from './next-message'
+import type { AgySuggestMode, CodexSuggestMode } from './next-message'
 import type { MarkerSuggestStatus } from './next-message-marker'
 import type { SessionProviderLaunchSpec } from './providers/adapters'
 import type { MapperContext, MapperOutput } from './session-updates'
@@ -146,6 +147,11 @@ export interface ConnectionHooks {
   account(account: AgentAccount): void
   /** The account's balances read alongside its plan limits (such as Codex credits). */
   balances?(balances: ProviderBalance[]): void
+  /**
+   * Reports Codex credit availability from rate-limit reads or rolling updates.
+   * Omitted on sparse updates that carry no credit metadata.
+   */
+  codexCredits?(state: 'available' | 'unavailable', observedAt: number): void
   /** The providers an agent that signs in to each one itself lists models from (Pi). */
   modelProviders?(providers: ModelProvider[]): void
   /**
@@ -165,6 +171,8 @@ export interface ConnectionHooks {
   isBusy?(): boolean
   /** Plan limits observed passively from an in-session report (e.g. `agy acp` `/usage`). */
   limitsObserved?(limits: PlanLimit[], now: number): void
+  /** Observed an administrator-managed quota summary with no numeric buckets (e.g. Workspace Team `/usage`). */
+  limitsAdminManaged?(now: number): void
   log(level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>): void
 }
 
@@ -205,6 +213,8 @@ export interface AgentInit {
     deleteSession: boolean
     /** Syncs session archive/unarchive state with the upstream agent (e.g. Codex `thread/archive`). */
     archiveSession?: boolean
+    /** Syncs session title changes with the upstream agent (e.g. Codex `thread/name/set`). */
+    renameSession?: boolean
     forkSession: boolean
     /** A fork up to a message, which only some adapters take, outside ACP. */
     forkAtMessage: boolean
@@ -311,6 +321,32 @@ export class RewindPointMissingError extends AgentRequestError {
   constructor(message: string, code: number | null = null, data?: unknown) {
     super('agent_error', message, code, data)
     this.name = 'RewindPointMissingError'
+  }
+}
+
+/**
+ * Upstream refused `session/fork` because this conversation has invoked subagents.
+ */
+export class ForkSubagentUnsupportedError extends AgentRequestError {
+  constructor(message: string, code: number | null = null, data?: unknown) {
+    super('agent_error', message, code, data)
+    this.name = 'ForkSubagentUnsupportedError'
+  }
+}
+
+/**
+ * The agent cannot rewind this conversation due to an upstream session-level limitation
+ * (for example, an Antigravity conversation that has invoked subagents cannot be forked).
+ */
+export class RewindUnsupportedError extends AgentRequestError {
+  constructor(
+    message: string,
+    readonly reason: 'subagent' = 'subagent',
+    code: number | null = null,
+    data?: unknown,
+  ) {
+    super('agent_error', message, code, data)
+    this.name = 'RewindUnsupportedError'
   }
 }
 
@@ -595,10 +631,20 @@ export interface LatestTurnReply {
 /** Per-send options for `prompt` and `steer`. */
 export interface PromptOptions {
   /**
-   * True for inter-session messages and child completion reports so harnesses that treat ordinary
-   * user prompts as turn boundaries can keep them inside the active user turn.
+   * True for inter-session messages and child completion reports so harnesses skip local slash
+   * command interception and apply inter-session wire handling.
    */
   interSession?: boolean
+  /**
+   * Delivery semantics when `interSession` is true:
+   * - `'notification'` (default when omitted): passive child completion reports and non-directive
+   *   notifications; Codex wraps text inputs in `<subagent_notification>` so they stay contextual
+   *   fragments inside the active user turn.
+   * - `'directive'`: active follow-up task instructions (e.g. `send_message`), sent unwrapped on
+   *   Codex as authoritative user-turn boundaries so context compaction preserves them instead of
+   *   subordinating them to round 1.
+   */
+  interSessionKind?: InterSessionKind
   /**
    * Original structured user content (carrying sent attachment/blob references) for steered
    * messages so a driver that returns unconsumed items from its own queue can restore them
@@ -664,10 +710,24 @@ export interface SessionOptions {
    * agy's flag, which would otherwise cost a restart right after `session/new`.
    */
   fullAccess?: boolean
+  /**
+   * Explicit permission mode override chosen by Kettu (for example from Settings > Agents,
+   * an explicit user/session pick, or a restricted routine/Bot/sub-session ceiling). When
+   * omitted on a non-enforced session, harnesses such as Codex follow their own local
+   * configuration instead of overriding it with a hardcoded default.
+   */
+  initialMode?: string
   /** Ask the agent for a guess at the user's next message after each turn, where it offers one. */
   suggestions?: boolean
   /** Antigravity next-message suggestion route chosen for this attach, persisted on `session/new`. */
   agySuggestRoute?: AgySuggestMode
+  /** Codex next-message suggestion route chosen for this attach, persisted on `session/new`. */
+  codexSuggestRoute?: CodexSuggestMode
+  /**
+   * Standalone hidden-marker prompt instruction for agents that take developer instructions
+   * directly (e.g. Codex) when Kettu's own MCP server guide is not attached.
+   */
+  suggestMarkerPrompt?: string
   /** The session already has a fixed title, so the agent does not need to generate one. */
   titled?: boolean
   /** Native branch leaf id to restore when reopening or reconnecting the session (Pi). */
@@ -686,6 +746,18 @@ export interface SessionOptions {
    * scope check.
    */
   enforcedPermissionMode?: WorkflowPermissionMode
+  /**
+   * Allows fine-grained per-session grants (`mcp_tool`, `write_dir`, `command_prefix`) inside the
+   * adapter's permission gate for user-owned enforced sessions without an outer `routineScope`
+   * (such as delegated Pi user sub-sessions). Omitted for `routine` and `bot_work` sessions.
+   */
+  enforcedSessionGrants?: boolean
+  /**
+   * Active workflow step `options.allowed_paths` allowlist (normalized relative paths). When
+   * non-empty, adapters must not short-circuit file-mutating tool calls via native auto-allow
+   * modes and must route out-of-scope or unverifiable mutations through `target.requestPermission`.
+   */
+  stepAllowedPaths?: readonly string[]
   /**
    * Set when attaching after Kettu's own clean idle release (with no local turns, commands, or
    * subagents running) so adapters can distinguish an expected idle recycle from a crash.
@@ -715,6 +787,12 @@ export interface SessionOptions {
    * `computer_*` MCP tools.
    */
   disableNativeComputerUse?: boolean
+  /**
+   * Disables Codex's `features.default_mode_request_user_input` for delegated child sessions and
+   * automated runs (subagents and routines) so workers cannot emit out-of-band async user-input
+   * cards directly to the user instead of reporting back to their parent session.
+   */
+  disableDefaultModeRequestUserInput?: boolean
   /**
    * When true, allow loading/opening a session whose recorded model was deleted in a detached
    * readable state if the harness cannot reattach live on a fallback model.
@@ -749,6 +827,14 @@ export interface ProjectHooksGate {
  * A connection to one running agent. Session ids here are the agent's own; each session's updates
  * reach the target registered for it.
  */
+export interface CollectOptions {
+  /**
+   * Called whenever the agent emits incremental output, reasoning, or non-user item progress
+   * during the collected turn so callers can distinguish active generation from a stalled turn.
+   */
+  onActivity?: () => void
+}
+
 export interface AgentConnection {
   /** Settles once the connection has closed, from either side. */
   readonly closed: Promise<void>
@@ -764,6 +850,11 @@ export interface AgentConnection {
   readonly systemPromptAppend?: boolean
   /** Whether the agent starts a turn of its own to report once its background work ends. */
   readonly reportsBack?: boolean
+  /**
+   * Explicitly reports whether this live connection supports native `/compact` (false overrides
+   * version-based assumptions when a runtime rejects the underlying RPC method).
+   */
+  readonly supportsCompact?: boolean
   readonly isClosed: boolean
   close(): void
 
@@ -779,6 +870,12 @@ export interface AgentConnection {
   defaultMode?(cwd: string): Promise<string>
   /** Whether this live connection currently supports Full access mode. */
   offersFullAccess?(): boolean
+  /**
+   * How an open session titles itself, when a specific session differs from the connection-wide
+   * `capabilities.ownTitles` (for example, a Claude Code session on a custom gateway whose model
+   * cannot run `generate_session_title`). Returns `undefined` when the session is not open.
+   */
+  ownTitlesFor?(sessionId: string): OwnTitles | null | undefined
 
   newSession(cwd: string, options?: SessionOptions): Promise<OpenedSession>
   /** Opens a session again, replaying its history to its target. */
@@ -824,6 +921,8 @@ export interface AgentConnection {
   archiveSession?(sessionId: string): Promise<void>
   /** Restores an archived session upstream when `capabilities.archiveSession` is true. */
   unarchiveSession?(sessionId: string): Promise<void>
+  /** Syncs a session's display title upstream when `capabilities.renameSession` is true. */
+  renameSession?(sessionId: string, title: string): Promise<void>
   listSessions(
     cwd: string | null,
     cursor: string | null,
@@ -835,6 +934,12 @@ export interface AgentConnection {
    * may not take it. Asked without opening the session.
    */
   canRewind?(sessionId: string, cwd: string): Promise<boolean>
+  /**
+   * Whether the session can be rewound past its first prompt via native fork (for example, an
+   * Antigravity conversation that has invoked subagents cannot be forked, while resetting the
+   * first prompt still works). Asked without opening the session.
+   */
+  canForkRewind?(sessionId: string, cwd: string): Promise<boolean>
   /** `rewindSession` cuts only a session that is open. */
   readonly rewindsOpen?: boolean
   /**
@@ -897,7 +1002,11 @@ export interface AgentConnection {
    * or prompt blocks, and returns the text of each agent message of the turn, in order. Its other
    * updates are dropped.
    */
-  collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]>
+  collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]>
   /**
    * Like `collect`, while also returning token usage, model, and timing metrics when the adapter
    * observes them during the turn.
@@ -905,6 +1014,7 @@ export interface AgentConnection {
   collectWithUsage?(
     sessionId: string,
     prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
   ): Promise<CollectedTurn>
   /**
    * Sends a message into the running turn. An agent with no turn running answers
@@ -1009,7 +1119,8 @@ export interface AgentConnection {
   /**
    * Reads refreshed account plan limits in-process over an already-running session connection
    * (e.g. `agy acp` 1.5.31+ `/usage`) without spawning a second CLI subprocess.
-   * Returns `null` when unavailable or unsupported.
+   * Returns `[]` when `/usage` succeeds without a quota section, or `null` when unavailable,
+   * transiently unreadable, or unsupported.
    */
   readLiveLimits?(existingLimits?: readonly PlanLimit[]): Promise<PlanLimit[] | null>
   /** A request of the agent's own protocol outside any session, for what only its harness has. */

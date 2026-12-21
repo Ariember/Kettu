@@ -94,7 +94,15 @@ function originOfUrl(raw: string): string | null {
 }
 
 function errorDetail(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  if (error instanceof Error) {
+    const message = error.message.trim()
+    if (message) return message
+    const code = (error as NodeJS.ErrnoException).code
+    if (typeof code === 'string' && code.trim()) return code.trim()
+    return error.name || 'Unknown error'
+  }
+  const text = String(error).trim()
+  return text || 'Unknown error'
 }
 
 // A release name is supplied by the manifest. It must never replace an
@@ -488,7 +496,7 @@ export class BrowserExtensionUpdater {
       return this.getStatus()
     }
 
-    const asset = release.assets[target] ?? release.assets.chrome ?? release.assets.edge
+    const asset = release.assets[target]
     if (!asset || !isSafeExtensionAssetName(asset.name)) {
       this.download = {
         state: 'error',
@@ -498,7 +506,7 @@ export class BrowserExtensionUpdater {
         filePath: null,
         sha256Verified: false,
         source: null,
-        error: 'No compatible browser extension package found for this release',
+        error: `No compatible ${target === 'edge' ? 'Microsoft Edge' : 'Chrome'} extension package found for this release`,
       }
       this.emit()
       return this.getStatus()
@@ -542,85 +550,100 @@ export class BrowserExtensionUpdater {
       source: attempts[0]!.source,
       error: null,
     }
-    this.emit()
-
-    const downloadsDir = this.deps.downloadsDir()
-    await mkdir(downloadsDir, { recursive: true })
 
     let lastError = 'Download failed'
-    for (const attempt of attempts) {
-      if (this.download.source !== attempt.source) {
-        this.download = { ...this.download, source: attempt.source }
-        this.emit()
+    try {
+      this.emit()
+
+      const downloadsDir = this.deps.downloadsDir()
+      if (!downloadsDir || !downloadsDir.trim()) {
+        throw new Error('Downloads directory path is unavailable')
       }
-      const tempPath = join(downloadsDir, `.${asset.name}.${randomBytes(6).toString('hex')}.tmp`)
-      try {
-        const response = await this.deps.fetch(attempt.url, {
-          method: 'GET',
-          headers: {
-            Accept: 'application/zip, application/octet-stream, */*',
-            'User-Agent': this.userAgent(),
-          },
-          signal: AbortSignal.timeout(this.downloadTimeoutMs),
-        })
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status} downloading ${asset.name}`)
-        }
-        const bytes = await readBody(response, MAX_ZIP_BYTES)
-        if (!bytes || bytes.length === 0) {
-          throw new Error('Downloaded archive is empty or exceeded size limit')
-        }
-        if (!isZipBuffer(bytes)) {
-          throw new Error('Downloaded file is not a valid ZIP archive')
-        }
+      await mkdir(downloadsDir, { recursive: true })
 
-        await writeFile(tempPath, bytes, { flag: 'wx', mode: 0o600 })
-
-        let sha256Verified = false
-        if (asset.sha256) {
-          const actual = sha256Hex(bytes)
-          if (!digestsMatch(actual, asset.sha256)) {
-            await rm(tempPath, { force: true })
-            throw new Error(`SHA-256 verification failed for ${asset.name}`)
+      for (const attempt of attempts) {
+        if (this.download.source !== attempt.source) {
+          this.download = { ...this.download, source: attempt.source }
+          this.emit()
+        }
+        let tempPath: string | null = null
+        try {
+          tempPath = join(downloadsDir, `.${asset.name}.${randomBytes(6).toString('hex')}.tmp`)
+          const response = await this.deps.fetch(attempt.url, {
+            method: 'GET',
+            headers: {
+              Accept: 'application/zip, application/octet-stream, */*',
+              'User-Agent': this.userAgent(),
+            },
+            signal: AbortSignal.timeout(this.downloadTimeoutMs),
+          })
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status} downloading ${asset.name}`)
           }
-          sha256Verified = true
-        }
+          const bytes = await readBody(response, MAX_ZIP_BYTES)
+          if (!bytes || bytes.length === 0) {
+            throw new Error('Downloaded archive is empty or exceeded size limit')
+          }
+          if (!isZipBuffer(bytes)) {
+            throw new Error('Downloaded file is not a valid ZIP archive')
+          }
 
-        const destPath = await saveDownload(tempPath, downloadsDir, asset.name)
-        this.lastDownloadedPath = destPath
+          await writeFile(tempPath, bytes, { flag: 'wx', mode: 0o600 })
+
+          let sha256Verified = false
+          if (asset.sha256) {
+            const actual = sha256Hex(bytes)
+            if (!digestsMatch(actual, asset.sha256)) {
+              await rm(tempPath, { force: true }).catch(() => {})
+              throw new Error(`SHA-256 verification failed for ${asset.name}`)
+            }
+            sha256Verified = true
+          }
+
+          const destPath = await saveDownload(tempPath, downloadsDir, asset.name)
+          this.lastDownloadedPath = destPath
+          this.download = {
+            state: 'downloaded',
+            version: release.version,
+            target,
+            fileName: basename(destPath),
+            filePath: destPath,
+            sha256Verified,
+            source: attempt.source,
+            error: null,
+          }
+          this.emit()
+          return this.getStatus()
+        } catch (err) {
+          if (tempPath) {
+            await rm(tempPath, { force: true }).catch(() => {})
+          }
+          lastError = errorDetail(err)
+          this.deps.log(
+            'warn',
+            `Extension package download failed from ${attempt.source}: ${lastError}`,
+          )
+        }
+      }
+    } catch (err) {
+      lastError = errorDetail(err)
+      this.deps.log('warn', `Extension package download failed: ${lastError}`)
+    } finally {
+      if (this.download.state === 'downloading') {
         this.download = {
-          state: 'downloaded',
+          state: 'error',
           version: release.version,
           target,
-          fileName: basename(destPath),
-          filePath: destPath,
-          sha256Verified,
-          source: attempt.source,
-          error: null,
+          fileName: asset.name,
+          filePath: null,
+          sha256Verified: false,
+          source: null,
+          error: lastError,
         }
         this.emit()
-        return this.getStatus()
-      } catch (err) {
-        await rm(tempPath, { force: true }).catch(() => {})
-        lastError = errorDetail(err)
-        this.deps.log(
-          'warn',
-          `Extension package download failed from ${attempt.source}: ${lastError}`,
-        )
       }
     }
 
-    this.download = {
-      state: 'error',
-      version: release.version,
-      target,
-      fileName: asset.name,
-      filePath: null,
-      sha256Verified: false,
-      source: null,
-      error: lastError,
-    }
-    this.emit()
     return this.getStatus()
   }
 }

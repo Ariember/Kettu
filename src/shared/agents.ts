@@ -37,6 +37,7 @@ export type HarnessId =
   | 'muse'
   | 'codewhale'
   | 'deepseek'
+  // Retired from the runtime catalog until upstream provides a chat entry point; kept in HarnessId so persisted history and settings parse cleanly.
   | 'harn'
   | 'kimchi'
   | 'antigravity'
@@ -168,7 +169,7 @@ export const AUTO_AGENT_HARNESSES: readonly HarnessId[] = ['fake-agent']
  * Harnesses retired from the active catalog whose ids remain recognized so historical sessions,
  * threads and saved settings load without quarantine or crashes.
  */
-export const RETIRED_HARNESS_IDS: readonly HarnessId[] = ['agoragentic']
+export const RETIRED_HARNESS_IDS: readonly HarnessId[] = ['agoragentic', 'harn']
 
 export function isRetiredHarness(id: AgentId): boolean {
   return RETIRED_HARNESS_IDS.includes(harnessOf(id))
@@ -309,6 +310,18 @@ export const canonicalClaudeModel = (id: string): string =>
     .replace(/\[[^\]]*\]$/, '')
     .replace(/-\d{8}$/, '')
     .toLowerCase()
+
+const SYNTHETIC_CLAUDE_GATEWAY_ALIAS_RE =
+  /^(?:(?:anthropic\/|mythos-|claude-)magpie-\d{10}|magpie-\d{10}\.anthropic\.\S+)$/
+
+/**
+ * Whether `id` is an opaque gateway-generated compatibility alias (such as Magpie's hashed
+ * Claude Desktop and Claude Science aliases written into `~/.claude/settings.json`'s
+ * `modelSettings`) rather than a user-facing Claude Code model identifier.
+ */
+export function isSyntheticClaudeGatewayAlias(id: string): boolean {
+  return SYNTHETIC_CLAUDE_GATEWAY_ALIAS_RE.test(canonicalClaudeModel(id.trim()))
+}
 
 /** Whether the agent's page edits Claude Code's common settings, which only its agents have. */
 export function takesClaudeSettings(id: AgentId): boolean {

@@ -90,12 +90,23 @@ describe('host-admin-cloud', () => {
       const initial = await admin.answer(DEVICE_ID, 'settings.get', undefined)
       expect('result' in initial && (initial.result as HostSettingsPart).cloud).toEqual({
         enabled: true,
+        marketplaceCatalog: false,
       })
 
       settings.update({ cloud: { enabled: false } })
       const afterOff = await admin.answer(DEVICE_ID, 'settings.get', undefined)
       expect('result' in afterOff && (afterOff.result as HostSettingsPart).cloud).toEqual({
         enabled: false,
+        marketplaceCatalog: false,
+      })
+
+      settings.update({ cloud: { marketplaceCatalog: true } })
+      const afterCatalogOn = await admin.answer(DEVICE_ID, 'settings.get', undefined)
+      expect(
+        'result' in afterCatalogOn && (afterCatalogOn.result as HostSettingsPart).cloud,
+      ).toEqual({
+        enabled: false,
+        marketplaceCatalog: true,
       })
     })
 
@@ -109,7 +120,10 @@ describe('host-admin-cloud', () => {
       expect(events[0]?.deviceId).toBeNull()
       expect(events[0]?.event.type).toBe('settings.changed')
       if (events[0]?.event.type === 'settings.changed') {
-        expect(events[0].event.settings.cloud).toEqual({ enabled: false })
+        expect(events[0].event.settings.cloud).toEqual({
+          enabled: false,
+          marketplaceCatalog: false,
+        })
       }
 
       // Re-notifying with the same state does not emit a duplicate broadcast.
@@ -119,7 +133,10 @@ describe('host-admin-cloud', () => {
       settings.update({ cloud: { enabled: true } })
       expect(events).toHaveLength(2)
       if (events[1]?.event.type === 'settings.changed') {
-        expect(events[1].event.settings.cloud).toEqual({ enabled: true })
+        expect(events[1].event.settings.cloud).toEqual({
+          enabled: true,
+          marketplaceCatalog: false,
+        })
       }
     })
 
@@ -138,6 +155,12 @@ describe('host-admin-cloud', () => {
       })
       expect(settings.get().cloud.enabled).toBe(true)
 
+      const catalogPatch = await admin.answer(DEVICE_ID, 'settings.update', {
+        patch: { cloud: { marketplaceCatalog: true } },
+      })
+      expect(catalogPatch).toMatchObject({ error: { code: 'invalid_params' } })
+      expect(settings.get().cloud.marketplaceCatalog).toBe(false)
+
       const mixed = await admin.answer(DEVICE_ID, 'settings.update', {
         patch: { git: { backgroundFetch: true }, cloud: { enabled: false } },
       })
@@ -154,6 +177,7 @@ describe('host-admin-cloud', () => {
       const answer = await admin.answer(DEVICE_ID, 'settings.get', undefined)
       expect('result' in answer && (answer.result as HostSettingsPart).cloud).toEqual({
         enabled: true,
+        marketplaceCatalog: false,
       })
 
       // Toggling the unused file key on a cloudAlwaysOn host does not flip what devices read.
@@ -487,6 +511,11 @@ describe('host-admin-remote', () => {
       marketKeys?: {
         setAgentEnv: (agentId: string, variable: string, value: string | null) => Promise<void>
       }
+      themes?: {
+        refresh: (options?: { force?: boolean; rescan?: boolean }) => Promise<unknown>
+        hostThemes: () => unknown
+      }
+      sharing?: Partial<import('./host-admin').AdminSharing> | null
     } = {},
   ) {
     const events: { event: HostAdminEvent; deviceId: string | null }[] = []
@@ -602,9 +631,9 @@ describe('host-admin-remote', () => {
       remoteStatus: () => status,
       info: async () => ({}) as never,
       restart: vi.fn(),
-      sharing: null,
+      sharing: (options.sharing ?? null) as never,
       updates: options.updates ?? null,
-      themes: {} as never,
+      themes: (options.themes ?? {}) as never,
       marketKeys: (options.marketKeys ?? {}) as never,
       avatars: options.avatars ?? null,
       storage: options.storage ?? null,
@@ -1288,7 +1317,23 @@ describe('host-admin-remote', () => {
       }
       const scan = vi.fn(async () => scanResult)
       const clean = vi.fn(async () => cleanResult)
-      const { admin } = createAdmin(settings, {}, { storage: { scan, clean } })
+      const pruneResult = {
+        prunedAt: 1_700_000_002_000,
+        retentionDays: 14,
+        prunedSessionIds: ['bw-old'],
+        prunedThreadCount: 2,
+        reclaimedPages: 4,
+        beforeThreadsBytes: 1024,
+        afterThreadsBytes: 512,
+        freedBytes: 512,
+        scan: { ...scanResult, protectedBytes: 512, totalBytes: 1536 },
+      }
+      const pruneArchivedBotWork = vi.fn(async () => pruneResult)
+      const { admin } = createAdmin(
+        settings,
+        {},
+        { storage: { scan, clean, pruneArchivedBotWork } },
+      )
 
       const scanned = await admin.answer(CALLER_ID, 'storage.scan', undefined)
       expect(scanned).toEqual({ result: scanResult })
@@ -1312,6 +1357,28 @@ describe('host-admin-remote', () => {
       }
       expect(clean).toHaveBeenCalledTimes(1)
 
+      expect(await admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', undefined)).toEqual({
+        result: pruneResult,
+      })
+      expect(pruneArchivedBotWork).toHaveBeenLastCalledWith(undefined)
+      expect(
+        await admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', { retentionDays: 30 }),
+      ).toEqual({ result: pruneResult })
+      expect(pruneArchivedBotWork).toHaveBeenLastCalledWith({ retentionDays: 30 })
+      for (const bad of [
+        { retentionDays: 0 },
+        { retentionDays: -1 },
+        { retentionDays: 366 },
+        { retentionDays: 14.5 },
+        { retentionDays: '14' },
+        'bad',
+      ]) {
+        expect(await admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', bad)).toMatchObject({
+          error: { code: 'invalid_params' },
+        })
+      }
+      expect(pruneArchivedBotWork).toHaveBeenCalledTimes(2)
+
       const withoutStorage = createAdmin(settings, {}, { storage: null })
       expect(await withoutStorage.admin.answer(CALLER_ID, 'storage.scan', undefined)).toMatchObject(
         {
@@ -1322,6 +1389,9 @@ describe('host-admin-remote', () => {
         await withoutStorage.admin.answer(CALLER_ID, 'storage.clean', {
           categories: ['rotatedLogs'],
         }),
+      ).toMatchObject({ error: { code: 'unavailable' } })
+      expect(
+        await withoutStorage.admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', undefined),
       ).toMatchObject({ error: { code: 'unavailable' } })
     })
 
@@ -1531,6 +1601,37 @@ describe('host-admin-remote', () => {
       expect(malformed).toMatchObject({ error: { code: 'invalid_params' } })
     })
 
+    it('returns unavailable when SSH secret writes fail against a read-only SshSecretsStore', async () => {
+      const settings = await SettingsStore.load(dir)
+      const secretsPath = sshSecretsFile(dir)
+      await writeFile(
+        secretsPath,
+        JSON.stringify({ version: 2, encrypted: true, plainText: false, payload: 'eA==' }),
+      )
+      const secrets = await SshSecretsStore.load({
+        file: secretsPath,
+        cipher: null,
+        changed: () => {},
+        log: createLogger('host-admin-ssh-ro'),
+      })
+      const sshVault = await SshVault.load({
+        file: sshVaultFile(dir),
+        secrets,
+        changed: () => {},
+        log: createLogger('host-admin-ssh-vault-ro'),
+      })
+      const { admin } = createAdmin(settings, {}, { sshVault })
+
+      const res = await admin.answer(CALLER_ID, 'sshVault.upsertCredential', {
+        input: {
+          name: 'ops-pw',
+          authType: 'managed_password',
+          password: 'secret-value',
+        },
+      })
+      expect(res).toMatchObject({ error: { code: 'unavailable' } })
+    })
+
     it('returns invalid_params instead of internal error for invalid marketplace.setAgentEnv params', async () => {
       const settings = await SettingsStore.load(dir)
       const setAgentEnv = vi.fn(async () => {})
@@ -1558,6 +1659,167 @@ describe('host-admin-remote', () => {
       })
       expect(ok).toEqual({ result: undefined })
       expect(setAgentEnv).toHaveBeenCalledWith('glm', 'API_KEY', 'secret')
+    })
+
+    it('refreshes stale awaiting_confirmation before answering updates.* RPCs from another device (#6830)', async () => {
+      const settings = await SettingsStore.load(dir)
+      let status: import('@shared/updates').UpdateStatus = {
+        current: '0.1.80',
+        mode: 'install',
+        readOnly: false,
+        dismissed: null,
+        updatedFrom: null,
+        restartWhenIdle: null,
+        phase: 'awaiting_confirmation',
+        requestId: 'req-a-1',
+        initiator: { kind: 'remote', deviceId: CALLER_ID, deviceName: 'Device A' },
+        confirmation: {
+          requestId: 'req-a-1',
+          version: '0.1.83',
+          initiator: { kind: 'remote', deviceId: CALLER_ID, deviceName: 'Device A' },
+          busy: { sessions: 1, waitableSessions: 1, terminals: 0, unsavedFiles: 0 },
+          choices: ['whenIdle', 'now', 'cancel'],
+          requestedAt: 1_700_000_000_000,
+        },
+        state: { kind: 'ready', version: '0.1.83' },
+      }
+      let idle = false
+      const startRemoteDownload = vi.fn((initiator) => {
+        status = { ...status, phase: 'accepted', initiator, confirmation: null }
+        return status
+      })
+      const refreshConfirmation = vi.fn(async () => {
+        if (idle && status.phase === 'awaiting_confirmation') {
+          status = {
+            ...status,
+            phase: 'ready',
+            requestId: null,
+            initiator: null,
+            confirmation: null,
+          }
+        }
+        return status
+      })
+      const { admin } = createAdmin(
+        settings,
+        {},
+        {
+          updates: {
+            getStatus: () => status,
+            refreshConfirmation,
+            check: async () => status,
+            download: async () => {},
+            startRemoteDownload,
+            cancel: () => status,
+            restart: () => status,
+            confirm: () => status,
+            dismiss: () => {},
+          },
+        },
+      )
+
+      // While host is still busy, Device B gets forbidden on confirm and cancel.
+      const stillForbiddenConfirm = await admin.answer(OTHER_ID, 'updates.confirm', {
+        requestId: 'req-a-1',
+        action: 'now',
+      })
+      expect(stillForbiddenConfirm).toMatchObject({ error: { code: 'forbidden' } })
+      const stillForbiddenCancel = await admin.answer(OTHER_ID, 'updates.cancel', undefined)
+      expect(stillForbiddenCancel).toMatchObject({ error: { code: 'forbidden' } })
+      expect(refreshConfirmation).toHaveBeenCalledTimes(2)
+
+      // Once sessions end, updates.confirm returns conflict (stale) instead of forbidden,
+      // updates.status returns ready, and updates.download proceeds for Device B.
+      idle = true
+      const staleConfirm = await admin.answer(OTHER_ID, 'updates.confirm', {
+        requestId: 'req-a-1',
+        action: 'now',
+      })
+      expect(staleConfirm).toMatchObject({ error: { code: 'conflict' } })
+      expect(status.phase).toBe('ready')
+
+      // Reset to stale awaiting_confirmation to verify updates.download refreshes and proceeds.
+      status = {
+        ...status,
+        phase: 'awaiting_confirmation',
+        requestId: 'req-a-2',
+        initiator: { kind: 'remote', deviceId: CALLER_ID, deviceName: 'Device A' },
+        confirmation: {
+          requestId: 'req-a-2',
+          version: '0.1.83',
+          initiator: { kind: 'remote', deviceId: CALLER_ID, deviceName: 'Device A' },
+          busy: { sessions: 1, waitableSessions: 1, terminals: 0, unsavedFiles: 0 },
+          choices: ['whenIdle', 'now', 'cancel'],
+          requestedAt: 1_700_000_000_000,
+        },
+      }
+      const downloaded = await admin.answer(OTHER_ID, 'updates.download', undefined)
+      expect(downloaded).toMatchObject({
+        result: { phase: 'accepted', initiator: { kind: 'remote', deviceId: OTHER_ID } },
+      })
+      expect(startRemoteDownload).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'remote', deviceId: OTHER_ID }),
+      )
+    })
+
+    it('rejects setting a binary path for retired harness harn (#7461)', async () => {
+      const settings = await SettingsStore.load(dir)
+      const { admin } = createAdmin(settings)
+
+      const rejected = await admin.answer(CALLER_ID, 'settings.setAgentBinary', {
+        harnessId: 'harn',
+        path: '/usr/local/bin/harn',
+      })
+      expect(rejected).toMatchObject({ error: { code: 'invalid_params' } })
+      expect(settings.get().agents.harn).toBeUndefined()
+    })
+
+    it('forwards themes.get passive vs force refresh and rescan on refreshThemes (#7278)', async () => {
+      const settings = await SettingsStore.load(dir)
+      const refresh = vi.fn(async () => ({ installed: [], chosen: 'kettu', failed: null }))
+      const hostThemes = vi.fn(() => ({ installed: [], failed: [] }))
+      const { admin } = createAdmin(settings, {}, { themes: { refresh, hostThemes } })
+
+      const passive = await admin.answer(CALLER_ID, 'themes.get', undefined)
+      expect(passive).toEqual({ result: { installed: [], failed: [] } })
+      expect(refresh).toHaveBeenNthCalledWith(1, undefined)
+
+      const forced = await admin.answer(CALLER_ID, 'themes.get', { force: true })
+      expect(forced).toEqual({ result: { installed: [], failed: [] } })
+      expect(refresh).toHaveBeenNthCalledWith(2, { force: true })
+
+      admin.refreshThemes()
+      expect(refresh).toHaveBeenNthCalledWith(3, { rescan: true })
+    })
+
+    it('forwards custom access codes through sharing.publish, sharing.setAccess, and sharing.setCode', async () => {
+      const settings = await SettingsStore.load(dir)
+      const publish = vi.fn(async () => ({ status: {} as never }))
+      const setAccess = vi.fn(async () => ({ status: {} as never }))
+      const setCode = vi.fn(async () => ({ status: {} as never }))
+      const { admin } = createAdmin(settings, {}, { sharing: { publish, setAccess, setCode } })
+
+      await admin.answer(CALLER_ID, 'sharing.publish', {
+        id: 'art_1',
+        version: 2,
+        target: 'kettu',
+        access: 'code',
+        code: 'demo2026',
+      })
+      expect(publish).toHaveBeenCalledWith('art_1', 2, 'kettu', 'code', 'demo2026')
+
+      await admin.answer(CALLER_ID, 'sharing.setAccess', {
+        id: 'art_1',
+        access: 'code',
+        code: 'team42',
+      })
+      expect(setAccess).toHaveBeenCalledWith('art_1', 'code', 'team42')
+
+      await admin.answer(CALLER_ID, 'sharing.setCode', {
+        id: 'art_1',
+        code: 'projectalpha2026',
+      })
+      expect(setCode).toHaveBeenCalledWith('art_1', 'projectalpha2026')
     })
   })
 })

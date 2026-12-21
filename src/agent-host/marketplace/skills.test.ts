@@ -12,8 +12,16 @@ import os from 'node:os'
 import path from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { KETTU_BUILTIN_GROUPS } from '@shared/kettu-builtin'
+import {
+  collectLocalSkillFolders,
+  previewLocalSkillBatch,
+  runLocalSkillBatchInstall,
+} from '@shared/local-skill-batch'
 import { githubSkillUpdateUrl, type MarketSkill } from '@shared/marketplace'
+import type { GuideFlags } from '../guide/guide'
 import { tarball } from '../testing/tarball'
+import { inspectLocalPath } from './inspect'
 import { MarketSkillsService, isIgnoredSkillEntry, skillsCatalogFile } from './skills'
 
 const SKILL_MD = (name = 'demo-skill', description = 'Demo skill for local import tests.') =>
@@ -654,5 +662,280 @@ describe('MarketSkillsService GitHub ref, subfolder, and HEAD updates (#6000, #6
         'https://api.github.com/repos/example/kit/commits/HEAD',
       ])
     }
+  })
+})
+
+describe('内置 kettu-* Skills 随能力组与单关裁剪的落盘与 Agent 注入 (#6109)', () => {
+  function makeBuiltinService(getFlags: () => GuideFlags): MarketSkillsService {
+    const log = () => {}
+    return new MarketSkillsService({
+      userDataPath,
+      file: skillsCatalogFile(userDataPath, log),
+      log,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      home: root,
+      settings: () => [],
+      agents: () => ['codex', 'claude-code', 'opencode', 'pi'],
+      configFolder: () => null,
+      codexSkills: () => Promise.resolve(null),
+      kettu: () => Promise.reject(new Error('not used')),
+      ownSkills: getFlags,
+      kettuOn: () => true,
+    })
+  }
+
+  it('仅保留 genui 组时，Codex/Pi/Claude/OpenCode 仅拿到 kettu-genui 且不含已关能力引用', async () => {
+    const flags: GuideFlags = {
+      computer: false,
+      market: false,
+      suggest: false,
+      memory: false,
+      passwords: false,
+      disabledGroups: KETTU_BUILTIN_GROUPS.filter((g) => g !== 'genui'),
+    }
+    const service = makeBuiltinService(() => flags)
+    await service.sync()
+
+    const codexOpts = await service.sessionOptions('codex', true)
+    expect(codexOpts.skillRoots).toHaveLength(1)
+    const entries = await readdir(codexOpts.skillRoots![0]!)
+    expect(entries).toEqual(['kettu-genui'])
+    const genuiMd = await readFile(
+      path.join(codexOpts.skillRoots![0]!, 'kettu-genui', 'SKILL.md'),
+      'utf8',
+    )
+    expect(genuiMd).not.toContain('create_artifact')
+    expect(genuiMd).not.toContain('request_decision')
+
+    const claudeOpts = await service.sessionOptions('claude-code', true)
+    expect(claudeOpts.localPlugins).toHaveLength(1)
+    const claudeLinks = await readdir(path.join(claudeOpts.localPlugins![0]!, 'skills'))
+    expect(claudeLinks).toEqual(['kettu-genui'])
+
+    const ocEnv = service.launchEnv('opencode', {})
+    expect(ocEnv.OPENCODE_CONFIG_CONTENT).toBeDefined()
+    expect(JSON.parse(ocEnv.OPENCODE_CONFIG_CONTENT!).skills).toEqual(codexOpts.skillRoots)
+  })
+
+  it('全部内置 Skills 关闭时，sync 正常完成不抛 ENOENT，且所有目录型 Agent 不注入空技能目录', async () => {
+    const flags: GuideFlags = {
+      computer: false,
+      market: false,
+      suggest: false,
+      memory: false,
+      passwords: false,
+      disabledGroups: [...KETTU_BUILTIN_GROUPS],
+    }
+    const service = makeBuiltinService(() => flags)
+    await expect(service.sync()).resolves.toBeUndefined()
+
+    expect(await service.sessionOptions('codex', true)).toEqual({ skillRoots: [] })
+    expect(await service.sessionOptions('pi', true)).toEqual({ skillRoots: [] })
+    expect(await service.sessionOptions('claude-code', true)).toEqual({})
+    expect(service.launchEnv('opencode', {})).toEqual({})
+  })
+})
+
+describe('skill update rollback', () => {
+  it('saves previous version on update, surfaces recentUpdates, and rolls back files and version', async () => {
+    let clock = Date.UTC(2026, 11, 18, 10, 0, 0)
+    const kept: MarketSkill[] = []
+    let currentVersion = '1.0.0'
+    let currentBody = '# v1 instructions\n'
+    const log = () => {}
+
+    const service = new MarketSkillsService({
+      userDataPath,
+      file: skillsCatalogFile(userDataPath, log),
+      log,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      home: root,
+      settings: () => kept,
+      agents: () => [],
+      configFolder: () => null,
+      codexSkills: () => Promise.resolve(null),
+      kettu: async (id) => ({
+        listing: {
+          id,
+          kind: 'skill',
+          slug: 'frontend-design',
+          handle: 'kettu',
+          name: 'Frontend design',
+          summary: 'Build polished interfaces.',
+          version: currentVersion,
+        } as never,
+        files: [
+          {
+            path: 'SKILL.md',
+            data: Buffer.from(
+              `---\nname: frontend-design\ndescription: Version ${currentVersion}\n---\n\n${currentBody}`,
+            ),
+            sha256: '',
+          },
+        ],
+      }),
+      now: () => clock,
+    })
+
+    // Initial install does not create a rollback entry.
+    const installed = await service.add({ kind: 'kettu', id: 'lst-fd' })
+    kept.push(installed)
+    expect(await service.recentUpdates()).toEqual([])
+
+    // Update to 1.1.0 backs up 1.0.0 and surfaces it in recentUpdates.
+    clock += 2 * 24 * 60 * 60 * 1000
+    currentVersion = '1.1.0'
+    currentBody = '# v2 instructions\n'
+    const updated = await service.add({ kind: 'kettu', id: 'lst-fd' })
+    kept[0] = { ...updated, agents: ['claude-code'], on: false }
+
+    const recent = await service.recentUpdates()
+    expect(recent).toEqual([
+      {
+        id: installed.id,
+        name: 'frontend-design',
+        fromVersion: '1.0.0',
+        toVersion: '1.1.0',
+        updatedAt: clock,
+      },
+    ])
+
+    const v2Text = await readFile(path.join(service.managedSkillDir(updated), 'SKILL.md'), 'utf8')
+    expect(v2Text).toContain('# v2 instructions')
+
+    // Roll back restores v1 files & version while keeping current agents and enabled state.
+    const restored = await service.rollBackSkill(installed.id)
+    expect(restored.version).toBe('1.0.0')
+    expect(restored.description).toBe('Version 1.0.0')
+    expect(restored.agents).toEqual(['claude-code'])
+    expect(restored.on).toBe(false)
+
+    const v1Text = await readFile(path.join(service.managedSkillDir(restored), 'SKILL.md'), 'utf8')
+    expect(v1Text).toContain('# v1 instructions')
+    expect(await service.recentUpdates()).toEqual([])
+  })
+})
+
+describe('batch local skill discovery, preview, and install (#7434)', () => {
+  it('discovers and installs all selected skills from a local .agents directory in one batch', async () => {
+    const agentsDir = path.join(root, '.agents')
+    await putFiles(path.join(agentsDir, 'skills', 'alpha'), {
+      'SKILL.md': SKILL_MD('alpha', 'Alpha skill.'),
+      'helper.md': 'alpha helper\n',
+    })
+    await putFiles(path.join(agentsDir, 'skills', 'beta'), {
+      'SKILL.md': SKILL_MD('beta', 'Beta skill.'),
+    })
+    await putFiles(path.join(agentsDir, 'skills', 'gamma'), {
+      'SKILL.md': SKILL_MD('gamma', 'Gamma skill.'),
+    })
+
+    const inspected = await inspectLocalPath(agentsDir, '1.0.0')
+    const validItems = inspected.items.filter((item) => item.valid)
+    expect(validItems.map((item) => item.name)).toEqual(['alpha', 'beta', 'gamma'])
+
+    const folders = collectLocalSkillFolders(validItems)
+    expect(folders).toHaveLength(3)
+
+    const kept: MarketSkill[] = []
+    const service = makeService(kept)
+    const previewSummary = await previewLocalSkillBatch(folders, (folder) =>
+      service.previewLocalSkill(folder),
+    )
+    expect(previewSummary.readyItems).toHaveLength(3)
+    expect(previewSummary.errorItems).toHaveLength(0)
+    expect(previewSummary.hasAnyConflict).toBe(false)
+
+    const result = await runLocalSkillBatchInstall({
+      items: previewSummary.readyItems,
+      agents: ['claude-code'],
+      importSkill: async (req) => {
+        const res = await service.importExternalSkill(req)
+        if (res.status === 'imported') {
+          const idx = kept.findIndex((skill) => skill.id === res.skill.id)
+          if (idx >= 0) kept[idx] = res.skill
+          else kept.push(res.skill)
+        }
+        return res
+      },
+    })
+
+    expect(result.installedCount).toBe(3)
+    expect(result.failedCount).toBe(0)
+    expect(result.toastKind).toBe('all-installed')
+    expect(kept.map((skill) => skill.name)).toEqual(['alpha', 'beta', 'gamma'])
+    expect(
+      kept.every((skill) => Array.isArray(skill.agents) && skill.agents[0] === 'claude-code'),
+    ).toBe(true)
+    expect(await listRelativeFiles(service.managedSkillDir(kept[0]!))).toEqual([
+      'SKILL.md',
+      'helper.md',
+    ])
+    expect(await listRelativeFiles(service.managedSkillDir(kept[1]!))).toEqual(['SKILL.md'])
+    expect(await listRelativeFiles(service.managedSkillDir(kept[2]!))).toEqual(['SKILL.md'])
+  })
+
+  it('handles pre-existing conflicts, intra-batch duplicate names, and partial failures on disk', async () => {
+    const existingOrigin = path.join(root, 'existing-alpha')
+    await putFiles(existingOrigin, { 'SKILL.md': SKILL_MD('alpha', 'Existing alpha.') })
+    const kept: MarketSkill[] = []
+    const service = makeService(kept)
+    const initial = await service.importExternalSkill({ path: existingOrigin, conflict: 'check' })
+    if (initial.status !== 'imported') throw new Error('Expected initial import to succeed')
+    kept.push(initial.skill)
+
+    const agentsDir = path.join(root, '.agents')
+    const alphaOne = path.join(agentsDir, 'group-1', 'alpha')
+    const alphaTwo = path.join(agentsDir, 'group-2', 'alpha')
+    const doomed = path.join(agentsDir, 'group-1', 'doomed')
+    const clean = path.join(agentsDir, 'group-1', 'clean')
+    await putFiles(alphaOne, { 'SKILL.md': SKILL_MD('alpha', 'Alpha from group 1.') })
+    await putFiles(alphaTwo, { 'SKILL.md': SKILL_MD('alpha', 'Alpha from group 2.') })
+    await putFiles(doomed, { 'SKILL.md': SKILL_MD('doomed', 'Will disappear before install.') })
+    await putFiles(clean, { 'SKILL.md': SKILL_MD('clean', 'Clean skill.') })
+
+    const previewSummary = await previewLocalSkillBatch(
+      [alphaOne, alphaTwo, doomed, clean],
+      (folder) => service.previewLocalSkill(folder),
+    )
+    expect(previewSummary.existingConflictCount).toBe(2)
+    expect(previewSummary.batchDuplicateCount).toBe(1)
+
+    // Remove one folder between preview and install to exercise partial-failure resilience.
+    await rm(doomed, { recursive: true, force: true })
+
+    const result = await runLocalSkillBatchInstall({
+      items: previewSummary.readyItems,
+      agents: 'all',
+      chosenStrategy: 'replace',
+      importSkill: async (req) => {
+        const res = await service.importExternalSkill(req)
+        if (res.status === 'imported') {
+          const idx = kept.findIndex((skill) => skill.id === res.skill.id)
+          if (idx >= 0) kept[idx] = res.skill
+          else kept.push(res.skill)
+        }
+        return res
+      },
+    })
+
+    expect(result.installedCount).toBe(3)
+    expect(result.failedCount).toBe(1)
+    expect(result.replacedCount).toBe(1)
+    expect(result.renamedCount).toBe(1)
+    expect(result.toastKind).toBe('partial')
+    expect(kept.map((skill) => skill.name)).toEqual(['alpha', 'alpha-2', 'clean'])
+
+    const alphaReplacedMd = await readFile(
+      path.join(service.managedSkillDir(kept[0]!), 'SKILL.md'),
+      'utf8',
+    )
+    const alphaRenamedMd = await readFile(
+      path.join(service.managedSkillDir(kept[1]!), 'SKILL.md'),
+      'utf8',
+    )
+    expect(alphaReplacedMd).toContain('Alpha from group 1.')
+    expect(alphaRenamedMd).toContain('name: alpha-2')
+    expect(alphaRenamedMd).toContain('Alpha from group 2.')
   })
 })

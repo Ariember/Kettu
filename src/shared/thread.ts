@@ -37,7 +37,21 @@ import type {
   SshLeaseDurationMinutes,
   SshServerTier,
 } from './ssh-vault'
+import {
+  isSessionFailureReason,
+  sanitizeRetryAt,
+  SESSION_FAILURE_REASONS,
+  type SessionEndedFailure,
+  type SessionFailureReason,
+} from './session-failure'
 import { isTurnUsage, type TurnModelUsage, type TurnUsage } from './turn-usage'
+
+export {
+  isSessionFailureReason,
+  SESSION_FAILURE_REASONS,
+  type SessionEndedFailure,
+  type SessionFailureReason,
+}
 import type { BrowserOriginAnswer } from './browser'
 import {
   isControlOutcome,
@@ -82,12 +96,14 @@ import type { PluginConversion } from './plugin-convert'
 import type { ProjectConfigSkippedView } from './project-config-consent'
 import {
   isPermissionScope,
+  isRoutineReportPolicy,
   isSchedule,
   isTimeLimit,
   ROUTINE_PATH_CHARS,
   ROUTINE_READ_ROOTS_LIMIT,
   type PermissionScope,
   type RoutineRef,
+  type RoutineReportPolicy,
   type Schedule,
   type TimeLimitMinutes,
 } from './routines'
@@ -245,6 +261,12 @@ export interface SessionView {
    * background commands, or scheduled timers) while its prompt stays open.
    */
   waitingBackground?: boolean
+  /**
+   * Ephemeral: live model-wait or stream-retry state for the running turn, set when a turn has
+   * gone silent with no executing tools/blocking waits or when the upstream agent/protocol reports
+   * a retryable request/stream timeout. Cleared on new stream output, tool activity, or turn end.
+   */
+  modelWait?: TurnWaitState | null
   /** How fast the model writes, for an agent whose stream times its requests. */
   speed?: OutputSpeed
   /** Latest main-thread request, used for real cache hit rate and usage details. */
@@ -275,6 +297,11 @@ export interface SessionView {
   /** The agent said this conversation cannot be cut, as a Codex thread of the older format. */
   noRewind?: boolean
   /**
+   * The agent cannot fork this conversation to rewind past its first prompt (for example, an
+   * Antigravity session that has invoked subagents); only editing the first prompt remains valid.
+   */
+  noForkRewind?: boolean
+  /**
    * Ephemeral: live extension status entries and text widgets for this session (such as Pi
    * `setStatus` and `setWidget`). Absent or null when none are active.
    */
@@ -286,6 +313,20 @@ export interface SessionView {
   interrupted?: SessionInterrupted | null
   /** 当前会话关联的 Swarm 协同全量快照；非 Swarm 会话缺省或为 null。 */
   swarm?: SwarmSnapshot | null
+}
+
+/** Ephemeral model-wait / stream-retry progress for the currently running turn. */
+export interface TurnWaitState {
+  /** Epoch ms of the last substantive turn activity (prompt dispatch, last chunk, or tool end). */
+  since: number
+  /** 1-based retry attempt count when upstream retry/timeout events are known. */
+  attempt?: number
+  /** Upper bound on retries when reported by the upstream protocol. */
+  maxAttempts?: number
+  /** Concise, sanitized description of the most recent retry or timeout error. */
+  error?: string
+  /** Epoch ms when the next retry is scheduled, when reported by upstream backoff. */
+  nextRetryAt?: number
 }
 
 /** Why an actively running session was interrupted before its turn finished. */
@@ -554,6 +595,13 @@ export interface PendingInterSessionTask {
   sourceHostName?: string
 }
 
+/**
+ * Delivery semantics for an inter-session prompt:
+ * - `'notification'`: passive child completion report or non-directive notification
+ * - `'directive'`: active follow-up task instruction (e.g. `send_message`)
+ */
+export type InterSessionKind = 'notification' | 'directive'
+
 export interface QueuedPrompt {
   id: string
   content: UserContent[]
@@ -570,6 +618,12 @@ export interface QueuedPrompt {
   comments?: QueuedComments
   /** Set for a message the owner sent from a Bot's chat channel. */
   channel?: FromChannel
+  /**
+   * Explicit inter-session delivery semantics when queued on `pendingInterSession`:
+   * `'notification'` for passive completion reports and non-directive notifications,
+   * `'directive'` for active follow-up task instructions (e.g. `send_message`).
+   */
+  interSessionKind?: InterSessionKind
 }
 
 /** How a message of comments reads in the queue: how many, and the text or else the first one. */
@@ -606,6 +660,16 @@ export interface FromSessionEnded {
   entryId?: string
   /** Stored position of `entryId` in the child session, for paged loading on jump. */
   pos?: number
+  /**
+   * Allowlisted structured failure category when `stopReason === null` and the failure was reliably
+   * classified. Omitted for non-failed turns and unclassifiable errors.
+   */
+  failureReason?: SessionFailureReason
+  /**
+   * Explicit-source epoch ms when retrying is expected to succeed. Only set when
+   * `stopReason === null` and `failureReason` is present.
+   */
+  retryAt?: number
 }
 
 /** The session that started or messaged another one through the session tools. */
@@ -945,6 +1009,12 @@ export function parseFromSessionEnded(value: unknown): FromSessionEnded | undefi
     typeof raw.pos === 'number' && Number.isSafeInteger(raw.pos) && raw.pos >= 0
       ? raw.pos
       : undefined
+  const failureReason =
+    raw.stopReason === null && isSessionFailureReason(raw.failureReason)
+      ? raw.failureReason
+      : undefined
+  const retryAt =
+    failureReason !== undefined ? sanitizeRetryAt(raw.retryAt, completedAt) : undefined
   return {
     agent: raw.agent,
     stopReason: raw.stopReason,
@@ -952,6 +1022,8 @@ export function parseFromSessionEnded(value: unknown): FromSessionEnded | undefi
     ...(completedAt !== undefined ? { completedAt } : {}),
     ...(entryId !== undefined ? { entryId } : {}),
     ...(pos !== undefined ? { pos } : {}),
+    ...(failureReason !== undefined ? { failureReason } : {}),
+    ...(retryAt !== undefined ? { retryAt } : {}),
   }
 }
 
@@ -1067,6 +1139,8 @@ export interface SessionUsageCost {
 export interface SessionUsage {
   used: number // tokens in the context window now
   size: number // the context window
+  /** Auto-compact threshold in tokens when configured strictly below `size`. */
+  autoCompactWindow?: number
   cost: SessionUsageCost | null
   tokens: TokenTotals | null // session totals, when the agent reports them
   cache?: PromptCache // the main thread's prompt cache, from its first request on
@@ -1195,6 +1269,48 @@ export type CommandOrigin =
 /** What qualifies a command's name where two share it: `name:command`. */
 export function commandQualifier(origin: CommandOrigin): string {
   return origin.kind === 'plugin' ? origin.name : 'user'
+}
+
+/**
+ * The qualified invocation name of a Kettu file command: `qualifier:name`, or
+ * `qualifier:name#pluginId` when multiple commands share `qualifier:name`.
+ */
+export function qualifiedCommandName(
+  name: string,
+  origin: CommandOrigin,
+  disambiguate = false,
+): string {
+  const qualified = `${commandQualifier(origin)}:${name}`
+  return disambiguate && origin.kind === 'plugin' && origin.id !== ''
+    ? `${qualified}#${origin.id}`
+    : qualified
+}
+
+/** Parsed components of a typed slash command token (without its leading `/`). */
+export interface ParsedCommandInvocation {
+  qualifier: string | null
+  name: string
+  pluginId: string | null
+}
+
+/**
+ * Splits a slash command token (without its leading `/`) into optional qualifier, command name,
+ * and optional disambiguating plugin id (`qualifier:name#pluginId`).
+ */
+export function parseCommandInvocation(token: string): ParsedCommandInvocation {
+  const colon = token.indexOf(':')
+  if (colon <= 0) return { qualifier: null, name: token, pluginId: null }
+  const qualifier = token.slice(0, colon)
+  const rest = token.slice(colon + 1)
+  const hash = rest.indexOf('#')
+  if (hash > 0 && hash < rest.length - 1) {
+    return {
+      qualifier,
+      name: rest.slice(0, hash),
+      pluginId: rest.slice(hash + 1),
+    }
+  }
+  return { qualifier, name: rest, pluginId: null }
 }
 
 /** Where a command in the slash list comes from; `kettu` is one the app itself provides. */
@@ -1975,7 +2091,7 @@ export interface RemoteDelegationEntry {
   /** Shared id linking the `'started'` notice and its `'report'` outcome in this thread. */
   delegationId: string
   phase: RemoteDelegationPhase
-  /** Target computer id, or null when targeting the local host from a remote origin session. */
+  /** Target computer id in the origin host's perspective, or null when targeting the origin host itself. */
   targetHostId: string | null
   targetHostName: string
   targetHostPlatform?: string
@@ -2077,6 +2193,7 @@ export interface RoutineCardFields {
   scope: PermissionScope
   permissionMode?: WorkflowPermissionMode | null
   allowSubsessions?: boolean
+  reportPolicy?: RoutineReportPolicy
   timeLimitMinutes: TimeLimitMinutes
   enabled: boolean
 }
@@ -2324,6 +2441,8 @@ export interface BotTargetAccessEntry {
   requestedFolder?: boolean
   /** True when the card specifically proposes registering an unregistered local folder as a sidebar project. */
   registerProjectOnly?: true
+  /** True when the card specifically proposes unregistering one or more local sidebar projects. */
+  unregisterProjectOnly?: true
   /**
    * Present when the requested registered project already has an exact same-path permanent `folder`
    * grant on this host (for example, a paired remote directory later registered as a project),
@@ -3089,6 +3208,17 @@ export interface OlderPage {
 }
 
 /**
+ * A bounded window of entries around a target position or advancing an unloaded history gap.
+ * `older` is the cursor before `entries` (null at the thread's start) and `newer` is the cursor
+ * for the next unloaded entry below the request's `before` bound (null when `entries` reach it).
+ */
+export interface PageWindow {
+  entries: ThreadEntry[]
+  older: number | null
+  newer: number | null
+}
+
+/**
  * What stands for a tool output too long to send in the pages of a device that sent
  * `TOOL_DIGESTS_FEATURE`; `sessions.entry` reads the entry whole. `size` is the left-out text's
  * length in UTF-8 bytes, a diff's old and new text together.
@@ -3169,6 +3299,13 @@ export type DigestedSnapshot = Omit<SessionSnapshot, 'entries'> & {
 export interface DigestedPage {
   entries: DigestedThreadEntry[]
   older: number | null
+}
+
+/** `PageWindow` as a device that sent `TOOL_DIGESTS_FEATURE` gets it. */
+export interface DigestedPageWindow {
+  entries: DigestedThreadEntry[]
+  older: number | null
+  newer: number | null
 }
 
 /** A session's thread, normalized so one entry can change without touching the others. */
@@ -3418,10 +3555,31 @@ export function isLatestLimitContinueNotice(
   return latestErrorNotice(state)?.id === entryId
 }
 
+/** Whether `entry` represents real agent output or work (excluding empty streaming placeholders). */
+function isAgentOutputEntry(entry: ThreadEntry): boolean {
+  switch (entry.kind) {
+    case 'agent':
+      return entry.markdown.trim() !== '' || entry.attachments.length > 0
+    case 'thought':
+      return entry.markdown.trim() !== ''
+    case 'tool':
+    case 'plan':
+    case 'subagent':
+    case 'session_started':
+    case 'artifact':
+    case 'genui':
+      return true
+    default:
+      return false
+  }
+}
+
 /**
- * Whether a failed turn's opening user prompt had already settled on an earlier `turn_end` before
- * this failure (for example, a background wakeup resumed work after `waitingBackground` and then
- * failed). Retrying such a segment should continue in place instead of resending the stale prompt.
+ * Whether a failed turn's opening user prompt had already produced real agent output and settled
+ * on an earlier `turn_end` before this failure (for example, a background wakeup resumed work
+ * after `waitingBackground` and then failed). Retrying such a segment should continue in place
+ * instead of resending the stale prompt, whereas a zero-output `turn_end` must still resend the
+ * original user prompt and attachments.
  */
 export function failedAfterTurnEnd(
   state: Pick<ThreadState, 'order' | 'byId'>,
@@ -3430,8 +3588,15 @@ export function failedAfterTurnEnd(
   const start = state.order.indexOf(turn.prompt.id)
   const end = state.order.indexOf(turn.notice.id)
   if (start < 0 || end <= start) return false
+  let hasOutput = false
   for (let i = start + 1; i < end; i++) {
-    if (state.byId[state.order[i]!]?.kind === 'turn_end') return true
+    const entry = state.byId[state.order[i]!]
+    if (!entry) continue
+    if (entry.kind === 'turn_end') {
+      if (hasOutput) return true
+      continue
+    }
+    if (isAgentOutputEntry(entry)) hasOutput = true
   }
   return false
 }
@@ -3443,13 +3608,82 @@ export function entryMessageId(id: string): string | null {
 
 /** Puts older entries before the thread's own, skipping any it already has. */
 export function prependEntries(state: ThreadState, entries: readonly ThreadEntry[]): ThreadState {
-  const added = entries.filter((entry) => !(entry.id in state.byId))
+  const added: ThreadEntry[] = []
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    if (entry.id in state.byId || seen.has(entry.id)) continue
+    seen.add(entry.id)
+    added.push(entry)
+  }
   if (added.length === 0) return state
   const byId = { ...state.byId }
   for (const entry of added) byId[entry.id] = entry
   return {
     session: state.session,
     order: [...added.map((entry) => entry.id), ...state.order],
+    byId,
+  }
+}
+
+/**
+ * Inserts `entries` immediately before `beforeEntryId`, skipping any already in `state`.
+ * Used to grow a jumped history window forward or the live tail backward into an unloaded gap.
+ */
+export function insertEntriesBefore(
+  state: ThreadState,
+  beforeEntryId: string,
+  entries: readonly ThreadEntry[],
+): ThreadState {
+  const at = state.order.indexOf(beforeEntryId)
+  if (at < 0) return state
+  const added: ThreadEntry[] = []
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    if (entry.id in state.byId || seen.has(entry.id)) continue
+    seen.add(entry.id)
+    added.push(entry)
+  }
+  if (added.length === 0) return state
+  const byId = { ...state.byId }
+  for (const entry of added) byId[entry.id] = entry
+  return {
+    session: state.session,
+    order: [
+      ...state.order.slice(0, at),
+      ...added.map((entry) => entry.id),
+      ...state.order.slice(at),
+    ],
+    byId,
+  }
+}
+
+/**
+ * Replaces everything before `beforeEntryId` with `entries` while keeping the live tail from
+ * `beforeEntryId` onward untouched (deduplicating any overlap with the kept tail).
+ */
+export function replacePrefixBefore(
+  state: ThreadState,
+  beforeEntryId: string,
+  entries: readonly ThreadEntry[],
+): ThreadState {
+  const at = state.order.indexOf(beforeEntryId)
+  if (at < 0) return state
+  const tailOrder = state.order.slice(at)
+  const byId: Record<string, ThreadEntry> = {}
+  for (const id of tailOrder) {
+    const entry = state.byId[id]
+    if (entry) byId[id] = entry
+  }
+  const prefixIds: string[] = []
+  for (const entry of entries) {
+    if (entry.id in byId) continue
+    byId[entry.id] = entry
+    prefixIds.push(entry.id)
+  }
+  if (at === 0 && prefixIds.length === 0) return state
+  return {
+    session: state.session,
+    order: [...prefixIds, ...tailOrder],
     byId,
   }
 }
@@ -4334,6 +4568,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.requestedProjectName === null || typeof value.requestedProjectName === 'string') &&
         (value.requestedFolder === undefined || typeof value.requestedFolder === 'boolean') &&
         (value.registerProjectOnly === undefined || value.registerProjectOnly === true) &&
+        (value.unregisterProjectOnly === undefined || value.unregisterProjectOnly === true) &&
+        !(value.registerProjectOnly === true && value.unregisterProjectOnly === true) &&
         (value.existingFolderGrantLevel === undefined ||
           isBotGrantLevel(value.existingFolderGrantLevel)) &&
         Array.isArray(value.availableProjects) &&
@@ -5001,6 +5237,7 @@ function isRoutineCardFields(value: unknown): value is RoutineCardFields {
       value.permissionMode === 'auto' ||
       value.permissionMode === 'full-access') &&
     (value.allowSubsessions === undefined || typeof value.allowSubsessions === 'boolean') &&
+    (value.reportPolicy === undefined || isRoutineReportPolicy(value.reportPolicy)) &&
     isTimeLimit(value.timeLimitMinutes) &&
     typeof value.enabled === 'boolean'
   )
@@ -5384,6 +5621,7 @@ export function toPendingInterSessionTasks(
   const out: PendingInterSessionTask[] = []
   for (const item of items) {
     if (
+      item.interSessionKind === 'notification' ||
       item.from?.ended !== undefined ||
       item.from?.handoff !== undefined ||
       item.from?.event !== undefined ||

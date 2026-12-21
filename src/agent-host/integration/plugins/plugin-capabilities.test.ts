@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { pluginStarter } from '@shared/plugins'
 import { startTestHost, type TestHost, type TestPort } from '../../testing/harness'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, realpath, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { tempFolder } from '../../testing/temp'
 import type { AgentId } from '@shared/agents'
@@ -529,7 +529,7 @@ describe('plugin-mentions', () => {
 
 describe('plugin-network-proxy', () => {
   const SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json'
-  const TARGET_HOST = 'api.proxy-only.invalid'
+  const TARGET_HOST = 'api.proxy-only.example'
 
   const SCRIPT = `
   kettu.on('action.run', async ({ action }) => {
@@ -538,6 +538,7 @@ describe('plugin-network-proxy', () => {
       undeclared: 'https://evil.example.net/v1/ping',
       loopback: 'https://127.0.0.1/admin',
       internal: 'https://metadata.google.internal/computeMetadata/v1/',
+      reserved: 'https://service.test/private',
     }
     try {
       const res = await kettu.call('network.fetch', urls[action])
@@ -562,12 +563,17 @@ describe('plugin-network-proxy', () => {
             format: 1,
             script: './sh.kettu/main.js',
             api: 1,
-            permissions: [`network:${TARGET_HOST}`, 'network:metadata.google.internal'],
+            permissions: [
+              `network:${TARGET_HOST}`,
+              'network:metadata.google.internal',
+              'network:service.test',
+            ],
             actions: [
               { id: 'allowed', title: { en: 'Allowed' } },
               { id: 'undeclared', title: { en: 'Undeclared' } },
               { id: 'loopback', title: { en: 'Loopback' } },
               { id: 'internal', title: { en: 'Internal' } },
+              { id: 'reserved', title: { en: 'Reserved' } },
             ],
           },
         },
@@ -676,8 +682,8 @@ describe('plugin-network-proxy', () => {
       expect(envProxy.tunnels).toEqual([`${TARGET_HOST}:443`])
       expect(customProxy.tunnels).toEqual([`${TARGET_HOST}:443`])
 
-      // 3. Undeclared domains, loopback IPs, and internal hosts never reach the proxy.
-      for (const actionId of ['undeclared', 'loopback', 'internal']) {
+      // 3. Undeclared domains, loopback IPs, internal, and reserved .test hosts never reach the proxy.
+      for (const actionId of ['undeclared', 'loopback', 'internal', 'reserved']) {
         expect(await runError(actionId), actionId).toBeTruthy()
       }
       expect(customProxy.tunnels).toEqual([`${TARGET_HOST}:443`])
@@ -755,5 +761,135 @@ describe('plugin-network-proxy', () => {
       expect(systemProxy.tunnels).toEqual([`${TARGET_HOST}:443`])
       expect(customProxy.tunnels).toEqual([`${TARGET_HOST}:443`])
     })
+  })
+})
+
+describe('plugin-projects-add', () => {
+  const hosts: TestHost[] = []
+
+  afterEach(async () => {
+    for (const host of hosts.splice(0)) await host.stop()
+  })
+
+  it('requires user confirmation via card to add a project with custom name and handles decline and already_registered', async () => {
+    const testHost = await startTestHost({ pluginHost: true })
+    hosts.push(testHost)
+    const window = testHost.connect()
+
+    const rawMirrorDir = await tempFolder('kettu-plugin-mirror-')
+    const mirrorDir = await realpath(rawMirrorDir)
+    const pluginDir = await tempFolder('kettu-plugin-projects-add-')
+    await mkdir(path.join(pluginDir, 'sh.kettu'), { recursive: true })
+    await writeFile(
+      path.join(pluginDir, 'plugin.json'),
+      JSON.stringify({
+        $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
+        name: 'mirror-helper',
+        version: '0.1.0',
+        extensions: {
+          'sh.kettu': {
+            format: 1,
+            title: 'Mirror Helper',
+            script: './sh.kettu/main.js',
+            api: 1,
+            permissions: ['projects.add'],
+            actions: [{ id: 'add-mirror', title: { en: 'Add mirror' } }],
+          },
+        },
+      }),
+    )
+    await writeFile(
+      path.join(pluginDir, 'sh.kettu/main.js'),
+      `
+        kettu.on('action.run', async () => {
+          const res = await kettu.call('projects.add', {
+            path: ${JSON.stringify(mirrorDir)},
+            name: 'Remote Mirror',
+            reason: 'Mirror of paired host repository',
+          })
+          return { notice: JSON.stringify(res) }
+        })
+      `,
+    )
+
+    const plan = await window.request('plugins.inspect', {
+      source: { kind: 'local', path: pluginDir },
+    })
+    const { id: pluginId } = await window.request('plugins.install', { token: plan.token })
+
+    const askedEvents = () =>
+      window.events.filter((event) => event.type === 'plugins.projectAddAsked')
+
+    // 1. Declining the confirmation card does not register the folder.
+    const declinedRun = window.request('plugins.actionRun', { pluginId, actionId: 'add-mirror' })
+    await vi.waitFor(() => expect(askedEvents()).toHaveLength(1))
+    const firstAsk = askedEvents()[0]!.ask
+    expect(firstAsk).toMatchObject({
+      pluginId,
+      pluginName: 'mirror-helper',
+      pluginTitle: 'Mirror Helper',
+      path: mirrorDir,
+      name: 'Remote Mirror',
+      customName: true,
+      reason: 'Mirror of paired host repository',
+    })
+    expect((await window.request('plugins.pendingProjectAdds', undefined)).asks).toHaveLength(1)
+
+    await window.request('plugins.answerProjectAdd', {
+      requestId: firstAsk.requestId,
+      allow: false,
+    })
+    const declinedAnswer = await declinedRun
+    expect(declinedAnswer.ok).toBe(true)
+    if (declinedAnswer.ok) {
+      expect(JSON.parse(declinedAnswer.notice!)).toEqual({
+        outcome: 'declined',
+        added: false,
+        project: null,
+      })
+    }
+    expect((await window.request('plugins.pendingProjectAdds', undefined)).asks).toHaveLength(0)
+    expect(
+      (await window.request('projects.list', undefined)).some((p) => p.path === mirrorDir),
+    ).toBe(false)
+
+    // 2. Confirming registers the folder with the confirmed custom name.
+    const confirmedRun = window.request('plugins.actionRun', { pluginId, actionId: 'add-mirror' })
+    await vi.waitFor(() => expect(askedEvents()).toHaveLength(2))
+    const secondAsk = askedEvents()[1]!.ask
+    await window.request('plugins.answerProjectAdd', {
+      requestId: secondAsk.requestId,
+      allow: true,
+    })
+    const confirmedAnswer = await confirmedRun
+    expect(confirmedAnswer.ok).toBe(true)
+    if (confirmedAnswer.ok) {
+      expect(JSON.parse(confirmedAnswer.notice!)).toEqual({
+        outcome: 'added',
+        added: true,
+        project: { path: mirrorDir, name: 'Remote Mirror' },
+      })
+    }
+    const projectsAfter = await window.request('projects.list', undefined)
+    expect(projectsAfter.find((p) => p.path === mirrorDir)).toMatchObject({
+      path: mirrorDir,
+      name: 'Remote Mirror',
+      customName: true,
+    })
+
+    // 3. Repeating on an already-registered project returns immediately with no new card.
+    const repeatAnswer = await window.request('plugins.actionRun', {
+      pluginId,
+      actionId: 'add-mirror',
+    })
+    expect(repeatAnswer.ok).toBe(true)
+    if (repeatAnswer.ok) {
+      expect(JSON.parse(repeatAnswer.notice!)).toEqual({
+        outcome: 'already_registered',
+        added: false,
+        project: { path: mirrorDir, name: 'Remote Mirror' },
+      })
+    }
+    expect(askedEvents()).toHaveLength(2)
   })
 })

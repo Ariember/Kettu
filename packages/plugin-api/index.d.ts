@@ -50,7 +50,7 @@ export interface FetchInit {
   method?: string
   /** Kettu sets Host, Content-Length and the other connection headers itself. */
   headers?: Record<string, string>
-  /** Text of at most 256 KB; not for GET and HEAD. */
+  /** Text of at most 256 KB (2,560 KB for `syncBackend` plugins); not for GET and HEAD. */
   body?: string
   /** Request timeout in milliseconds (1,000 to 60,000; default 20,000). */
   timeoutMs?: number
@@ -60,7 +60,7 @@ export interface FetchResponse {
   status: number
   /** Lowercase names; a header sent more than once is joined with ", ". */
   headers: Record<string, string>
-  /** At most 256 KB of UTF-8 text. */
+  /** At most 256 KB of UTF-8 text (2,560 KB for `syncBackend` plugins). */
   body: string
 }
 
@@ -204,6 +204,39 @@ export interface BotChannelReplyEvent {
     status?: 'accepted' | 'running' | 'waiting_user' | 'done' | 'failed'
     meta?: string
   }
+}
+
+/** Proactive outbound message delivered from the host to a Bot channel plugin via `botChannel.send`. */
+export interface BotChannelSendEvent {
+  /** Manifest `botChannels[].id`. */
+  channel: string
+  /** The connection to send on, on a channel that declares `connection`. */
+  connection?: string
+  botId: string
+  botName: string
+  botHandle: string
+  /** Target platform chat ID (paired owner direct chat or allowlisted/joined group chat). */
+  chatId: string
+  /** Optional topic or thread ID within an allowlisted group chat; null for chat root or direct chats. */
+  threadId: string | null
+  /** True when delivering to a paired owner direct chat; false for an allowlisted/joined group chat. */
+  isDirect: boolean
+  payload: {
+    title?: string
+    body: string
+    meta?: string
+  }
+}
+
+/** Structured delivery outcome returned by a plugin's `botChannel.send` hook listener. */
+export interface BotChannelSendResult {
+  ok: boolean
+  /** Platform-assigned message ID when `ok` is true. */
+  messageId?: string
+  /** Human-readable failure reason when `ok` is false. */
+  error?: string
+  /** Optional machine-readable error code (such as `unsupported`, `rate_limited`, or `not_found`). */
+  code?: string
 }
 
 export interface BotChannelTestResult {
@@ -597,6 +630,31 @@ export interface UsageLimitsListResult {
   accounts: UsageAccountLimits[]
 }
 
+/** Minimal project info returned by `projects.add`. */
+export interface ProjectInfo {
+  /** Canonical local folder path of the project. */
+  path: string
+  /** Sidebar display name of the project. */
+  name: string
+}
+
+/** Input for `projects.add`: requests user confirmation to register a local folder as a project. */
+export interface ProjectAddInput {
+  /** Absolute local folder path (or `~/...` home-relative path) on this host. */
+  path: string
+  /** Optional custom sidebar display name (at most 200 characters; defaults to the folder name). */
+  name?: string
+  /** Optional short explanation shown to the user in the confirmation card (at most 500 characters). */
+  reason?: string
+}
+
+/** Result of `projects.add`. */
+export type ProjectAddResult =
+  | { outcome: 'added'; added: true; project: ProjectInfo }
+  | { outcome: 'already_registered'; added: false; project: ProjectInfo }
+  | { outcome: 'declined'; added: false; project: null }
+  | { outcome: 'expired'; added: false; project: null }
+
 /** Input for zero-permission SHA-256 hashing (`crypto.sha256`). */
 export interface CryptoSha256Input {
   /** Data to hash (at most 1 MiB once decoded). */
@@ -892,6 +950,33 @@ export interface KettuCalls {
   'usage.limits.list': {
     args: [options?: UsageLimitsListOptions]
     result: UsageLimitsListResult
+  }
+  /**
+   * Needs `providers.read`: returns sanitized summaries of configured Model Providers on this host
+   * (id, name, presetId, isLocal, endpoints, enabled model ids — never API keys or custom headers).
+   */
+  'providers.list': {
+    args: []
+    result: PluginProviderSummary[]
+  }
+  /**
+   * For plugins declaring `quotaSource`: notifies the host (throttled to at most once every 5 s)
+   * that cached external quota cards should be re-read.
+   */
+  'quota.invalidate': {
+    args: []
+    result: { accepted: boolean }
+  }
+  /**
+   * Needs `projects.add`: asks the user in a confirmation card to add a local folder as a Kettu
+   * sidebar project. Unsafe paths (roots, system/secret/Kettu directories, traversal, symlink
+   * escapes) are refused before showing a card. Already-registered active projects return
+   * `already_registered` immediately without prompting; otherwise waits up to 90 seconds for the
+   * user to confirm or decline.
+   */
+  'projects.add': {
+    args: [options: ProjectAddInput]
+    result: ProjectAddResult
   }
 }
 
@@ -1435,6 +1520,8 @@ export interface KettuEvents {
   'botChannel.stop': { channel: string; connection?: string }
   /** Needs `bots.bridge`: deliver an outbound Bot reply or Routine failure alert back to the platform. */
   'botChannel.reply': BotChannelReplyEvent
+  /** Needs `bots.bridge`: hook to proactively push an outbound message to a paired channel target. */
+  'botChannel.send': BotChannelSendEvent
   /**
    * Needs `bots.bridge`: hook to check a connection. With `draft`, the credentials are being
    * entered and are kept only if this answers `ok` with an `identity`.
@@ -1473,6 +1560,8 @@ export interface KettuEvents {
   'memory.update': MemoryBackendUpdateRequest
   /** `memoryBackend` hook: delete an existing memory entry by ID. */
   'memory.delete': MemoryBackendDeleteRequest
+  /** `quotaSource` hook: read external quota cards (10,000 ms hard deadline). */
+  'quota.read': QuotaSourceReadRequest
 }
 
 export interface Attachment {
@@ -1495,6 +1584,7 @@ export interface KettuHookResults {
   'mention.search': MentionSearchResult | void
   'mention.content': MentionContent | void
   'link.card': LinkCard | void
+  'botChannel.send': BotChannelSendResult | void
   'botChannel.test': BotChannelTestResult | void
   'sync.getStatus': SyncBackendStatus
   'sync.listItems': SyncBackendListResult
@@ -1509,6 +1599,7 @@ export interface KettuHookResults {
   'memory.create': MemoryBackendWriteResult
   'memory.update': MemoryBackendWriteResult
   'memory.delete': MemoryBackendDeleteResult
+  'quota.read': ExternalQuotaResponse
 }
 
 /**
@@ -1575,6 +1666,8 @@ export type PluginPermission =
   | 'remote.forward'
   | 'desktop.control'
   | 'usage.read'
+  | 'providers.read'
+  | 'projects.add'
   | `network:${string}`
 
 /** 插件在清单中声明的一条设置项。 */
@@ -1677,6 +1770,7 @@ export interface PluginManifestBotChannelCapabilities {
   replyModes?: BotChannelReplyMode[]
   scopes?: boolean
   sharedApp?: boolean
+  proactiveSend?: boolean
 }
 
 /** 插件在清单 `botChannels` 中声明的双向 Bot 渠道（需 `bots.bridge` 权限）。 */
@@ -1767,6 +1861,88 @@ export interface KettuPluginExtension {
   syncBackend?: PluginManifestSyncBackend
   /** Pluggable memory backend declaration (requires `script`). */
   memoryBackend?: PluginManifestMemoryBackend
+  /** Pluggable external quota source declaration (requires `script`). */
+  quotaSource?: PluginManifestQuotaSource
+}
+
+/** Manifest declaration for `extensions["sh.kettu"].quotaSource`. */
+export interface PluginManifestQuotaSource {
+  /** Short stable identifier (`^[a-z][a-z0-9-]{0,39}$`). */
+  id: string
+  /** Localized display title shown in Usage › Plan quota and Marketplace. */
+  title: PluginLocaleTexts
+  /** Optional localized description. */
+  description?: PluginLocaleTexts
+  /** Optional minimum refresh interval in seconds (clamped by host to `[15, 3600]`). */
+  minRefreshSeconds?: number
+}
+
+/** Sanitized Model Provider summary returned by `providers.list` (never contains secrets). */
+export interface PluginProviderSummary {
+  id: string
+  name: string
+  kind: 'preset' | 'custom' | 'local' | 'plugin'
+  presetId: string | null
+  isLocal: boolean
+  endpoints: Partial<Record<'anthropic' | 'chat' | 'responses' | 'gemini', string>>
+  models: string[]
+}
+
+/** Payload delivered to a `quotaSource` plugin's `quota.read` hook. */
+export interface QuotaSourceReadRequest {
+  reason: 'open' | 'manual' | 'poll' | 'invalidate'
+  force: boolean
+  now: number
+}
+
+/** One quota window inside an external quota card. */
+export interface ExternalQuotaWindow {
+  window: string
+  label: string
+  usedPercent: number | null
+  resetsAt: number | null
+  state: 'ok' | 'warning' | 'reached'
+  observedAt: number
+  amount?: { used: number; total: number; unit: string }
+  models?: string[]
+  extraUsage?: true
+}
+
+/** One balance entry inside an external quota card. */
+export interface ExternalQuotaBalance {
+  label: string
+  amount: number
+  currency: string
+}
+
+/** One external quota card returned by `quota.read` (schema v1). */
+export interface ExternalQuotaCardInput {
+  id: string
+  title: string
+  brand?: string | null
+  tier?: string | null
+  pooled?: { count: number } | null
+  /**
+   * Optional SHA-256 hex of `kettu:quota-account:v1\0<canonicalBrand>\0<email.toLowerCase()>`
+   * computed with `kettu.call('crypto.sha256', ...)` for zero-PII N-to-1 deduplication.
+   */
+  accountIdentityHash?: string | null
+  limits: ExternalQuotaWindow[]
+  balances?: ExternalQuotaBalance[]
+  state?: 'ready' | 'stale' | 'error'
+  error?: string | null
+  observedAt: number
+  route?: {
+    providerId?: string | null
+    active?: boolean
+  } | null
+}
+
+/** Standard v1 response returned by `quota.read` hooks and HTTP `GET /v1/kettu/quotas`. */
+export interface ExternalQuotaResponse {
+  version: 1
+  nextRefreshSeconds?: number
+  cards: ExternalQuotaCardInput[]
 }
 
 /** Agent Plugins 顶层 `plugin.json` 清单类型定义。 */

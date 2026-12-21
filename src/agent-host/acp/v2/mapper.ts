@@ -60,7 +60,8 @@ import {
   type MapperOutput,
   type SubagentState,
 } from '../../session-updates'
-import { CARRIED_DATA_LIMIT, cachedInInput, normalizeUsageCost } from '../mapper'
+import { CARRIED_DATA_LIMIT, cachedInInput, isAcpCommandSkill, normalizeUsageCost } from '../mapper'
+import { parseAcpRetryUpdate } from '../agy-stream-retry'
 import type { V2TerminalTracker } from './terminals'
 
 class Output implements MapperOutput {
@@ -243,11 +244,19 @@ function diffLocations(
   platform: Platform = process.platform as Platform,
 ): ToolEntry['locations'] {
   const locations: ToolEntry['locations'] = []
+  const seen = new Set<string>()
+  const push = (raw: unknown): void => {
+    if (typeof raw !== 'string' || raw === '') return
+    const normalized = normalizeLocalPath(raw, platform)
+    if (seen.has(normalized)) return
+    seen.add(normalized)
+    locations.push({ path: normalized })
+  }
   for (const change of diff.changes) {
-    const path = (change as Record<string, unknown>).path
-    if (typeof path === 'string' && path !== '') {
-      locations.push({ path: normalizeLocalPath(path, platform) })
+    if (acp.DiffChange.isMove(change)) {
+      push(change.oldPath)
     }
+    push((change as Record<string, unknown>).path)
   }
   return locations
 }
@@ -833,12 +842,18 @@ export function mapV2Commands(
   const listed = new Map<string, SlashCommand>()
   for (const command of commands ?? []) {
     if (acp.AvailableCommand.isCommand(command)) {
-      if (listed.has(command.name)) continue
+      const isSkill = isAcpCommandSkill(command, skills)
+      const existing = listed.get(command.name)
+      if (existing) {
+        if (isSkill && existing.kind !== 'skill') {
+          listed.set(command.name, { ...existing, kind: 'skill' })
+        }
+        continue
+      }
       const hint =
         command.input && acp.AvailableCommandInput.isText(command.input)
           ? command.input.hint
           : undefined
-      const isSkill = skills?.has(command.name) === true
       listed.set(command.name, {
         name: command.name,
         description: command.description,
@@ -846,7 +861,13 @@ export function mapV2Commands(
         ...(isSkill ? { kind: 'skill' as const } : {}),
       })
     } else if (acp.AvailableCommand.isSkill(command)) {
-      if (listed.has(command.name)) continue
+      const existing = listed.get(command.name)
+      if (existing) {
+        if (existing.kind !== 'skill') {
+          listed.set(command.name, { ...existing, kind: 'skill' })
+        }
+        continue
+      }
       listed.set(command.name, {
         name: command.name,
         description: command.description,
@@ -1177,21 +1198,24 @@ export function mapV2SessionUpdate(
   if (acp.SessionUpdate.isUsageUpdate(update)) {
     const previous = ctx.thread.session.usage
     const rateLimit = update._meta?.['_claude/rateLimit']
-    const request = isRequest(ctx, update.used, rateLimit !== undefined)
-    const keepPending = Boolean(previous?.pending && update.used === 0 && !request)
+    // In ACP v2, `used` and `size` may be omitted (preserve previous) or null (reset to 0).
+    const used = update.used === undefined ? (previous?.used ?? 0) : (update.used ?? 0)
+    const size = update.size === undefined ? (previous?.size ?? 0) : (update.size ?? 0)
+    const request = isRequest(ctx, used, rateLimit !== undefined)
+    const keepPending = Boolean(previous?.pending && used === 0 && !request)
     const cache = keepPending
       ? undefined
       : request
         ? { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null }
         : previous?.cache
     // ACP v2 中 `cost` 具备三态语义：省略沿用旧值、null 显式清空、无效空货币码忽略并保留旧值。
-    const cost = normalizeUsageCost(update.cost, previous?.cost)
+    const cost = normalizeUsageCost(update.cost, previous?.cost, ctx.thread.session.agentId)
     out.patches.push({
       op: 'session.update',
       changes: {
         usage: {
-          used: keepPending ? 0 : update.used,
-          size: update.size,
+          used: keepPending ? 0 : used,
+          size,
           cost,
           tokens: previous?.tokens ?? null,
           ...(cache ? { cache } : {}),
@@ -1258,6 +1282,12 @@ export function mapV2SessionUpdate(
   }
   if (acp.SessionUpdate.isStateUpdate(update) || acp.SessionUpdate.isReplayComplete(update)) {
     // Handled by `AcpV2Connection`'s session lifecycle state machine.
+    return out
+  }
+
+  const retry = parseAcpRetryUpdate(update, ctx.now)
+  if (retry) {
+    out.effects.push(retry)
     return out
   }
 

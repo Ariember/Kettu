@@ -1,5 +1,5 @@
 {
-  "asOf": "2026-12-18",
+  "asOf": "2026-12-19",
   "models": {
     "abliterated-model": {
       "input": 0.000001,
@@ -1772,10 +1772,16 @@
       "cacheWrite": 5.9997e-7
     },
     "databricks-deepseek-v4-1-flash-1214": {
-      "input": 3e-7,
-      "output": 0.0000012,
-      "cacheRead": 6e-9,
-      "cacheWrite": 3e-7
+      "input": 2.4997e-7,
+      "output": 0.00000100002,
+      "cacheRead": 4.97e-9,
+      "cacheWrite": 2.4997e-7
+    },
+    "databricks-deepseek-v4-1-flash-1214-fast": {
+      "input": 5.0001e-7,
+      "output": 0.00000199997,
+      "cacheRead": 1.001e-8,
+      "cacheWrite": 5.0001e-7
     },
     "databricks-deepseek-v4-flash-0731": {
       "input": 1.4e-7,
@@ -2687,6 +2693,12 @@
       "input": 7.5e-8,
       "output": 3e-7,
       "cacheRead": 1.5e-9,
+      "cacheWrite": 0
+    },
+    "deepseek-v4p1-flash-1214-flex-spot": {
+      "input": 3.75e-8,
+      "output": 1.5e-7,
+      "cacheRead": 7.5e-10,
       "cacheWrite": 0
     },
     "deepseek-v4p1-flash-1214-spot": {
@@ -3629,6 +3641,12 @@
       "cacheRead": 2e-7,
       "cacheWrite": 0
     },
+    "gemini-4-helium-eap": {
+      "input": 0.0000015,
+      "output": 0.0000075,
+      "cacheRead": 7.5e-8,
+      "cacheWrite": 0
+    },
     "gemini-4-hydrogen": {
       "input": 0.0000015,
       "output": 0.0000075,
@@ -3681,6 +3699,12 @@
       "input": 3.5e-7,
       "output": 0.00000105,
       "cacheRead": 0,
+      "cacheWrite": 0
+    },
+    "gemini-helium": {
+      "input": 0.0000015,
+      "output": 0.0000075,
+      "cacheRead": 7.5e-8,
       "cacheWrite": 0
     },
     "gemini-omni-1.1-flash": {
@@ -10876,10 +10900,10 @@
       "cacheWrite": 0.00000999999
     },
     "system.ai.gpt-6-3-astra": {
-      "input": 0.000008,
-      "output": 0.00004,
-      "cacheRead": 4e-7,
-      "cacheWrite": 0.000008
+      "input": 0.00000800002,
+      "output": 0.00004000003,
+      "cacheRead": 3.9998e-7,
+      "cacheWrite": 0.00000999999
     },
     "system.ai.kimi-k3": {
       "input": 0.00000299999,

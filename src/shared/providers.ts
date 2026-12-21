@@ -129,6 +129,25 @@ export interface ProviderBalanceSpec {
   scale?: number
 }
 
+/** Mode for querying structured multi-window quotas via Kettu's open HTTP quota protocol (v1). */
+export type ProviderQuotaMode = 'off' | 'auto' | 'kettu-v1'
+
+export interface ProviderQuotaSpec {
+  /** `'off'` disables quota polling; `'auto'` derives `<origin>/v1/kettu/quotas`; `'kettu-v1'` uses `url`. */
+  mode: ProviderQuotaMode
+  /** Optional read-only GET endpoint URL (required when `mode === 'kettu-v1'`). */
+  url?: string
+}
+
+export interface ProviderQuotaProbeResult {
+  ok: boolean
+  url: string | null
+  cardCount: number
+  windowCount: number
+  latencyMs: number | null
+  error?: string | null
+}
+
 export type ProviderConnectionState =
   'unknown' | 'connected' | 'unreachable' | 'auth_error' | 'error'
 
@@ -196,12 +215,20 @@ export interface ProviderPreset {
   /** Optional localized display name (for example Simplified Chinese). */
   zhName?: string
   icon: string
+  /** Optional inline static vector SVG icon carried by signed remote manifests for hot-added presets. */
+  iconSvg?: string
   category: ProviderPresetCategory
   /** Display section in the add-provider catalog. */
   catalogGroup?: ProviderCatalogGroup
+  /** Short corner badge shown beside the name on partner cards (for example promo credit or feature). */
+  badge?: string
+  zhBadge?: string
   /** Short one-line description (shown on partner cards or catalog hints). */
   description?: string
   zhDescription?: string
+  /** Optional tooltip hint explaining the preset's API domain (shown beside the address). */
+  endpointHint?: string
+  zhEndpointHint?: string
   currency?: string
   /** Console or API key creation page hint for onboarding. */
   keyUrl?: string
@@ -261,6 +288,7 @@ export interface ModelProvider {
   currency: string | null
   balanceSpec: ProviderBalanceSpec | null
   balance: ProviderBalance | null
+  quotaSpec?: ProviderQuotaSpec | null
   budget: ProviderBudget | null
   status: ProviderStatus
   models: readonly ProviderModel[]
@@ -283,6 +311,7 @@ export interface ProviderCreateInput {
   apiKey?: string | null
   currency?: string | null
   balanceSpec?: ProviderBalanceSpec | null
+  quotaSpec?: ProviderQuotaSpec | null
   budget?: ProviderBudget | null
   models?: readonly ProviderModel[]
 }
@@ -297,6 +326,7 @@ export interface ProviderUpdatePatch {
   headers?: Record<string, string>
   currency?: string | null
   balanceSpec?: ProviderBalanceSpec | null
+  quotaSpec?: ProviderQuotaSpec | null
   budget?: ProviderBudget | null
   models?: readonly ProviderModel[]
 }
@@ -315,6 +345,7 @@ export interface ProviderTestInput {
   headers?: Record<string, string>
   apiKey?: string | null
   balanceSpec?: ProviderBalanceSpec | null
+  quotaSpec?: ProviderQuotaSpec | null
   /** Optional model id for `minimal_request` probes. */
   modelId?: string
   probeMode?: ProviderProbeMode
@@ -338,6 +369,13 @@ export interface ProviderTestResult {
   isLocal: boolean
   latencyMs: number | null
   models: readonly ProviderDiscoveredModel[]
+  /**
+   * True when every configured models endpoint either returned a listing or explicitly has no
+   * models endpoint, so absence from `models` reflects upstream removal. False on partial
+   * discovery (when at least one distinct models URL failed or was skipped) or when no models
+   * endpoint succeeded.
+   */
+  modelsComplete?: boolean
   message: string | null
   httpStatus?: number | null
   errorKind?: ProviderErrorKind | null
@@ -346,6 +384,8 @@ export interface ProviderTestResult {
   balance?: ProviderBalance | null
   /** Populated when automatic balance probing detects a supported gateway reader (e.g. `sub2api`, `new-api`). */
   detectedBalanceSpec?: ProviderBalanceSpec | null
+  /** Populated when `quotaSpec` is explicitly configured during connection testing. */
+  quotaProbe?: ProviderQuotaProbeResult | null
 }
 
 export interface ProviderSyncModelsResult {
@@ -354,6 +394,8 @@ export interface ProviderSyncModelsResult {
   added: readonly ProviderDiscoveredModel[]
   missing: readonly string[]
   unchanged: readonly string[]
+  /** False when at least one distinct models endpoint failed, so absent models were not marked missing. */
+  modelsComplete?: boolean
 }
 
 export interface ProviderSyncApplyInput {
@@ -568,6 +610,29 @@ export function deriveBalanceEndpointUrl(
   }
 }
 
+/** Derives the default read-only Kettu quota endpoint (`<origin>/v1/kettu/quotas`) for a provider. */
+export function deriveQuotaEndpointUrl(
+  endpoints: ProviderEndpoints,
+  fallbackBaseUrl?: string,
+): string | null {
+  const base = deriveProviderOriginBase(endpoints, fallbackBaseUrl)
+  return base ? `${base}/v1/kettu/quotas` : null
+}
+
+/** Resolves the effective GET URL for a configured `ProviderQuotaSpec`, or null when disabled/unresolved. */
+export function resolveProviderQuotaUrl(
+  spec: ProviderQuotaSpec | null | undefined,
+  endpoints: ProviderEndpoints,
+  fallbackBaseUrl?: string,
+): string | null {
+  if (!spec || spec.mode === 'off') return null
+  if (spec.mode === 'kettu-v1') {
+    const custom = spec.url?.trim()
+    return custom ? custom : deriveQuotaEndpointUrl(endpoints, fallbackBaseUrl)
+  }
+  return deriveQuotaEndpointUrl(endpoints, fallbackBaseUrl)
+}
+
 export function isProviderProtocol(value: unknown): value is ProviderProtocol {
   return value === 'anthropic' || value === 'chat' || value === 'responses' || value === 'gemini'
 }
@@ -619,14 +684,85 @@ export function isLocalEndpoints(endpoints: ProviderEndpoints): boolean {
   return urls.length > 0 && urls.every(isLoopbackUrl)
 }
 
+const PROTOCOL_ENDPOINT_SUFFIX_RE = /\/(?:messages|chat\/completions|responses|models)$/i
+const ANTHROPIC_V1_ENDPOINT_SUFFIX_RE = /\/v1\/(?:messages|chat\/completions|responses|models)$/i
+const GEMINI_MODEL_ACTION_SUFFIX_RE = /\/models\/[^/]+:(?:stream)?generatecontent$/i
+
+/**
+ * Strips mistakenly pasted trailing API operation paths (such as `/messages`, `/chat/completions`,
+ * `/responses`, `/models`, or Gemini `:generateContent`) from a per-protocol endpoint base URL
+ * while preserving query strings, hashes, and intentional version/prefix segments.
+ */
+export function normalizeProtocolEndpointUrl(rawUrl: string, protocol: ProviderProtocol): string {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return trimmed
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return trimmed
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return trimmed
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, '')
+  let nextPath = cleanPath
+  if (protocol === 'gemini') {
+    nextPath = nextPath.replace(GEMINI_MODEL_ACTION_SUFFIX_RE, '').replace(/\/models$/i, '')
+  } else if (protocol === 'anthropic') {
+    nextPath = nextPath
+      .replace(ANTHROPIC_V1_ENDPOINT_SUFFIX_RE, '')
+      .replace(PROTOCOL_ENDPOINT_SUFFIX_RE, '')
+  } else {
+    nextPath = nextPath.replace(PROTOCOL_ENDPOINT_SUFFIX_RE, '')
+  }
+  nextPath = nextPath.replace(/\/+$/, '')
+
+  const normalizedPath = nextPath && !nextPath.startsWith('/') ? `/${nextPath}` : nextPath
+  const auth =
+    parsed.username || parsed.password
+      ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
+      : ''
+  return `${parsed.protocol}//${auth}${parsed.host}${normalizedPath}${parsed.search}${parsed.hash}`
+}
+
+/** Normalizes every configured protocol URL in an endpoint map. */
+export function normalizeProviderEndpoints(endpoints: ProviderEndpoints): ProviderEndpoints {
+  const out: ProviderEndpoints = {}
+  for (const protocol of PROVIDER_PROTOCOLS) {
+    const raw = endpoints[protocol]
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    out[protocol] = normalizeProtocolEndpointUrl(trimmed, protocol)
+  }
+  return out
+}
+
 /**
  * Splits a Gemini endpoint into its base and API version segment (`v1beta`, `v1`, ...). Google's
  * SDKs add `v1beta` to a base without one, so that is the version assumed then.
  */
 export function splitGeminiEndpoint(url: string): { base: string; version: string } {
-  const trimmed = url.trim().replace(/\/+$/, '')
-  const match = /^(.*)\/(v\d+(?:alpha|beta)?\d*)$/i.exec(trimmed)
-  return match ? { base: match[1]!, version: match[2]! } : { base: trimmed, version: 'v1beta' }
+  const trimmed = url.trim()
+  try {
+    const parsed = new URL(trimmed)
+    const cleanPath = parsed.pathname.replace(/\/+$/, '')
+    const match = /^(.*)\/(v\d+(?:alpha|beta)?\d*)$/i.exec(cleanPath)
+    const basePath = match ? match[1]! : cleanPath
+    const version = match ? match[2]! : 'v1beta'
+    const auth =
+      parsed.username || parsed.password
+        ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
+        : ''
+    return {
+      base: `${parsed.protocol}//${auth}${parsed.host}${basePath}${parsed.search}${parsed.hash}`,
+      version,
+    }
+  } catch {
+    const clean = trimmed.replace(/\/+$/, '')
+    const match = /^(.*)\/(v\d+(?:alpha|beta)?\d*)$/i.exec(clean)
+    return match ? { base: match[1]!, version: match[2]! } : { base: clean, version: 'v1beta' }
+  }
 }
 
 /** Protocols that a provider has a non-empty endpoint for. */
@@ -773,4 +909,32 @@ export function rewritePresetEndpointsBaseUrl(
     }
   }
   return out
+}
+
+/** Maximum serialized length (characters) accepted for a signed preset's inline vector SVG icon. */
+export const PRESET_ICON_SVG_MAX_LENGTH = 8192
+
+const UNSAFE_PRESET_SVG_RE =
+  /<(?:script|foreignobject|iframe|object|embed|meta|image|use|animate|animatemotion|animatetransform|set|link|style|audio|video|canvas|a)\b|<!(?:entity|doctype)\b|\bon[a-z]+\s*=|\b(?:javascript|vbscript|data)\s*:|\b(?:xlink:)?href\s*=\s*['"]?\s*(?!#)|\burl\s*\(\s*['"]?\s*(?!#)/i
+
+/**
+ * Validates an inline SVG icon string from a signed provider manifest so only self-contained
+ * static vector markup is accepted (no scripts, event handlers, embedded images, or external URLs).
+ */
+export function sanitizePresetIconSvg(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > PRESET_ICON_SVG_MAX_LENGTH) return null
+  if (trimmed.includes('\0')) return null
+  if (!/^<svg\b/i.test(trimmed) || !/<\/svg>$/i.test(trimmed)) return null
+  const closingTags = trimmed.match(/<\/svg\s*>/gi)
+  if (!closingTags || closingTags.length !== 1) return null
+  if (UNSAFE_PRESET_SVG_RE.test(trimmed)) return null
+  return trimmed
+}
+
+/** Encodes a validated inline preset SVG icon as an isolated `<img>` data URL. */
+export function presetIconSvgDataUrl(value: unknown): string | null {
+  const clean = sanitizePresetIconSvg(value)
+  return clean ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(clean)}` : null
 }

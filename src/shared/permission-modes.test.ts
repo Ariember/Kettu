@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { ANTIGRAVITY_FULL_ACCESS } from './agents'
 import type { ConfigOption } from './thread'
+import { stepPermissionCapMode } from './workflow'
 import {
   botModeAllowedByCeiling,
   captureTaskPermissionFromConfig,
@@ -8,6 +9,7 @@ import {
   effectiveTaskPermissionLevel,
   explicitTaskPermission,
   isTaskPermissionPolicy,
+  narrowTaskPermissionPolicy,
   normalizeModeAlias,
   resolveInheritedParentMode,
   resolveSessionAlwaysAllowAction,
@@ -512,7 +514,7 @@ describe('resolveSessionAlwaysAllowAction (#3312)', () => {
       }),
     ).toEqual({ kind: 'gate' })
 
-    // Legacy Pi user sessions without a mode config option cannot synthesize a gate action.
+    // Legacy Pi user sessions without a mode config option or enforced gate cannot synthesize a gate action.
     expect(
       resolveSessionAlwaysAllowAction({
         agentId: 'pi',
@@ -524,6 +526,51 @@ describe('resolveSessionAlwaysAllowAction (#3312)', () => {
         risk: 'safe',
         heuristicRisky: false,
         options: allowOnceAndReject,
+      }),
+    ).toBeNull()
+
+    // Enforced Pi delegated user sub-sessions without a mode config option offer gate always-allow
+    // for safe tool calls while refusing risky, destructive, or outer-scoped calls (#7281).
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'pi',
+        origin: 'user',
+        config: [],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+        hasEnforcedGate: true,
+      }),
+    ).toEqual({ kind: 'gate' })
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'pi',
+        origin: 'user',
+        config: [],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'read',
+        risk: 'risky',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+        hasEnforcedGate: true,
+      }),
+    ).toBeNull()
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'pi',
+        origin: 'user',
+        config: [],
+        hasRoutineScope: true,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+        hasEnforcedGate: true,
       }),
     ).toBeNull()
 
@@ -859,5 +906,75 @@ describe('resolveSessionAlwaysAllowAction (#3312)', () => {
         policy: null,
       }),
     ).toBeNull()
+  })
+
+  it('#7709: narrowTaskPermissionPolicy strictly narrows without ever widening and honors readOnly', () => {
+    const taskFull = { source: 'inherited' as const, level: 'full-access' as const }
+    const taskAsk = { source: 'explicit' as const, level: 'ask' as const }
+    const taskAccept = { source: 'inherited' as const, level: 'accept-edits' as const }
+
+    // Narrowing full-access down to read-only sets level='ask' + readOnly=true.
+    const narrowedReadOnly = narrowTaskPermissionPolicy(taskFull, {
+      level: stepPermissionCapMode('read-only'),
+      readOnly: true,
+    })
+    expect(narrowedReadOnly).toEqual({ source: 'explicit', level: 'ask', readOnly: true })
+    expect(isTaskPermissionPolicy(narrowedReadOnly)).toBe(true)
+    expect(isTaskPermissionPolicy({ source: 'explicit', level: 'ask', readOnly: 'yes' })).toBe(
+      false,
+    )
+
+    // Narrowing full-access down to accept-edits lowers the ceiling without marking readOnly.
+    expect(
+      narrowTaskPermissionPolicy(taskFull, { level: stepPermissionCapMode('accept-edits') }),
+    ).toEqual({
+      source: 'explicit',
+      level: 'accept-edits',
+    })
+
+    // Step cap MUST NOT widen a stricter task policy (ask + cap='auto' stays ask; accept-edits + cap='auto' stays accept-edits).
+    expect(narrowTaskPermissionPolicy(taskAsk, { level: stepPermissionCapMode('auto') })).toEqual(
+      taskAsk,
+    )
+    expect(
+      narrowTaskPermissionPolicy(taskAccept, { level: stepPermissionCapMode('auto') }),
+    ).toEqual(taskAccept)
+
+    // Already readOnly policy stays readOnly even when narrowed by 'ask' or 'auto'.
+    expect(
+      narrowTaskPermissionPolicy(narrowedReadOnly, { level: stepPermissionCapMode('ask') }),
+    ).toEqual(narrowedReadOnly)
+    expect(
+      narrowTaskPermissionPolicy(narrowedReadOnly, { level: stepPermissionCapMode('auto') }),
+    ).toEqual(narrowedReadOnly)
+
+    // Null base policy + read-only cap yields explicit readOnly policy; null cap returns base.
+    expect(
+      narrowTaskPermissionPolicy(null, {
+        level: stepPermissionCapMode('read-only'),
+        readOnly: true,
+      }),
+    ).toEqual({
+      source: 'explicit',
+      level: 'ask',
+      readOnly: true,
+    })
+    expect(narrowTaskPermissionPolicy(taskFull, null)).toEqual(taskFull)
+
+    // resolveWorkflowStepPermission clamps readOnly policies to rank 1 (fullAccess=false) on every harness.
+    expect(
+      resolveWorkflowStepPermission({
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('bypassPermissions', CLAUDE_CHOICES)],
+        policy: narrowedReadOnly,
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'default' }, fullAccess: false })
+    expect(
+      resolveWorkflowStepPermission({
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('agent-full-access', CODEX_CHOICES)],
+        policy: narrowedReadOnly,
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'read-only' }, fullAccess: false })
   })
 })

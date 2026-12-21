@@ -3084,13 +3084,24 @@ it('refuses sessions.putBack with textDraftOnly when saved draft cannot round-tr
   const before = window.entries(id)
   const two = entryOf(window, id, 'two')
 
+  // Entries and the rewind marker can arrive in separate patches.
+  const waitForRewind = () =>
+    window.until(
+      () =>
+        !said(window.entries(id)).includes('two') && window.thread(id).session.rewound?.turns === 1,
+    )
+  const waitForRestore = () =>
+    window.until(
+      () => said(window.entries(id)).includes('two') && window.thread(id).session.rewound === null,
+    )
+
   // 1) Non-text ref in saved draft: textDraftOnly rejects before unstage/restore, leaving session intact.
   const richDraft = [
     { type: 'text' as const, text: '  keep draft  ' },
     { type: 'ref' as const, ref: { kind: 'image' as const, mimeType: 'image/png', data: 'AAAA' } },
   ]
   await window.request('sessions.rewind', { sessionId: id, entryId: two.id, draft: richDraft })
-  await window.until(() => !said(window.entries(id)).includes('two'))
+  await waitForRewind()
   expect(window.thread(id).session.rewound).toEqual({ turns: 1 })
 
   await expect(
@@ -3102,26 +3113,26 @@ it('refuses sessions.putBack with textDraftOnly when saved draft cannot round-tr
 
   // Legacy caller omitting textDraftOnly still restores the full rich draft losslessly.
   expect(await window.request('sessions.putBack', { sessionId: id })).toEqual({ draft: richDraft })
-  await window.until(() => said(window.entries(id)).includes('two'))
+  await waitForRestore()
   expect(window.entries(id)).toEqual(before)
   expect(window.thread(id).session.rewound).toBeNull()
 
   // 2) Oversized or legacy-bot-context drafts also refuse without mutating state.
   const hugeDraft = [{ type: 'text' as const, text: 'x'.repeat(256 * 1024 + 1) }]
   await window.request('sessions.rewind', { sessionId: id, entryId: two.id, draft: hugeDraft })
-  await window.until(() => !said(window.entries(id)).includes('two'))
+  await waitForRewind()
   await expect(
     window.request('sessions.putBack', { sessionId: id, textDraftOnly: true }),
   ).rejects.toMatchObject({ code: 'restricted', data: { reason: 'draft_too_long' } })
   expect(window.thread(id).session.rewound).toEqual({ turns: 1 })
   expect(await window.request('sessions.putBack', { sessionId: id })).toEqual({ draft: hugeDraft })
-  await window.until(() => said(window.entries(id)).includes('two'))
+  await waitForRestore()
 
   const legacyDraft = [
     { type: 'text' as const, text: '<kettu-bot-context>sys</kettu-bot-context>\nhello' },
   ]
   await window.request('sessions.rewind', { sessionId: id, entryId: two.id, draft: legacyDraft })
-  await window.until(() => !said(window.entries(id)).includes('two'))
+  await waitForRewind()
   await expect(
     window.request('sessions.putBack', { sessionId: id, textDraftOnly: true }),
   ).rejects.toMatchObject({ code: 'restricted', data: { reason: 'non_text_draft' } })
@@ -3129,15 +3140,15 @@ it('refuses sessions.putBack with textDraftOnly when saved draft cannot round-tr
   expect(await window.request('sessions.putBack', { sessionId: id })).toEqual({
     draft: legacyDraft,
   })
-  await window.until(() => said(window.entries(id)).includes('two'))
+  await waitForRestore()
 
   // 3) Empty draft and multi-part plain text preserving whitespace succeed with textDraftOnly: true.
   await window.request('sessions.rewind', { sessionId: id, entryId: two.id, draft: [] })
-  await window.until(() => !said(window.entries(id)).includes('two'))
+  await waitForRewind()
   expect(await window.request('sessions.putBack', { sessionId: id, textDraftOnly: true })).toEqual({
     draft: [],
   })
-  await window.until(() => said(window.entries(id)).includes('two'))
+  await waitForRestore()
 
   const multiTextDraft = [
     { type: 'text' as const, text: '  lead space  ' },
@@ -3148,10 +3159,185 @@ it('refuses sessions.putBack with textDraftOnly when saved draft cannot round-tr
     entryId: two.id,
     draft: multiTextDraft,
   })
-  await window.until(() => !said(window.entries(id)).includes('two'))
+  await waitForRewind()
   expect(await window.request('sessions.putBack', { sessionId: id, textDraftOnly: true })).toEqual({
     draft: multiTextDraft,
   })
-  await window.until(() => said(window.entries(id)).includes('two'))
+  await waitForRestore()
   expect(window.thread(id).session.rewound).toBeNull()
+})
+
+it('blocks Antigravity turn 2+ rewind after subagent invocation, keeps turn 1 reset working, and recovers cleanly from upstream fork rejection (#6243)', async () => {
+  let nextSession = 0
+  let nextStep = 0
+  let rejectSubagentFork = false
+  const forkCalls: string[] = []
+  const newCalls: string[] = []
+
+  const modelConfigOption = {
+    type: 'select' as const,
+    id: 'model',
+    name: 'Model',
+    category: 'model' as const,
+    currentValue: 'gemini-4-neon',
+    options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+  }
+
+  const agyDriver: HostedDriver = {
+    kind: 'hosted',
+    connect: (context) => {
+      const app = acpAgent({ name: 'agy-6243-test' })
+        .onRequest(acpMethods.agent.initialize, () => ({
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { resume: {}, close: {}, fork: {} },
+          },
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.28' },
+          authMethods: [],
+        }))
+        .onRequest(acpMethods.agent.session.new, () => {
+          const sid = `agy-s-${++nextSession}`
+          newCalls.push(sid)
+          return { sessionId: sid, configOptions: [modelConfigOption] }
+        })
+        .onRequest(acpMethods.agent.session.resume, () => ({
+          configOptions: [modelConfigOption],
+        }))
+        .onRequest(acpMethods.agent.session.close, () => ({}))
+        .onRequest(acpMethods.agent.session.fork, (ctx) => {
+          const params = ctx.params as { sessionId: string }
+          forkCalls.push(params.sessionId)
+          if (rejectSubagentFork) {
+            throw new AcpRequestError(
+              -32603,
+              `Failed to fork session ${params.sessionId}: forking is not supported for conversations that have invoked subagents`,
+            )
+          }
+          return { sessionId: `agy-fork-${++nextSession}`, configOptions: [modelConfigOption] }
+        })
+        .onRequest(acpMethods.agent.session.prompt, async (ctx) => {
+          const params = ctx.params as {
+            sessionId: string
+            prompt: Array<{ type: string; text?: string }>
+          }
+          const text =
+            params.prompt
+              .filter((b): b is { type: 'text'; text: string } => b.type === 'text' && !!b.text)
+              .at(-1)?.text ?? ''
+          if (text.includes('spawn-subagent')) {
+            await ctx.client.notify(acpMethods.client.session.update, {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'subagent_update',
+                sessionId: `agy-child-${nextSession}`,
+                title: 'Researcher',
+                description: 'Inspect code',
+                state: { kind: 'idle', stopReason: 'end_turn' },
+              },
+            })
+          }
+          const stepId = `step-${++nextStep}`
+          await ctx.client.notify(acpMethods.client.session.update, {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: stepId,
+              content: { type: 'text', text: `reply to ${text}` },
+            },
+          })
+          return { stopReason: 'end_turn' as const }
+        })
+
+      return DualAcpConnection.connect(inProcessTransport(app), {
+        ...context.hooks,
+        agentId: context.def.id,
+        name: context.def.name,
+        protocol: 1,
+        agyAppDataDir: async () => 'antigravity-cli',
+        agyStore: async () => [],
+      })
+    },
+  }
+
+  const host = await startTestHost({
+    fakeAs: ['antigravity'],
+    protocols: { antigravity: 'acp' },
+    programVersions: { antigravity: '1.5.28' },
+    drivers: { acp: agyDriver },
+    sessionTimings: { checkpointMs: 10 },
+  })
+  hosts.push(host)
+  const window = host.connect()
+  const { id } = await window.request('sessions.create', {
+    agentId: 'antigravity',
+    projectPath: host.project,
+  })
+  await window.open(id)
+  await window.untilStatus(id, 'ready')
+
+  const send = async (text: string) => {
+    await window.request('sessions.queue', { sessionId: id, content: [{ type: 'text', text }] })
+    await window.until(
+      () =>
+        window
+          .entries(id)
+          .some((e) => e.kind === 'agent' && e.markdown.includes(`reply to ${text}`)) &&
+        window.summary(id)?.status === 'ready',
+    )
+  }
+
+  // 1) Proactive guard: subagent invoked in turn 1 sets noForkRewind and blocks turn 2 rewind before truncating.
+  await send('first spawn-subagent')
+  await send('second')
+  await window.until(() => window.thread(id).session.noForkRewind === true)
+  const second = entryOf(window, id, 'second')
+  await expect(
+    window.request('sessions.rewind', { sessionId: id, entryId: second.id, draft: [] }),
+  ).rejects.toMatchObject({
+    code: 'restricted',
+    message: expect.stringContaining('subagent'),
+  })
+  expect(said(window.entries(id))).toEqual(['first spawn-subagent', 'second'])
+  expect(window.thread(id).session.rewound).toBeUndefined()
+  expect(forkCalls).toHaveLength(0)
+
+  // 2) Turn 1 still rewinds cleanly (resets to a fresh session without calling session/fork) and clears noForkRewind.
+  const first = entryOf(window, id, 'first spawn-subagent')
+  const newCountBefore = newCalls.length
+  await window.request('sessions.rewind', { sessionId: id, entryId: first.id, draft: [] })
+  await send('clean first')
+  expect(newCalls.length).toBe(newCountBefore + 1)
+  expect(forkCalls).toHaveLength(0)
+  await window.until(() => window.thread(id).session.noForkRewind === false)
+
+  // 3) Runtime fallback: if upstream still rejects session/fork with the subagent error (e.g. external subagent),
+  // restore the earlier turns, clear rewound, mark noForkRewind, and surface a clear localized explanation.
+  await send('clean second')
+  rejectSubagentFork = true
+  const cleanSecond = entryOf(window, id, 'clean second')
+  await window.request('sessions.rewind', { sessionId: id, entryId: cleanSecond.id, draft: [] })
+  await window.request('sessions.queue', {
+    sessionId: id,
+    content: [{ type: 'text', text: 'edited second' }],
+  })
+  await window.until(
+    () =>
+      window.thread(id).session.rewound === null &&
+      window.thread(id).session.noForkRewind === true &&
+      said(window.entries(id)).includes('clean second') &&
+      window.entries(id).some((e) => e.kind === 'notice' && e.severity === 'error'),
+  )
+  const errorNotice = window
+    .entries(id)
+    .findLast((e) => e.kind === 'notice' && e.severity === 'error')
+  expect(errorNotice?.kind === 'notice' && errorNotice.description).toContain('subagent')
+  expect(errorNotice?.kind === 'notice' && errorNotice.description).not.toContain(
+    'Failed to fork session',
+  )
+
+  // Session is no longer stuck in rewound state and can immediately continue sending.
+  rejectSubagentFork = false
+  await send('follow up works')
+  expect(said(window.entries(id))).toContain('follow up works')
 })

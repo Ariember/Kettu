@@ -10,6 +10,7 @@ import {
   isProviderAuthKind,
   isProviderProtocol,
   parseBalanceJsonPath,
+  sanitizePresetIconSvg,
   type ModelPrice,
   type ModelProvider,
   type ProviderBalanceSpec,
@@ -327,6 +328,22 @@ function readPreset(value: unknown): ProviderPreset | null {
     preset.zhName = value.zhName.trim()
   }
   if (isCatalogGroup(value.catalogGroup)) preset.catalogGroup = value.catalogGroup
+  const iconSvg = sanitizePresetIconSvg(value.iconSvg)
+  if (iconSvg) preset.iconSvg = iconSvg
+  if (
+    typeof value.badge === 'string' &&
+    value.badge.trim().length > 0 &&
+    value.badge.length <= 24
+  ) {
+    preset.badge = value.badge.trim()
+  }
+  if (
+    typeof value.zhBadge === 'string' &&
+    value.zhBadge.trim().length > 0 &&
+    value.zhBadge.length <= 24
+  ) {
+    preset.zhBadge = value.zhBadge.trim()
+  }
   if (
     typeof value.description === 'string' &&
     value.description.trim().length > 0 &&
@@ -340,6 +357,20 @@ function readPreset(value: unknown): ProviderPreset | null {
     value.zhDescription.length <= 256
   ) {
     preset.zhDescription = value.zhDescription.trim()
+  }
+  if (
+    typeof value.endpointHint === 'string' &&
+    value.endpointHint.trim().length > 0 &&
+    value.endpointHint.length <= 256
+  ) {
+    preset.endpointHint = value.endpointHint.trim()
+  }
+  if (
+    typeof value.zhEndpointHint === 'string' &&
+    value.zhEndpointHint.trim().length > 0 &&
+    value.zhEndpointHint.length <= 256
+  ) {
+    preset.zhEndpointHint = value.zhEndpointHint.trim()
   }
   if (
     typeof value.consoleName === 'string' &&

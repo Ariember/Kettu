@@ -1,14 +1,17 @@
 // 按智能体与按会话选用纯静态模型服务商的共享契约与兼容规则。
 // 仅直连上游（或用户自用的本地反代如 Magpie / CLIProxy），不包含内置本地网关概念。
 
-import { harnessOf } from './agents'
-import { carriedEffort } from './effort'
+import { canonicalClaudeModel, harnessOf } from './agents'
+import { carriedEffort, modelHasNoLevels } from './effort'
 import {
+  isLoopbackUrl,
   modelProtocols,
   PROVIDER_PROTOCOLS,
   providerProtocols,
+  splitGeminiEndpoint,
   type DiscoveredConfigProvider,
   type ModelProvider,
+  type ProviderAuthKind,
   type ProviderBalance,
   type ProviderBalanceSpec,
   type ProviderEndpoints,
@@ -124,7 +127,401 @@ export const HARNESS_SUPPORTED_PROTOCOLS: Partial<Record<HarnessId, readonly Pro
     pi: ['anthropic', 'chat', 'responses'],
     deepseek: ['chat', 'responses', 'anthropic'],
     gemini: ['gemini'],
+    goose: ['chat', 'responses', 'anthropic', 'gemini'],
+    'fast-agent': ['chat', 'responses', 'anthropic'],
+    codewhale: ['chat', 'responses', 'anthropic'],
+    deepagents: ['anthropic', 'responses'],
+    poolside: ['chat'],
+    dirac: ['chat'],
+    sigit: ['chat'],
+    glm: ['chat'],
+    kilo: ['anthropic', 'chat', 'responses'],
+    junie: ['chat', 'responses', 'anthropic', 'gemini'],
+    'mistral-vibe': ['chat', 'responses', 'anthropic'],
+    codebuddy: ['chat', 'responses'],
+    minion: ['chat'],
+    omp: ['anthropic', 'chat', 'responses', 'gemini'],
+    vtcode: ['chat', 'responses', 'anthropic', 'gemini'],
+    qoder: ['chat', 'responses', 'anthropic', 'gemini'],
+    'qoder-cn': ['chat', 'responses', 'anthropic', 'gemini'],
+    'crow-cli': ['chat'],
+    dimcode: ['chat', 'responses', 'anthropic', 'gemini'],
+    kimchi: ['chat', 'responses', 'anthropic', 'gemini'],
+    muse: ['responses'],
+    trae: ['chat', 'responses', 'anthropic', 'gemini'],
+    // It has no Gemini endpoint of its own; a Gemini provider reaches it through the bridge.
+    zcode: ['chat', 'responses', 'anthropic'],
+    // The SDK has a provider for each protocol; its ACP fallback cannot take a model API.
+    cline: ['chat', 'responses', 'anthropic', 'gemini'],
+    // Its gateway settings take a Gemini or an OpenAI chat endpoint; others go through the bridge.
+    antigravity: ['gemini', 'chat'],
+    copilot: ['chat', 'responses', 'anthropic'],
+    qwen: ['chat', 'responses', 'anthropic', 'gemini'],
+    // Its Responses wire is reached only on the vendor's own endpoints, and a Gemini key goes in
+    // the address instead of a header.
+    stakpak: ['anthropic', 'chat'],
+    grok: ['chat', 'responses', 'anthropic'],
+    minimax: ['anthropic', 'chat', 'responses', 'gemini'],
+    kimi: ['anthropic', 'chat', 'responses', 'gemini'],
+    droid: ['anthropic', 'responses', 'chat'],
+    // Its Anthropic transport needs a package that Hermes installs on first use, which a session on
+    // a model API never may; an Anthropic or Gemini provider goes through the bridge.
+    hermes: ['chat', 'responses'],
   }
+
+/** What a harness can send on one protocol on its own, from its own settings. */
+export interface HarnessProtocolLimits {
+  /** The auth schemes it sends; a Gemini endpoint always takes `x-goog-api-key`. */
+  auth: readonly ProviderAuthKind[]
+  /** Whether a provider's custom headers can be added to its requests, or which sets can be. */
+  headers: boolean | ((headers: Readonly<Record<string, string>>) => boolean)
+  /** Whether it can be pointed at the endpoint; any when absent. */
+  endpoint?: (url: string) => boolean
+}
+
+const BEARER: readonly ProviderAuthKind[] = ['bearer', 'none']
+const X_API_KEY: readonly ProviderAuthKind[] = ['x-api-key', 'none']
+const ANY_AUTH: readonly ProviderAuthKind[] = ['bearer', 'x-api-key', 'none']
+
+/** Goose reads its headers from one `Name=Value,Name=Value` variable, so a comma ends a header. */
+function noCommas(headers: Readonly<Record<string, string>>): boolean {
+  return Object.entries(headers).every(
+    ([name, value]) => !name.includes(',') && !value.includes(','),
+  )
+}
+
+/**
+ * CodeBuddy and Muse Code take their headers from one variable with a header on each line, and
+ * set the authorization ones themselves.
+ */
+function lineHeaders(headers: Readonly<Record<string, string>>): boolean {
+  return Object.entries(headers).every(
+    ([name, value]) =>
+      /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(name) &&
+      !['authorization', 'x-request-id'].includes(name.toLowerCase()) &&
+      !/[\r\n]/.test(value),
+  )
+}
+
+/** OMP replaces a header's value that names a variable of its environment with that variable's value. */
+function noEnvNames(headers: Readonly<Record<string, string>>): boolean {
+  return Object.values(headers).every((value) => !/^[A-Z_][A-Z0-9_]*$/.test(value))
+}
+
+/** Junie expands `${NAME}` in a header's value, so a value that holds one cannot be sent as it is. */
+function noReferences(headers: Readonly<Record<string, string>>): boolean {
+  return Object.values(headers).every((value) => !value.includes('${'))
+}
+
+/**
+ * Kimchi runs a header value that starts with `!` as a command, and replaces one that is the name
+ * of a variable, written with a `$`, by what the variable holds.
+ */
+function noKimchiExpansion(headers: Readonly<Record<string, string>>): boolean {
+  return Object.values(headers).every(
+    (value) => !value.startsWith('!') && !/^\$[A-Za-z_]/.test(value),
+  )
+}
+
+/** Whether Antigravity's gateway takes an endpoint at this address: `https`, or `http` on this computer. */
+export function agyTakesGateway(url: string): boolean {
+  try {
+    const { protocol } = new URL(url)
+    return protocol === 'https:' || (protocol === 'http:' && isLoopbackUrl(url))
+  } catch {
+    return false
+  }
+}
+
+/** Copilot takes its headers from one variable with a header on each line, and sets the authorization itself. */
+function copilotHeaders(headers: Readonly<Record<string, string>>): boolean {
+  return (
+    lineHeaders(headers) && Object.keys(headers).every((name) => name.toLowerCase() !== 'x-api-key')
+  )
+}
+
+/** Qwen Code expands `$NAME` and `${NAME}` in a header's value from its environment. */
+function noDollar(headers: Readonly<Record<string, string>>): boolean {
+  return Object.values(headers).every((value) => !value.includes('$'))
+}
+
+/** Whether an endpoint URL carries no query string, for harnesses whose URL joining drops or mangles one. */
+function noQuery(url: string): boolean {
+  try {
+    return new URL(url.trim()).search === ''
+  } catch {
+    return true
+  }
+}
+
+/**
+ * Goose carries OpenAI query parameters on `OPENAI_BASE_PATH` (resolved via `Url::join`), except
+ * when the query string ends with `/` (which Goose's path normalization trims) or a Chat query
+ * contains `/responses` (which Goose classifies as the Responses wire).
+ */
+function gooseOpenAiEndpoint(url: string, protocol: 'chat' | 'responses'): boolean {
+  try {
+    const { search } = new URL(url.trim())
+    if (!search) return true
+    if (search.endsWith('/')) return false
+    if (protocol === 'chat' && search.toLowerCase().includes('/responses')) return false
+    return true
+  } catch {
+    return true
+  }
+}
+
+/**
+ * Harnesses whose own settings cannot express every provider on every protocol. A provider the
+ * harness cannot carry exactly, with another auth scheme or custom headers, is reached through
+ * Kettu's protocol bridge instead, which sends them upstream and gives the harness only a
+ * session token. A harness or protocol left out here sends everything a provider has.
+ */
+export const HARNESS_PROTOCOL_LIMITS: Partial<
+  Record<HarnessId, Partial<Record<ProviderProtocol, HarnessProtocolLimits>>>
+> = {
+  goose: {
+    chat: {
+      auth: BEARER,
+      headers: noCommas,
+      endpoint: (url) => gooseOpenAiEndpoint(url, 'chat'),
+    },
+    responses: {
+      auth: BEARER,
+      headers: noCommas,
+      endpoint: (url) => gooseOpenAiEndpoint(url, 'responses'),
+    },
+    anthropic: { auth: X_API_KEY, headers: false, endpoint: noQuery },
+    // Goose's Google provider adds `v1beta` to the host itself (via `Url::join`, which drops queries).
+    gemini: {
+      auth: ['bearer', 'x-api-key', 'none'],
+      headers: false,
+      endpoint: (url) =>
+        noQuery(url) && splitGeminiEndpoint(url).version.toLowerCase() === 'v1beta',
+    },
+  },
+  'fast-agent': {
+    chat: { auth: BEARER, headers: true },
+    responses: { auth: BEARER, headers: true },
+    anthropic: { auth: X_API_KEY, headers: true },
+  },
+  codewhale: {
+    chat: { auth: BEARER, headers: true },
+    responses: { auth: BEARER, headers: true },
+    anthropic: { auth: X_API_KEY, headers: true },
+  },
+  deepagents: {
+    anthropic: { auth: BEARER, headers: false },
+    responses: { auth: BEARER, headers: false },
+  },
+  junie: {
+    chat: { auth: ANY_AUTH, headers: noReferences },
+    responses: { auth: ANY_AUTH, headers: noReferences },
+    anthropic: { auth: ANY_AUTH, headers: noReferences },
+    gemini: { auth: ANY_AUTH, headers: noReferences },
+  },
+  // Its Anthropic adapter sends only `x-api-key`; the OpenAI ones take either scheme.
+  'mistral-vibe': {
+    chat: { auth: ANY_AUTH, headers: true },
+    responses: { auth: ANY_AUTH, headers: true },
+    anthropic: { auth: X_API_KEY, headers: true },
+  },
+  // It sends its key as a bearer token, and a header the launch adds as well.
+  omp: {
+    chat: { auth: ANY_AUTH, headers: noEnvNames },
+    responses: { auth: ANY_AUTH, headers: noEnvNames },
+    anthropic: { auth: ANY_AUTH, headers: noEnvNames },
+    gemini: { auth: ANY_AUTH, headers: noEnvNames },
+  },
+  // It sends its key as both `Authorization: Bearer` and `x-api-key`.
+  codebuddy: {
+    chat: { auth: ANY_AUTH, headers: lineHeaders },
+    responses: { auth: ANY_AUTH, headers: lineHeaders },
+  },
+  // VT Code has no setting for headers, and each of its providers sends its own auth scheme.
+  vtcode: {
+    chat: { auth: BEARER, headers: false },
+    responses: { auth: BEARER, headers: false },
+    anthropic: { auth: X_API_KEY, headers: false },
+    gemini: { auth: ANY_AUTH, headers: false },
+  },
+  // Qoder's provider settings have a key and an auth scheme, and no headers.
+  qoder: {
+    chat: { auth: ANY_AUTH, headers: false },
+    responses: { auth: ANY_AUTH, headers: false },
+    anthropic: { auth: ANY_AUTH, headers: false },
+    gemini: { auth: ANY_AUTH, headers: false },
+  },
+  'qoder-cn': {
+    chat: { auth: ANY_AUTH, headers: false },
+    responses: { auth: ANY_AUTH, headers: false },
+    anthropic: { auth: ANY_AUTH, headers: false },
+    gemini: { auth: ANY_AUTH, headers: false },
+  },
+  // DimCode sends a bearer key on the OpenAI protocols, or the header its credential names.
+  dimcode: {
+    chat: { auth: ANY_AUTH, headers: true },
+    responses: { auth: ANY_AUTH, headers: true },
+    anthropic: { auth: X_API_KEY, headers: true },
+    // It adds `v1beta` to the host itself.
+    gemini: {
+      auth: ANY_AUTH,
+      headers: true,
+      endpoint: (url) =>
+        noQuery(url) && splitGeminiEndpoint(url).version.toLowerCase() === 'v1beta',
+    },
+  },
+  // It sends a bearer key on the OpenAI protocols and its own header on the others, and the other
+  // scheme as well when a provider needs it.
+  kimchi: {
+    chat: { auth: ANY_AUTH, headers: noKimchiExpansion },
+    responses: { auth: ANY_AUTH, headers: noKimchiExpansion },
+    anthropic: { auth: ANY_AUTH, headers: noKimchiExpansion },
+    gemini: { auth: ANY_AUTH, headers: noKimchiExpansion },
+  },
+  // Muse Code speaks Responses only, with a bearer key.
+  muse: { responses: { auth: BEARER, headers: lineHeaders } },
+  // Each of TRAE's model blocks sends its protocol's own auth scheme, and has no setting for
+  // headers that keeps their values out of the arguments.
+  trae: {
+    chat: { auth: BEARER, headers: false },
+    responses: { auth: BEARER, headers: false },
+    anthropic: { auth: X_API_KEY, headers: false },
+    gemini: { auth: ANY_AUTH, headers: false },
+  },
+  // crow-cli's OpenAI client sends a bearer key and has no setting for headers.
+  'crow-cli': { chat: { auth: BEARER, headers: false } },
+  // Minion's OpenAI client has no setting for headers.
+  minion: { chat: { auth: BEARER, headers: false } },
+  // Copilot sends a bearer key or the header a provider names on the OpenAI protocols, and
+  // `x-api-key` or a bearer token on Anthropic's.
+  copilot: {
+    chat: { auth: ANY_AUTH, headers: copilotHeaders },
+    responses: { auth: ANY_AUTH, headers: copilotHeaders },
+    anthropic: { auth: ANY_AUTH, headers: copilotHeaders },
+  },
+  // Qwen Code sends a bearer key, with the header a provider names added to it.
+  qwen: {
+    chat: { auth: ANY_AUTH, headers: noDollar },
+    responses: { auth: ANY_AUTH, headers: noDollar },
+    anthropic: { auth: ANY_AUTH, headers: noDollar },
+    gemini: {
+      auth: ANY_AUTH,
+      headers: noDollar,
+      // It joins the version to the host itself.
+      endpoint: (url) =>
+        noQuery(url) && splitGeminiEndpoint(url).version.toLowerCase() === 'v1beta',
+    },
+  },
+  // Grok sends a bearer key, and the header a provider names as well, on every backend.
+  grok: {
+    chat: { auth: ANY_AUTH, headers: true },
+    responses: { auth: ANY_AUTH, headers: true },
+    anthropic: { auth: ANY_AUTH, headers: true },
+  },
+  // MiniMax Code sends a bearer key on the OpenAI protocols and its own header on the others.
+  minimax: {
+    chat: { auth: BEARER, headers: true },
+    responses: { auth: BEARER, headers: true },
+    anthropic: { auth: X_API_KEY, headers: true },
+    gemini: { auth: ANY_AUTH, headers: true },
+  },
+  // Kimi Code takes its headers from one variable with a header on each line, never the
+  // authorization, and adds the version of a Gemini endpoint itself.
+  kimi: {
+    chat: { auth: BEARER, headers: lineHeaders },
+    responses: { auth: BEARER, headers: lineHeaders },
+    anthropic: { auth: X_API_KEY, headers: lineHeaders },
+    gemini: {
+      auth: ANY_AUTH,
+      headers: lineHeaders,
+      endpoint: (url) =>
+        noQuery(url) && splitGeminiEndpoint(url).version.toLowerCase() === 'v1beta',
+    },
+  },
+  // Factory Droid sends a bearer key on the OpenAI protocols and its own header, or a bearer token,
+  // on Anthropic's, and expands `${NAME}` in a header's value.
+  droid: {
+    chat: { auth: BEARER, headers: noReferences },
+    responses: { auth: BEARER, headers: noReferences },
+    anthropic: { auth: ANY_AUTH, headers: noReferences },
+  },
+  // Hermes sends a bearer key, adds the headers a provider names, and expands `${NAME}` in every
+  // value of its config.
+  hermes: {
+    chat: { auth: BEARER, headers: noReferences },
+    responses: { auth: BEARER, headers: noReferences },
+  },
+  // Stakpak's providers send their own scheme and have no setting for headers.
+  stakpak: {
+    anthropic: { auth: X_API_KEY, headers: false },
+    chat: { auth: BEARER, headers: false },
+  },
+  poolside: { chat: { auth: BEARER, headers: false } },
+  dirac: { chat: { auth: BEARER, headers: false } },
+  sigit: { chat: { auth: BEARER, headers: false } },
+  // Its gateway sends a bearer key or any header, and adds the API version to the address itself.
+  antigravity: {
+    gemini: {
+      auth: ANY_AUTH,
+      headers: true,
+      endpoint: (url) =>
+        noQuery(url) && agyTakesGateway(url) && splitGeminiEndpoint(url).version === 'v1beta',
+    },
+    // Its client adds `/v1/chat/completions`, so an address that does not end in `/v1` is not one.
+    chat: {
+      auth: ANY_AUTH,
+      headers: true,
+      endpoint: (url) => agyTakesGateway(url) && /\/v1$/.test(url.trim().replace(/\/+$/, '')),
+    },
+  },
+}
+
+/** Harnesses that reach every provider through the protocol bridge, never directly. */
+export const BRIDGED_HARNESSES: ReadonlySet<HarnessId> = new Set<HarnessId>(['glm'])
+
+/**
+ * Stakpak picks the provider of a request from the model's name, byte for byte and in this order,
+ * and any name that matches none of them goes to its own service, so a provider's model is only
+ * reachable on the protocol its name selects.
+ */
+function stakpakWire(modelId: string): ProviderProtocol | null {
+  if (modelId.startsWith('anthropic/') || modelId.includes('claude')) return 'anthropic'
+  if (modelId.startsWith('openai/') || modelId.includes('gpt')) return 'chat'
+  return null
+}
+
+/**
+ * Harnesses that run a model on the protocol its name selects, not the one a provider offers:
+ * they hold only the models that name can reach on the protocol. A model outside them is not
+ * offered, and is reached on the one protocol its name selects, through the bridge when the
+ * provider does not speak it.
+ */
+const HARNESS_MODEL_WIRES: Partial<
+  Record<HarnessId, (modelId: string) => ProviderProtocol | null>
+> = { stakpak: stakpakWire }
+
+/**
+ * The protocols `harnessId` takes `modelId` on: all of its own, or, for a harness that routes a
+ * model by its name, the one that name selects (none when it selects none it speaks).
+ */
+export function protocolsForModel(
+  harnessId: HarnessId,
+  modelId?: string | null,
+): readonly ProviderProtocol[] {
+  const supported = supportedProtocolsForHarness(harnessId)
+  const wire = HARNESS_MODEL_WIRES[harnessId]
+  if (!wire || !modelId) return supported
+  const selected = wire(modelId)
+  return selected && supported.includes(selected) ? [selected] : []
+}
+
+/** Harnesses that never convert protocols: a provider must offer one of their own. */
+const DIRECT_ONLY_HARNESSES: ReadonlySet<HarnessId> = new Set<HarnessId>([
+  'opencode',
+  'pi',
+  'deepseek',
+])
 
 export function supportedProtocolsForHarness(harnessId: HarnessId): readonly ProviderProtocol[] {
   return HARNESS_SUPPORTED_PROTOCOLS[harnessId] ?? []
@@ -186,31 +583,6 @@ export const PROTOCOL_CONVERSION_PREFERENCE: Record<ProviderProtocol, readonly P
     chat: ['anthropic', 'responses', 'gemini'],
   }
 
-/** Upstream conversion preference for harnesses that only speak one native protocol. */
-export const CONVERSION_UPSTREAM_PREFERENCE: Partial<
-  Record<
-    HarnessId,
-    {
-      agentProtocol: ProviderProtocol
-      upstreams: readonly ProviderProtocol[]
-    }
-  >
-> = {
-  'claude-code': {
-    agentProtocol: 'anthropic',
-    upstreams: PROTOCOL_CONVERSION_PREFERENCE.anthropic,
-  },
-  // Gemini first: its native endpoint keeps thought signatures on tool calls.
-  codex: {
-    agentProtocol: 'responses',
-    upstreams: PROTOCOL_CONVERSION_PREFERENCE.responses,
-  },
-  gemini: {
-    agentProtocol: 'gemini',
-    upstreams: PROTOCOL_CONVERSION_PREFERENCE.gemini,
-  },
-}
-
 /**
  * When `protocol` did not probe `ok` directly, picks the preferred `ok` upstream protocol that
  * Kettu's local protocol bridge will convert through, carrying that upstream's measured latency.
@@ -265,6 +637,18 @@ export function isProviderConversionEnabled(
 export type ProviderRouteUnavailableReason =
   'unsupported-agent' | 'no-endpoints' | 'conversion-disabled' | 'no-compatible-protocol'
 
+/** What a route is resolved for beside the harness: a model, whose protocols and name may narrow it. */
+export type RouteModel = Pick<ProviderModel, 'protocols'> & Partial<Pick<ProviderModel, 'id'>>
+
+/** The model to resolve a route for: its entry, or only its name when the provider's list lacks it. */
+export function routeModelOf(
+  provider: Pick<ModelProvider, 'models'>,
+  modelId: string | null | undefined,
+): RouteModel | null {
+  if (!modelId) return null
+  return provider.models.find((model) => model.id === modelId) ?? { id: modelId }
+}
+
 export type ProviderRoute =
   | {
       kind: 'direct'
@@ -288,39 +672,81 @@ export type ProviderRoute =
       supportedProtocols: readonly ProviderProtocol[]
     }
 
+/** Whether `harnessId` sends `provider`'s auth scheme and headers unchanged on `protocol`. */
+function carriesProvider(
+  harnessId: HarnessId,
+  protocol: ProviderProtocol,
+  provider: Partial<Pick<ModelProvider, 'authKind' | 'headers'>> & Pick<ModelProvider, 'endpoints'>,
+): boolean {
+  const limits = HARNESS_PROTOCOL_LIMITS[harnessId]?.[protocol]
+  if (!limits) return true
+  const endpoint = provider.endpoints[protocol]
+  if (limits.endpoint && endpoint && !limits.endpoint(endpoint)) return false
+  if (protocol !== 'gemini' && provider.authKind && !limits.auth.includes(provider.authKind)) {
+    return false
+  }
+  const headers = provider.headers ?? {}
+  if (Object.keys(headers).length === 0) return true
+  return typeof limits.headers === 'function' ? limits.headers(headers) : limits.headers
+}
+
+/**
+ * How a harness reaches a provider it cannot take directly: through the bridge on the first of
+ * its own protocols the provider also offers, which changes nothing in the request, else on its
+ * first protocol, with the upstream the bridge converts to taken in conversion order.
+ */
+function conversionPlan(
+  supported: readonly ProviderProtocol[],
+  available: readonly ProviderProtocol[],
+): { agentProtocol: ProviderProtocol; upstreamProtocol: ProviderProtocol } | null {
+  const shared = supported.find((proto) => available.includes(proto))
+  if (shared) return { agentProtocol: shared, upstreamProtocol: shared }
+  const agentProtocol = supported[0]
+  if (!agentProtocol) return null
+  const upstreamProtocol = PROTOCOL_CONVERSION_PREFERENCE[agentProtocol].find((proto) =>
+    available.includes(proto),
+  )
+  return upstreamProtocol ? { agentProtocol, upstreamProtocol } : null
+}
+
 /**
  * Resolves how an agent reaches a model provider:
- * - `direct` whenever the agent and provider share a native protocol (unchanged direct path);
- * - `convert` when protocols differ, the harness has a supported conversion path (Claude Code
- *   prefers Gemini, OpenAI Chat, then Responses; Codex prefers Gemini, OpenAI Chat, then
- *   Anthropic; Gemini CLI prefers OpenAI Chat, Anthropic, then Responses), and the binding has
- *   conversion enabled (default true);
+ * - `direct` whenever the agent and provider share a native protocol the agent sends the
+ *   provider's auth scheme and headers on (unchanged direct path);
+ * - `convert` through the local bridge when protocols differ, or when the agent cannot send the
+ *   provider's auth scheme or headers itself, or always for a bridged harness, and the binding
+ *   has conversion enabled (default true). Claude Code prefers Gemini, OpenAI Chat, then
+ *   Responses upstream; Codex Gemini, OpenAI Chat, then Anthropic; Gemini CLI OpenAI Chat,
+ *   Anthropic, then Responses;
  * - `unavailable` with a structured reason otherwise.
  */
 export function resolveProviderRoute(
   agent: AgentId | HarnessId,
-  provider: Pick<ModelProvider, 'endpoints'> & {
-    status?: Pick<ProviderStatus, 'protocols'> | null
-  },
+  provider: Pick<ModelProvider, 'endpoints'> &
+    Partial<Pick<ModelProvider, 'authKind' | 'headers'>> & {
+      status?: Pick<ProviderStatus, 'protocols'> | null
+    },
   binding?: Pick<AgentProviderBinding, 'convert'> | null,
-  model?: Pick<ProviderModel, 'protocols'> | null,
+  model?: RouteModel | null,
 ): ProviderRoute {
   const harnessId = harnessOf(agent)
-  const supported = supportedProtocolsForHarness(harnessId)
+  const supported = protocolsForModel(harnessId, model?.id)
   const available = usableProviderProtocols(provider, model)
 
   if (supported.length === 0) {
     return {
       kind: 'unavailable',
-      reason: 'unsupported-agent',
+      reason: supportsModelProviders(harnessId) ? 'no-compatible-protocol' : 'unsupported-agent',
       availableProtocols: available,
       supportedProtocols: supported,
     }
   }
 
-  for (const proto of supported) {
-    if (available.includes(proto)) {
-      return { kind: 'direct', protocol: proto }
+  if (!BRIDGED_HARNESSES.has(harnessId)) {
+    for (const proto of supported) {
+      if (available.includes(proto) && carriesProvider(harnessId, proto, provider)) {
+        return { kind: 'direct', protocol: proto }
+      }
     }
   }
 
@@ -333,25 +759,26 @@ export function resolveProviderRoute(
     }
   }
 
-  const conversion = CONVERSION_UPSTREAM_PREFERENCE[harnessId]
+  const conversion = DIRECT_ONLY_HARNESSES.has(harnessId)
+    ? null
+    : conversionPlan(supported, available)
   if (conversion) {
-    for (const upstreamProtocol of conversion.upstreams) {
-      if (!available.includes(upstreamProtocol)) continue
-      if (!isProviderConversionEnabled(binding)) {
-        return {
-          kind: 'unavailable',
-          reason: 'conversion-disabled',
-          agentProtocol: conversion.agentProtocol,
-          upstreamProtocol,
-          availableProtocols: available,
-          supportedProtocols: supported,
-        }
-      }
+    // A pass-through on one protocol converts nothing, so the binding's switch does not apply.
+    const converts = conversion.agentProtocol !== conversion.upstreamProtocol
+    if (converts && !isProviderConversionEnabled(binding)) {
       return {
-        kind: 'convert',
+        kind: 'unavailable',
+        reason: 'conversion-disabled',
         agentProtocol: conversion.agentProtocol,
-        upstreamProtocol,
+        upstreamProtocol: conversion.upstreamProtocol,
+        availableProtocols: available,
+        supportedProtocols: supported,
       }
+    }
+    return {
+      kind: 'convert',
+      agentProtocol: conversion.agentProtocol,
+      upstreamProtocol: conversion.upstreamProtocol,
     }
   }
 
@@ -572,6 +999,39 @@ const OPENCODE_EFFORT_LEVELS: readonly string[] = [
   'max',
 ]
 const OPENCODE_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'max']
+const DIRAC_EFFORT_LEVELS: readonly string[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
+const DIRAC_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
+const DEEPSEEK_EFFORT_LEVELS: readonly string[] = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
+const DEEPSEEK_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'max']
+const JUNIE_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh']
+const JUNIE_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
+const CODEBUDDY_EFFORT_LEVELS: readonly string[] = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
+const CODEBUDDY_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
+const QODER_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max']
+const QODER_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
+const DIMCODE_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
+const THREE_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
+const GROK_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh']
+const GROK_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
+const KIMCHI_EFFORT_LEVELS: readonly string[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']
+const KIMCHI_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high']
+const VIBE_EFFORT_LEVELS: readonly string[] = ['off', 'low', 'medium', 'high', 'max']
+const VIBE_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'max']
 
 function capitalizeEffort(level: string): string {
   return level.charAt(0).toUpperCase() + level.slice(1)
@@ -586,8 +1046,36 @@ export function providerEffortOptionId(harnessId: HarnessId): string | null {
       return 'effort'
     case 'pi':
       return 'thought_level'
+    case 'omp':
+      return 'thinking'
     case 'opencode':
+    case 'kilo':
       return 'effort'
+    case 'deepseek':
+      return 'effort'
+    case 'dirac':
+      return 'reasoning_effort'
+    case 'junie':
+      return 'effort'
+    case 'mistral-vibe':
+      return 'thinking'
+    case 'codebuddy':
+      return 'thought_level'
+    case 'qoder':
+    case 'qoder-cn':
+    case 'qwen':
+    case 'grok':
+      return 'reasoning_effort'
+    case 'minimax':
+      return 'thinkingEffort'
+    case 'kimi':
+      return 'thinking'
+    case 'droid':
+      return 'reasoning_effort'
+    case 'dimcode':
+      return 'thought_level'
+    case 'kimchi':
+      return 'reasoning_effort'
     default:
       return null
   }
@@ -631,7 +1119,8 @@ export function providerModelEffortLevels(
       }
       return [...CLAUDE_DEFAULT_EFFORT_LEVELS]
     }
-    case 'pi': {
+    case 'pi':
+    case 'omp': {
       if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
         const levels = normalize(model.reasoningLevels, PI_EFFORT_LEVELS, {
           none: 'off',
@@ -640,12 +1129,101 @@ export function providerModelEffortLevels(
       }
       return [...PI_DEFAULT_EFFORT_LEVELS]
     }
-    case 'opencode': {
+    case 'opencode':
+    case 'kilo': {
       if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
         const levels = normalize(model.reasoningLevels, OPENCODE_EFFORT_LEVELS)
         if (levels.length > 0) return levels
       }
       if (model?.reasoning === true) return [...OPENCODE_DEFAULT_EFFORT_LEVELS]
+      return []
+    }
+    case 'deepseek': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, DEEPSEEK_EFFORT_LEVELS, {
+          none: 'off',
+        })
+        // dsh-llm-pi-ai rejects reasoningEfforts dicts with no level beyond "off".
+        if (levels.some((level) => level !== 'off')) return levels
+        if (levels.length > 0) return []
+      }
+      if (model?.reasoning === true) return [...DEEPSEEK_DEFAULT_EFFORT_LEVELS]
+      return []
+    }
+    case 'dirac': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, DIRAC_EFFORT_LEVELS)
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...DIRAC_DEFAULT_EFFORT_LEVELS]
+      return []
+    }
+    case 'junie': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, JUNIE_EFFORT_LEVELS)
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...JUNIE_DEFAULT_EFFORT_LEVELS]
+      return []
+    }
+    case 'codebuddy': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, CODEBUDDY_EFFORT_LEVELS)
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...CODEBUDDY_DEFAULT_EFFORT_LEVELS]
+      return []
+    }
+    case 'qoder':
+    case 'qoder-cn':
+    case 'qwen': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, QODER_EFFORT_LEVELS)
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...QODER_DEFAULT_EFFORT_LEVELS]
+      return []
+    }
+    case 'kimchi': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, KIMCHI_EFFORT_LEVELS, { none: 'off' })
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...KIMCHI_DEFAULT_EFFORT_LEVELS]
+      return []
+    }
+    case 'dimcode': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, DIMCODE_EFFORT_LEVELS)
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...DIMCODE_EFFORT_LEVELS]
+      return []
+    }
+    case 'grok': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, GROK_EFFORT_LEVELS)
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...GROK_DEFAULT_EFFORT_LEVELS]
+      return []
+    }
+    case 'minimax':
+    case 'kimi':
+    case 'droid': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, THREE_EFFORT_LEVELS)
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...THREE_EFFORT_LEVELS]
+      return []
+    }
+    case 'mistral-vibe': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, VIBE_EFFORT_LEVELS, { none: 'off' })
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...VIBE_DEFAULT_EFFORT_LEVELS]
       return []
     }
     default:
@@ -687,6 +1265,31 @@ export function hasUsableEffortChoices(
   )
 }
 
+const CLAUDE_PROVIDER_DEFAULT_EFFORT: readonly [pattern: RegExp, level: string][] = [
+  [/(opus|sonnet|haiku)-5-5/, 'medium'],
+  [/fable-5-2/, 'medium'],
+  [/opus-4-7/, 'xhigh'],
+]
+
+function defaultProviderEffort(
+  harnessId: HarnessId,
+  model: Pick<ProviderModel, 'id'> | null | undefined,
+  levels: readonly string[],
+): string {
+  if (harnessId === 'claude-code') {
+    const normalized = model?.id ? canonicalClaudeModel(model.id).replace(/[\s.]+/g, '-') : ''
+    const documented =
+      (normalized
+        ? CLAUDE_PROVIDER_DEFAULT_EFFORT.find(([pattern]) => pattern.test(normalized))?.[1]
+        : undefined) ?? 'high'
+    const carried = carriedEffort(levels, documented)
+    if (carried) return carried
+  }
+  return levels.includes('medium')
+    ? 'medium'
+    : (levels.find((level) => !NON_TUNABLE_EFFORT_VALUES.has(level)) ?? levels[0]!)
+}
+
 /**
  * Builds a `thought_level` `ConfigOption` for a third-party provider model on `harnessId`,
  * carrying `currentValue` when supported (or lowering to the nearest supported tier).
@@ -701,7 +1304,7 @@ export function buildProviderEffortOption(
   const levels = providerModelEffortLevels(harnessId, model)
   if (levels.length === 0) return null
   const carried = currentValue ? carriedEffort(levels, currentValue) : null
-  const value = carried ?? (levels.includes('medium') ? 'medium' : levels[0]!)
+  const value = carried ?? defaultProviderEffort(harnessId, model, levels)
   return {
     id: optionId,
     name: harnessId === 'codex' ? 'Reasoning effort' : harnessId === 'pi' ? 'Thinking' : 'Effort',
@@ -749,7 +1352,7 @@ export function resolveProviderEffortOption({
       ? String(fallbackOption.value)
       : undefined
   const effectivePicked = pickedValue ?? fallbackValue
-  if (!modelMeta?.reasoningLevels?.length) {
+  if (harnessId !== 'deepseek' && !modelMeta?.reasoningLevels?.length) {
     const known = knownLevels?.[providerView.model]
     if (hasUsableEffortChoices(known)) {
       const levels = known.choices.map((c) => c.value)
@@ -834,6 +1437,229 @@ export function resolveBotPickedProviderEffort({
   const chosen = effortOpt.choices.find((c) => c.value === carried)
   if (!chosen || /^default$/i.test(chosen.value) || /^default\b/i.test(chosen.name)) return null
   return chosen.value
+}
+
+export interface ResolveSideChatEffortParams {
+  targetAgentId: AgentId | null
+  isOwnAgent: boolean
+  modelOverride: string | null
+  effortOverride?: string | null
+  sessionConfig: readonly ConfigOption[]
+  sessionProvider: SessionProviderView | null
+  targetCached:
+    | {
+        config?: readonly ConfigOption[]
+        levels?: Readonly<Record<string, ConfigOption>>
+        noLevels?: readonly string[]
+      }
+    | undefined
+  targetProviderConfig: AgentProvidersConfig | null | undefined
+  providers: readonly ProviderRouteCandidate[]
+  defaultProviderModelValue?: string | null
+}
+
+export interface ResolvedSideChatEffort {
+  /** Target `thought_level` option with `.value` reflecting the inherited or agent-default effort. */
+  option: SelectConfigOption | null
+  /** Whether `.value` is inherited/carried from the parent session's active effort. */
+  followsSession: boolean
+  /** Effective explicit effort override clamped to `option`, or null when following / unsupported. */
+  effectiveOverride: string | null
+}
+
+function isSelectOptionWithChoices(
+  option: ConfigOption | null | undefined,
+): option is SelectConfigOption {
+  return option?.type === 'select' && Array.isArray(option.choices) && option.choices.length > 0
+}
+
+function findSelectByCategory(
+  config: readonly ConfigOption[] | undefined,
+  category: 'model' | 'thought_level',
+): SelectConfigOption | undefined {
+  return config?.find(
+    (option): option is SelectConfigOption =>
+      option.category === category && isSelectOptionWithChoices(option),
+  )
+}
+
+function peerModelAlias(
+  modelOption: SelectConfigOption | undefined,
+  modelValue: string,
+): string | undefined {
+  if (!modelOption) return undefined
+  const choice = modelOption.choices.find((item) => item.value === modelValue)
+  return choice?.shownAs ?? modelOption.choices.find((item) => item.shownAs === modelValue)?.value
+}
+
+/**
+ * Clamps an explicit side-chat effort override to `option`'s choices: preserves exact matches,
+ * carries down to the nearest lower supported level when ranked, and clears unsupported overrides.
+ */
+export function carrySideChatEffortOverride(
+  option: SelectConfigOption | null | undefined,
+  wantedEffort: string | null | undefined,
+): string | null {
+  if (!wantedEffort || !option) return null
+  if (option.choices.some((choice) => choice.value === wantedEffort)) return wantedEffort
+  return carriedEffort(
+    option.choices.map((choice) => choice.value),
+    wantedEffort,
+  )
+}
+
+/**
+ * Resolves the side-chat `thought_level` select option, inherited effort value, and clamped
+ * explicit override in lockstep with the main composer and host execution path:
+ * - Custom Model API targets use `resolveProviderEffortOption` with the parent session's live
+ *   effort as fallback when answering on the session's own agent (never baking `effortOverride`
+ *   into the option's inherited `.value`).
+ * - Official models on the session's own agent carry the parent session's active effort onto the
+ *   target model's supported levels, matching host fork/hidden inheritance.
+ * - Cross-agent targets and models without parent effort use the target agent/model default.
+ */
+export function resolveSideChatEffort({
+  targetAgentId,
+  isOwnAgent,
+  modelOverride,
+  effortOverride = null,
+  sessionConfig,
+  sessionProvider,
+  targetCached,
+  targetProviderConfig,
+  providers,
+  defaultProviderModelValue = null,
+}: ResolveSideChatEffortParams): ResolvedSideChatEffort {
+  if (!targetAgentId) {
+    return { option: null, followsSession: false, effectiveOverride: null }
+  }
+  const targetHarness = harnessOf(targetAgentId)
+  const liveModelOpt = isOwnAgent ? findSelectByCategory(sessionConfig, 'model') : undefined
+  const liveEffortOpt = isOwnAgent
+    ? findSelectByCategory(sessionConfig, 'thought_level')
+    : undefined
+  const liveEffortVal =
+    typeof liveEffortOpt?.value === 'string' && liveEffortOpt.value.trim() !== ''
+      ? liveEffortOpt.value
+      : undefined
+
+  const explicitProvider = modelOverride ? decodeProviderModelChoice(modelOverride) : null
+  const providerTarget: SessionProviderView | null = explicitProvider
+    ? { providerId: explicitProvider.providerId, model: explicitProvider.modelId }
+    : modelOverride === null && isOwnAgent && sessionProvider
+      ? sessionProvider
+      : modelOverride === null &&
+          supportsModelProviders(targetHarness) &&
+          targetProviderConfig?.officialDisabled === true
+        ? (() => {
+            const decodedDefault = defaultProviderModelValue
+              ? decodeProviderModelChoice(defaultProviderModelValue)
+              : null
+            if (decodedDefault) {
+              return { providerId: decodedDefault.providerId, model: decodedDefault.modelId }
+            }
+            return resolveAgentDefaultProviderView({
+              harnessId: targetHarness,
+              providerConfig: targetProviderConfig,
+              providers,
+            })
+          })()
+        : null
+
+  if (providerTarget) {
+    const providerRecord = providers.find((provider) => provider.id === providerTarget.providerId)
+    const resolved = resolveProviderEffortOption({
+      harnessId: targetHarness,
+      providerView: providerTarget,
+      providerRecord,
+      knownLevels: targetCached?.levels,
+      fallbackOption: isOwnAgent ? liveEffortOpt : undefined,
+      pickedValue: undefined,
+    })
+    if (!resolved) {
+      return { option: null, followsSession: false, effectiveOverride: null }
+    }
+    const carriedSession =
+      isOwnAgent && liveEffortVal ? carrySideChatEffortOverride(resolved, liveEffortVal) : null
+    const option =
+      carriedSession !== null && carriedSession !== resolved.value
+        ? { ...resolved, value: carriedSession }
+        : resolved
+    return {
+      option,
+      followsSession: carriedSession !== null,
+      effectiveOverride: carrySideChatEffortOverride(option, effortOverride),
+    }
+  }
+
+  if (isOwnAgent && !sessionProvider) {
+    const liveActiveChoice =
+      liveModelOpt && typeof liveModelOpt.value === 'string'
+        ? liveModelOpt.choices.find((choice) => choice.value === liveModelOpt.value)
+        : undefined
+    const matchesLiveModel =
+      modelOverride === null ||
+      (liveModelOpt !== undefined &&
+        (modelOverride === liveModelOpt.value ||
+          modelOverride === liveActiveChoice?.shownAs ||
+          (liveActiveChoice?.modelId !== undefined && modelOverride === liveActiveChoice.modelId)))
+    if (matchesLiveModel) {
+      if (liveEffortOpt) {
+        return {
+          option: liveEffortOpt,
+          followsSession: true,
+          effectiveOverride: carrySideChatEffortOverride(liveEffortOpt, effortOverride),
+        }
+      }
+      if (liveModelOpt) {
+        return { option: null, followsSession: false, effectiveOverride: null }
+      }
+    }
+  }
+
+  const cachedModelOpt = findSelectByCategory(targetCached?.config, 'model')
+  const lookupModelOpt = liveModelOpt ?? cachedModelOpt
+  const effectiveOfficialModel =
+    modelOverride ?? (typeof cachedModelOpt?.value === 'string' ? cachedModelOpt.value : null)
+  const peer = effectiveOfficialModel
+    ? peerModelAlias(lookupModelOpt, effectiveOfficialModel)
+    : undefined
+
+  if (
+    modelHasNoLevels(targetCached?.noLevels, effectiveOfficialModel) ||
+    (peer !== undefined && modelHasNoLevels(targetCached?.noLevels, peer))
+  ) {
+    return { option: null, followsSession: false, effectiveOverride: null }
+  }
+
+  const perModel =
+    (effectiveOfficialModel ? targetCached?.levels?.[effectiveOfficialModel] : undefined) ??
+    (peer ? targetCached?.levels?.[peer] : undefined)
+  const baseOption =
+    (isSelectOptionWithChoices(perModel) ? perModel : undefined) ??
+    findSelectByCategory(targetCached?.config, 'thought_level') ??
+    (isOwnAgent ? liveEffortOpt : undefined)
+
+  if (!baseOption) {
+    const optionsKnown = liveModelOpt !== undefined || targetCached !== undefined
+    return {
+      option: null,
+      followsSession: false,
+      effectiveOverride: optionsKnown ? null : (effortOverride ?? null),
+    }
+  }
+
+  const carriedSession =
+    isOwnAgent && liveEffortVal ? carrySideChatEffortOverride(baseOption, liveEffortVal) : null
+  const option =
+    carriedSession !== null && carriedSession !== baseOption.value
+      ? { ...baseOption, value: carriedSession }
+      : baseOption
+  return {
+    option,
+    followsSession: carriedSession !== null,
+    effectiveOverride: carrySideChatEffortOverride(option, effortOverride),
+  }
 }
 
 type ProviderRouteCandidate = Pick<ModelProvider, 'id' | 'endpoints' | 'models'> & {

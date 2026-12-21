@@ -15,6 +15,7 @@ import {
   type BranchGraphPage,
   type BranchList,
   type ChangedFile,
+  type ChangeTarget,
   type CommitDetails,
   type FileDiff,
   type GitLabRepository,
@@ -85,6 +86,7 @@ import { nextPollDelayMs } from './github'
 import { createKnownGitlabHostsReader, viewCurrentMergeRequest } from './glab'
 import type { GlabFailureReason } from './gitlab'
 import {
+  assertRenameOldPathsSafe,
   commitFiles,
   createdPullRequest,
   createPullRequest,
@@ -93,6 +95,7 @@ import {
   publishRepository,
   pull,
   push,
+  resolveChangeTargets,
   switchBranch,
 } from './operations'
 import { assertPullRequestTarget } from './pull-request-target'
@@ -100,12 +103,13 @@ import { readUnpushedTags } from './push-tags'
 import { readStashes, stashApply, stashDrop, stashPop, stashPush } from './stash'
 import { createReferenceWatcher, REFERENCE_REFRESH_MS } from './references'
 import { checkStarred, starRepository } from './star'
-import { createRepositorySummaries } from './repositories'
+import { createRepositorySummaries, type RepositorySummaryGitPart } from './repositories'
 import {
   createRepoCache,
   emptyStatus,
   readCachedConfig,
   readStatus,
+  type InferredUpstream,
   type RepoCache,
 } from './status'
 import { createGitDirWatchPool, type GitDirChange, type GitDirWatch, type WatchFn } from './watch'
@@ -141,8 +145,50 @@ const BACKGROUND_FETCH_INTERVAL_MS = 5 * 60_000
 const AUTOFIX_POLL_MIN_MS = 10_000
 const AUTOFIX_POLL_MAX_MS = 20_000
 const AUTOFIX_MAX_FAILED_LOG_RUNS = 5
-/** watcher 活跃且双纪元未变时，status/changes 的短时新鲜度复用窗口（毫秒）。 */
+/** Baseline freshness reuse window for fast repos when watcher is alive and epochs match. */
 const STATUS_FRESH_MS = 800
+const STATUS_FRESH_MEDIUM_MS = 5_000
+const STATUS_FRESH_SLOW_MS = 15_000
+const STATUS_FRESH_VERY_SLOW_MS = 30_000
+const STATUS_FAST_THRESHOLD_MS = 200
+const STATUS_SLOW_THRESHOLD_MS = 1_000
+const STATUS_VERY_SLOW_THRESHOLD_MS = 3_000
+const EDIT_DEBOUNCE_MEDIUM_MS = 4_000
+const EDIT_DEBOUNCE_SLOW_MS = 8_000
+const EDIT_DEBOUNCE_VERY_SLOW_MS = 15_000
+const WATCHER_COOLDOWN_MEDIUM_MS = 2_000
+const WATCHER_COOLDOWN_SLOW_MS = 5_000
+const WATCHER_COOLDOWN_VERY_SLOW_MS = 10_000
+
+/** Adaptive freshness reuse window for live status/changes based on observed `git status` duration. */
+export function statusFreshMs(lastStatusDurationMs: number): number {
+  if (lastStatusDurationMs >= STATUS_VERY_SLOW_THRESHOLD_MS) return STATUS_FRESH_VERY_SLOW_MS
+  if (lastStatusDurationMs >= STATUS_SLOW_THRESHOLD_MS) return STATUS_FRESH_SLOW_MS
+  if (lastStatusDurationMs >= STATUS_FAST_THRESHOLD_MS) return STATUS_FRESH_MEDIUM_MS
+  return STATUS_FRESH_MS
+}
+
+/** Adaptive mid-turn edit-tool refresh debounce scaled by observed `git status` duration. */
+export function editRefreshDelayMs(baseMs: number, lastStatusDurationMs: number): number {
+  if (lastStatusDurationMs >= STATUS_VERY_SLOW_THRESHOLD_MS) {
+    return Math.max(baseMs, EDIT_DEBOUNCE_VERY_SLOW_MS)
+  }
+  if (lastStatusDurationMs >= STATUS_SLOW_THRESHOLD_MS) {
+    return Math.max(baseMs, EDIT_DEBOUNCE_SLOW_MS)
+  }
+  if (lastStatusDurationMs >= STATUS_FAST_THRESHOLD_MS) {
+    return Math.max(baseMs, EDIT_DEBOUNCE_MEDIUM_MS)
+  }
+  return baseMs
+}
+
+/** Minimum cooldown gap between watcher-triggered refreshes on slow repositories. */
+export function watcherCooldownMs(lastStatusDurationMs: number): number {
+  if (lastStatusDurationMs >= STATUS_VERY_SLOW_THRESHOLD_MS) return WATCHER_COOLDOWN_VERY_SLOW_MS
+  if (lastStatusDurationMs >= STATUS_SLOW_THRESHOLD_MS) return WATCHER_COOLDOWN_SLOW_MS
+  if (lastStatusDurationMs >= STATUS_FAST_THRESHOLD_MS) return WATCHER_COOLDOWN_MEDIUM_MS
+  return 0
+}
 /** 不可变提交详情与历史文件 diff 的有界 LRU 缓存上限。 */
 const COMMIT_CACHE_SIZE = 64
 const FILE_DIFF_CACHE_SIZE = 64
@@ -189,6 +235,8 @@ interface ProjectState {
   mergedInto: ProjectState | null
   cache: RepoCache
   status: GitStatus | null
+  /** Set when `status.upstream` was inferred from `refs/remotes/<remote>/<branch>` without tracking config. */
+  inferredUpstream: InferredUpstream | null
   /** Tells apart edits that leave `status` the same; see `readStatus`. */
   fingerprint: string
   seq: number
@@ -200,6 +248,12 @@ interface ProjectState {
   statusAt: number
   statusRefsEpoch: number
   statusWorktreeEpoch: number
+  /** Observed wall-clock duration of the last `git status` run for adaptive throttling. */
+  lastStatusDurationMs: number
+  /** Timestamp when the last refresh finished, used for slow-repo watcher cooldowns. */
+  lastRefreshEndedAt: number
+  /** Currently executing refresh promise, awaited by repository summaries to avoid duplicate scans. */
+  refreshPromise: Promise<Snapshot> | null
   refresher: Coalescer<Snapshot>
   retainers: Set<string>
   watcher: GitDirWatch | null
@@ -249,6 +303,10 @@ interface ProjectState {
   pollFailures: number
   /** 纯文件编辑工具触发的延迟刷新计时器。 */
   editRefreshTimer: ReturnType<typeof setTimeout> | null
+  /** Cooldown timer deferring watcher-triggered refreshes on slow repositories. */
+  watcherCooldownTimer: ReturnType<typeof setTimeout> | null
+  /** True when a watcher change arrived while a slow refresh was already in flight. */
+  watcherRefreshPending: boolean
   /** 无人 retain 后的空闲驱逐计时器。 */
   evictTimer: ReturnType<typeof setTimeout> | null
   logged: Map<string, string>
@@ -317,6 +375,21 @@ function hasObservedRefsChange(previous: GitStatus | null, next: GitStatus): boo
   )
 }
 
+function summaryPartFromStatus(status: GitStatus, changedCount: number): RepositorySummaryGitPart {
+  const unborn = status.head.oid === null
+  const branch = unborn ? null : status.head.branch
+  return {
+    branch,
+    upstream: status.upstream ? status.upstream.name : null,
+    ahead: status.upstream ? status.upstream.ahead : 0,
+    behind: status.upstream ? status.upstream.behind : 0,
+    changed: changedCount,
+    github: status.remote?.github ?? null,
+    gitlab: status.remote?.gitlab ?? null,
+    ...(unborn ? { unborn: true as const } : {}),
+  }
+}
+
 const messageOf = logText
 
 type KnownPullRequest = { state: PullRequestState; failing: boolean }
@@ -332,7 +405,9 @@ export function createGitService(
   let env = deps.env
   const now = options.now ?? Date.now
   const editDebounceMs = options.editDebounceMs ?? EDIT_TOOL_REFRESH_DEBOUNCE_MS
-  const runner = options.exec ? { exec: options.exec, killAll() {} } : createExec(() => env)
+  const runner = options.exec
+    ? { exec: options.exec, killAll: () => Promise.resolve() }
+    : createExec(() => env)
   const exec = runner.exec
   const log = deps.log
   const reportListenerError = (error: unknown): void =>
@@ -356,6 +431,19 @@ export function createGitService(
     now,
     (root) => projectKey(root),
     getGitlabOptions,
+    {
+      awaitLiveRefresh: async (root) => {
+        let key: string
+        try {
+          key = projectKey(root)
+        } catch {
+          return
+        }
+        const found = projects.get(key) ?? repoStates.get(key)
+        const active = found ? resolveState(found) : undefined
+        if (active?.refreshPromise) await active.refreshPromise.catch(() => {})
+      },
+    },
   )
   const pending = new Set<Promise<unknown>>()
   const pullRequestCache = new Map<string, { at: number; value: PullRequest }>()
@@ -631,6 +719,7 @@ export function createGitService(
       mergedInto: null,
       cache: createRepoCache(),
       status: null,
+      inferredUpstream: null,
       fingerprint: '',
       seq: 0,
       refsEpoch: 0,
@@ -638,6 +727,9 @@ export function createGitService(
       statusAt: 0,
       statusRefsEpoch: -1,
       statusWorktreeEpoch: -1,
+      lastStatusDurationMs: 0,
+      lastRefreshEndedAt: 0,
+      refreshPromise: null,
       refresher: createCoalescer(() => track(runRefresh(created))),
       retainers: new Set(),
       watcher: null,
@@ -670,6 +762,8 @@ export function createGitService(
       pollTimer: null,
       pollFailures: 0,
       editRefreshTimer: null,
+      watcherCooldownTimer: null,
+      watcherRefreshPending: false,
       evictTimer: null,
       logged: new Map(),
     }
@@ -846,6 +940,10 @@ export function createGitService(
       active.calls.clear()
     }
     for (const url of active.reportedPullRequests) canonical.reportedPullRequests.add(url)
+    canonical.lastStatusDurationMs = Math.max(
+      canonical.lastStatusDurationMs,
+      active.lastStatusDurationMs,
+    )
     return { target: canonical, addedAliases }
   }
 
@@ -964,7 +1062,7 @@ export function createGitService(
       state.watcher?.alive === true &&
       state.statusRefsEpoch === state.refsEpoch &&
       state.statusWorktreeEpoch === state.worktreeEpoch &&
-      now() - state.statusAt < STATUS_FRESH_MS
+      now() - state.statusAt < statusFreshMs(state.lastStatusDurationMs)
     )
   }
 
@@ -972,13 +1070,34 @@ export function createGitService(
     return state.status ? { status: state.status, seq: state.seq } : null
   }
 
-  async function runRefresh(state: ProjectState): Promise<Snapshot> {
+  function runRefresh(state: ProjectState): Promise<Snapshot> {
     const current = resolveState(state)
+    const run = executeRefresh(current)
+    current.refreshPromise = run
+    const onDone = (): void => {
+      if (current.refreshPromise === run) current.refreshPromise = null
+      const settled = resolveState(current)
+      if (settled.watcherRefreshPending && isLive(settled)) {
+        settled.watcherRefreshPending = false
+        scheduleWatcherRefresh(settled)
+      }
+    }
+    void run.then(onDone, onDone)
+    return run
+  }
+
+  async function executeRefresh(state: ProjectState): Promise<Snapshot> {
+    const current = resolveState(state)
+    clearWatcherCooldownTimer(current)
+    current.watcherRefreshPending = false
     const startRefsEpoch = current.refsEpoch
     const startWorktreeEpoch = current.worktreeEpoch
     const watcherAlive = current.watcher?.alive === true
     let next: GitStatus
+    let inferredUpstream: InferredUpstream | null = current.inferredUpstream
     let fingerprint = current.fingerprint
+    let statusDurationMs = 0
+    let changedCount = 0
     let failed = false
     try {
       const read = await readStatus({
@@ -991,32 +1110,77 @@ export function createGitService(
         knownGitlabHosts: await knownGitlabHosts.read(env),
       })
       next = read.status
+      inferredUpstream = read.inferredUpstream
       fingerprint = read.fingerprint
+      statusDurationMs = read.statusDurationMs
+      changedCount = read.changedCount
       logChange(current, 'status', 'warn', null)
     } catch (error) {
       if (disposed)
-        return snapshotOf(current) ?? { status: emptyStatus(current.projectPath, now()), seq: 0 }
+        return (
+          snapshotOf(current) ?? {
+            status: { ...emptyStatus(current.projectPath, now()), stale: true },
+            seq: 0,
+          }
+        )
       failed = true
+      if (error instanceof CommandError) {
+        statusDurationMs =
+          error.result.failure === 'timeout'
+            ? Math.max(error.result.durationMs ?? 0, STATUS_SLOW_THRESHOLD_MS)
+            : (error.result.durationMs ?? 0)
+      }
       next = failedStatus(current, error)
     }
-    return commitStatus(current, next, fingerprint, startRefsEpoch, startWorktreeEpoch, failed)
+    return commitStatus(
+      current,
+      next,
+      inferredUpstream,
+      fingerprint,
+      startRefsEpoch,
+      startWorktreeEpoch,
+      failed,
+      statusDurationMs,
+      changedCount,
+    )
+  }
+
+  function userErrorText(error: unknown): string {
+    const text = error instanceof Error ? error.message : String(error)
+    return text.trim()
   }
 
   function failedStatus(state: ProjectState, error: unknown): GitStatus {
     const missing = error instanceof CommandError && error.result.failure === 'not-found'
     if (missing) markGitMissing()
     logChange(state, 'status', 'warn', `Could not read the git status: ${messageOf(error)}`)
-    if (state.status) return { ...state.status, stale: true, updatedAt: now() }
-    return { ...emptyStatus(state.projectPath, now()), stale: !missing }
+    const detail = userErrorText(error)
+    if (state.status) {
+      return {
+        ...state.status,
+        stale: true,
+        ...(detail ? { error: detail } : {}),
+        updatedAt: now(),
+      }
+    }
+    if (missing) return emptyStatus(state.projectPath, now())
+    return {
+      ...emptyStatus(state.projectPath, now()),
+      stale: true,
+      ...(detail ? { error: detail } : {}),
+    }
   }
 
   function commitStatus(
     state: ProjectState,
     next: GitStatus,
+    inferredUpstream: InferredUpstream | null,
     fingerprint: string,
     startRefsEpoch: number,
     startWorktreeEpoch: number,
     failed: boolean,
+    statusDurationMs: number,
+    changedCount: number,
   ): Snapshot {
     const original = resolveState(state)
     let target = original
@@ -1060,10 +1224,33 @@ export function createGitService(
       target.statusWorktreeEpoch = effectiveStartWorktree
     }
 
-    target.statusAt = failed ? 0 : now()
+    const finishedAt = now()
+    target.lastRefreshEndedAt = finishedAt
+    if (!failed || statusDurationMs >= STATUS_SLOW_THRESHOLD_MS) {
+      target.lastStatusDurationMs = statusDurationMs
+    }
+    target.statusAt = failed ? 0 : finishedAt
     target.status = normalized
+    if (!failed) target.inferredUpstream = inferredUpstream
     target.fingerprint = fingerprint
     target.seq += 1
+
+    if (normalized.repo !== null) {
+      if (
+        !failed &&
+        target.refsEpoch === target.statusRefsEpoch &&
+        target.worktreeEpoch === target.statusWorktreeEpoch
+      ) {
+        summaries.seed(
+          normalized.repo.root,
+          summaryPartFromStatus(normalized, changedCount),
+          statusDurationMs,
+        )
+      } else if (statusDurationMs >= STATUS_SLOW_THRESHOLD_MS) {
+        summaries.recordStatusDuration(normalized.repo.root, statusDurationMs, failed)
+      }
+    }
+
     const snapshot = { status: normalized, seq: target.seq }
     if (previous === null || edited || !sameStatus(previous, normalized)) {
       emitStatus(target, normalized)
@@ -1116,7 +1303,7 @@ export function createGitService(
         debounceMs: options.debounceMs,
         watch: options.watch,
         onDirty: (change) => applyWatcherDirty(state, change),
-        onChange: () => refreshInBackground(state),
+        onChange: () => scheduleWatcherRefresh(state),
         onError: (error) =>
           logChange(state, 'watch', 'warn', `Watching the git dir failed: ${error.message}`),
       })
@@ -1154,6 +1341,44 @@ export function createGitService(
       clearTimeout(state.editRefreshTimer)
       state.editRefreshTimer = null
     }
+  }
+
+  function clearWatcherCooldownTimer(state: ProjectState): void {
+    if (state.watcherCooldownTimer !== null) {
+      clearTimeout(state.watcherCooldownTimer)
+      state.watcherCooldownTimer = null
+    }
+  }
+
+  /** Throttles repeated watcher-driven refreshes on slow repos while keeping idle changes instant. */
+  function scheduleWatcherRefresh(state: ProjectState): void {
+    const active = resolveState(state)
+    if (disposed || !isLive(active)) return
+    const cooldownMs = watcherCooldownMs(active.lastStatusDurationMs)
+    if (cooldownMs <= 0) {
+      refreshInBackground(active)
+      return
+    }
+    if (active.refreshPromise !== null) {
+      active.watcherRefreshPending = true
+      return
+    }
+    const elapsed = active.lastRefreshEndedAt > 0 ? now() - active.lastRefreshEndedAt : cooldownMs
+    const remaining = cooldownMs - elapsed
+    if (remaining <= 0) {
+      clearWatcherCooldownTimer(active)
+      refreshInBackground(active)
+      return
+    }
+    if (active.watcherCooldownTimer !== null) return
+    active.watcherCooldownTimer = setTimeout(() => {
+      active.watcherCooldownTimer = null
+      if (disposed) return
+      const current = resolveState(active)
+      if (!isLive(current)) return
+      refreshInBackground(current)
+    }, remaining)
+    active.watcherCooldownTimer.unref()
   }
 
   /** 清理非必要大缓存，降低已退出会话/已关闭 worktree 的常驻内存占用。 */
@@ -1200,14 +1425,17 @@ export function createGitService(
       active.statusAt = 0
       return
     }
-    active.editRefreshTimer = setTimeout(() => {
-      active.editRefreshTimer = null
-      if (disposed) return
-      const current = resolveState(active)
-      if (!isLive(current)) return
-      bumpWorktreeEpoch(current)
-      refreshInBackground(current)
-    }, editDebounceMs)
+    active.editRefreshTimer = setTimeout(
+      () => {
+        active.editRefreshTimer = null
+        if (disposed) return
+        const current = resolveState(active)
+        if (!isLive(current)) return
+        bumpWorktreeEpoch(current)
+        refreshInBackground(current)
+      },
+      editRefreshDelayMs(editDebounceMs, active.lastStatusDurationMs),
+    )
     active.editRefreshTimer.unref()
   }
 
@@ -1224,6 +1452,8 @@ export function createGitService(
     if (state.pollTimer !== null) clearTimeout(state.pollTimer)
     state.pollTimer = null
     clearEditRefreshTimer(state)
+    clearWatcherCooldownTimer(state)
+    state.watcherRefreshPending = false
     clearHeavyCaches(state)
     clearEvictTimer(state)
     if (!disposed && state.mergedInto === null) {
@@ -1249,9 +1479,11 @@ export function createGitService(
         !sameJson(previous.remote?.gitlab ?? null, next.remote?.gitlab ?? null))
     if (branchChanged || remoteHostChanged) resetPullRequest(state)
     const pushed =
-      previous?.upstream != null &&
-      next.upstream?.name === previous.upstream.name &&
-      next.upstream.ahead < previous.upstream.ahead
+      next.upstream != null &&
+      ((previous?.upstream != null &&
+        next.upstream.name === previous.upstream.name &&
+        next.upstream.ahead < previous.upstream.ahead) ||
+        (previous !== null && previous.upstream === null))
     if (previous === null || branchChanged || remoteHostChanged || pushed) {
       background(requestPoll(state, true))
     }
@@ -1787,7 +2019,7 @@ export function createGitService(
   function lockedOnState<T>(
     state: ProjectState,
     projectPath: string,
-    run: (status: GitStatus) => Promise<T>,
+    run: (status: GitStatus, current: ProjectState) => Promise<T>,
   ): Promise<{ status: GitStatus; value: T }> {
     const active = resolveState(state)
     if (active.operation || active.fetching) return Promise.reject(busy())
@@ -1795,7 +2027,7 @@ export function createGitService(
       const before = (await invalidateRefresh(active)).status
       const current = resolveState(active)
       try {
-        const value = await run(before)
+        const value = await run(before, current)
         bumpRefsEpoch(current)
         bumpWorktreeEpoch(current)
         const after = await invalidateRefresh(current)
@@ -1824,7 +2056,7 @@ export function createGitService(
 
   function locked<T>(
     projectPath: string,
-    run: (status: GitStatus) => Promise<T>,
+    run: (status: GitStatus, current: ProjectState) => Promise<T>,
   ): Promise<{ status: GitStatus; value: T }> {
     let initial: ProjectState
     let key: string
@@ -1844,7 +2076,7 @@ export function createGitService(
 
   function exclusive(
     projectPath: string,
-    run: (status: GitStatus) => Promise<string>,
+    run: (status: GitStatus, current: ProjectState) => Promise<string>,
   ): Promise<GitOperation> {
     return locked(projectPath, run).then(({ status, value }) => ({ status, log: value }))
   }
@@ -1866,35 +2098,33 @@ export function createGitService(
   }
 
   /**
-   * The current changes `paths` name, each by its path or by a rename's old path, as the host
-   * reads them now; refuses a path that names none, a conflicted file, a nested repository and
-   * a submodule.
+   * The current changes `targets` name (by path or `{ path, status }`), as the host reads them now;
+   * refuses a missing/stale entry, an ambiguous path matching multiple records, a conflicted file,
+   * a nested repository, and a submodule.
    */
-  async function selectChanges(status: GitStatus, paths: string[]): Promise<ChangedFile[]> {
-    const { files: changes, submodules } = await readChanges(
-      exec,
-      status.projectPath,
-      status.head.oid === null,
-    )
-    const byPath = new Map(changes.map((file) => [file.path, file]))
-    const byOldPath = new Map(
-      changes.flatMap((file) =>
-        file.status === 'renamed' && file.oldPath !== null ? [[file.oldPath, file] as const] : [],
-      ),
-    )
-    const selected = new Set<ChangedFile>()
-    for (const path of paths) {
-      const file = byPath.get(path) ?? byOldPath.get(path)
-      if (!file) throw new Error(t('git.notAChange', { path }))
-      if (file.status === 'conflicted') throw new Error(t('git.conflicts'))
-      // git status lists a repository inside the working tree as its folder. A submodule is one
-      // too: removing a new one's entry would delete its working tree, uncommitted work included.
-      if ((file.status === 'untracked' && file.path.endsWith('/')) || submodules.has(file.path)) {
-        throw new Error(t('git.nestedRepository', { path: file.path }))
-      }
-      selected.add(file)
+  async function selectChanges(
+    status: GitStatus,
+    targets: readonly ChangeTarget[],
+    options?: { lineCounts?: boolean },
+  ): Promise<{
+    files: ChangedFile[]
+    stagedDeletedWithUntracked: Set<string>
+    stagedDeletedUntrackedCandidates: Map<string, string[]>
+  }> {
+    const {
+      files: changes,
+      submodules,
+      stagedDeletedWithUntracked,
+      stagedDeletedUntrackedCandidates,
+    } = await readChanges(exec, status.projectPath, status.head.oid === null, {
+      limit: null,
+      lineCounts: options?.lineCounts ?? false,
+    })
+    return {
+      files: resolveChangeTargets(changes, submodules, targets),
+      stagedDeletedWithUntracked,
+      stagedDeletedUntrackedCandidates,
     }
-    return [...selected]
   }
 
   /** The status's push target, or why there is none, as the interface says it. */
@@ -2206,13 +2436,19 @@ export function createGitService(
     },
 
     pull(projectPath) {
-      return exclusive(projectPath, (status) => {
+      return exclusive(projectPath, (status, current) => {
         checkBranch(status)
         if (!status.upstream) throw new Error(t('git.noUpstream'))
         if (status.upstream.ahead > 0 && status.upstream.behind > 0) {
           throw new Error(t('git.diverged', { upstream: status.upstream.name }))
         }
-        return pull(exec, status.projectPath)
+        const source =
+          current.inferredUpstream &&
+          status.upstream.name ===
+            `${current.inferredUpstream.remote}/${current.inferredUpstream.branch}`
+            ? { remote: current.inferredUpstream.remote, branch: current.inferredUpstream.branch }
+            : null
+        return pull(exec, status.projectPath, source)
       })
     },
 
@@ -2299,14 +2535,20 @@ export function createGitService(
     commitChanges(projectPath, message, paths) {
       return exclusive(projectPath, async (status) => {
         const root = checkWorkingTree(status)
-        return commitFiles(exec, root, message, await selectChanges(status, paths))
+        const { files } = await selectChanges(status, paths)
+        return commitFiles(exec, root, message, files)
       })
     },
 
-    discardChanges(projectPath, paths) {
+    discardChanges(projectPath, targets) {
       return exclusive(projectPath, async (status) => {
         const root = checkWorkingTree(status)
-        return discardFiles(exec, root, await selectChanges(status, paths))
+        const { files, stagedDeletedWithUntracked, stagedDeletedUntrackedCandidates } =
+          await selectChanges(status, targets)
+        return discardFiles(exec, root, files, {
+          stagedDeletedWithUntracked,
+          stagedDeletedUntrackedCandidates,
+        })
       })
     },
 
@@ -2443,7 +2685,7 @@ export function createGitService(
         cached.fingerprint === fingerprint &&
         cached.refsEpoch === refsEpoch &&
         cached.worktreeEpoch === worktreeEpoch &&
-        now() - cached.at < STATUS_FRESH_MS
+        now() - cached.at < statusFreshMs(active.lastStatusDurationMs)
       ) {
         return cached.files
       }
@@ -2473,7 +2715,8 @@ export function createGitService(
       const state = await resolveProject(projectPath)
       const status = await knownStatus(state)
       if (!status.repo) throw new Error(t('git.notRepository'))
-      const files = await selectChanges(status, paths)
+      const { files } = await selectChanges(status, paths, { lineCounts: true })
+      await assertRenameOldPathsSafe(status.repo.root, files, 'commit')
       return readCommitContext(exec, status.repo.root, files, status.head.oid === null)
     },
 
@@ -2498,7 +2741,13 @@ export function createGitService(
       const state = await resolveProject(projectPath)
       const status = await knownStatus(state)
       const active = resolveState(state)
-      const ref = from === 'upstream' ? status.upstream?.name : status.base?.name
+      const inferred =
+        active.inferredUpstream &&
+        status.upstream?.name ===
+          `${active.inferredUpstream.remote}/${active.inferredUpstream.branch}`
+          ? active.inferredUpstream.oid
+          : null
+      const ref = from === 'upstream' ? (inferred ?? status.upstream?.name) : status.base?.name
       if (!status.repo || !ref || status.head.oid === null) return []
       const epoch = active.refsEpoch
       const entryKey = `${from}\0${ref}\0${status.head.oid}`
@@ -2928,7 +3177,7 @@ export function createGitService(
         clearEvictTimer(state)
         stopLive(state)
       }
-      runner.killAll()
+      await runner.killAll()
       await Promise.allSettled([...pending])
     },
   }

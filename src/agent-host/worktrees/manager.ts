@@ -24,6 +24,7 @@ import { formatTooManyReposMessage, TASK_FOLDER_CONCURRENCY } from './task-folde
 
 export const SETUP_TIMEOUT_MS = 10 * 60_000
 const MAX_LOG = 256 * 1024
+export const MAX_SETUP_LOG_ENTRIES = 64
 const TAIL_LINES = 12
 
 export type PrepareState =
@@ -36,10 +37,12 @@ export interface WorktreeManagerDeps {
   settings(projectPath: string): ProjectWorktreeSettings
   /** The host's chosen folder for worktrees, or null for the folder beside each project. */
   root(): string | null
-  /** Resolves the project's primary root and available Git repository roots for multi-repo worktrees. */
-  projectRepositories?(
-    projectPath: string,
-  ): Promise<{ projectRoot: string; repositories: string[] } | null>
+  /** Resolves the project's primary root, available Git repository roots, and ignored repo paths. */
+  projectRepositories?(projectPath: string): Promise<{
+    projectRoot: string
+    repositories: string[]
+    ignoreRepositories?: string[]
+  } | null>
   /** The environment agents run with, resolved. */
   env(): Promise<NodeJS.ProcessEnv>
   takenByPullRequest?(projectPath: string, branch: string): boolean
@@ -85,6 +88,7 @@ export class WorktreeManager {
       repositories?: string[]
       projectRoot?: string
       projectRepositories?: string[]
+      ignoreRepositories?: string[]
       /** 强制按单仓工作树创建，跳过所属多仓工作区的子仓自动发现。 */
       singleRepository?: boolean
       text: string
@@ -96,6 +100,7 @@ export class WorktreeManager {
     const settings = this.settings(projectPath)
     let projectRoot = request.projectRoot
     let projectRepositories = request.projectRepositories
+    let ignoreRepositories = request.ignoreRepositories
     if (
       request.singleRepository !== true &&
       projectRepositories === undefined &&
@@ -105,6 +110,7 @@ export class WorktreeManager {
       if (discovered) {
         projectRoot ??= discovered.projectRoot
         projectRepositories = discovered.repositories
+        ignoreRepositories ??= discovered.ignoreRepositories
       }
     }
     return this.deps.git.create({
@@ -115,6 +121,7 @@ export class WorktreeManager {
       ...(request.branch === undefined ? {} : { branch: request.branch }),
       ...(request.repositories === undefined ? {} : { repositories: request.repositories }),
       ...(projectRepositories === undefined ? {} : { projectRepositories }),
+      ...(ignoreRepositories === undefined ? {} : { ignoreRepositories }),
       ...(settings.repositories === undefined
         ? {}
         : { defaultRepositories: settings.repositories }),
@@ -129,16 +136,19 @@ export class WorktreeManager {
   }
 
   /**
-   * Creates a worktree cut from each repository's default branch when `projectPath` has at least
-   * one committed Git repository; returns `null` for plain non-Git folders and unborn repos.
+   * Creates a worktree cut from `request.base` when supplied, or each repository's currently
+   * checked-out branch (falling back to its default branch when detached). Returns `null` for plain
+   * non-Git folders and unborn repos when no explicit `base` was requested.
    */
   async createDefault(
     projectPath: string,
     request: {
+      base?: string
       branch?: string
       repositories?: string[]
       projectRoot?: string
       projectRepositories?: string[]
+      ignoreRepositories?: string[]
       text: string
       type?: string
       issue?: string
@@ -146,17 +156,21 @@ export class WorktreeManager {
   ): Promise<WorktreeRecord | null> {
     let projectRoot = request.projectRoot
     let projectRepositories = request.projectRepositories
+    let ignoreRepositories = request.ignoreRepositories
     if (projectRepositories === undefined && this.deps.projectRepositories) {
       const discovered = await this.deps.projectRepositories(projectPath)
       if (discovered) {
         projectRoot ??= discovered.projectRoot
         projectRepositories = discovered.repositories
+        ignoreRepositories ??= discovered.ignoreRepositories
       }
     }
     if (projectRepositories !== undefined) {
-      if (projectRepositories.length === 0) return null
-      // 显式指定了 repositories 时直接交由 create() 解析目标子仓库，避免对无关子仓库全量探测。
-      if (request.repositories === undefined) {
+      // Explicit repositories or base bypass shallow-discovery non-Git short-circuits and are
+      // validated directly by create(), allowing valid deep sub-repositories and failing clearly
+      // on invalid explicit base branches.
+      if (request.repositories === undefined && request.base === undefined) {
+        if (projectRepositories.length === 0) return null
         const defaultSetting = this.settings(projectPath).repositories
         const hasDefaultCap =
           defaultSetting === undefined && projectRepositories.length > WORKTREE_DEFAULT_REPO_LIMIT
@@ -186,7 +200,7 @@ export class WorktreeManager {
         }
         if (validRepos.length === 0) return null
       }
-    } else {
+    } else if (request.repositories === undefined && request.base === undefined) {
       const base = await this.deps.git.defaultBase(projectPath).catch(() => null)
       if (base === null) return null
     }
@@ -194,6 +208,7 @@ export class WorktreeManager {
       ...request,
       ...(projectRoot === undefined ? {} : { projectRoot }),
       ...(projectRepositories === undefined ? {} : { projectRepositories }),
+      ...(ignoreRepositories === undefined ? {} : { ignoreRepositories }),
     })
   }
 
@@ -288,7 +303,11 @@ export class WorktreeManager {
     options: { branch: WorktreeBranchRemoval; expected: WorktreeInspection },
   ): Promise<RemoveWorktreeResult> {
     await this.stopAndWait(record.path)
-    return this.deps.git.remove(projectPath, record, options)
+    const result = await this.deps.git.remove(projectPath, record, options)
+    if (!result.kept || result.kept.length === 0) {
+      this.clearSetupLog(pathKey(record.path, this.deps.platform))
+    }
+    return result
   }
 
   /**
@@ -326,10 +345,7 @@ export class WorktreeManager {
    */
   async copyLocalFiles(projectPath: string, record: WorktreeRecord): Promise<void> {
     const { copy } = this.settings(projectPath)
-    const pairs =
-      record.repositories && record.repositories.length > 0
-        ? record.repositories.map((entry) => ({ source: entry.repo, target: entry.path }))
-        : [{ source: projectPath, target: record.path }]
+    const pairs = this.copyTargets(projectPath, record)
     for (const pair of pairs) {
       try {
         await this.deps.git.copyLocalFiles(pair.source, pair.target, copy)
@@ -385,10 +401,7 @@ export class WorktreeManager {
       state: 'setup-failed',
       failure: { stage: 'setup', exitCode: null, message: t('worktree.setupStopped') },
     })
-    const copyTargets =
-      record.repositories && record.repositories.length > 0
-        ? record.repositories.map((entry) => ({ source: entry.repo, target: entry.path }))
-        : [{ source: projectPath, target: record.path }]
+    const copyTargets = this.copyTargets(projectPath, record)
     try {
       for (const target of copyTargets) {
         if (signal.aborted) return stopped()
@@ -406,8 +419,10 @@ export class WorktreeManager {
       onState({ state: 'ready' })
       return { state: 'ready' }
     }
+    this.clearSetupLog(key)
     this.logs.set(key, '')
     this.written.set(key, 0)
+    this.trimSetupLogs()
     let env: NodeJS.ProcessEnv
     try {
       env = withLongPaths(await this.deps.env(), this.deps.platform)
@@ -416,12 +431,11 @@ export class WorktreeManager {
       return fail({ stage: 'setup', exitCode: null, message: messageOf(error) })
     }
     if (signal.aborted) return stopped()
-    const repoPaths =
-      record.repositories && record.repositories.length > 0
-        ? record.repositories.map((entry) => entry.path)
-        : [record.path]
+    const isTaskFolder = Boolean(record.repositories && record.repositories.length > 0)
+    const setupCwd = isTaskFolder ? record.path : (record.cwd ?? record.path)
+    const repoPaths = isTaskFolder ? record.repositories!.map((entry) => entry.path) : [record.path]
     const run = await this.deps.git.runSetup(settings.setup, {
-      cwd: record.path,
+      cwd: setupCwd,
       projectPath,
       env,
       branch: record.branch,
@@ -435,7 +449,7 @@ export class WorktreeManager {
       },
     })
     if (signal.aborted) {
-      this.deps.log('info', `Worktree setup stopped in ${record.path}`)
+      this.deps.log('info', `Worktree setup stopped in ${setupCwd}`)
       return stopped()
     }
     if (run.exitCode === 0 && !run.timedOut) {
@@ -443,12 +457,36 @@ export class WorktreeManager {
       return { state: 'ready' }
     }
     const reason = run.timedOut ? 'timed out' : 'failed'
-    this.deps.log('warn', `Worktree setup ${reason} in ${record.path} (${run.exitCode ?? '-'})`)
+    this.deps.log('warn', `Worktree setup ${reason} in ${setupCwd} (${run.exitCode ?? '-'})`)
     return fail({
       stage: 'setup',
       exitCode: run.exitCode,
       message: lastLines(run.tail || this.setupLog(record.path).log),
     })
+  }
+
+  private copyTargets(
+    projectPath: string,
+    record: WorktreeRecord,
+  ): Array<{ source: string; target: string }> {
+    if (record.repositories && record.repositories.length > 0) {
+      return record.repositories.map((entry) => ({ source: entry.repo, target: entry.path }))
+    }
+    return [{ source: projectPath, target: record.cwd ?? record.path }]
+  }
+
+  private clearSetupLog(key: string): void {
+    this.logs.delete(key)
+    this.written.delete(key)
+  }
+
+  private trimSetupLogs(): void {
+    if (this.logs.size <= MAX_SETUP_LOG_ENTRIES) return
+    for (const key of this.logs.keys()) {
+      if (this.logs.size <= MAX_SETUP_LOG_ENTRIES) break
+      if (this.running.has(key)) continue
+      this.clearSetupLog(key)
+    }
   }
 }
 

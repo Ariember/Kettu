@@ -98,6 +98,7 @@ function relativeWithinWorkspace(
 
 export type BotFileOpenResolution =
   | { kind: 'bot-space'; botId: string; path: string }
+  | { kind: 'bot-granted'; botId: string; root: string; path: string }
   | { kind: 'default-app'; localPath: string }
   | { kind: 'unsupported-remote'; hostFile: string }
 
@@ -107,14 +108,19 @@ export interface BotFileOpenInput {
   projectPath: string
   path: string
   root?: string
+  /** True when `root` is an authorized Bot-granted directory on the Bot's home host. */
+  grantedRoot?: boolean
+  web?: boolean
   agent?: boolean
 }
 
 /**
  * Pure routing decision when opening a file from a Bot page:
  * - Files strictly inside the Bot's workspace route to the Bot Files column inline preview.
- * - External local files on desktop open in the system default app.
- * - Remote external files return their path for display.
+ * - Files strictly inside a Bot-granted project or folder on the matching host also route to the
+ *   Bot inline preview (working consistently across Desktop local, remote, and Web).
+ * - Other local external files on desktop open in the system default app.
+ * - Other remote or web external files report an explicit non-dead fallback with their path.
  */
 export function resolveBotFileOpenTarget(input: BotFileOpenInput): BotFileOpenResolution {
   const targetRoot = input.root ?? input.projectPath
@@ -132,12 +138,23 @@ export function resolveBotFileOpenTarget(input: BotFileOpenInput): BotFileOpenRe
       if (rel) return { kind: 'bot-space', botId: input.botId, path: rel }
     }
   }
+  if (
+    !input.agent &&
+    input.grantedRoot &&
+    input.root &&
+    (!input.workspacePath || hostOf(input.root) === hostOf(input.workspacePath))
+  ) {
+    const rel = isAbsoluteHostPath(input.path)
+      ? relativeWithinWorkspace(input.path, stripHost(input.root))
+      : normalizeBotWorkspaceRelPath(input.path)
+    if (rel) return { kind: 'bot-granted', botId: input.botId, root: input.root, path: rel }
+  }
   const hostFile = input.agent
     ? input.path
     : isAbsoluteHostPath(input.path)
       ? stripHost(input.path)
       : joinHostFilePath(targetRoot, input.path)
-  if (hostOf(targetRoot) === null && isAbsoluteHostPath(hostFile)) {
+  if (!input.web && hostOf(targetRoot) === null && isAbsoluteHostPath(hostFile)) {
     return { kind: 'default-app', localPath: hostFile }
   }
   return { kind: 'unsupported-remote', hostFile }

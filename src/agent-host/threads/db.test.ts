@@ -23,10 +23,12 @@ import { schemaAt, SCHEMA_VERSION, ThreadDb, ThreadDbError } from './db'
 import {
   changesStored,
   EMPTY_SESSION,
+  imageBlobs,
   INLINE_MEDIA_LIMIT,
   LEFT_KINDS,
   PAGE_ENTRIES,
   PAGE_LIMIT,
+  storedBlobs,
   storedSession,
   type PositionedEntry,
   type StoredSession,
@@ -202,6 +204,102 @@ describe('the thread database', () => {
     expect(ids(db.page('s1', latest.older)!.entries)).toEqual(
       ids(all.slice(0, all.length - PAGE_LIMIT).map((p) => p.entry)),
     )
+    db.close()
+  })
+
+  it('caps page(..., reach) at PAGE_LIMIT so jumping across thousands of entries never skips pagination', () => {
+    const db = open()
+    // 180 turns * 8 entries = 1440 entries.
+    const all = turns(180, 5)
+    db.write('s1', { head, entries: all })
+
+    const latest = db.page('s1', null)!
+    expect(latest.older).not.toBeNull()
+
+    // Requesting reach = 0 from latest.older must stay bounded by PAGE_LIMIT and preserve cursor continuity.
+    const chunk = db.page('s1', latest.older, 0)!
+    expect(chunk.entries).toHaveLength(PAGE_LIMIT)
+    expect(chunk.from).toBe(latest.older! - PAGE_LIMIT)
+    expect(chunk.older).toBe(latest.older! - PAGE_LIMIT)
+    expect(chunk.entries.at(-1)!.id).toBe(all[latest.older! - 1]!.entry.id)
+
+    // Walking backward with reach = 0 covers every entry before latest.older without loss.
+    const seen: ThreadEntry[] = [...chunk.entries]
+    let cursor = chunk.older
+    while (cursor !== null) {
+      const next = db.page('s1', cursor, 0)!
+      expect(next.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+      seen.unshift(...next.entries)
+      cursor = next.older
+    }
+    expect(ids(seen)).toEqual(ids(all.slice(0, latest.older!).map((p) => p.entry)))
+    db.close()
+  })
+
+  it('pageWindow loads a bounded window around early, mid-thread, giant-turn, and entryId targets and advances gaps cleanly', () => {
+    const db = open()
+    // 180 turns * 8 entries = 1440 entries.
+    const all = turns(180, 5)
+    db.write('s1', { head, entries: all })
+    const latest = db.page('s1', null)!
+    const bound = latest.older!
+
+    // 1. Jumping to pos 0 loads a bounded prefix around turn 0 with older=null and newer pointing to the gap.
+    const atStart = db.pageWindow('s1', bound, { from: 0, alignTurn: true })!
+    expect(atStart.entries[0]!.id).toBe('u0')
+    expect(atStart.entries.length).toBeGreaterThanOrEqual(PAGE_ENTRIES)
+    expect(atStart.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+    expect(atStart.older).toBeNull()
+    expect(atStart.newer).toBe(atStart.entries.length)
+
+    // 2. Advancing forward through the gap with alignTurn=false covers the entire intervening span in order.
+    const collected: ThreadEntry[] = [...atStart.entries]
+    let newer = atStart.newer
+    while (newer !== null) {
+      const step = db.pageWindow('s1', bound, { from: newer, alignTurn: false })!
+      expect(step.entries.length).toBeGreaterThan(0)
+      expect(step.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+      collected.push(...step.entries)
+      newer = step.newer
+    }
+    expect(ids(collected)).toEqual(ids(all.slice(0, bound).map((p) => p.entry)))
+
+    // 3. Jumping by entryId to an entry mid-turn aligns to its turn start and returns both older and newer cursors.
+    const midWindow = db.pageWindow('s1', bound, { entryId: 'a50', alignTurn: true })!
+    expect(midWindow.entries[0]!.id).toBe('u50')
+    expect(midWindow.entries.some((e) => e.id === 'a50')).toBe(true)
+    expect(midWindow.older).toBe(50 * 8)
+    expect(midWindow.newer).not.toBeNull()
+
+    // 4. Target deep inside a giant turn (> PAGE_LIMIT) clamps turn start so the target stays inside the window.
+    const giant = turns(1, PAGE_LIMIT + 300)
+    db.write('s-giant', { head, entries: giant })
+    const deepPos = PAGE_LIMIT + 150
+    const deepId = giant[deepPos]!.entry.id
+    const giantWin = db.pageWindow('s-giant', giant.length, { from: deepPos, alignTurn: true })!
+    expect(giantWin.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+    expect(giantWin.entries.some((e) => e.id === deepId)).toBe(true)
+    expect(giantWin.older).not.toBeNull()
+    expect(giantWin.newer).not.toBeNull()
+
+    // 5. Missing entryId or out-of-range position returns an empty window without failing.
+    const missing = db.pageWindow('s1', bound, { entryId: 'no-such-entry', alignTurn: true })!
+    expect(missing.entries).toEqual([])
+    expect(missing.newer).toBeNull()
+
+    // 6. Sparse positions (gaps in pos numbering) still skip directly to existing rows.
+    const sparse = [
+      { pos: 0, entry: user('su0') },
+      { pos: 1, entry: agent('sa0') },
+      { pos: 500, entry: user('su1') },
+      { pos: 501, entry: agent('sa1') },
+    ]
+    db.write('s-sparse', { head, entries: sparse })
+    const sparseWin = db.pageWindow('s-sparse', 502, { from: 0, alignTurn: true })!
+    expect(ids(sparseWin.entries)).toEqual(['su0', 'sa0', 'su1', 'sa1'])
+    expect(sparseWin.older).toBeNull()
+    expect(sparseWin.newer).toBeNull()
+
     db.close()
   })
 
@@ -1052,7 +1150,372 @@ describe('the thread database', () => {
       replace: true,
     })
     expect(db.blob('s1', hash)?.data).toEqual(data)
+
+    // Full replace that omits `session` still keeps blobs named by the prior stored sideChat.
+    db.write('s1', {
+      head,
+      entries: turns(1, 0),
+      replace: true,
+    })
+    expect(db.blob('s1', hash)?.data).toEqual(data)
     db.close()
+  })
+
+  it('keeps side-chat image blobs when clearing set-aside entries that shared the same blob', () => {
+    const db = open()
+    const sharedData = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+    const sharedHash = 'c'.repeat(64)
+    const asideOnlyData = new Uint8Array([1, 2, 3, 4])
+    const asideOnlyHash = 'd'.repeat(64)
+    const sideSession = {
+      ...EMPTY_SESSION,
+      sideChat: {
+        answerAgent: null,
+        entries: [
+          {
+            id: 'sc-shared',
+            question: 'Check shared image',
+            quote: null,
+            images: [
+              {
+                id: 'img-shared',
+                name: 'shared.png',
+                mimeType: 'image/png',
+                size: sharedData.byteLength,
+                thumb: null,
+                blob: sharedHash,
+              },
+            ],
+            agentId: 'codex' as const,
+            route: 'codex' as const,
+            status: 'answered' as const,
+            answer: 'Looks good.',
+            steps: [],
+            saw: null,
+            error: null,
+            askedAt: 1_000,
+            answeredAt: 2_000,
+          },
+        ],
+      },
+    }
+    const attachmentEntry = (id: string, hash: string, size: number): ThreadEntry => ({
+      kind: 'user',
+      id,
+      content: [
+        { type: 'text', text: 'Look' },
+        {
+          type: 'ref',
+          ref: {
+            kind: 'attachment',
+            attachment: {
+              id: `att-${id}`,
+              type: 'image',
+              name: 'shot.png',
+              uri: null,
+              mimeType: 'image/png',
+              size,
+              sent: 'image',
+              thumb: null,
+              blob: hash,
+            },
+          },
+        },
+      ],
+    })
+    const kept = turns(1, 0)
+    const aside: PositionedEntry[] = [
+      { pos: 3, entry: attachmentEntry('u-shared', sharedHash, sharedData.byteLength) },
+      { pos: 4, entry: attachmentEntry('u-only', asideOnlyHash, asideOnlyData.byteLength) },
+    ]
+    db.write('s1', {
+      head,
+      session: sideSession,
+      entries: [...kept, ...aside],
+      blobs: [
+        { hash: sharedHash, mime: 'image/png', data: sharedData },
+        { hash: asideOnlyHash, mime: 'image/png', data: asideOnlyData },
+      ],
+    })
+    db.write('s1', { head, entries: [], cut: 3, setAside: aside })
+    db.write('s1', { head, entries: [{ pos: 5, entry: user('u2') }], setAside: [] })
+
+    expect(db.blob('s1', sharedHash)?.data).toEqual(sharedData)
+    expect(db.blob('s1', asideOnlyHash)).toBeNull()
+    db.close()
+  })
+
+  it('collects image, audio and video blob refs in storedBlobs while keeping imageBlobs image-only', () => {
+    const imgHash = '1'.repeat(64)
+    const audioHash = '2'.repeat(64)
+    const videoHash = '3'.repeat(64)
+    const attHash = '4'.repeat(64)
+    const entries = [
+      {
+        kind: 'user',
+        id: 'u1',
+        content: [
+          {
+            type: 'ref',
+            ref: {
+              kind: 'attachment',
+              attachment: {
+                id: 'att-1',
+                type: 'image',
+                name: 'shot.png',
+                uri: null,
+                mimeType: 'image/png',
+                size: 4,
+                sent: 'image',
+                thumb: null,
+                blob: attHash,
+              },
+            },
+          },
+          { type: 'ref', ref: { kind: 'image', mimeType: 'image/png', blob: imgHash } },
+        ],
+      },
+      {
+        kind: 'agent',
+        id: 'a1',
+        markdown: 'Media',
+        attachments: [
+          { kind: 'audio', mimeType: 'audio/wav', size: 40_000, name: null, blob: audioHash },
+        ],
+        streaming: false,
+      },
+      {
+        ...(tool('t1') as Extract<ThreadEntry, { kind: 'tool' }>),
+        content: [
+          {
+            type: 'ref',
+            ref: {
+              kind: 'video',
+              mimeType: 'video/webm',
+              size: 50_000,
+              name: 'clip.webm',
+              blob: videoHash,
+            },
+          },
+        ],
+      },
+    ] as unknown as ThreadEntry[]
+
+    expect([...storedBlobs(entries)].sort()).toEqual([imgHash, audioHash, videoHash, attHash])
+    expect([...imageBlobs(entries)]).toEqual([imgHash])
+  })
+
+  it('preserves keepBlobs when clearing set-aside entries while dropping unreferenced blobs', () => {
+    const db = open()
+    const inboxBytes = Buffer.alloc(INLINE_MEDIA_LIMIT + 16, 0x2a)
+    const inboxHash = createHash('sha256').update(inboxBytes).digest('hex')
+    const inboxAttData = new Uint8Array([9, 8, 7, 6])
+    const inboxAttHash = 'e'.repeat(64)
+    const asideOnlyBytes = Buffer.alloc(INLINE_MEDIA_LIMIT + 16, 0x3b)
+    const asideOnlyHash = createHash('sha256').update(asideOnlyBytes).digest('hex')
+
+    const aside: PositionedEntry[] = [
+      {
+        pos: 3,
+        entry: {
+          kind: 'user',
+          id: 'u-inbox',
+          content: [
+            { type: 'text', text: 'Inspect' },
+            {
+              type: 'ref',
+              ref: {
+                kind: 'attachment',
+                attachment: {
+                  id: 'att-inbox',
+                  type: 'image',
+                  name: 'card.png',
+                  uri: null,
+                  mimeType: 'image/png',
+                  size: inboxAttData.byteLength,
+                  sent: 'image',
+                  thumb: null,
+                  blob: inboxAttHash,
+                },
+              },
+            },
+          ],
+        },
+      },
+      {
+        pos: 4,
+        entry: {
+          kind: 'agent',
+          id: 'a-inbox',
+          markdown: 'Posted to inbox',
+          attachments: [
+            { kind: 'image', mimeType: 'image/png', data: inboxBytes.toString('base64') },
+            { kind: 'image', mimeType: 'image/png', data: asideOnlyBytes.toString('base64') },
+          ],
+          streaming: false,
+        },
+      },
+    ]
+
+    db.write('s1', {
+      head,
+      entries: [...turns(1, 0), ...aside],
+      blobs: [{ hash: inboxAttHash, mime: 'image/png', data: inboxAttData }],
+    })
+    db.write('s1', {
+      head,
+      entries: [],
+      cut: 3,
+      setAside: aside,
+      keepBlobs: [inboxHash, inboxAttHash],
+    })
+    db.write('s1', {
+      head,
+      entries: [{ pos: 5, entry: user('u2') }],
+      setAside: [],
+      keepBlobs: [inboxHash, inboxAttHash],
+    })
+
+    expect(db.blob('s1', inboxHash)?.data).toEqual(new Uint8Array(inboxBytes))
+    expect(db.blob('s1', inboxAttHash)?.data).toEqual(inboxAttData)
+    expect(db.blob('s1', asideOnlyHash)).toBeNull()
+    db.close()
+  })
+
+  it('reclaims large audio and video blobs when set-aside is cleared and preserves them while retained', () => {
+    const file = tempFile()
+    const db = open(file)
+    const audioBytes = Buffer.alloc(INLINE_MEDIA_LIMIT + 32, 0x11)
+    const audioHash = createHash('sha256').update(audioBytes).digest('hex')
+    const videoBytes = Buffer.alloc(INLINE_MEDIA_LIMIT + 32, 0x22)
+    const videoHash = createHash('sha256').update(videoBytes).digest('hex')
+    const sharedAudioBytes = Buffer.alloc(INLINE_MEDIA_LIMIT + 32, 0x33)
+    const sharedAudioHash = createHash('sha256').update(sharedAudioBytes).digest('hex')
+    const userAudioBytes = Buffer.alloc(INLINE_MEDIA_LIMIT + 32, 0x44)
+    const userAudioHash = createHash('sha256').update(userAudioBytes).digest('hex')
+
+    const kept: PositionedEntry[] = [
+      { pos: 0, entry: user('u0') },
+      {
+        pos: 1,
+        entry: {
+          kind: 'agent',
+          id: 'a0',
+          markdown: 'Shared clip',
+          attachments: [
+            {
+              kind: 'audio',
+              mimeType: 'audio/wav',
+              data: sharedAudioBytes.toString('base64'),
+              size: sharedAudioBytes.byteLength,
+              name: 'shared.wav',
+            },
+          ],
+          streaming: false,
+        },
+      },
+      { pos: 2, entry: turnEnd('end0') },
+    ]
+    const aside: PositionedEntry[] = [
+      {
+        pos: 3,
+        entry: {
+          kind: 'user',
+          id: 'u1',
+          content: [
+            { type: 'text', text: 'Listen' },
+            {
+              type: 'ref',
+              ref: {
+                kind: 'audio',
+                mimeType: 'audio/ogg',
+                data: userAudioBytes.toString('base64'),
+                size: userAudioBytes.byteLength,
+                name: 'voice.ogg',
+              },
+            },
+          ],
+        },
+      },
+      {
+        pos: 4,
+        entry: {
+          ...(tool('t1') as Extract<ThreadEntry, { kind: 'tool' }>),
+          content: [
+            {
+              type: 'ref',
+              ref: {
+                kind: 'video',
+                mimeType: 'video/webm',
+                data: videoBytes.toString('base64'),
+                size: videoBytes.byteLength,
+                name: 'demo.webm',
+              },
+            },
+          ],
+        },
+      },
+      {
+        pos: 5,
+        entry: {
+          kind: 'agent',
+          id: 'a1',
+          markdown: 'Reply with audio',
+          attachments: [
+            {
+              kind: 'audio',
+              mimeType: 'audio/wav',
+              data: audioBytes.toString('base64'),
+              size: audioBytes.byteLength,
+              name: 'reply.wav',
+            },
+            {
+              kind: 'audio',
+              mimeType: 'audio/wav',
+              data: sharedAudioBytes.toString('base64'),
+              size: sharedAudioBytes.byteLength,
+              name: 'shared.wav',
+            },
+          ],
+          streaming: false,
+        },
+      },
+      { pos: 6, entry: turnEnd('end1') },
+    ]
+
+    db.write('s1', { head, entries: [...kept, ...aside] })
+    db.setOutlineTitles('s1', [{ pos: 3, title: 'Voice note' }])
+
+    // Move turn 1 into set_aside.
+    db.write('s1', { head, entries: [], cut: 3, setAside: aside })
+    expect(db.blob('s1', audioHash)).not.toBeNull()
+    expect(db.blob('s1', videoHash)).not.toBeNull()
+    expect(db.blob('s1', userAudioHash)).not.toBeNull()
+
+    // Rewriting set_aside with inline audio/video still present (e.g. cutting earlier) keeps blobs.
+    db.write('s1', { head, entries: [], cut: 3, setAside: aside })
+    expect(db.blob('s1', audioHash)).not.toBeNull()
+    expect(db.blob('s1', videoHash)).not.toBeNull()
+    expect(db.blob('s1', userAudioHash)).not.toBeNull()
+    expect(db.load('s1')!.setAside).toEqual(aside)
+
+    // Clearing set_aside on resend reclaims unreferenced audio/video and user outline title,
+    // while keeping audio still referenced in main entries.
+    db.write('s1', { head, entries: [{ pos: 7, entry: user('u2') }], setAside: [] })
+    expect(db.blob('s1', audioHash)).toBeNull()
+    expect(db.blob('s1', videoHash)).toBeNull()
+    expect(db.blob('s1', userAudioHash)).toBeNull()
+    expect(db.blob('s1', sharedAudioHash)?.data).toEqual(new Uint8Array(sharedAudioBytes))
+    db.close()
+
+    const raw = new DatabaseSync(file)
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM blobs WHERE session_id = ?').get('s1')).toEqual({
+      n: 1,
+    })
+    expect(
+      raw.prepare('SELECT COUNT(*) AS n FROM outline_titles WHERE session_id = ?').get('s1'),
+    ).toEqual({ n: 0 })
+    raw.close()
   })
 
   it('tells a write that finds no room apart, and keeps what was stored', () => {
@@ -2856,6 +3319,70 @@ describe("the thread database's token counts", () => {
       amount: 0.4,
       currency: 'USD',
       source: 'estimated',
+    })
+
+    // 8. 历史 OpenCode 持久化零占位（amount: 0）允许回退到单轮估算，无定价时剥离为 null；非 OpenCode 实报零值与 OpenCode 正数实报均保留。
+    const openCodeHead = { agentId: 'opencode' as const, acpSessionId: 'ses-oc' }
+    const zeroCostSession: StoredSession = {
+      ...tokensOnly,
+      usage: { ...tokensOnly.usage!, cost: { amount: 0, currency: 'USD' } },
+    }
+    db.write('s-oc-zero-estimated', {
+      head: openCodeHead,
+      session: zeroCostSession,
+      entries: [
+        { pos: 0, entry: user('u0') },
+        { pos: 1, entry: makeTurnEnd('e0', 12.34) },
+      ],
+    })
+    db.write('s-oc-zero-unpriced', {
+      head: openCodeHead,
+      session: zeroCostSession,
+      entries: [
+        { pos: 0, entry: user('u0') },
+        { pos: 1, entry: makeTurnEnd('e0', null) },
+      ],
+    })
+    db.write('s-oc-positive', {
+      head: openCodeHead,
+      session: {
+        ...tokensOnly,
+        usage: { ...tokensOnly.usage!, cost: { amount: 0.66, currency: 'USD' } },
+      },
+      entries: [
+        { pos: 0, entry: user('u0') },
+        { pos: 1, entry: makeTurnEnd('e0', 1.5) },
+      ],
+    })
+    db.write('s-claude-zero', {
+      head,
+      session: zeroCostSession,
+      entries: [
+        { pos: 0, entry: user('u0') },
+        { pos: 1, entry: makeTurnEnd('e0', 1.5) },
+      ],
+    })
+    const zeroResult = db.usages([
+      's-oc-zero-estimated',
+      's-oc-zero-unpriced',
+      's-oc-positive',
+      's-claude-zero',
+    ])
+    expect(zeroResult['s-oc-zero-estimated']?.cost).toEqual({
+      amount: 12.34,
+      currency: 'USD',
+      source: 'estimated',
+    })
+    expect(zeroResult['s-oc-zero-unpriced']?.cost).toBeNull()
+    expect(zeroResult['s-oc-positive']?.cost).toEqual({
+      amount: 0.66,
+      currency: 'USD',
+      source: 'reported',
+    })
+    expect(zeroResult['s-claude-zero']?.cost).toEqual({
+      amount: 0,
+      currency: 'USD',
+      source: 'reported',
     })
     db.close()
   })

@@ -9,13 +9,16 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { carriedEffort } from '@shared/effort'
+import { redactLogText } from '@shared/log/process-log'
 import type { ConfigOption, QuestionAnswer, StopReason, TokenTotals } from '@shared/thread'
 import {
   AgentRequestError,
   optionAnswer,
   type AgentConnection,
   type AgentInit,
+  type CollectOptions,
   type ConnectionHooks,
   type ListedSession,
   type McpServer,
@@ -29,6 +32,7 @@ import {
 } from '../connection'
 import { messageStream, RpcClosed, RpcError, RpcPeer } from '../codex/rpc'
 import type { HostedContext } from '../driver'
+import { extractStderrSummary, stripAnsi } from '../exit-reason'
 import { t } from '../i18n'
 import type { DshProviderLaunchPayload } from '../providers/adapters'
 import {
@@ -44,6 +48,7 @@ import {
   parseQueryCommand,
   queryContentBlocks,
   scanDshSkills,
+  supportsDshQuery,
   type DshCommand,
   type DshSkill,
 } from './commands'
@@ -66,6 +71,7 @@ import type {
   ApprovalRequestParams,
   CommandResult,
   EventData,
+  LlmFailure,
   PromptContent,
   QueryResult,
   QuestionRequest,
@@ -84,6 +90,7 @@ import { NO_ROUTES, readRoutes, type Routes } from './routes'
 const PENDING_EVENTS = 2_000
 const INITIALIZE_TIMEOUT_MS = 60_000
 const SHUTDOWN_WAIT_MS = 5_000
+const STDERR_TAIL_LIMIT = 4 * 1024
 /** How long dsh's list of its models is kept, as dsh keeps what DeepSeek publishes. */
 const LISTING_MAX_AGE_MS = 600_000
 /** When a listing that gave no answer is tried again. */
@@ -120,6 +127,13 @@ async function removeStaleListings(): Promise<void> {
   }
 }
 const NOT_FOUND = /not found/i
+const UNKNOWN_METHOD_RE = /\b(?:unknown|unsupported)\b[^:\r\n]*\bmethod\b/i
+// Cordis info/debug/success log lines on stderr never explain why an assistant turn ended empty.
+const DSH_INFO_STDERR_LINE =
+  /^(?:\[?(?:\d{4}-\d{2}-\d{2}[T\s])?\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?\s*)?\[[IDS]\]\s/
+// Explicit error/auth/HTTP signals used to prioritize stderr lines and gate pre-turn startup stderr.
+const DSH_STDERR_ERROR =
+  /\[[EW]\]|\b(?:error|err|fatal|panic|exception|unhandled|failed|unauthorized|forbidden|invalid|expired|quota|balance|rate[\s_-]?limit|timeout|timed out|refused|denied|econnrefused|econnreset|enotfound|etimedout|401|402|403|404|429|5\d\d)\b/i
 const AUTH_CODES = new Set([
   'AUTH',
   'UNAUTHORIZED',
@@ -140,6 +154,14 @@ interface Turn {
   model: string | null
   /** Started by dsh itself between Kettu's turns, such as when a subagent's result came back. */
   own: boolean
+  /** Whether visible assistant content, media, or tool/subagent activity occurred in this turn. */
+  hasOutput: boolean
+  /** Whether the model emitted reasoning blocks during this turn. */
+  sawReasoning: boolean
+  /** Most recent structured upstream failure observed during this turn (e.g. `llm/retry`). */
+  lastFailure?: LlmFailure
+  /** Bounded tail of stderr emitted by `proc` while this turn was active. */
+  stderr: string
   /** Canonical command name when dispatched through `session/query`. */
   command?: DshCommand
   /** Active `session/query` command id awaiting `session.query.completed`. */
@@ -154,6 +176,12 @@ interface Turn {
   lastError?: Error
   /** `turn/end` reason if it arrived before a fallback `session/query` response returned. */
   earlyEnd?: EventData['turn/end']['reason']
+  /** Whether a `turn/end` arrived before a fallback `session/query` response returned. */
+  sawEarlyEnd?: boolean
+  /** Raw `turn/end` data paired with `earlyEnd`. */
+  earlyEndData?: unknown
+  /** Whether this turn already settled as cancelled. */
+  cancelled?: boolean
 }
 
 interface Proc {
@@ -173,6 +201,19 @@ interface Proc {
   openApprovals: number
   /** `session.query.completed` notices buffered for this process ahead of their response. */
   completedQueries: Map<string, SessionQueryCompletedNotification>
+  /** Bounded tail of pre-turn startup stderr, cleared once a turn produces output. */
+  startupStderr: string
+  /** Whether at least one turn has started on this process. */
+  hadTurn: boolean
+  /** Whether at least one turn has produced output on this process. */
+  hadCompletedTurn: boolean
+  /** Detaches the process stderr listener on exit. */
+  offStderr?: () => void
+}
+
+interface PendingPrompt {
+  cancelled: boolean
+  cancel(): void
 }
 
 interface Session {
@@ -193,6 +234,8 @@ interface Session {
   preset: string
   plan: boolean
   turn: Turn | null
+  /** Prompt awaiting `ready()`, so `cancel()` aborts dispatch before `session.turn` exists. */
+  pendingPrompt: PendingPrompt | null
   /** Local filesystem skills discovered from DSH's project and user skill roots. */
   diskSkills: DshSkill[]
   /** Local filesystem skill names explicitly marked `user-invocable: false`. */
@@ -210,19 +253,160 @@ interface Child {
   mapper: SessionMapper
 }
 
+/** Whether a JSON-RPC error reports that the SDK runtime lacks `method` (e.g. pre-0.2.2 `dsh`). */
+function isUnknownMethodError(error: unknown, method: string): error is RpcError {
+  if (!(error instanceof RpcError)) return false
+  if (error.code === -32601) return true
+  return (
+    UNKNOWN_METHOD_RE.test(error.message) &&
+    error.message.toLowerCase().includes(method.toLowerCase())
+  )
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+/** Extracts a structured failure from an event, notification, or prompt result payload. */
+function extractFailure(raw: unknown, depth = 0): LlmFailure | null {
+  if (depth > 3 || raw === null || raw === undefined) return null
+  if (typeof raw === 'string') {
+    const message = stripAnsi(raw).trim()
+    return message ? { message, code: 'UNKNOWN' } : null
+  }
+  const obj = asRecord(raw)
+  if (!obj) return null
+  const rawMessage =
+    typeof obj.message === 'string'
+      ? obj.message
+      : typeof obj.reason === 'string'
+        ? obj.reason
+        : typeof obj.detail === 'string'
+          ? obj.detail
+          : ''
+  const outerMessage = stripAnsi(rawMessage).trim()
+  const outerCode = typeof obj.code === 'string' && obj.code.trim() ? obj.code.trim() : 'UNKNOWN'
+  const outerStatus =
+    typeof obj.status === 'number' && Number.isFinite(obj.status)
+      ? obj.status
+      : typeof obj.statusCode === 'number' && Number.isFinite(obj.statusCode)
+        ? obj.statusCode
+        : undefined
+  const nested =
+    (obj.failure !== undefined && obj.failure !== false
+      ? extractFailure(obj.failure, depth + 1)
+      : null) ??
+    (obj.error !== undefined && obj.error !== false && obj.error !== true
+      ? extractFailure(obj.error, depth + 1)
+      : null)
+  if (nested) {
+    const message = nested.message || outerMessage
+    const code = nested.code !== 'UNKNOWN' ? nested.code : outerCode
+    const status = nested.status ?? outerStatus
+    return {
+      message,
+      code,
+      ...(status !== undefined ? { status } : {}),
+    }
+  }
+  if (!outerMessage && outerCode === 'UNKNOWN' && outerStatus === undefined) return null
+  return {
+    message: outerMessage,
+    code: outerCode,
+    ...(outerStatus !== undefined ? { status: outerStatus } : {}),
+  }
+}
+
+/** Extracts an explicit error payload returned inside a resolved `session/prompt` response. */
+function extractPromptResultFailure(raw: unknown): LlmFailure | null {
+  const obj = asRecord(raw)
+  if (!obj) return null
+  const explicitError =
+    obj.ok === false ||
+    obj.status === 'error' ||
+    obj.status === 'failed' ||
+    obj.kind === 'error' ||
+    (obj.error !== undefined && obj.error !== null && obj.error !== false && obj.error !== '') ||
+    (obj.failure !== undefined && obj.failure !== null && obj.failure !== false)
+  if (!explicitError) return null
+  return (
+    extractFailure(obj.failure ?? obj.error ?? obj) ?? {
+      message: t('notice.turnFailed'),
+      code: 'UNKNOWN',
+    }
+  )
+}
+
+/** Inspects assistant message blocks for visible output/tool calls vs reasoning-only content. */
+function inspectAssistantContent(blocks: unknown): {
+  hasOutput: boolean
+  hasReasoning: boolean
+} {
+  if (!Array.isArray(blocks)) return { hasOutput: false, hasReasoning: false }
+  let hasOutput = false
+  let hasReasoning = false
+  for (const block of blocks) {
+    const item = asRecord(block)
+    if (!item || typeof item.type !== 'string') continue
+    if (item.type === 'text') {
+      if (typeof item.text === 'string' && item.text.trim() !== '') hasOutput = true
+    } else if (item.type === 'reasoning') {
+      if (typeof item.text === 'string' && item.text.trim() !== '') hasReasoning = true
+    } else if (
+      item.type === 'image' ||
+      item.type === 'file' ||
+      item.type === 'audio' ||
+      item.type === 'tool-call'
+    ) {
+      hasOutput = true
+    }
+  }
+  return { hasOutput, hasReasoning }
+}
+
+/** Extracts a concise, redacted diagnostic from dsh stderr, filtering Cordis info/debug noise. */
+function extractDshStderrDetail(stderr: string, requireErrorSignal: boolean): string | null {
+  if (!stderr.trim()) return null
+  const lines = stripAnsi(stderr)
+    .split('\n')
+    .map((line) => line.replace(/\r$/, '').split('\r').pop() ?? '')
+    .filter((line) => {
+      const trimmed = line.trim()
+      return trimmed !== '' && !DSH_INFO_STDERR_LINE.test(trimmed)
+    })
+  if (lines.length === 0) return null
+  const errorLines = lines.filter((line) => DSH_STDERR_ERROR.test(line))
+  const candidate = errorLines.length > 0 ? errorLines : requireErrorSignal ? [] : lines
+  if (candidate.length === 0) return null
+  const summary = extractStderrSummary(candidate.join('\n'))
+  return summary?.summary || null
+}
+
 /** A dsh failure as Kettu's error: a sign-in it needs, or the provider's own refusal. */
 export function turnError(error: { message: string; code: string; status?: number }): Error {
+  const message =
+    error.message.trim() ||
+    (error.code && error.code !== 'UNKNOWN'
+      ? error.code
+      : error.status !== undefined
+        ? `HTTP ${error.status}`
+        : t('notice.turnFailed'))
   if (error.status === 401 || AUTH_CODES.has(error.code)) {
-    return new AgentRequestError('auth_required', error.message)
+    return new AgentRequestError('auth_required', message)
   }
-  return new AgentRequestError('agent_error', error.message, null, {
+  return new AgentRequestError('agent_error', message, null, {
     code: error.code,
     ...(error.status !== undefined ? { status: error.status } : {}),
   })
 }
 
 /** Kettu's prompt as dsh's content: text, images and links, in order. */
-export function promptContent(blocks: readonly PromptBlock[]): PromptContent[] {
+export function promptContent(
+  blocks: readonly PromptBlock[],
+  platform: NodeJS.Platform = process.platform,
+): PromptContent[] {
   const content: PromptContent[] = []
   for (const block of blocks) {
     switch (block.type) {
@@ -234,18 +418,18 @@ export function promptContent(blocks: readonly PromptBlock[]): PromptContent[] {
         break
       case 'resource_link':
         // dsh opens a path with its own tools; a link reads as one in the message.
-        content.push({ type: 'text', text: `@${fileOf(block.uri)}` })
+        content.push({ type: 'text', text: `@${fileOf(block.uri, platform)}` })
         break
       case 'audio':
-        if (block.uri) content.push({ type: 'text', text: fileOf(block.uri) })
+        if (block.uri) content.push({ type: 'text', text: fileOf(block.uri, platform) })
         break
       case 'resource':
         content.push({
           type: 'text',
           text:
             'text' in block.resource
-              ? `<file path="${fileOf(block.resource.uri)}">\n${block.resource.text}\n</file>`
-              : fileOf(block.resource.uri),
+              ? `<file path="${fileOf(block.resource.uri, platform)}">\n${block.resource.text}\n</file>`
+              : fileOf(block.resource.uri, platform),
         })
         break
     }
@@ -253,17 +437,17 @@ export function promptContent(blocks: readonly PromptBlock[]): PromptContent[] {
   return content
 }
 
-function fileOf(uri: string): string {
-  if (!uri.startsWith('file://')) return uri
+function fileOf(uri: string, platform: NodeJS.Platform = process.platform): string {
+  if (!/^file:\/\//i.test(uri)) return uri
   try {
-    return decodeURIComponent(new URL(uri).pathname)
+    return fileURLToPath(uri, { windows: platform === 'win32' })
   } catch {
     return uri
   }
 }
 
-function stopReason(reason: EventData['turn/end']['reason']): StopReason {
-  switch (reason.kind) {
+function stopReason(reason: EventData['turn/end']['reason'] | undefined): StopReason {
+  switch (reason?.kind) {
     case 'aborted':
     case 'interrupted':
       return 'cancelled'
@@ -272,7 +456,7 @@ function stopReason(reason: EventData['turn/end']['reason']): StopReason {
     case 'blocked':
       return 'refusal'
     default:
-      return 'end_turn'
+      return (reason as { kind?: string } | undefined)?.kind === 'refusal' ? 'refusal' : 'end_turn'
   }
 }
 
@@ -284,6 +468,7 @@ function queryStopReason(reason: string | undefined): StopReason {
     case 'max-tokens':
       return 'max_tokens'
     case 'blocked':
+    case 'refusal':
       return 'refusal'
     default:
       return 'end_turn'
@@ -350,13 +535,43 @@ export function mcpPatch(servers: readonly McpServer[]): {
   return { yaml: taken.size > 0 ? `${lines.join('\n')}\n` : '', env }
 }
 
+const DSH_THINKING_LEVELS: readonly string[] = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
+
+function normalizeProviderEfforts(levels?: readonly string[] | null): string[] {
+  if (!levels || levels.length === 0) return []
+  const out: string[] = []
+  for (const raw of levels) {
+    const mapped = raw === 'none' ? 'off' : raw
+    if (DSH_THINKING_LEVELS.includes(mapped) && !out.includes(mapped)) out.push(mapped)
+  }
+  // dsh-llm-pi-ai requires at least one thinking level beyond "off".
+  return out.some((level) => level !== 'off') ? out : []
+}
+
+function defaultProviderEffort(efforts: readonly string[]): string | null {
+  if (efforts.length === 0) return null
+  if (efforts.includes('medium')) return 'medium'
+  return efforts.find((level) => level !== 'off') ?? efforts[0]!
+}
+
 /**
  * 将单会话纯静态直连模型服务商配置编译为 `dsh --profile sdk --patch` 的临时 YAML 覆盖行与内存环境变量：
  * - 仅写入会话级临时 patch，不修改用户原有的 `cordis.patch.yml` 或 `.credentials.yaml`；
  * - 严禁将密钥或请求头值明文写入磁盘：密钥走 `apiKeyEnv`，请求头走 `!!js process.env.*`，
  *   所有环境变量名均包含 `SECRET`，使 `dsh` 自动将其从工具子进程中隔离。
  */
-export function providerPatch(spec: DshProviderLaunchPayload): {
+export function providerPatch(
+  spec: DshProviderLaunchPayload,
+  reasoningEffort?: string | null,
+): {
   yaml: string
   env: Record<string, string>
 } {
@@ -385,6 +600,7 @@ export function providerPatch(spec: DshProviderLaunchPayload): {
       lines.push(`          ${q(name)}: !!js process.env.${headerEnv}`)
     })
   }
+  let activeEfforts: string[] = []
   lines.push('        models:')
   for (const model of spec.models) {
     lines.push(`          - id: ${q(model.id)}`)
@@ -406,11 +622,34 @@ export function providerPatch(spec: DshProviderLaunchPayload): {
     if (model.input && model.input.length > 0) {
       lines.push(`            input: [${model.input.map(q).join(', ')}]`)
     }
+    const efforts = normalizeProviderEfforts(model.reasoningEfforts)
+    if (model.id === spec.model) activeEfforts = efforts
+    if (efforts.length > 0) {
+      lines.push('            reasoningEfforts:')
+      for (const level of efforts) {
+        if (level === 'off') {
+          lines.push('              off: null')
+        } else {
+          lines.push(`              ${level}: ${q(level)}`)
+        }
+      }
+    }
   }
+  const normalizedEffort =
+    typeof reasoningEffort === 'string' &&
+    reasoningEffort !== '' &&
+    reasoningEffort !== DEFAULT_LEVEL
+      ? reasoningEffort === 'none'
+        ? 'off'
+        : reasoningEffort
+      : null
   lines.push('- id: agent-default-model')
   lines.push('  config:')
   lines.push(`    provider: ${q(spec.providerKey)}`)
   lines.push(`    model: ${q(spec.model)}`)
+  if (normalizedEffort !== null && activeEfforts.includes(normalizedEffort)) {
+    lines.push(`    reasoningEffort: ${q(normalizedEffort)}`)
+  }
   return { yaml: `${lines.join('\n')}\n`, env }
 }
 
@@ -468,6 +707,12 @@ export class DshConnection implements AgentConnection {
   private resolveClosed!: () => void
   private done = false
   private version: string | null = null
+  /**
+   * Whether the runtime supports `session/query` (introduced in `0.2.2-alpha.3`). Starts from the
+   * detected version (optimistic when unknown) and latches false if `session/query` is rejected as
+   * an unknown runtime method.
+   */
+  private querySupported = true
   private readonly sessions = new Map<string, Session>()
   private readonly children = new Map<string, Child>()
   private readonly targets = new Map<string, SessionTarget>()
@@ -491,10 +736,17 @@ export class DshConnection implements AgentConnection {
 
   constructor(private readonly context: HostedContext) {
     this.closed = new Promise((resolve) => (this.resolveClosed = resolve))
+    this.version = context.cliVersion ?? null
+    this.querySupported = supportsDshQuery(this.version)
   }
 
   get isClosed(): boolean {
     return this.done
+  }
+
+  /** Whether the runtime supports native `/compact` via `session/query`. */
+  get supportsCompact(): boolean {
+    return this.querySupported
   }
 
   get hiddenSessions(): boolean {
@@ -522,6 +774,7 @@ export class DshConnection implements AgentConnection {
     for (const session of this.sessions.values()) {
       session.closed = true
       session.starting = null
+      session.pendingPrompt = null
       session.turn?.reject(new AgentRequestError('closed', 'DeepSeek Harness stopped'))
       session.turn = null
       void this.stop(session)
@@ -544,11 +797,12 @@ export class DshConnection implements AgentConnection {
         const manifest = JSON.parse(
           await readFile(path.join(path.dirname(entry), '..', 'package.json'), 'utf8'),
         ) as { version?: unknown }
-        this.version = typeof manifest.version === 'string' ? manifest.version : null
+        if (typeof manifest.version === 'string') this.version = manifest.version
       } catch {
         // The version is only shown.
       }
     }
+    this.querySupported = supportsDshQuery(this.version)
     await this.refresh()
     return {
       name: 'DeepSeek Harness',
@@ -705,12 +959,26 @@ export class DshConnection implements AgentConnection {
     )
   }
 
+  private providerEfforts(session: Session): string[] {
+    const launch = session.options.providerLaunch
+    const dshProvider = launch?.dshProvider
+    if (!dshProvider) return []
+    const activeModel = dshProvider.models.find((model) => model.id === dshProvider.model)
+    return normalizeProviderEfforts(activeModel?.reasoningEfforts ?? launch.effortLevels)
+  }
+
   /** Keeps the session on a model the home lists, and on a level that model has. */
   private settle(session: Session): ModelChoice | null {
     const dshProvider = session.options.providerLaunch?.dshProvider
     if (dshProvider) {
       session.model = dshProvider.model
-      session.effort = null
+      const efforts = this.providerEfforts(session)
+      if (efforts.length === 0) {
+        session.effort = null
+      } else {
+        const carried = session.effort === null ? null : carriedEffort(efforts, session.effort)
+        session.effort = carried ?? defaultProviderEffort(efforts)
+      }
       return null
     }
     const listed = this.models.find((choice) => choice.value === session.model)
@@ -729,7 +997,11 @@ export class DshConnection implements AgentConnection {
 
   private options(session: Session): ConfigOption[] {
     this.settle(session)
-    return configOptions(session, this.models)
+    const dshProvider = session.options.providerLaunch?.dshProvider
+    return configOptions(
+      dshProvider ? { ...session, customEfforts: this.providerEfforts(session) } : session,
+      this.models,
+    )
   }
 
   authenticate(methodId: string): Promise<void> {
@@ -765,6 +1037,7 @@ export class DshConnection implements AgentConnection {
         options.fullAccess === true && !options.hidden ? 'danger-full-access' : DEFAULT_PRESET,
       plan: false,
       turn: null,
+      pendingPrompt: null,
       diskSkills: [],
       nonUserInvocable: new Set(),
       catalogSkills: [],
@@ -780,6 +1053,7 @@ export class DshConnection implements AgentConnection {
       session.diskSkills,
       session.catalogSkills,
       session.nonUserInvocable,
+      this.querySupported,
     )
     const key = JSON.stringify(commands)
     if (!force && session.commandsKey === key) return
@@ -788,6 +1062,43 @@ export class DshConnection implements AgentConnection {
       patches: [{ op: 'session.update', changes: { commands } }],
       effects: [],
     })
+  }
+
+  private disableQuery(session: Session, error: RpcError): void {
+    if (!this.querySupported) return
+    this.querySupported = false
+    this.hooks.log(
+      'warn',
+      `DeepSeek Harness runtime does not support session/query (${error.message}); disabling query commands for ${session.id}`,
+    )
+    for (const open of this.sessions.values()) {
+      this.announceCommands(open)
+    }
+  }
+
+  private queryUnsupportedError(command: string): AgentRequestError {
+    return new AgentRequestError('agent_error', t('dsh.queryUnsupported', { command }))
+  }
+
+  /**
+   * When `session/query` is unavailable, allows `/plan` or `/goal` to fall through to
+   * `session/prompt` only if the user explicitly invoked an identically named skill.
+   */
+  private canRunAsSkill(
+    session: Session,
+    prompt: readonly PromptBlock[],
+    command: DshCommand,
+  ): boolean {
+    if (command === 'compact' || command === 'permission') return false
+    const first = prompt[0]
+    if (!first || first.type !== 'text') return false
+    const token = first.text.trim().slice(1).split(/\s/u, 1)[0]
+    if (token !== command) return false
+    return (
+      session.diskSkills.some((skill) => skill.name === command) ||
+      (!session.nonUserInvocable.has(command) &&
+        session.catalogSkills.some((skill) => skill.name === command))
+    )
   }
 
   private async loadSkillsAndAnnounce(session: Session, force = false): Promise<void> {
@@ -858,6 +1169,7 @@ export class DshConnection implements AgentConnection {
     if (!session) return
     session.closed = true
     session.starting = null
+    session.pendingPrompt = null
     this.sessions.delete(sessionId)
     await this.stop(session)
     for (const [childId, child] of this.children)
@@ -908,13 +1220,71 @@ export class DshConnection implements AgentConnection {
 
   // Turns.
 
+  private beginPendingPrompt(session: Session): {
+    pending: PendingPrompt
+    cancelled: Promise<null>
+  } {
+    let resolveCancelled!: () => void
+    const cancelled = new Promise<null>((resolve) => {
+      resolveCancelled = () => resolve(null)
+    })
+    const pending: PendingPrompt = {
+      cancelled: false,
+      cancel: () => {
+        if (pending.cancelled) return
+        pending.cancelled = true
+        if (session.pendingPrompt === pending) session.pendingPrompt = null
+        resolveCancelled()
+      },
+    }
+    session.pendingPrompt = pending
+    return { pending, cancelled }
+  }
+
   async prompt(sessionId: string, prompt: readonly PromptBlock[]): Promise<PromptResult> {
     const session = this.requireSession(sessionId)
-    if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
-    const proc = await this.ready(session)
-    if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    if (session.turn || session.pendingPrompt) {
+      throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    }
+    const parsedCommand = parseQueryCommand(prompt)
+    if (
+      !this.querySupported &&
+      parsedCommand !== null &&
+      !this.canRunAsSkill(session, prompt, parsedCommand)
+    ) {
+      throw this.queryUnsupportedError(`/${parsedCommand}`)
+    }
+    const { pending, cancelled } = this.beginPendingPrompt(session)
+    let proc: Proc | null
+    try {
+      const ready = this.ready(session)
+      // Avoid unhandled rejections if cancellation settles before a shared startup fails.
+      ready.catch(() => {})
+      proc = await Promise.race([ready, cancelled])
+    } catch (error) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      if (pending.cancelled) return { stopReason: 'cancelled', tokens: null, models: [] }
+      throw error
+    }
+    if (pending.cancelled || !proc) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      return { stopReason: 'cancelled', tokens: null, models: [] }
+    }
+    if (session.turn) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    }
+    // Hand off synchronously to `session.turn` with no await gap so `cancel()` always sees one.
+    if (session.pendingPrompt === pending) session.pendingPrompt = null
+    if (
+      !this.querySupported &&
+      parsedCommand !== null &&
+      !this.canRunAsSkill(session, prompt, parsedCommand)
+    ) {
+      throw this.queryUnsupportedError(`/${parsedCommand}`)
+    }
     proc.cancelling = false
-    const command = parseQueryCommand(prompt)
+    const command = this.querySupported ? parsedCommand : null
     let resolveTurn!: (result: PromptResult) => void
     let rejectTurn!: (error: Error) => void
     const result = new Promise<PromptResult>((resolve, reject) => {
@@ -930,15 +1300,41 @@ export class DshConnection implements AgentConnection {
       tokens: null,
       model: this.modelId(session),
       own: false,
+      hasOutput: false,
+      sawReasoning: false,
+      stderr: '',
       ...(command ? { command } : {}),
     }
     session.turn = turn
+    proc.hadTurn = true
     try {
       if (command) {
-        const response = await proc.rpc.request<QueryResult | undefined>('session/query', {
-          sessionId,
-          contentBlocks: queryContentBlocks(promptContent(prompt)),
-        })
+        let response: QueryResult | undefined
+        try {
+          response = await proc.rpc.request<QueryResult | undefined>('session/query', {
+            sessionId,
+            contentBlocks: queryContentBlocks(promptContent(prompt)),
+          })
+        } catch (error) {
+          if (!isUnknownMethodError(error, 'session/query')) throw error
+          this.disableQuery(session, error)
+          if (proc.stopping || session.turn !== turn) return result
+          if (this.canRunAsSkill(session, prompt, command)) {
+            turn.command = undefined
+            const promptResult = await proc.rpc.request<unknown>('session/prompt', {
+              sessionId,
+              contentBlocks: promptContent(prompt),
+            })
+            const promptFailure = extractPromptResultFailure(promptResult)
+            if (promptFailure && !turn.cancelled && (!turn.hasOutput || session.turn === turn)) {
+              if (session.turn === turn) session.turn = null
+              throw turnError(promptFailure)
+            }
+            session.persisted = true
+            return result
+          }
+          throw this.queryUnsupportedError(`/${command}`)
+        }
         session.persisted = true
         if (response?.kind === 'command' && response.execution) {
           const { commandId, result: cmdResult } = response.execution
@@ -954,18 +1350,28 @@ export class DshConnection implements AgentConnection {
           }
         } else {
           turn.command = undefined
-          if (turn.earlyEnd && session.turn === turn) {
+          const promptFailure = extractPromptResultFailure(response)
+          if (promptFailure && !turn.cancelled && (!turn.hasOutput || session.turn === turn)) {
+            if (session.turn === turn) session.turn = null
+            throw turnError(promptFailure)
+          }
+          if (turn.sawEarlyEnd && session.turn === turn) {
             const early = turn.earlyEnd
+            const earlyData = turn.earlyEndData
             session.turn = null
-            if (early.kind === 'error') turn.reject(turnError(early.error))
-            else turn.resolve(this.result(turn, stopReason(early)))
+            this.settleTurnEnd(session, proc, turn, early, earlyData)
           }
         }
       } else {
-        await proc.rpc.request('session/prompt', {
+        const promptResult = await proc.rpc.request<unknown>('session/prompt', {
           sessionId,
           contentBlocks: promptContent(prompt),
         })
+        const promptFailure = extractPromptResultFailure(promptResult)
+        if (promptFailure && !turn.cancelled && (!turn.hasOutput || session.turn === turn)) {
+          if (session.turn === turn) session.turn = null
+          throw turnError(promptFailure)
+        }
         session.persisted = true
       }
     } catch (error) {
@@ -983,6 +1389,12 @@ export class DshConnection implements AgentConnection {
     completed: SessionQueryCompletedNotification | null,
   ): void {
     if (session.turn === turn) session.turn = null
+    if (turn.proc.cancelling || this.done) {
+      turn.proc.cancelling = false
+      turn.cancelled = true
+      turn.resolve(this.result(turn, 'cancelled'))
+      return
+    }
     if (cmdResult?.kind === 'error') {
       const message = cmdResult.text || completed?.finalResponse || ''
       if (command === 'compact') {
@@ -994,13 +1406,18 @@ export class DshConnection implements AgentConnection {
       return
     }
     if (completed?.finishReason === 'error') {
-      if (turn.lastError) turn.reject(turn.lastError)
-      else {
+      if (turn.lastError) {
+        turn.reject(turn.lastError)
+      } else if (completed.finalResponse?.trim()) {
+        turn.reject(new AgentRequestError('agent_error', completed.finalResponse.trim()))
+      } else if (turn.lastFailure) {
+        turn.reject(turnError(turn.lastFailure))
+      } else {
+        const detail = this.stderrDetail(turn.proc, turn)
         turn.reject(
           new AgentRequestError(
             'agent_error',
-            completed.finalResponse ||
-              (command === 'compact' ? 'Compaction failed' : 'Command failed'),
+            detail || (command === 'compact' ? 'Compaction failed' : 'Command failed'),
           ),
         )
       }
@@ -1008,13 +1425,43 @@ export class DshConnection implements AgentConnection {
     }
     const reason = queryStopReason(completed?.finishReason)
     if (reason === 'cancelled') {
+      turn.cancelled = true
       turn.resolve(this.result(turn, 'cancelled'))
+      return
+    }
+    if (turn.lastError) {
+      turn.reject(turn.lastError)
+      return
+    }
+    if (command === 'compact' && turn.sawCompaction && turn.lastFailure) {
+      turn.reject(turnError(turn.lastFailure))
       return
     }
     const text =
       (cmdResult?.kind === 'success' ? cmdResult.text : undefined) || completed?.finalResponse || ''
     if (!turn.sawTurn && !(command === 'compact' && turn.sawCompaction) && text.trim()) {
       this.say(session, text.trim())
+    }
+    if (
+      turn.sawTurn &&
+      reason === 'end_turn' &&
+      !turn.hasOutput &&
+      !(command === 'compact' && turn.sawCompaction)
+    ) {
+      const finalText = completed?.finalResponse?.trim() || ''
+      if (finalText) {
+        this.say(session, finalText)
+        turn.hasOutput = true
+      } else {
+        turn.reject(
+          this.emptyTurnError(session, turn.proc, turn, completed?.finishReason || 'completed'),
+        )
+        return
+      }
+    }
+    if (reason === 'end_turn' && turn.hasOutput) {
+      turn.proc.hadCompletedTurn = true
+      turn.proc.startupStderr = ''
     }
     turn.resolve(this.result(turn, reason))
   }
@@ -1026,12 +1473,36 @@ export class DshConnection implements AgentConnection {
     else this.hold(session.id, (ctx) => session.mapper.say(ctx, markdown))
   }
 
-  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
+  async collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]> {
     const texts: string[] = []
     const session = this.requireSession(sessionId)
-    if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
-    const proc = await this.ready(session)
-    if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    if (session.turn || session.pendingPrompt) {
+      throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    }
+    const { pending, cancelled } = this.beginPendingPrompt(session)
+    let proc: Proc | null
+    try {
+      const ready = this.ready(session)
+      ready.catch(() => {})
+      proc = await Promise.race([ready, cancelled])
+    } catch (error) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      if (pending.cancelled) return texts
+      throw error
+    }
+    if (pending.cancelled || !proc) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      return texts
+    }
+    if (session.turn) {
+      if (session.pendingPrompt === pending) session.pendingPrompt = null
+      throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
+    }
+    if (session.pendingPrompt === pending) session.pendingPrompt = null
     proc.cancelling = false
     let turn!: Turn
     const done = new Promise<void>((resolve, reject) => {
@@ -1042,17 +1513,26 @@ export class DshConnection implements AgentConnection {
         tokens: null,
         model: this.modelId(session),
         own: false,
+        hasOutput: false,
+        sawReasoning: false,
+        stderr: '',
       }
       session.turn = turn
+      proc.hadTurn = true
     })
     done.catch(() => {})
-    const off = this.collector(sessionId, texts)
+    const off = this.collector(sessionId, texts, options?.onActivity)
     try {
-      await proc.rpc.request('session/prompt', {
+      const promptResult = await proc.rpc.request<unknown>('session/prompt', {
         sessionId,
         contentBlocks:
           typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : promptContent(prompt),
       })
+      const promptFailure = extractPromptResultFailure(promptResult)
+      if (promptFailure && !turn.cancelled && (!turn.hasOutput || session.turn === turn)) {
+        if (session.turn === turn) session.turn = null
+        throw turnError(promptFailure)
+      }
       session.persisted = true
       await done
     } catch (error) {
@@ -1064,10 +1544,10 @@ export class DshConnection implements AgentConnection {
     return texts
   }
 
-  private readonly collectors = new Map<string, string[]>()
+  private readonly collectors = new Map<string, { texts: string[]; onActivity?: () => void }>()
 
-  private collector(sessionId: string, texts: string[]): () => void {
-    this.collectors.set(sessionId, texts)
+  private collector(sessionId: string, texts: string[], onActivity?: () => void): () => void {
+    this.collectors.set(sessionId, { texts, onActivity })
     return () => this.collectors.delete(sessionId)
   }
 
@@ -1081,8 +1561,12 @@ export class DshConnection implements AgentConnection {
 
   async cancel(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId)
-    const proc = session?.proc
-    if (!session?.turn || !proc) return
+    if (!session) return
+    if (session.pendingPrompt) {
+      session.pendingPrompt.cancel()
+    }
+    const proc = session.proc
+    if (!session.turn || !proc) return
     proc.cancelling = true
     await this.stop(session, proc)
   }
@@ -1105,11 +1589,31 @@ export class DshConnection implements AgentConnection {
       case CONFIG.effort: {
         const dshProvider = session.options.providerLaunch?.dshProvider
         if (dshProvider) {
-          if (optionId === CONFIG.model && value === dshProvider.model) break
-          throw new AgentRequestError(
-            'agent_error',
-            t('agentRun.noChoice', { option: optionId, value }),
-          )
+          if (optionId === CONFIG.model) {
+            if (value === dshProvider.model) break
+            throw new AgentRequestError(
+              'agent_error',
+              t('agentRun.noChoice', { option: optionId, value }),
+            )
+          }
+          const efforts = this.providerEfforts(session)
+          if (!efforts.includes(value)) {
+            throw new AgentRequestError(
+              'agent_error',
+              t('agentRun.noChoice', { option: optionId, value }),
+            )
+          }
+          if (session.turn || session.pendingPrompt) {
+            throw new AgentRequestError('agent_error', t('agentRun.betweenTurns'))
+          }
+          this.settle(session)
+          const changed = session.effort !== value
+          session.effort = value
+          if (changed && (session.proc || session.starting)) {
+            session.starting = null
+            await this.stop(session)
+          }
+          break
         }
         // A model added in dsh since the home was last read is one of its models too.
         if (optionId === CONFIG.model && !this.models.some((choice) => choice.value === value)) {
@@ -1126,7 +1630,9 @@ export class DshConnection implements AgentConnection {
             t('agentRun.noChoice', { option: optionId, value }),
           )
         }
-        if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.betweenTurns'))
+        if (session.turn || session.pendingPrompt) {
+          throw new AgentRequestError('agent_error', t('agentRun.betweenTurns'))
+        }
         const changed =
           optionId === CONFIG.model ? session.model !== value : session.effort !== value
         if (optionId === CONFIG.model) session.model = value
@@ -1141,13 +1647,16 @@ export class DshConnection implements AgentConnection {
       case CONFIG.mode: {
         if (!isMode(value))
           throw new AgentRequestError('agent_error', t('agentRun.noMode', { value }))
+        if (value === 'plan' && !this.querySupported) {
+          throw this.queryUnsupportedError('/plan')
+        }
         const from = { preset: session.preset, plan: session.plan }
         if (value === 'plan') session.plan = true
         else {
           session.plan = false
           session.preset = value
         }
-        if (session.proc && !session.proc.stopping) {
+        if (session.proc && !session.proc.stopping && this.querySupported) {
           const commands = modeCommands(from, session)
           const sendCommands = async (): Promise<void> => {
             for (const command of commands) await this.command(session, command)
@@ -1168,6 +1677,11 @@ export class DshConnection implements AgentConnection {
             })
           } else {
             await sendCommands()
+            if (value === 'plan' && !this.querySupported) {
+              session.preset = from.preset
+              session.plan = from.plan
+              throw this.queryUnsupportedError('/plan')
+            }
           }
         }
         break
@@ -1179,15 +1693,25 @@ export class DshConnection implements AgentConnection {
   }
 
   private async command(session: Session, text: string): Promise<void> {
+    if (!this.querySupported) return
     const proc = await this.ready(session)
-    const response = await proc.rpc.request<QueryResult | undefined>('session/query', {
-      sessionId: session.id,
-      contentBlocks: [{ type: 'text', text }],
-    })
-    if (response?.kind === 'command' && response.execution?.commandId) {
-      proc.completedQueries.delete(response.execution.commandId)
+    if (!this.querySupported) return
+    try {
+      const response = await proc.rpc.request<QueryResult | undefined>('session/query', {
+        sessionId: session.id,
+        contentBlocks: [{ type: 'text', text }],
+      })
+      if (response?.kind === 'command' && response.execution?.commandId) {
+        proc.completedQueries.delete(response.execution.commandId)
+      }
+      session.persisted = true
+    } catch (error) {
+      if (isUnknownMethodError(error, 'session/query')) {
+        this.disableQuery(session, error)
+        return
+      }
+      throw this.requestError(error)
     }
-    session.persisted = true
   }
 
   // The process.
@@ -1261,7 +1785,19 @@ export class DshConnection implements AgentConnection {
     let rows: string
     let extraEnv: Record<string, string>
     if (dshProvider) {
-      const provider = providerPatch(dshProvider)
+      this.settle(session)
+      const efforts = this.providerEfforts(session)
+      const activeModel = dshProvider.models.find((model) => model.id === dshProvider.model)
+      const patchSpec =
+        efforts.length > 0 && !activeModel?.reasoningEfforts?.length
+          ? {
+              ...dshProvider,
+              models: dshProvider.models.map((model) =>
+                model.id === dshProvider.model ? { ...model, reasoningEfforts: efforts } : model,
+              ),
+            }
+          : dshProvider
+      const provider = providerPatch(patchSpec, session.effort)
       rows = `${provider.yaml}${mcp.yaml}`
       extraEnv = { ...provider.env, ...mcp.env }
     } else {
@@ -1320,6 +1856,22 @@ export class DshConnection implements AgentConnection {
       questions: new Map(),
       openApprovals: 0,
       completedQueries: new Map(),
+      startupStderr: '',
+      hadTurn: false,
+      hadCompletedTurn: false,
+    }
+    const onStderr = (chunk: Buffer | string): void => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      if (!text) return
+      if (session.turn?.proc === proc) {
+        session.turn.stderr = `${session.turn.stderr}${text}`.slice(-STDERR_TAIL_LIMIT)
+      } else if (!proc.hadTurn && !proc.hadCompletedTurn) {
+        proc.startupStderr = `${proc.startupStderr}${text}`.slice(-STDERR_TAIL_LIMIT)
+      }
+    }
+    child.stderr?.on('data', onStderr)
+    proc.offStderr = () => {
+      child.stderr?.off('data', onStderr)
     }
     proc.rpc = new RpcPeer(
       stream,
@@ -1343,8 +1895,8 @@ export class DshConnection implements AgentConnection {
     const dshProvider = session.options.providerLaunch?.dshProvider
     let provider: string
     let modelId: string
-    let effort: string | null = null
     if (dshProvider) {
+      this.settle(session)
       provider = dshProvider.providerKey
       modelId = dshProvider.model
     } else {
@@ -1352,8 +1904,8 @@ export class DshConnection implements AgentConnection {
       if (!model) throw new AgentRequestError('auth_required', t('dsh.noModel'))
       provider = model.provider ?? this.signedIn ?? 'deepseek-official'
       modelId = model.model
-      effort = session.effort === DEFAULT_LEVEL ? null : session.effort
     }
+    const effort = session.effort === DEFAULT_LEVEL ? null : session.effort
     const timeout = new Promise<never>((_, reject) =>
       setTimeout(() => reject(new Error(t('dsh.didNotStart'))), INITIALIZE_TIMEOUT_MS).unref(),
     )
@@ -1377,6 +1929,14 @@ export class DshConnection implements AgentConnection {
         session.persisted = false
       }
     }
+    if (!this.querySupported) {
+      if (session.plan) {
+        session.plan = false
+        this.config(session)
+        throw this.queryUnsupportedError('/plan')
+      }
+      return
+    }
     // A resumed session keeps the mode dsh stored, which a change while it had no process missed.
     const commands = session.persisted
       ? [`/permission ${session.preset}`, session.plan ? '/plan' : '/plan off']
@@ -1384,12 +1944,25 @@ export class DshConnection implements AgentConnection {
         ? ['/plan']
         : []
     for (const text of commands) {
-      const response = await proc.rpc.request<QueryResult | undefined>('session/query', {
-        sessionId: session.id,
-        contentBlocks: [{ type: 'text', text }],
-      })
-      if (response?.kind === 'command' && response.execution?.commandId) {
-        proc.completedQueries.delete(response.execution.commandId)
+      try {
+        const response = await proc.rpc.request<QueryResult | undefined>('session/query', {
+          sessionId: session.id,
+          contentBlocks: [{ type: 'text', text }],
+        })
+        if (response?.kind === 'command' && response.execution?.commandId) {
+          proc.completedQueries.delete(response.execution.commandId)
+        }
+      } catch (error) {
+        if (isUnknownMethodError(error, 'session/query')) {
+          this.disableQuery(session, error)
+          if (session.plan) {
+            session.plan = false
+            this.config(session)
+            throw this.queryUnsupportedError('/plan')
+          }
+          break
+        }
+        throw error
       }
     }
   }
@@ -1429,6 +2002,8 @@ export class DshConnection implements AgentConnection {
   }
 
   private exited(session: Session, proc: Proc): void {
+    proc.offStderr?.()
+    proc.offStderr = undefined
     void this.cleanFolder(proc)
     this.abortQuestions(proc, 'DeepSeek Harness stopped')
     proc.completedQueries.clear()
@@ -1438,6 +2013,7 @@ export class DshConnection implements AgentConnection {
     session.turn = null
     if (proc.cancelling || this.done) {
       proc.cancelling = false
+      turn.cancelled = true
       turn.resolve(this.result(turn, 'cancelled'))
     } else {
       turn.reject(new AgentRequestError('closed', 'DeepSeek Harness exited mid-turn'))
@@ -1460,6 +2036,10 @@ export class DshConnection implements AgentConnection {
           this.subagent(sessionId, {
             state: status === 'running' ? { kind: 'running' } : undefined,
           })
+        } else if (sessionId === session.id && session.turn?.proc === proc) {
+          const obj = asRecord(params)
+          const failure = extractFailure(obj?.failure ?? obj?.error)
+          if (failure) session.turn.lastFailure = failure
         }
         break
       }
@@ -1481,6 +2061,9 @@ export class DshConnection implements AgentConnection {
       case 'subagent.started': {
         const { parentSessionId, childSessionId } = params as SubagentStartedNotification
         const rootId = this.rootOf(parentSessionId)
+        if (rootId === session.id && session.turn?.proc === proc) {
+          session.turn.hasOutput = true
+        }
         if (!this.children.has(childSessionId)) {
           this.children.set(childSessionId, { rootId, mapper: new SessionMapper(session.cwd) })
         }
@@ -1511,8 +2094,22 @@ export class DshConnection implements AgentConnection {
         proc.questions.delete(requestId)
         break
       }
-      default:
+      default: {
+        if (method === 'error' || method.endsWith('.error') || method.endsWith('/error')) {
+          const obj = asRecord(params)
+          if (typeof obj?.sessionId === 'string' && obj.sessionId !== session.id) break
+          const failure = extractFailure(params)
+          if (failure && session.turn?.proc === proc) {
+            session.turn.lastFailure = failure
+            this.hooks.log(
+              'warn',
+              `DeepSeek Harness error notification (${method}) for ${session.id}: ${redactLogText(failure.message || failure.code).slice(0, 240)}`,
+            )
+            break
+          }
+        }
         this.hooks.ignored(session.id, method)
+      }
     }
   }
 
@@ -1563,12 +2160,13 @@ export class DshConnection implements AgentConnection {
       }
       return
     }
-    const collected = this.collectors.get(sessionId)
-    if (collected && event.type === 'assistant/message') {
-      const text = (event.data as EventData['assistant/message']).message.content
-        .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-        .join('')
-      if (text) collected.push(text)
+    const collector = this.collectors.get(sessionId)
+    if (collector && event.type === 'assistant/message') {
+      collector.onActivity?.()
+      const content =
+        (event.data as Partial<EventData['assistant/message']> | undefined)?.message?.content ?? []
+      const text = content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('')
+      if (text) collector.texts.push(text)
       return
     }
     const target = this.targets.get(sessionId)
@@ -1594,7 +2192,11 @@ export class DshConnection implements AgentConnection {
             tokens: null,
             model: this.modelId(session),
             own: true,
+            hasOutput: false,
+            sawReasoning: false,
+            stderr: '',
           }
+          proc.hadTurn = true
           this.deliver(session.id, agentTurn('started'))
         } else if (session.turn.proc === proc) {
           session.turn.sawTurn = true
@@ -1603,15 +2205,21 @@ export class DshConnection implements AgentConnection {
       case 'turn/end': {
         const turn = session.turn
         if (!turn || turn.proc !== proc) break
-        const { reason } = event.data as EventData['turn/end']
+        const data = asRecord(event.data)
+        const reason = data?.reason as EventData['turn/end']['reason'] | undefined
         if (turn.command) {
-          if (reason.kind === 'error') turn.lastError = turnError(reason.error)
-          if (!turn.commandId) turn.earlyEnd = reason
+          turn.sawTurn = true
+          const err = this.turnEndFailure(reason, event.data, proc, turn)
+          if (err) turn.lastError = err
+          if (!turn.commandId) {
+            turn.sawEarlyEnd = true
+            turn.earlyEnd = reason
+            turn.earlyEndData = event.data
+          }
           break
         }
         session.turn = null
-        if (reason.kind === 'error') turn.reject(turnError(reason.error))
-        else turn.resolve(this.result(turn, stopReason(reason)))
+        this.settleTurnEnd(session, proc, turn, reason, event.data)
         break
       }
       case 'user/message': {
@@ -1623,17 +2231,50 @@ export class DshConnection implements AgentConnection {
         break
       }
       case 'compaction/start':
-      case 'compaction/end':
         if (session.turn?.proc === proc) session.turn.sawCompaction = true
         break
+      case 'compaction/end': {
+        if (session.turn?.proc === proc) {
+          session.turn.sawCompaction = true
+          const data = event.data as Partial<EventData['compaction/end']> | undefined
+          const failure = data?.error ? extractFailure(data.error) : null
+          if (failure && !session.turn.lastFailure) session.turn.lastFailure = failure
+        }
+        break
+      }
       case 'assistant/message': {
-        const data = event.data as EventData['assistant/message']
+        const data = event.data as Partial<EventData['assistant/message']> | undefined
+        if (!data) break
         const tokens = tokenTotals(data.usage)
         if (session.turn?.proc === proc && tokens)
           session.turn.tokens = addTokenTotals(session.turn.tokens, tokens)
-        const source = data.message.source as { model?: unknown } | undefined
+        const source = data.message?.source as { model?: unknown } | undefined
         if (session.turn?.proc === proc && typeof source?.model === 'string')
           session.turn.model = source.model
+        if (session.turn?.proc === proc) {
+          const { hasOutput, hasReasoning } = inspectAssistantContent(data.message?.content)
+          if (hasOutput) session.turn.hasOutput = true
+          if (hasReasoning) session.turn.sawReasoning = true
+        }
+        break
+      }
+      case 'tool/call':
+      case 'tool/result':
+      case 'todo/write':
+      case 'job/registered':
+      case 'job/settled':
+        if (session.turn?.proc === proc) session.turn.hasOutput = true
+        break
+      case 'llm/retry': {
+        const data = event.data as Partial<EventData['llm/retry']> | undefined
+        const failure = extractFailure(data?.failure ?? data)
+        if (session.turn?.proc === proc && failure) session.turn.lastFailure = failure
+        break
+      }
+      case 'assistant/attempt': {
+        const obj = asRecord(event.data)
+        const failure = extractFailure(obj?.failure ?? obj?.error)
+        if (session.turn?.proc === proc && failure) session.turn.lastFailure = failure
         break
       }
       case 'permission/preset': {
@@ -1653,8 +2294,21 @@ export class DshConnection implements AgentConnection {
         break
       }
       case 'model/selection': {
-        if (session.options.providerLaunch?.dshProvider) break
         const data = event.data as EventData['model/selection']
+        const dshProvider = session.options.providerLaunch?.dshProvider
+        if (dshProvider) {
+          if (
+            data.provider === dshProvider.providerKey &&
+            data.model === dshProvider.model &&
+            data.reasoningEffort &&
+            this.providerEfforts(session).includes(data.reasoningEffort) &&
+            session.effort !== data.reasoningEffort
+          ) {
+            session.effort = data.reasoningEffort
+            this.config(session)
+          }
+          break
+        }
         const model = choiceOf(this.models, data.provider, data.model)
         if (!model) break
         session.model = model.value
@@ -1662,7 +2316,143 @@ export class DshConnection implements AgentConnection {
           session.effort = data.reasoningEffort
         break
       }
+      default: {
+        if (
+          event.type === 'error' ||
+          event.type.endsWith('/error') ||
+          event.type.endsWith('.error')
+        ) {
+          const failure = extractFailure(event.data)
+          if (session.turn?.proc === proc && failure) session.turn.lastFailure = failure
+        }
+        break
+      }
     }
+  }
+
+  private stderrDetail(proc: Proc, turn: Turn): string | null {
+    return (
+      extractDshStderrDetail(turn.stderr, false) ??
+      (!proc.hadCompletedTurn ? extractDshStderrDetail(proc.startupStderr, true) : null)
+    )
+  }
+
+  private turnEndFailure(
+    reason: EventData['turn/end']['reason'] | undefined,
+    rawData: unknown,
+    proc: Proc,
+    turn: Turn,
+  ): Error | null {
+    const reasonObj = asRecord(reason)
+    const kind = typeof reasonObj?.kind === 'string' ? reasonObj.kind : undefined
+    const explicitReasonError =
+      kind === 'error' ||
+      kind === 'failed' ||
+      (reasonObj !== null &&
+        reasonObj.error !== undefined &&
+        reasonObj.error !== null &&
+        reasonObj.error !== false)
+    if (!explicitReasonError) return null
+    const fromReason =
+      extractFailure(reasonObj?.error ?? reasonObj) ??
+      extractFailure(asRecord(rawData)?.error ?? asRecord(rawData)?.failure)
+    if (fromReason?.message) return turnError(fromReason)
+    if (turn.lastFailure?.message) {
+      return turnError({
+        message: turn.lastFailure.message,
+        code: fromReason && fromReason.code !== 'UNKNOWN' ? fromReason.code : turn.lastFailure.code,
+        ...(fromReason?.status !== undefined
+          ? { status: fromReason.status }
+          : turn.lastFailure.status !== undefined
+            ? { status: turn.lastFailure.status }
+            : {}),
+      })
+    }
+    const detail = this.stderrDetail(proc, turn)
+    if (detail) {
+      return turnError({
+        message: detail,
+        code: fromReason?.code ?? 'UNKNOWN',
+        ...(fromReason?.status !== undefined ? { status: fromReason.status } : {}),
+      })
+    }
+    return turnError(fromReason ?? { message: t('notice.turnFailed'), code: 'UNKNOWN' })
+  }
+
+  private emptyTurnError(session: Session, proc: Proc, turn: Turn, reasonKind: string): Error {
+    if (turn.lastFailure) {
+      const detail =
+        turn.lastFailure.message.trim() ||
+        this.stderrDetail(proc, turn) ||
+        (turn.lastFailure.code !== 'UNKNOWN'
+          ? turn.lastFailure.code
+          : turn.lastFailure.status !== undefined
+            ? `HTTP ${turn.lastFailure.status}`
+            : '')
+      const err = turnError({
+        ...turn.lastFailure,
+        message:
+          detail || (turn.sawReasoning ? t('dsh.emptyReplyAfterReasoning') : t('dsh.emptyReply')),
+      })
+      this.hooks.log(
+        'warn',
+        `DeepSeek Harness turn ended empty for ${session.id} (reason=${reasonKind}); surfacing captured error: ${redactLogText(err.message).slice(0, 240)}`,
+      )
+      return err
+    }
+    const detail = this.stderrDetail(proc, turn)
+    if (detail) {
+      this.hooks.log(
+        'warn',
+        `DeepSeek Harness turn ended empty for ${session.id} (reason=${reasonKind}); surfacing stderr: ${detail.slice(0, 240)}`,
+      )
+      return new AgentRequestError('agent_error', t('dsh.emptyReplyWithDetail', { detail }))
+    }
+    const message = turn.sawReasoning ? t('dsh.emptyReplyAfterReasoning') : t('dsh.emptyReply')
+    this.hooks.log(
+      'warn',
+      `DeepSeek Harness turn ended empty for ${session.id} (reason=${reasonKind}${turn.sawReasoning ? ', reasoningOnly=true' : ''})`,
+    )
+    return new AgentRequestError('agent_error', message)
+  }
+
+  private settleTurnEnd(
+    session: Session,
+    proc: Proc,
+    turn: Turn,
+    reason: EventData['turn/end']['reason'] | undefined,
+    rawData: unknown,
+  ): void {
+    if (proc.cancelling || this.done) {
+      proc.cancelling = false
+      turn.cancelled = true
+      turn.resolve(this.result(turn, 'cancelled'))
+      return
+    }
+    const explicitError = this.turnEndFailure(reason, rawData, proc, turn)
+    if (explicitError) {
+      turn.reject(explicitError)
+      return
+    }
+    const mapped = stopReason(reason)
+    if (mapped === 'cancelled') {
+      turn.cancelled = true
+      turn.resolve(this.result(turn, mapped))
+      return
+    }
+    if (mapped === 'end_turn' && !turn.hasOutput) {
+      if (reason?.kind === 'forked' || (turn.own && !turn.lastFailure)) {
+        turn.resolve(this.result(turn, mapped))
+        return
+      }
+      turn.reject(this.emptyTurnError(session, proc, turn, reason?.kind ?? 'unknown'))
+      return
+    }
+    if (mapped === 'end_turn' && turn.hasOutput) {
+      proc.hadCompletedTurn = true
+      proc.startupStderr = ''
+    }
+    turn.resolve(this.result(turn, mapped))
   }
 
   private config(session: Session): void {

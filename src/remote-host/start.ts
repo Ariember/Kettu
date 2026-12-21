@@ -27,7 +27,7 @@ import type { ControlChannel, PortChannel } from '@shared/port-channel'
 import { DirectWindowEvents } from './window-events'
 import { isPortError, PortRequestError } from '@shared/port-rpc'
 import type { LaneTarget } from '@shared/remote/data-lane'
-import { DEVICE_ID, type PairedDevice, type PortDevice } from '@shared/remote/device'
+import { DEVICE_ID, deviceId, type PairedDevice, type PortDevice } from '@shared/remote/device'
 import type { InboxOffer } from '@shared/remote/inbox'
 import type { MuxStream } from '@shared/remote/stream-mux'
 import { isHostAdminEvent, type HostAdminMethod } from '@shared/remote/host-admin'
@@ -36,9 +36,13 @@ import { importKeyPair } from '@shared/remote/noise'
 import { selectStunServers, type PeerSystem, type RtcFactory } from '@shared/remote/p2p'
 import {
   isHostRelayRoute,
+  isWslStartupMode,
   parseSshAddress,
   parseSshManageAction,
+  parseWslDistroName,
+  parseWslManageAction,
   type SshManageResult,
+  type WslManageResult,
 } from '@shared/remote/hosts'
 import { parsePairingLink } from '@shared/remote/pairing'
 import { PUSH_URL } from '@shared/remote/push'
@@ -100,6 +104,7 @@ import { DiscoveryRequests } from './discovery'
 import { DirectListener } from './direct'
 import {
   HostFileTransferService,
+  probeRemoteFileTarget,
   pullRemoteArchiveToPath,
   pullRemoteFileToPath,
   pushLocalFileToRemote,
@@ -255,6 +260,8 @@ export interface StartedRemoteHost {
 }
 
 interface Serving {
+  /** This computer's host ID (`deviceId(server.options.staticKey.publicKey)`). */
+  hostId: string
   server: RemoteServer
   direct: DirectListener
   /** Paid official-tier Kettu relay switch (never falls back to `main`). */
@@ -302,6 +309,7 @@ export function startRemoteHost(
   // Serving starts and stops in the order main asks, each after the one before.
   let serving: Promise<Serving | null> = Promise.resolve(null)
   let client: HostClient | null = null
+  let clientDeviceId: string | null = null
   let rtcFactory: RtcFactory | null = null
   const peersReady = loadPeers(log).then((factory) => {
     rtcFactory = factory
@@ -723,6 +731,10 @@ export function startRemoteHost(
   const remoteBridge = new PluginRemoteBridge({
     openDataStream,
     ...(deps.pluginPermissions ? { externalPermissions: deps.pluginPermissions } : {}),
+    getOwnHostIdentity: () =>
+      live ? { hostId: live.hostId, keyPair: live.server.options.staticKey } : null,
+    getOwnDeviceId: () => clientDeviceId,
+    listKnownHosts: () => client?.list() ?? [],
     getInboxSnapshot: () => ({
       resolvedDir: inbox.getResolvedDir(),
       config: deps.inboxConfig?.() ?? inboxConfig,
@@ -814,6 +826,7 @@ export function startRemoteHost(
     const { userDataPath, platform, appVersion } = init!
     await peersReady
     const staticKey = await importKeyPair(Buffer.from(options.privateKey, 'base64'))
+    const hostId = await deviceId(staticKey.publicKey)
     const uploads = path.join(userDataPath, 'remote', 'uploads')
     const [devices, activity] = await Promise.all([
       DeviceStore.load(userDataPath, log),
@@ -1299,6 +1312,7 @@ export function startRemoteHost(
       }
     }
     const started: Serving = {
+      hostId,
       server,
       direct,
       officialSwitch,
@@ -1479,10 +1493,11 @@ export function startRemoteHost(
 
   async function connectOut(
     device: NonNullable<Init['device']>,
-  ): Promise<{ client: HostClient; report(): void }> {
+  ): Promise<{ client: HostClient; deviceId: string; report(): void }> {
     const { userDataPath, appVersion } = init!
     await peersReady
     const key = await importKeyPair(Buffer.from(device.privateKey, 'base64'))
+    const ownDeviceId = await deviceId(key.publicKey)
     const hosts = await HostStore.load(userDataPath, log)
     let ready = false
     const started: HostClient = new HostClient({
@@ -1523,6 +1538,7 @@ export function startRemoteHost(
         }
       },
       pairing: (pairId, pairing) => send({ type: 'remote-host:host-pairing', pairId, pairing }),
+      onWslPid: (pid, alive) => send({ type: 'remote-host:wsl-pid', pid, alive }),
       reverse: {
         own: () => live?.ownHost() ?? null,
         grant: async (grant) => {
@@ -1569,7 +1585,7 @@ export function startRemoteHost(
         relayNodes,
       })
     }
-    return { client: started, report }
+    return { client: started, deviceId: ownDeviceId, report }
   }
 
   async function begin(message: Init): Promise<void> {
@@ -1653,6 +1669,7 @@ export function startRemoteHost(
       try {
         const out = await connectOut(message.device)
         client = out.client
+        clientDeviceId = out.deviceId
         reportHosts = out.report
       } catch (error) {
         log('error', `Cannot connect to other hosts: ${(error as Error).message}`)
@@ -1665,8 +1682,8 @@ export function startRemoteHost(
     const first = await started
     send({ type: 'remote-host:ready' })
     first?.report()
-    reportHosts?.()
     regions?.update()
+    reportHosts?.()
   }
 
   async function loadRegions(message: Init, main: string): Promise<RemoteRegions | null> {
@@ -1922,7 +1939,10 @@ export function startRemoteHost(
         // Only broadcast relayMoved when cloud pool availability actually toggled, never on routine token refreshes.
         const cloudAvailabilityChanged =
           hadOfficial !== nowOfficial || hadCommunity !== nowCommunity
-        withRunning(() => regions?.update())
+        withRunning(() => {
+          regions?.update()
+          if (Boolean(had) !== Boolean(now)) notifyRelayNodes()
+        })
         withServing((current) => {
           const credential = relayCredential()
           const officialActive = officialPoolActive()
@@ -2136,6 +2156,26 @@ export function startRemoteHost(
         }
         break
       }
+      case 'remote-host:file-transfer-probe': {
+        const { requestId, hostId, path: remotePath, projectPath } = message
+        if (!Number.isSafeInteger(requestId)) break
+        const started = withRunning(async () => {
+          const kind = await probeRemoteFileTarget(
+            openDataStream,
+            hostId,
+            {
+              path: remotePath,
+              ...(projectPath ? { projectPath } : {}),
+            },
+            { signal: AbortSignal.timeout(12_000) },
+          )
+          send({ type: 'remote-host:file-transfer-probe-result', requestId, kind })
+        })
+        if (!started) {
+          send({ type: 'remote-host:file-transfer-probe-result', requestId, kind: 'unknown' })
+        }
+        break
+      }
       case 'remote-host:file-transfer-cancel': {
         const controller = activeTransfers.get(message.transferId)
         controller?.abort()
@@ -2146,6 +2186,7 @@ export function startRemoteHost(
         const startedAt = Date.now()
         const direction = op.kind === 'push-file' ? 'upload' : 'download'
         const kind = op.kind === 'pull-archive' ? 'archive' : 'file'
+        const transferName = typeof op.name === 'string' && op.name.trim().length > 0 ? op.name : ''
         const controller = new AbortController()
         activeTransfers.set(transferId, controller)
         let lastProgressEmit = 0
@@ -2167,7 +2208,7 @@ export function startRemoteHost(
               hostId,
               direction,
               kind,
-              name: patch.name ?? op.name,
+              name: patch.name ?? transferName,
               bytesDone: patch.bytesDone,
               bytesTotal: patch.bytesTotal,
               state: patch.state,
@@ -2179,7 +2220,7 @@ export function startRemoteHost(
           })
         }
         emit({ bytesDone: 0, bytesTotal: null, state: 'running' })
-        void withRunning(async () => {
+        const started = withRunning(async () => {
           try {
             if (op.kind === 'pull-file') {
               const res = await pullRemoteFileToPath(
@@ -2201,7 +2242,7 @@ export function startRemoteHost(
                 },
               )
               emit({
-                name: res.filename,
+                name: transferName || res.filename,
                 bytesDone: res.bytesWritten,
                 bytesTotal: res.bytesWritten,
                 state: 'done',
@@ -2224,7 +2265,7 @@ export function startRemoteHost(
                 },
               )
               emit({
-                name: res.archiveName,
+                name: transferName || res.archiveName,
                 bytesDone: res.bytesWritten,
                 bytesTotal: res.bytesWritten,
                 state: 'done',
@@ -2248,7 +2289,7 @@ export function startRemoteHost(
                 },
               )
               emit({
-                name: res.savedName,
+                name: res.savedName || transferName,
                 bytesDone: res.bytesWritten,
                 bytesTotal: res.bytesWritten,
                 state: 'done',
@@ -2266,6 +2307,15 @@ export function startRemoteHost(
             activeTransfers.delete(transferId)
           }
         })
+        if (!started) {
+          activeTransfers.delete(transferId)
+          emit({
+            bytesDone: 0,
+            bytesTotal: null,
+            state: 'error',
+            error: 'Remote host is not running',
+          })
+        }
         break
       }
       case 'remote-host:list-ports': {
@@ -2614,6 +2664,22 @@ export function startRemoteHost(
         withClient((c) => c.addSsh(pairId, address, typeof model === 'string' ? model : ''))
         break
       }
+      case 'remote-host:add-wsl-host': {
+        const { pairId, model } = message
+        const distro = parseWslDistroName(message.distro)
+        const startup = isWslStartupMode(message.startup) ? message.startup : 'on_launch'
+        if (!Number.isSafeInteger(pairId)) break
+        if (!distro) {
+          send({
+            type: 'remote-host:host-pairing',
+            pairId,
+            pairing: { state: 'failed', reason: 'wsl_failed' },
+          })
+          break
+        }
+        withClient((c) => c.addWsl(pairId, distro, startup, typeof model === 'string' ? model : ''))
+        break
+      }
       case 'remote-host:discover': {
         const { requestId } = message
         if (!Number.isSafeInteger(requestId)) break
@@ -2703,6 +2769,24 @@ export function startRemoteHost(
         const started = withRunning(async () =>
           answer(
             client ? await client.manageSsh(id, action) : { ok: false, reason: 'unknown_host' },
+          ),
+        )
+        if (!started) answer({ ok: false, reason: 'unknown_host' })
+        break
+      }
+      case 'remote-host:manage-wsl': {
+        const { requestId, id } = message
+        if (!Number.isSafeInteger(requestId)) break
+        const answer = (result: WslManageResult): void =>
+          send({ type: 'remote-host:wsl-managed', requestId, result })
+        const action = parseWslManageAction(message.action)
+        if (typeof id !== 'string' || !action) {
+          answer({ ok: false, reason: 'unknown_host' })
+          break
+        }
+        const started = withRunning(async () =>
+          answer(
+            client ? await client.manageWsl(id, action) : { ok: false, reason: 'unknown_host' },
           ),
         )
         if (!started) answer({ ok: false, reason: 'unknown_host' })

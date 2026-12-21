@@ -22,6 +22,7 @@ import { replayedBlock } from '../acp/mapper'
 import { currentLocale, hasMessage, t } from '../i18n'
 import { isSleepMcpTool, isSleepToolName } from '../interruptible-wait'
 import { imageType } from '../media'
+import { stripSuggestionMarker } from '../next-message-marker'
 import { planMarkdown, planRevision } from '../plan-revision'
 import { isRowlessCall, isRowWhenFailed } from '../plan-tool'
 import { ANSWERS_OPTION } from '../question-answers'
@@ -235,9 +236,20 @@ export function fileChangeContent(changes: readonly FileUpdateChange[]): ToolCon
 }
 
 function changedPaths(changes: readonly FileUpdateChange[]): ToolEntry['locations'] {
-  return changes.map((change) => ({
-    path: change.kind.type === 'update' ? (change.kind.move_path ?? change.path) : change.path,
-  }))
+  const locations: ToolEntry['locations'] = []
+  const seen = new Set<string>()
+  const push = (file: string | null | undefined): void => {
+    if (!file || seen.has(file)) return
+    seen.add(file)
+    locations.push({ path: file })
+  }
+  for (const change of changes) {
+    push(change.path)
+    if (change.kind.type === 'update' && change.kind.move_path) {
+      push(change.kind.move_path)
+    }
+  }
+  return locations
 }
 
 function webSearchFacts(item: Item<'webSearch'>): Pick<ToolEntry, 'title' | 'toolKind'> {
@@ -643,7 +655,10 @@ export class ThreadMapper {
         break
       case 'agentMessage':
         if (isAsyncQuestion(item)) this.askedQuestion(ctx, out, item)
-        else this.message(ctx, out, item.id, item.text, done)
+        else {
+          const text = ctx.replaying ? stripSuggestionMarker(item.text).text : item.text
+          this.message(ctx, out, item.id, text, done)
+        }
         break
       case 'plan':
         this.proposedPlan(ctx, out, item.id, item.text, done)
@@ -1375,6 +1390,7 @@ export function childTurnEffect(
   childId: string,
   turn: { status: string; error: { message: string } | null } | null,
   tokens: TokenTotals | null,
+  model?: string | null,
 ): MapperEffect {
   if (!turn) return { kind: 'subagent', sessionId: childId, state: { kind: 'running' } }
   const stopReason =
@@ -1390,6 +1406,7 @@ export function childTurnEffect(
           ? { message: turn.error?.message ?? t('session.subagent.failed') }
           : null,
       tokens,
+      ...(tokens && model ? { model } : {}),
     },
   }
 }

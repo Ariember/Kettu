@@ -428,6 +428,9 @@ async function verifyProcessEndToEnd() {
 
     // 5. Large history + pagination (`/large-history` + `page`) + concurrent `/tool-storm` + `watch` switching.
     send({ v: 1, op: 'prompt', id: 2, text: '/large-history' })
+    // Import attaches asynchronously and changes the foreground session. Make the
+    // storm the last attachment so its foreground-only suggestion is deterministic.
+    await waitFor(() => clientThreads.has(2), 'large-history attachment')
     send({ v: 1, op: 'prompt', id: 3, text: '/tool-storm --count 40' })
 
     await waitFor(
