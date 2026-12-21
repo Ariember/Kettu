@@ -620,12 +620,13 @@ describe('evaluatePiPermission', () => {
       writeFile(path.join(piAgent, 'auth.json'), '{"token":"secret"}\n'),
       writeFile(path.join(sshDir, 'id_rsa'), 'PRIVATE KEY\n'),
     ])
+    const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir'
     // Legitimate symlinked skill root and Kettu terminal-synced skill link (points into managedRoot).
-    await symlink(realExternalSkills, linkedSkillRoot)
-    await symlink(path.join(managedRoot, 'demo'), path.join(piSkills, 'synced-demo'))
+    await symlink(realExternalSkills, linkedSkillRoot, dirLinkType)
+    await symlink(path.join(managedRoot, 'demo'), path.join(piSkills, 'synced-demo'), dirLinkType)
     // Malicious symlink escapes inside skill directories.
     await symlink(path.join(outside, 'secret.txt'), path.join(managedRoot, 'demo', 'escape.md'))
-    await symlink(outside, path.join(agentsSkills, 'escape-dir'))
+    await symlink(outside, path.join(agentsSkills, 'escape-dir'), dirLinkType)
     await symlink(path.join(piAgent, 'auth.json'), path.join(piSkills, 'user-skill', 'auth-link'))
     await symlink(path.join(sshDir, 'id_rsa'), path.join(managedRoot, 'demo', 'ssh-link'))
     await symlink(path.join(outside, '.env'), path.join(managedRoot, 'demo', 'env-link'))
@@ -805,6 +806,29 @@ describe('evaluatePiPermission', () => {
       },
     )
     expect(piAuth).toMatchObject({ action: 'ask', risk: 'risky', sessionGrant: null })
+  })
+
+  it('rejects unqualified Windows skill roots and roots covering the whole drive or home', async () => {
+    const ctx: PiPolicyContext = {
+      mode: 'default',
+      cwd: 'C:\\work\\repo',
+      enforced: false,
+      platform: 'win32',
+      homeDir: 'C:\\Users\\Alice',
+      skillRoots: ['/skills', '\\shared', 'C:\\', 'C:\\Users\\Alice'],
+      tempDirs: [],
+    }
+    for (const target of [
+      'C:\\skills\\demo\\SKILL.md',
+      'C:\\shared\\a.md',
+      'C:\\Users\\Alice\\notes.txt',
+    ]) {
+      expect(await evaluate('read', { path: target }, ctx)).toMatchObject({
+        action: 'ask',
+        risk: 'safe',
+        sessionGrant: null,
+      })
+    }
   })
 
   it('uses POSIX quoting for Pi bash tool on Windows while keeping PowerShell quoting for powershell tool (#5867)', async () => {

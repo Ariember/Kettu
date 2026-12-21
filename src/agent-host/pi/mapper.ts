@@ -130,7 +130,7 @@ export function resolvePiPath(
     normalized = pathApi.join(home, normalized.slice(2))
   } else if (/^file:\/\//i.test(normalized)) {
     try {
-      normalized = fileURLToPath(normalized)
+      normalized = fileURLToPath(normalized, { windows: platform === 'win32' })
     } catch {
       return null
     }

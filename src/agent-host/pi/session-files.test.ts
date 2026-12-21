@@ -4,11 +4,13 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { Platform } from '@shared/platform'
 import {
   findSessionFile,
   folderName,
   listSessionFiles,
   piFolders,
+  piSessionDir,
   piSessionsDir,
   piSessionsLocation,
   type PiFolders,
@@ -46,27 +48,50 @@ describe("pi's folders", () => {
   })
 
   it('follows the environment, then the settings, then the agent folder', async () => {
+    const platform = process.platform as Platform
     const { root } = await folders()
     const agent = path.join(root, 'agent')
     await mkdir(agent, { recursive: true })
     const env = { HOME: root, PI_CODING_AGENT_DIR: agent }
-    expect((await piFolders(env, 'darwin')).sessions).toBe(path.join(agent, 'sessions'))
+    expect((await piFolders(env, platform)).sessions).toBe(path.join(agent, 'sessions'))
+    const cwd = path.join(root, 'project')
+    expect(await piSessionDir(env, platform, cwd)).toBe(
+      path.join(agent, 'sessions', folderName(cwd)),
+    )
     await writeFile(path.join(agent, 'settings.json'), JSON.stringify({ sessionDir: 'kept' }))
-    expect((await piFolders(env, 'darwin')).sessions).toBe(path.join(agent, 'kept'))
+    expect((await piFolders(env, platform)).sessions).toBe(path.join(agent, 'kept'))
     const named = { ...env, PI_CODING_AGENT_SESSION_DIR: path.join(root, 'elsewhere') }
-    expect((await piFolders(named, 'darwin')).sessions).toBe(path.join(root, 'elsewhere'))
-    expect((await piFolders(env, 'darwin')).adapterMap).toBe(
+    expect((await piFolders(named, platform)).sessions).toBe(path.join(root, 'elsewhere'))
+    expect((await piFolders(env, platform)).adapterMap).toBe(
       path.join(root, '.pi', 'pi-acp', 'session-map.json'),
     )
-    expect(piSessionsLocation(env, root, 'darwin')).toBe(path.join(agent, 'kept'))
-    expect(piSessionsLocation(named, root, 'darwin')).toBe(path.join(root, 'elsewhere'))
-    expect(await piSessionsDir(env, root, 'darwin')).toBe(path.join(agent, 'kept'))
+    expect(piSessionsLocation(env, root, platform)).toBe(path.join(agent, 'kept'))
+    expect(piSessionsLocation(named, root, platform)).toBe(path.join(root, 'elsewhere'))
+    expect(await piSessionsDir(env, root, platform)).toBe(path.join(agent, 'kept'))
     // An explicit chosen configDir overrides PI_CODING_AGENT_DIR.
     const chosen = path.join(root, 'chosen-agent')
-    expect(piSessionsLocation(env, root, 'darwin', chosen)).toBe(path.join(chosen, 'sessions'))
-    expect((await piFolders(env, 'darwin', root, chosen)).sessions).toBe(
+    expect(piSessionsLocation(env, root, platform, chosen)).toBe(path.join(chosen, 'sessions'))
+    expect((await piFolders(env, platform, root, chosen)).sessions).toBe(
       path.join(chosen, 'sessions'),
     )
+  })
+
+  it('uses the same Windows home for the adapter map and relative session folder', async () => {
+    const profile = 'C:\\Users\\Alice'
+    const home = 'D:\\Homes\\Fallback'
+    const explicit = 'E:\\ExplicitHome'
+    // A relative session directory avoids reading any real user's settings.
+    const windowsFolders = (env: Record<string, string>, override?: string) =>
+      piFolders({ ...env, PI_CODING_AGENT_SESSION_DIR: 'kept' }, 'win32', override)
+    const expected = (base: string) => ({
+      sessions: path.win32.join(base, 'kept'),
+      adapterMap: path.win32.join(base, '.pi', 'pi-acp', 'session-map.json'),
+    })
+    const env = { UserProfile: profile, HOME: home }
+    expect(await windowsFolders(env)).toEqual(expected(profile))
+    expect(await windowsFolders({ HOME: home })).toEqual(expected(home))
+    expect(await windowsFolders({ USERPROFILE: ' ', home })).toEqual(expected(home))
+    expect(await windowsFolders(env, explicit)).toEqual(expected(explicit))
   })
 })
 

@@ -10,7 +10,6 @@
 import type { ChildProcess } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { readFile, realpath, rm, stat } from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import type { SessionBranchesResult } from '@shared/agent-host'
 import type { Platform } from '@shared/platform'
@@ -157,6 +156,7 @@ import {
   listSessionFiles,
   piAgentDir,
   piFolders,
+  piHomeDir,
   piSessionDir,
   readPiSessionEntriesFrom,
   removeSessionFile,
@@ -3790,9 +3790,8 @@ export class PiConnection implements AgentConnection {
     }
   }
 
-  private policyContext(session: Session, mode: PiMode, homeDir?: string): PiPolicyContext {
+  private policyContext(session: Session, mode: PiMode, homeDir: string): PiPolicyContext {
     const merged = { ...this.context.env, ...this.context.spec.env }
-    const effectiveHome = homeDir ?? os.homedir()
     const enforced = session.options.enforcePermissions === true
     const outerScope = enforced && session.options.enforcedPermissionMode === undefined
     const allowSessionGrants = !enforced || session.options.enforcedSessionGrants === true
@@ -3806,17 +3805,15 @@ export class PiConnection implements AgentConnection {
       additionalDirectories: session.options.additionalDirectories,
       skillRoots: session.options.skillRoots,
       localPlugins: session.options.localPlugins,
-      piAgentDir: piAgentDir(merged, effectiveHome, this.platform),
+      piAgentDir: piAgentDir(merged, homeDir, this.platform),
       autoAllow: new Set(piAutoAllowTools(session.options.mcpServers ?? [])),
       platform: this.platform,
       homeDir,
     }
   }
 
-  private homeDir(): string | undefined {
-    const merged = { ...this.context.env, ...this.context.spec.env }
-    const home = this.platform === 'win32' ? (merged.USERPROFILE ?? merged.HOME) : merged.HOME
-    return typeof home === 'string' && home !== '' ? home : undefined
+  private homeDir(): string {
+    return piHomeDir({ ...this.context.env, ...this.context.spec.env }, this.platform)
   }
 
   private endDialogs(session: Session, proc?: Proc): void {

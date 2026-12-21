@@ -89,11 +89,15 @@ describe('resolvePiPath', () => {
       }),
     ).toBe('/work/app/docs/my file.md')
     expect(
-      resolvePiPath(pathToFileURL('/etc/hosts').href, '/work/app', {
+      resolvePiPath('file:///etc/hosts', '/work/app', {
         homeDir: '/Users/dev',
         platform: 'darwin',
       }),
     ).toBe('/etc/hosts')
+    expect(
+      resolvePiPath('file:///D:/User%20Files/notes.txt', 'C:\\work\\app', { platform: 'win32' }),
+    ).toBe('D:\\User Files\\notes.txt')
+    expect(resolvePiPath('file:///etc/hosts', 'C:\\work\\app', { platform: 'win32' })).toBeNull()
     expect(resolvePiPath('file://not a valid host', '/work/app', { platform: 'darwin' })).toBeNull()
     expect(resolvePiPath('', '/work/app', { platform: 'darwin' })).toBeNull()
     expect(resolvePiPath('@', '/work/app', { platform: 'darwin' })).toBeNull()

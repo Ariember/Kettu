@@ -3106,21 +3106,34 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
   })
 
   it('auto-allows reading installed skills in default/accept-edits while guarding escapes, Pi auth, and writes', async () => {
-    const virtualHome = '/kettu-virtual-home'
-    const virtualAgentDir = '/kettu-virtual-pi-agent'
-    const virtualSkillRoot = '/kettu-virtual-store/marketplace/skills/plugin-demo-123'
-    const virtualPluginDir = '/kettu-virtual-store/marketplace/claude/plugin-a'
+    // Keep virtual roots outside os.tmpdir() so they never inherit temp-dir exemptions.
+    const virtualRoot = path.parse(os.tmpdir()).root
+    const virtualHome = path.join(virtualRoot, 'kettu-virtual-home')
+    const virtualAgentDir = path.join(virtualRoot, 'kettu-virtual-pi-agent')
+    const marketplace = path.join(virtualRoot, 'kettu-virtual-store', 'marketplace')
+    const virtualSkillRoot = path.join(marketplace, 'skills', 'plugin-demo-123')
+    const virtualPluginDir = path.join(marketplace, 'claude', 'plugin-a')
     const { connection, spawned, cwd } = await connect({
       version: '1.8.0',
-      env: { HOME: virtualHome, PI_CODING_AGENT_DIR: virtualAgentDir },
+      env: {
+        // On Windows, this mixed-case profile must win over connect()'s separate HOME.
+        [process.platform === 'win32' ? 'UserProfile' : 'HOME']: virtualHome,
+        PI_CODING_AGENT_DIR: virtualAgentDir,
+      },
       piPermissionModes: true,
     })
 
-    // Also attach a real filesystem skill root containing a symlink escaping outside os.tmpdir().
+    // Also attach a real filesystem skill root containing a link escaping outside os.tmpdir().
     const realSkillRoot = await tempDir()
     await mkdir(path.join(realSkillRoot, 'demo'), { recursive: true })
     await writeFile(path.join(realSkillRoot, 'demo', 'SKILL.md'), '# demo\n')
-    await symlink('/etc/hosts', path.join(realSkillRoot, 'demo', 'escape-hosts'))
+    const escapeDir = path.join(realSkillRoot, 'demo', 'escape-etc')
+    const externalDir =
+      process.platform === 'win32'
+        ? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'drivers', 'etc')
+        : '/etc'
+    await symlink(externalDir, escapeDir, process.platform === 'win32' ? 'junction' : 'dir')
+    const escapePath = path.join(escapeDir, 'hosts')
 
     const opened = await connection.newSession(cwd, {
       skillRoots: [virtualSkillRoot, realSkillRoot],
@@ -3158,16 +3171,16 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
     // 1. Installed Kettu/plugin skill root, local plugin skills/, user ~/.agents/skills, and
     //    <PI_CODING_AGENT_DIR>/skills are all auto-allowed for reads in `default` mode.
     sendGate('req-managed-skill', 'c-s1', 'read', {
-      path: `${virtualSkillRoot}/demo/SKILL.md`,
+      path: path.join(virtualSkillRoot, 'demo', 'SKILL.md'),
     })
     sendGate('req-plugin-skill', 'c-s2', 'read', {
-      path: `${virtualPluginDir}/skills/helper/SKILL.md`,
+      path: path.join(virtualPluginDir, 'skills', 'helper', 'SKILL.md'),
     })
     sendGate('req-agents-skill', 'c-s3', 'read', {
-      path: `${virtualHome}/.agents/skills/user-a/SKILL.md`,
+      path: path.join(virtualHome, '.agents', 'skills', 'user-a', 'SKILL.md'),
     })
     sendGate('req-pi-skill', 'c-s4', 'read', {
-      path: `${virtualAgentDir}/skills/user-b/SKILL.md`,
+      path: path.join(virtualAgentDir, 'skills', 'user-b', 'SKILL.md'),
     })
     await vi.waitFor(() =>
       expect(pi.sent('extension_ui_response')).toEqual(
@@ -3181,18 +3194,18 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
     )
     expect(pending).toHaveLength(0)
 
-    // 2. Non-skill external read, symlink escape from a skill root, Pi auth read, and write into
-    //    a skill root all prompt for approval.
-    sendGate('req-outside', 'c-o1', 'read', { path: `${virtualHome}/notes.txt` })
-    sendGate('req-escape', 'c-o2', 'read', {
-      path: path.join(realSkillRoot, 'demo', 'escape-hosts'),
-    })
-    sendGate('req-pi-auth', 'c-o3', 'read', { path: `${virtualAgentDir}/auth.json` })
+    // 2. Non-skill external read, symlink/junction escape from a skill root, Pi auth read, and
+    //    write into a skill root all prompt for approval.
+    sendGate('req-outside', 'c-o1', 'read', { path: path.join(virtualHome, 'notes.txt') })
+    sendGate('req-escape', 'c-o2', 'read', { path: escapePath })
+    sendGate('req-pi-auth', 'c-o3', 'read', { path: path.join(virtualAgentDir, 'auth.json') })
     sendGate('req-write-skill', 'c-o4', 'write', {
-      path: `${virtualSkillRoot}/demo/SKILL.md`,
+      path: path.join(virtualSkillRoot, 'demo', 'SKILL.md'),
       content: 'tampered',
     })
     await vi.waitFor(() => expect(pending).toHaveLength(4))
+    expect(pending.find((item) => item.request.toolCallId === 'c-o1')?.request.risk).toBe('safe')
+    expect(pending.find((item) => item.request.toolCallId === 'c-o2')?.request.risk).toBe('safe')
     expect(pending.find((item) => item.request.toolCallId === 'c-o3')?.request.risk).toBe('risky')
     expect(pending.find((item) => item.request.toolCallId === 'c-o4')?.request.risk).toBe('risky')
     for (const item of pending) item.resolve({ optionId: 'reject' })
@@ -3209,7 +3222,9 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
 
     // 3. Switching to accept-edits still auto-allows skill reads and still prompts on skill writes.
     await connection.setConfigOption(opened.sessionId, 'mode', 'accept-edits')
-    sendGate('req-ae-read', 'c-ae1', 'read', { path: `${virtualSkillRoot}/demo/SKILL.md` })
+    sendGate('req-ae-read', 'c-ae1', 'read', {
+      path: path.join(virtualSkillRoot, 'demo', 'SKILL.md'),
+    })
     await vi.waitFor(() =>
       expect(pi.sent('extension_ui_response')).toContainEqual({
         type: 'extension_ui_response',
@@ -3218,7 +3233,7 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
       }),
     )
     sendGate('req-ae-write', 'c-ae2', 'write', {
-      path: `${virtualSkillRoot}/demo/SKILL.md`,
+      path: path.join(virtualSkillRoot, 'demo', 'SKILL.md'),
       content: 'tampered',
     })
     await vi.waitFor(() => expect(pending).toHaveLength(5))

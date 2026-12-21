@@ -31,10 +31,12 @@ function pathModule(platform: Platform): path.PlatformPath {
   return platform === 'win32' ? path.win32 : path.posix
 }
 
-function resolveHome(env: Env, platform: Platform, home?: string): string {
-  return (
-    home ?? getEnv(env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform) ?? os.homedir()
-  )
+/** Session lookup and permission checks must use the same home, including HOME-only Windows launches. */
+export function piHomeDir(env: Env, platform: Platform): string {
+  const profile = platform === 'win32' ? getEnv(env, 'USERPROFILE', platform) : undefined
+  if (profile?.trim()) return profile
+  const home = getEnv(env, 'HOME', platform)
+  return home?.trim() ? home : os.homedir()
 }
 
 /** Pi's agent configuration folder: an explicit folder, `PI_CODING_AGENT_DIR`, or `<home>/.pi/agent`. */
@@ -117,7 +119,7 @@ async function placed(
   chosen: string | null = null,
 ): Promise<{ sessions: { dir: string; byFolder: boolean }; adapterMap: string }> {
   const p = pathModule(platform)
-  const home = resolveHome(env, platform, homeOverride)
+  const home = homeOverride ?? piHomeDir(env, platform)
   const agentDir = piAgentDir(env, home, platform, chosen)
   const adapterMap = p.join(home, ...ADAPTER_MAP)
   const fromEnv = getEnv(env, 'PI_CODING_AGENT_SESSION_DIR', platform)?.trim()
@@ -135,8 +137,9 @@ async function placed(
  * repository, even in a folder pi does not trust.
  */
 export async function piSessionDir(env: Env, platform: Platform, cwd: string): Promise<string> {
+  const p = pathModule(platform)
   const { sessions } = await placed(env, platform)
-  return sessions.byFolder ? path.join(sessions.dir, folderName(path.resolve(cwd))) : sessions.dir
+  return sessions.byFolder ? p.join(sessions.dir, folderName(p.resolve(cwd))) : sessions.dir
 }
 
 async function sessionDirSetting(agentDir: string, platform: Platform): Promise<string | null> {
