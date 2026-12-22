@@ -1961,4 +1961,36 @@ describe('usage pricing, incremental import, and aggregation accuracy', () => {
     })
     expect(rows[0]?.reasoning).toBe(200)
   })
+
+  it('normalizes omitted nullable fields passed to recordRows across the N-API boundary', () => {
+    expect(
+      recordRows({
+        sessionId: 's-nullish',
+        acpSessionId: 'acp-nullish',
+        agentId: 'codex',
+        project: undefined as unknown as null,
+        turnEntryId: 'e1',
+        at: Date.UTC(2026, 2, 10, 12, 0),
+        tokens: undefined as unknown as null,
+        models: [],
+        model: undefined as unknown as null,
+      }),
+    ).toEqual([])
+
+    const rows = recordRows({
+      sessionId: 's-partial',
+      acpSessionId: 'acp-partial',
+      agentId: 'codex',
+      project: null,
+      turnEntryId: 'e2',
+      at: Date.UTC(2026, 2, 10, 12, 1),
+      tokens: { total: 30, input: 10, output: 20 } as unknown as NonNullable<
+        Parameters<typeof recordRows>[0]['tokens']
+      >,
+      models: [],
+      model: 'gpt-5',
+    })
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ input: 10, output: 20, reasoning: null, cacheRead: 0 })
+  })
 })

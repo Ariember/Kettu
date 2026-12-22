@@ -127,7 +127,7 @@ jobs:
           }
 
           pids=()
-          run_check node env NODE_OPTIONS=--max-old-space-size=4096 pnpm exec tsc --noEmit -p tsconfig.node.json --composite false --incremental --tsBuildInfoFile .tsbuildinfo/node.tsbuildinfo
+          run_check node env NODE_OPTIONS=--max-old-space-size=8192 pnpm exec tsc --noEmit -p tsconfig.node.json --composite false --incremental --tsBuildInfoFile .tsbuildinfo/node.tsbuildinfo
           run_check other bash -c 'pnpm typecheck:artifact && pnpm typecheck:tools && pnpm typecheck:shared && pnpm typecheck:plugin-api && pnpm typecheck:gpui'
 
           failed=0

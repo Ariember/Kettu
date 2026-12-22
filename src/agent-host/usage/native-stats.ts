@@ -716,11 +716,21 @@ function toNativeRowCostInput(
     model: row.model,
     input: row.input,
     output: row.output,
-    reasoning: row.reasoning,
+    reasoning: row.reasoning ?? null,
     cacheRead: row.cacheRead,
     cacheWrite: row.cacheWrite,
     cacheWriteHour: row.cacheWrite1h,
     cost: row.cost ?? null,
+  }
+}
+
+function toNativeTokenTotals(tokens: TokenTotals): NativeTokenTotalsInput {
+  return {
+    input: tokens.input,
+    output: tokens.output,
+    thought: tokens.thought ?? null,
+    cacheRead: tokens.cacheRead ?? null,
+    cacheWrite: tokens.cacheWrite ?? null,
   }
 }
 
@@ -776,12 +786,15 @@ export function recordRowsNative(turn: RecordedTurn, kernel?: NativeUsageStatsKe
     sessionId: turn.sessionId,
     acpSessionId: turn.acpSessionId,
     agentId: turn.agentId,
-    project: turn.project,
+    project: turn.project ?? null,
     turnEntryId: turn.turnEntryId,
     at: turn.at,
-    tokens: turn.tokens,
-    models: turn.models,
-    model: turn.model,
+    tokens: turn.tokens ? toNativeTokenTotals(turn.tokens) : null,
+    models: (turn.models ?? []).map((entry) => ({
+      model: entry.model,
+      tokens: toNativeTokenTotals(entry.tokens),
+    })),
+    model: turn.model ?? null,
   })
   return res.map((row) => fromNativeUsageRow(row))
 }
