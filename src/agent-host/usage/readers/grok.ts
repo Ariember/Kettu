@@ -2,14 +2,13 @@
 // Scans `~/.grok/agent-host/sessions/*/usage.json` (and legacy `~/.grok/sessions/*/usage.json`),
 // pairing each with sibling `meta.json` via the native Rust host kernel.
 
-import type { Dirent } from 'node:fs'
-import { readdir, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { unchanged } from '../lines'
 import type { FileCursor, LogReader, ScanContext } from '../model'
 import { scanGrokSessionNative } from '../native-records'
+import { discoverGrokSessionsNative } from '../native-stats'
 
 const AGENT_ID = 'grok'
 const STATE_VERSION = 1
@@ -32,11 +31,6 @@ interface PendingSessionFile {
 
 function pathModule(platform: Platform): path.PlatformPath {
   return platform === 'win32' ? path.win32 : path.posix
-}
-
-function isMissing(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code
-  return code === 'ENOENT' || code === 'ENOTDIR'
 }
 
 function nonEmpty(value: unknown): string | null {
@@ -96,54 +90,6 @@ function restoreState(raw: string | null | undefined): GrokCursorState | null {
   }
 }
 
-async function listSessionUsageFiles(
-  roots: readonly string[],
-  platform: Platform,
-  log: ScanContext['log'],
-): Promise<{
-  found: boolean
-  files: { usageFile: string; metaFile: string; sessionDirName: string }[]
-}> {
-  let found = false
-  const visitedRoots = new Set<string>()
-  const visitedDirs = new Set<string>()
-  const files: { usageFile: string; metaFile: string; sessionDirName: string }[] = []
-  const keyOf = (dir: string): string => (platform === 'win32' ? dir.toLowerCase() : dir)
-
-  for (const root of roots) {
-    let entries: Dirent[]
-    try {
-      entries = await readdir(root, { withFileTypes: true })
-    } catch (error) {
-      if (isMissing(error)) continue
-      log('warn', `Could not list ${root}: ${(error as Error).message}`)
-      found = true
-      continue
-    }
-    found = true
-    const realRoot = await realpath(root).catch(() => path.resolve(root))
-    const rootKey = keyOf(realRoot)
-    if (visitedRoots.has(rootKey)) continue
-    visitedRoots.add(rootKey)
-
-    for (const entry of entries) {
-      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
-      const sessionDir = path.join(root, entry.name)
-      const realSessionDir = await realpath(sessionDir).catch(() => path.resolve(sessionDir))
-      const dirKey = keyOf(realSessionDir)
-      if (visitedDirs.has(dirKey)) continue
-      visitedDirs.add(dirKey)
-      files.push({
-        usageFile: path.join(sessionDir, 'usage.json'),
-        metaFile: path.join(sessionDir, 'meta.json'),
-        sessionDirName: entry.name,
-      })
-    }
-  }
-
-  return { found, files }
-}
-
 export function createGrokReader(agentId: AgentId = AGENT_ID): LogReader {
   return {
     agentId,
@@ -169,53 +115,29 @@ export function createGrokReader(agentId: AgentId = AGENT_ID): LogReader {
         context.platform,
         context.extraPaths,
       )
-      const listed = await listSessionUsageFiles(roots, context.platform, context.log)
-      if (!listed.found) return false
+      const discovered = await discoverGrokSessionsNative(roots, context.platform)
+      for (const warning of discovered.warnings) context.log('warn', warning)
+      if (!discovered.foundAny) return false
 
       const pending: PendingSessionFile[] = []
-      await Promise.all(
-        listed.files.map(async (entry) => {
-          let usageStat
-          try {
-            usageStat = await stat(entry.usageFile, { bigint: true })
-          } catch (error) {
-            if (!isMissing(error)) {
-              context.log('warn', `Could not check ${entry.usageFile}: ${(error as Error).message}`)
-            }
-            return
-          }
-          if (!usageStat.isFile()) return
-
-          let metaMtimeNs = 0n
-          try {
-            const metaStat = await stat(entry.metaFile, { bigint: true })
-            if (metaStat.isFile()) metaMtimeNs = metaStat.mtimeNs
-          } catch (error) {
-            if (!isMissing(error)) {
-              context.log('warn', `Could not check ${entry.metaFile}: ${(error as Error).message}`)
-            }
-          }
-
-          const size = Number(usageStat.size)
-          const rawCursor = context.cursor(entry.usageFile)
-          const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
-          const state = restoreState(cursor?.state)
-          if (
-            unchanged(cursor, size, usageStat.mtimeNs) &&
-            state?.metaMtimeNs === String(metaMtimeNs)
-          ) {
-            return
-          }
-          pending.push({
-            usageFile: entry.usageFile,
-            metaFile: entry.metaFile,
-            sessionDirName: entry.sessionDirName,
-            size,
-            mtimeNs: usageStat.mtimeNs,
-            metaMtimeNs,
-          })
-        }),
-      )
+      for (const entry of discovered.sessions) {
+        const mtimeNs = BigInt(entry.mtimeNs)
+        const metaMtimeNs = BigInt(entry.metaMtimeNs)
+        const rawCursor = context.cursor(entry.usageFile)
+        const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
+        const state = restoreState(cursor?.state)
+        if (unchanged(cursor, entry.size, mtimeNs) && state?.metaMtimeNs === String(metaMtimeNs)) {
+          continue
+        }
+        pending.push({
+          usageFile: entry.usageFile,
+          metaFile: entry.metaFile,
+          sessionDirName: entry.sessionDirName,
+          size: entry.size,
+          mtimeNs,
+          metaMtimeNs,
+        })
+      }
 
       context.plan(
         pending.length,

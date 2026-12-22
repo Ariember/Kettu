@@ -2063,4 +2063,101 @@ describe('multi-repository task-folder worktrees', () => {
       }),
     ).toEqual({ ok: true })
   })
+
+  it('runs multi-repo operations with the host Git pool and a single native executor', async () => {
+    const tmp = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-native-git-wt-')))
+    try {
+      const ws = path.join(tmp, 'ws')
+      await mkdir(ws, { recursive: true })
+      await writeFile(path.join(ws, 'README.md'), 'native ws\n')
+      const repoA = await initRepo(path.join(ws, 'repo-a'), 'main')
+      const repoB = await initRepo(path.join(ws, 'repo-b'), 'develop')
+      const repoC = await initRepo(path.join(ws, 'repo-c'), 'main')
+      const wtRoot = path.join(tmp, 'wt-root')
+      const wsReal = await realpath(ws)
+
+      let jsExecCalls = 0
+      const runner = createExec(() => ({ ...process.env, ...ENV }), { maxConcurrency: 6 })
+      const nativeWorktrees = createWorktreeGit({
+        exec: async () => {
+          jsExecCalls += 1
+          throw new Error('JS exec must not be called with a shared native pool')
+        },
+        withNativeGit: runner.withNativeGit,
+        platform: PLATFORM,
+        homeDir: path.join(tmp, 'home'),
+        removeRetryDelaysMs: [1, 1],
+      })
+
+      git(repoB, 'branch', 'kettu/native-flow', 'develop')
+      const record = await nativeWorktrees.create({
+        projectPath: wsReal,
+        projectRoot: wsReal,
+        projectRepositories: [repoA, repoB],
+        root: wtRoot,
+        base: 'main',
+        template: 'kettu/{slug}',
+        text: 'native flow',
+      })
+      expect(jsExecCalls).toBe(0)
+      expect(record.branch).toBe('kettu/native-flow-2')
+      expect(record.repositories).toHaveLength(2)
+
+      // Pre-create branch and empty mountpoint in repoC: addRepository must fail without deleting either.
+      const oidC = git(repoC, 'rev-parse', 'HEAD').trim()
+      git(repoC, 'branch', record.branch, oidC)
+      const mountC = path.join(record.path, 'repo-c')
+      await mkdir(mountC, { recursive: true })
+      await expect(
+        nativeWorktrees.addRepository({
+          projectRoot: wsReal,
+          sessionCwd: wsReal,
+          record,
+          repositoryPath: repoC,
+          base: 'main',
+        }),
+      ).rejects.toMatchObject({ code: 'git_error' })
+      expect(git(repoC, 'rev-parse', '--verify', `refs/heads/${record.branch}`).trim()).toBe(oidC)
+      expect(await exists(mountC)).toBe(true)
+      await rm(mountC, { recursive: true, force: true })
+
+      // The default host has a dedicated status pool. Only status scans cross back to it.
+      const host = createExec(() => ({ ...process.env, ...ENV }))
+      const statusCalls: string[] = []
+      const hosted = createWorktreeGit({
+        withNativeGit: host.withNativeGit,
+        exec: async (file, args, options) => {
+          statusCalls.push(args[0]!)
+          return host.exec(file, args, options)
+        },
+        platform: PLATFORM,
+        homeDir: path.join(tmp, 'home'),
+      })
+      const inspected = await hosted.inspect(wsReal, record)
+      expect(statusCalls).toEqual(['status', 'status'])
+      await host.killAll()
+      expect(inspected.exists).toBe(true)
+      expect(inspected.uncommitted).toBe(0)
+
+      await nativeWorktrees.remove(wsReal, record, { branch: 'keep', expected: inspected })
+      expect(await exists(record.path)).toBe(false)
+
+      await nativeWorktrees.recreate(wsReal, record, {
+        projectRoot: wsReal,
+        projectRepositories: [repoA, repoB],
+      })
+      expect(await readFile(path.join(record.path, 'README.md'), 'utf8')).toBe('native ws\n')
+
+      const finalState = await nativeWorktrees.inspect(wsReal, record)
+      const removed = await nativeWorktrees.remove(wsReal, record, {
+        branch: 'delete',
+        expected: finalState,
+      })
+      expect(removed).toEqual({ branchDeleted: true })
+      expect(await exists(record.path)).toBe(false)
+      expect(jsExecCalls).toBe(0)
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
 })

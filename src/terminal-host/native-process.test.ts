@@ -3,9 +3,12 @@
 import { describe, expect, it, vi } from 'vitest'
 import { readCommandLine } from './command-title'
 import {
+  killUnixProcessGroup,
   MAX_OS_PID,
+  MAX_UNIX_PID,
   type NativeTerminalProcessKernel,
   type NativeUnixBusyTerminalResult,
+  type NativeUnixKillGroupResult,
 } from './native-process'
 import { readTtyModes } from './password'
 import { detectUnixBusyTerminals, formatUnixBusyTerminals } from './unix-busy'
@@ -16,6 +19,27 @@ function stubKernel(
   overrides: Partial<NativeTerminalProcessKernel> = {},
 ): NativeTerminalProcessKernel {
   return {
+    createUnixProcessGroupKill: vi.fn(() => ({
+      run: vi.fn(async () => ({
+        signalledTerm: false,
+        signalledKill: false,
+        exited: true,
+        cancelled: false,
+        pidReused: false,
+        permissionDenied: false,
+        usedPidFallback: false,
+      })),
+      cancel: vi.fn(),
+      dispose: vi.fn(),
+    })),
+    analyzeProcessTree: vi.fn(() => []),
+    findProcessDescendants: vi.fn(() => []),
+    signalUnixTree: vi.fn(async () => []),
+    stopUnixCommand: vi.fn(async () => ({ failed: false, failures: [] })),
+    selectSignalTargets: vi.fn(() => []),
+    selectSafeSubtreeSignalTargets: vi.fn(() => []),
+    findCommandRoots: vi.fn(() => []),
+    findUniqueDirectChild: vi.fn(() => null),
     findBusyWindowsShells: vi.fn(async () => []),
     collectUnixBusyTerminals: vi.fn(async () => []),
     listProcessTreeRows: vi.fn(async () => []),
@@ -207,5 +231,74 @@ describe('terminal-host native process kernel bridges', () => {
     })
     expect(kernel.readTtyModes).toHaveBeenCalledTimes(1)
     expect(kernel.readTtyModes).toHaveBeenCalledWith('/dev/pts/1')
+  })
+
+  it('cleans up Unix process groups through the native handle, validates PIDs, wires AbortSignal cancellation, and disposes', async () => {
+    let resolveRun!: (result: NativeUnixKillGroupResult) => void
+    const cancel = vi.fn()
+    const dispose = vi.fn()
+    const run = vi.fn(
+      () =>
+        new Promise<NativeUnixKillGroupResult>((resolve) => {
+          resolveRun = resolve
+        }),
+    )
+    const kernel = stubKernel({
+      createUnixProcessGroupKill: vi.fn(() => ({ run, cancel, dispose })),
+    })
+
+    // Non-positive PIDs are no-ops without invoking native code.
+    expect(await killUnixProcessGroup(0, { kernel })).toMatchObject({
+      signalledTerm: false,
+      signalledKill: false,
+      cancelled: false,
+    })
+    expect(await killUnixProcessGroup(-42, { kernel })).toMatchObject({
+      signalledTerm: false,
+      signalledKill: false,
+    })
+    expect(kernel.createUnixProcessGroupKill).not.toHaveBeenCalled()
+
+    // Oversized or non-integer PIDs throw RangeError before crossing N-API.
+    await expect(killUnixProcessGroup(MAX_UNIX_PID + 1, { kernel })).rejects.toThrow(RangeError)
+    await expect(killUnixProcessGroup(12.5, { kernel })).rejects.toThrow(RangeError)
+    expect(kernel.createUnixProcessGroupKill).not.toHaveBeenCalled()
+
+    // Pre-aborted signal returns cancelled without creating a handle.
+    const preAborted = new AbortController()
+    preAborted.abort()
+    expect(
+      await killUnixProcessGroup(1234, { graceMs: 3_000, signal: preAborted.signal, kernel }),
+    ).toMatchObject({ cancelled: true })
+    expect(kernel.createUnixProcessGroupKill).not.toHaveBeenCalled()
+
+    // In-flight abort calls cancel() and always disposes the native handle.
+    const ac = new AbortController()
+    const pending = killUnixProcessGroup(4321, {
+      graceMs: 3_000,
+      expectedStartedAtMs: 1_700_000_000_000,
+      fallbackToPid: true,
+      signal: ac.signal,
+      kernel,
+    })
+    expect(run).toHaveBeenCalledWith({
+      pid: 4321,
+      graceMs: 3_000,
+      expectedStartedAtMs: 1_700_000_000_000,
+      fallbackToPid: true,
+    })
+    ac.abort()
+    expect(cancel).toHaveBeenCalledTimes(1)
+    resolveRun({
+      signalledTerm: true,
+      signalledKill: false,
+      exited: false,
+      cancelled: true,
+      pidReused: false,
+      permissionDenied: false,
+      usedPidFallback: false,
+    })
+    expect(await pending).toMatchObject({ signalledTerm: true, cancelled: true })
+    expect(dispose).toHaveBeenCalledTimes(1)
   })
 })

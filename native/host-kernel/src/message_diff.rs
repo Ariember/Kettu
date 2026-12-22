@@ -31,7 +31,7 @@ pub fn extract_message_diff_lines(
     seen: Option<Vec<String>>,
 ) -> Vec<String> {
     let limit = budget.map(|value| value as usize);
-    extract_unstructured_lines(&old_text, &new_text, limit, seen)
+    extract_unstructured_lines(&old_text, &new_text, limit, seen.as_deref(), None)
 }
 
 /// Extracts balanced, deduplicated changed lines from structured diff hunks.
@@ -42,14 +42,15 @@ pub fn extract_structured_message_diff_lines(
     seen: Option<Vec<String>>,
 ) -> Vec<String> {
     let limit = budget.map(|value| value as usize);
-    extract_structured_lines(&hunks, limit, seen)
+    extract_structured_lines(&hunks, limit, seen.as_deref(), None)
 }
 
-fn extract_unstructured_lines(
+pub(crate) fn extract_unstructured_lines(
     old_text: &str,
     new_text: &str,
     budget: Option<usize>,
-    seen: Option<Vec<String>>,
+    seen: Option<&[String]>,
+    seen_set: Option<&HashSet<String>>,
 ) -> Vec<String> {
     if matches!(budget, Some(0)) || old_text == new_text {
         return Vec::new();
@@ -71,13 +72,14 @@ fn extract_unstructured_lines(
         &mut removed,
         &mut added,
     );
-    collect_balanced_diff_lines(&removed, &added, budget, seen)
+    collect_balanced_diff_lines(&removed, &added, budget, seen, seen_set)
 }
 
-fn extract_structured_lines(
+pub(crate) fn extract_structured_lines(
     hunks: &[MessageDiffHunkInput],
     budget: Option<usize>,
-    seen: Option<Vec<String>>,
+    seen: Option<&[String]>,
+    seen_set: Option<&HashSet<String>>,
 ) -> Vec<String> {
     if matches!(budget, Some(0)) || hunks.is_empty() {
         return Vec::new();
@@ -96,7 +98,7 @@ fn extract_structured_lines(
         collect_middle_diff(old_mid, new_mid, None, &mut removed, &mut added);
     }
 
-    collect_balanced_diff_lines(&removed, &added, budget, seen)
+    collect_balanced_diff_lines(&removed, &added, budget, seen, seen_set)
 }
 
 /// Splits on `\n` or `\r\n` and omits a single trailing empty sentinel, matching
@@ -236,7 +238,7 @@ fn utf16_len_capped(s: &str, cap: usize) -> usize {
 
 /// Returns the longest valid UTF-8 prefix of `s` with at most `max_units` UTF-16
 /// code units, never splitting a surrogate pair.
-fn slice_utf16(s: &str, max_units: usize) -> &str {
+pub(crate) fn slice_utf16(s: &str, max_units: usize) -> &str {
     if max_units == 0 {
         return "";
     }
@@ -255,28 +257,39 @@ fn slice_utf16(s: &str, max_units: usize) -> &str {
     s
 }
 
-struct LocalCollector {
+struct LocalCollector<'s> {
     parts: Vec<String>,
     seen: HashSet<String>,
+    external_seen: Option<&'s HashSet<String>>,
     max_seen_bytes: usize,
     total: usize,
     limit: Option<usize>,
 }
 
-impl LocalCollector {
-    fn new(limit: Option<usize>, initial_seen: Option<Vec<String>>) -> Self {
+impl<'s> LocalCollector<'s> {
+    fn new(
+        limit: Option<usize>,
+        initial_seen: Option<&[String]>,
+        external_seen: Option<&'s HashSet<String>>,
+    ) -> Self {
         let mut seen = HashSet::new();
         let mut max_seen_bytes = 0usize;
         if let Some(items) = initial_seen {
             seen.reserve(items.len());
             for item in items {
                 max_seen_bytes = max_seen_bytes.max(item.len());
-                seen.insert(item);
+                seen.insert(item.clone());
+            }
+        }
+        if let Some(ext) = external_seen {
+            for item in ext {
+                max_seen_bytes = max_seen_bytes.max(item.len());
             }
         }
         Self {
             parts: Vec::new(),
             seen,
+            external_seen,
             max_seen_bytes,
             total: 0,
             limit,
@@ -285,7 +298,13 @@ impl LocalCollector {
 
     #[inline]
     fn contains_seen(&self, value: &str) -> bool {
-        value.len() <= self.max_seen_bytes && self.seen.contains(value)
+        if value.len() > self.max_seen_bytes {
+            return false;
+        }
+        self.seen.contains(value)
+            || self
+                .external_seen
+                .is_some_and(|external| external.contains(value))
     }
 
     fn push_text(&mut self, value: &str) {
@@ -358,7 +377,7 @@ impl LocalCollector {
     }
 }
 
-fn measure_lines_up_to<'a>(lines: &[&'a str], collector: &LocalCollector, cap: usize) -> usize {
+fn measure_lines_up_to<'a>(lines: &[&'a str], collector: &LocalCollector<'_>, cap: usize) -> usize {
     if cap == 0 {
         return 0;
     }
@@ -387,7 +406,8 @@ fn collect_balanced_diff_lines(
     removed: &[&str],
     added: &[&str],
     budget: Option<usize>,
-    initial_seen: Option<Vec<String>>,
+    initial_seen: Option<&[String]>,
+    external_seen: Option<&HashSet<String>>,
 ) -> Vec<String> {
     if removed.is_empty() && added.is_empty() {
         return Vec::new();
@@ -396,7 +416,7 @@ fn collect_balanced_diff_lines(
         return Vec::new();
     }
 
-    let mut collector = LocalCollector::new(budget, initial_seen);
+    let mut collector = LocalCollector::new(budget, initial_seen, external_seen);
     let Some(remaining) = budget else {
         collector.push_lines(removed, None);
         collector.push_lines(added, None);
@@ -439,7 +459,7 @@ mod tests {
         let old_text = "keep-1\n  old-value  \nkeep-2\nkeep-3\n";
         let new_text = "keep-1\n  new-value  \nkeep-2\nkeep-3\n";
         assert_eq!(
-            extract_unstructured_lines(old_text, new_text, Some(1024), None),
+            extract_unstructured_lines(old_text, new_text, Some(1024), None, None),
             vec!["old-value", "new-value"]
         );
     }
@@ -452,6 +472,7 @@ mod tests {
                 &format!("moved\n{shared}"),
                 &format!("{shared}moved\n"),
                 Some(64),
+                None,
                 None
             ),
             vec!["moved"]
@@ -460,10 +481,12 @@ mod tests {
 
     #[test]
     fn handles_newlines_and_identical_line_content() {
-        assert!(extract_unstructured_lines("a\r\nb\r\n", "a\nb\n", Some(100), None).is_empty());
-        assert!(extract_unstructured_lines("a\nb\n", "a\nb", Some(100), None).is_empty());
+        assert!(
+            extract_unstructured_lines("a\r\nb\r\n", "a\nb\n", Some(100), None, None).is_empty()
+        );
+        assert!(extract_unstructured_lines("a\nb\n", "a\nb", Some(100), None, None).is_empty());
         assert_eq!(
-            extract_unstructured_lines("a\rb", "a\rc", Some(100), None),
+            extract_unstructured_lines("a\rb", "a\rc", Some(100), None, None),
             vec!["a\rb", "a\rc"]
         );
         assert_eq!(split_lines(""), Vec::<&str>::new());
@@ -480,7 +503,7 @@ mod tests {
             .join("\n");
         let new_text = "added_single_token\n".to_string();
 
-        let lines = extract_unstructured_lines(&old_text, &new_text, Some(80), None);
+        let lines = extract_unstructured_lines(&old_text, &new_text, Some(80), None, None);
         let joined = lines.join("\n");
         assert!(utf16_len(&joined) <= 80);
         assert!(lines.iter().any(|line| line == "added_single_token"));
@@ -500,8 +523,13 @@ mod tests {
                 new_lines.push(shared);
             }
         }
-        let lines =
-            extract_unstructured_lines(&old_lines.join("\n"), &new_lines.join("\n"), None, None);
+        let lines = extract_unstructured_lines(
+            &old_lines.join("\n"),
+            &new_lines.join("\n"),
+            None,
+            None,
+            None,
+        );
         assert_eq!(lines.len(), 600);
         assert!(!lines.iter().any(|line| line.starts_with("shared_line_")));
         assert_eq!(lines.first().map(String::as_str), Some("old_unique_0"));
@@ -521,7 +549,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            extract_structured_lines(&hunks, Some(256), None),
+            extract_structured_lines(&hunks, Some(256), None, None),
             vec!["old-a", "old-b", "new-a", "new-b"]
         );
     }
@@ -534,6 +562,7 @@ mod tests {
             "\u{3000}bom-new\u{00A0}\n\u{0085}nel-new",
             Some(256),
             None,
+            None,
         );
         assert_eq!(
             lines,
@@ -541,27 +570,29 @@ mod tests {
         );
 
         // Surrogate pair (2 UTF-16 units) must not be split when budget falls mid-pair.
-        let emoji = extract_unstructured_lines("a\u{1F600}b", "c\u{1F600}d", Some(5), None);
+        let emoji = extract_unstructured_lines("a\u{1F600}b", "c\u{1F600}d", Some(5), None, None);
         assert_eq!(emoji, vec!["a", "c"]);
         assert!(utf16_len(&emoji.join("\n")) <= 5);
 
         // Single-unit budget with leading 2-unit emoji skips the unspliceable line cleanly.
-        let skipped = extract_unstructured_lines("\u{1F600}\nok", "xy", Some(3), None);
+        let skipped = extract_unstructured_lines("\u{1F600}\nok", "xy", Some(3), None, None);
         assert_eq!(skipped, vec!["o", "x"]);
         assert!(utf16_len(&skipped.join("\n")) <= 3);
 
         // Budget of 1 with both sides non-empty matches TS `available = remaining - 1 = 0`.
-        assert!(extract_unstructured_lines("old", "new", Some(1), None).is_empty());
-        assert!(extract_unstructured_lines("old", "new", Some(0), None).is_empty());
+        assert!(extract_unstructured_lines("old", "new", Some(1), None, None).is_empty());
+        assert!(extract_unstructured_lines("old", "new", Some(0), None, None).is_empty());
     }
 
     #[test]
     fn honors_initial_seen_and_deduplicates_across_sides() {
+        let initial = vec!["already".to_string()];
         let lines = extract_unstructured_lines(
             "already\n  dup  \nkeep-old\n",
             "dup\nkeep-new\n",
             Some(256),
-            Some(vec!["already".to_string()]),
+            Some(&initial),
+            None,
         );
         assert_eq!(lines, vec!["dup", "keep-old", "keep-new"]);
     }
@@ -570,7 +601,7 @@ mod tests {
     fn handles_extreme_single_line_and_high_line_count_inputs() {
         let huge_old = format!("old_{}", "a".repeat(200_000));
         let huge_new = format!("new_{}", "b".repeat(200_000));
-        let single = extract_unstructured_lines(&huge_old, &huge_new, Some(64), None);
+        let single = extract_unstructured_lines(&huge_old, &huge_new, Some(64), None, None);
         assert_eq!(single.len(), 2);
         assert!(single[0].starts_with("old_"));
         assert!(single[1].starts_with("new_"));
@@ -597,7 +628,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let degraded = extract_unstructured_lines(&many_old, &many_new, Some(256), None);
+        let degraded = extract_unstructured_lines(&many_old, &many_new, Some(256), None, None);
         assert!(degraded.contains(&"first_old".to_string()));
         assert!(degraded.contains(&"last_new".to_string()));
     }

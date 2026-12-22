@@ -6,6 +6,7 @@ mod digest;
 mod edits;
 mod entry_codec;
 mod exec;
+mod export_write;
 mod file_io;
 mod file_list;
 mod files;
@@ -18,6 +19,7 @@ mod mcp_config;
 mod message_diff;
 mod network;
 mod process_status;
+mod process_tree;
 mod profile;
 mod pty;
 mod remote;
@@ -33,14 +35,17 @@ mod system_load;
 mod terminal;
 mod terminal_process;
 mod thread_query;
+mod transfer;
 mod undo;
 mod usage_lines;
 mod usage_records;
+mod usage_stats;
 mod viewport;
 mod watch;
 mod worktrees;
 mod wsl;
 mod zip_archive;
+mod zip_stream;
 mod zip_write;
 
 pub use archive::{NativeTarReader, open_tar_buffer, open_tar_file};
@@ -48,6 +53,10 @@ pub use digest::{crc32_update, sha256};
 pub use edits::{compact_edit, compact_edit_sync, diff_counts};
 pub use entry_codec::{decode_entry_json, encode_entry_json};
 pub use exec::{create_exec_cancel, windows_code_pages};
+pub use export_write::{
+    ExportWriteCancel, NativeExportStream, copy_export_file_atomic, create_export_write_cancel,
+    open_export_stream, write_export_file_atomic,
+};
 pub use file_io::{
     file_io_commit_rename, file_io_create, file_io_delete, file_io_execute_copy,
     file_io_execute_move, file_io_file_stamp, file_io_inspect_file, file_io_locate,
@@ -61,26 +70,37 @@ pub use mcp_config::{
     read_mcp_config_names, resolve_mcp_watch_targets, scan_mcp_configs,
 };
 pub use message_diff::{extract_message_diff_lines, extract_structured_message_diff_lines};
+pub use process_tree::*;
 pub use profile::lock_profile;
 pub use remote::{NativeStreamFramer, encode_stream_frame};
 pub use remote_codec::{deflate_raw, inflate_raw};
+pub use search::{
+    build_search_snippet, count_search_match_spans, extract_search_indexed_message,
+    extract_search_message_changes, extract_search_message_text, fold_search_text,
+    is_search_deferred_entry, is_search_global_tool_card, match_search_spans_utf16,
+};
 pub use sqlite::NativeSqliteDatabase;
 pub use ssh::spawn_ssh;
 pub use ssh_command::create_ssh_command_cancel;
 pub use state_file::{quarantine_state_file, read_state_file, write_state_file_atomic};
 pub use terminal::spawn_pty;
-pub use terminal_process::{
-    collect_unix_busy_terminals, find_busy_windows_shells, kill_windows_process_tree,
-    list_process_tree_rows, read_foreground_command_line, read_tty_modes,
+pub use terminal_process::*;
+pub use transfer::*;
+pub use undo::{
+    NativeTurnUndoSession, turn_undo_apply, turn_undo_collect_ops, turn_undo_diff_digests,
+    turn_undo_open_apply, turn_undo_preview,
 };
 pub use usage_lines::NativeLineScanner;
 pub use usage_records::*;
+pub use usage_stats::*;
 pub use watch::open_watch;
 pub use worktrees::{
-    NativeWorktreeSetup, WorktreeSetupOutput, WorktreeSetupRequest, spawn_worktree_setup,
+    NativeWorktreeOp, NativeWorktreeSetup, WorktreeHostCall, WorktreeSetupOutput,
+    WorktreeSetupRequest, spawn_worktree_setup, start_worktree_op,
 };
-pub use wsl::{decode_wsl_output, parse_wsl_quiet_list, parse_wsl_verbose_output};
+pub use wsl::*;
 pub use zip_archive::{NativeZipReader, open_zip_buffer, open_zip_file};
+pub use zip_stream::*;
 pub use zip_write::write_zip_buffer;
 
 use napi::bindgen_prelude::{AsyncTask, Env, Error, Result, Task};

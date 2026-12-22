@@ -11,7 +11,6 @@ import {
   symlink,
   truncate,
   writeFile,
-  type FileHandle,
 } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -35,13 +34,12 @@ import {
   pullRemoteFileToPath,
   pushLocalFileToRemote,
   resolveHostPath,
-  writeAll,
-  type TransferWriteHandle,
 } from './file-transfer'
 import { HostStore } from './hosts'
 import { PairingCodes } from './pairing'
 import { RemoteServer } from './server'
 import { memoryPorts, memoryTransports } from './testing/memory'
+import { withPartHandle, writeAll, type TransferWriteHandle } from './testing/part-handle'
 
 const execFileAsync = promisify(execFile)
 const base64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
@@ -992,7 +990,7 @@ describe('HostFileTransferService (core:file-transfer)', () => {
 })
 
 function wrapTransferHandle(
-  realHandle: FileHandle,
+  realHandle: TransferWriteHandle,
   overrides: Partial<TransferWriteHandle> = {},
 ): TransferWriteHandle {
   return {
@@ -1163,7 +1161,7 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
       'host-1',
       { path: '/sample.txt', destPath },
       {
-        wrapPartHandle: (realHandle) =>
+        openPartWriter: withPartHandle((realHandle) =>
           wrapTransferHandle(realHandle, {
             write: async (chunk) => {
               const res = await realHandle.write(chunk.subarray(0, 3))
@@ -1184,6 +1182,7 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
               await realHandle.close()
             },
           }),
+        ),
       },
     )
     expect(writeSizes).toEqual([3, 3, 2])
@@ -1211,7 +1210,7 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
       'host-1',
       { path: '/sample.txt', destPath },
       {
-        wrapPartHandle: (realHandle) =>
+        openPartWriter: withPartHandle((realHandle) =>
           wrapTransferHandle(realHandle, {
             write: async (chunk) => {
               const res = await realHandle.write(chunk.subarray(0, 3))
@@ -1219,6 +1218,7 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
               return res
             },
           }),
+        ),
       },
     )
     expect(combinedSizes).toEqual([3, 3, 2])
@@ -1238,7 +1238,7 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
         'host-1',
         { path: '/sample.txt', destPath },
         {
-          wrapPartHandle: (realHandle) =>
+          openPartWriter: withPartHandle((realHandle) =>
             wrapTransferHandle(realHandle, {
               write: async (chunk) => {
                 secondFailCalls++
@@ -1248,6 +1248,7 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
                 throw Object.assign(new Error('ENOSPC: simulated disk full'), { code: 'ENOSPC' })
               },
             }),
+          ),
         },
       ),
     ).rejects.toThrow(/ENOSPC/)
@@ -1264,10 +1265,11 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
         'host-1',
         { path: '/sample.txt', destPath },
         {
-          wrapPartHandle: (realHandle) =>
+          openPartWriter: withPartHandle((realHandle) =>
             wrapTransferHandle(realHandle, {
               write: async () => ({ bytesWritten: 0 }),
             }),
+          ),
         },
       ),
     ).rejects.toThrow(/no progress/i)
@@ -1283,7 +1285,7 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
         'host-1',
         { path: '/sample.txt', destPath },
         {
-          wrapPartHandle: (realHandle) =>
+          openPartWriter: withPartHandle((realHandle) =>
             wrapTransferHandle(realHandle, {
               write: async (chunk) => {
                 zeroProgressCalls++
@@ -1293,6 +1295,7 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
                 return { bytesWritten: 0 }
               },
             }),
+          ),
         },
       ),
     ).rejects.toThrow(/no progress/i)
@@ -1308,13 +1311,14 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
         'host-1',
         { path: '/sample.txt', destPath },
         {
-          wrapPartHandle: (realHandle) =>
+          openPartWriter: withPartHandle((realHandle) =>
             wrapTransferHandle(realHandle, {
               write: async (chunk) => {
                 await realHandle.write(chunk.subarray(0, 3))
                 return { bytesWritten: chunk.byteLength }
               },
             }),
+          ),
         },
       ),
     ).rejects.toThrow(/Persisted file size mismatch: expected 8 bytes on disk, found 3/)
@@ -1330,12 +1334,13 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
         'host-1',
         { path: '/sample.txt', destPath },
         {
-          wrapPartHandle: (realHandle) =>
+          openPartWriter: withPartHandle((realHandle) =>
             wrapTransferHandle(realHandle, {
               sync: async () => {
                 throw Object.assign(new Error('EIO: sync failed'), { code: 'EIO' })
               },
             }),
+          ),
         },
       ),
     ).rejects.toThrow(/EIO/)
@@ -1350,13 +1355,14 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
         'host-1',
         { path: '/sample.txt', destPath },
         {
-          wrapPartHandle: (realHandle) =>
+          openPartWriter: withPartHandle((realHandle) =>
             wrapTransferHandle(realHandle, {
               close: async () => {
                 await realHandle.close()
                 throw Object.assign(new Error('EIO: close failed'), { code: 'EIO' })
               },
             }),
+          ),
         },
       ),
     ).rejects.toThrow(/EIO: close failed/)
@@ -1377,7 +1383,8 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
       mkdir(uploadDir, { recursive: true }),
     ])
 
-    let uploadWrapper: ((handle: FileHandle, partPath: string) => TransferWriteHandle) | undefined
+    let uploadWrapper:
+      ((handle: TransferWriteHandle, partPath: string) => TransferWriteHandle) | undefined
     const inboxConfig: RemoteInboxSettings = {
       dir: uploadDir,
       requireConfirm: false,
@@ -1386,8 +1393,9 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
     const router = new DataLaneRouter()
     const service = new HostFileTransferService({
       getInboxConfig: () => inboxConfig,
-      wrapPartHandle: (handle, partPath) =>
+      openPartWriter: withPartHandle((handle, partPath) =>
         uploadWrapper ? uploadWrapper(handle, partPath) : handle,
+      ),
     })
     service.register(router)
 
@@ -1454,13 +1462,14 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
       'host-1',
       { paths: [srcFile], destPath: zipDest },
       {
-        wrapPartHandle: (realHandle) =>
+        openPartWriter: withPartHandle((realHandle) =>
           wrapTransferHandle(realHandle, {
             write: async (chunk) => {
               archiveShortCalls++
               return realHandle.write(chunk.subarray(0, 17))
             },
           }),
+        ),
       },
     )
     expect(archiveShortCalls).toBeGreaterThan(2)
@@ -1480,7 +1489,7 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
         'host-1',
         { paths: [srcFile], destPath: zipDest },
         {
-          wrapPartHandle: (realHandle) =>
+          openPartWriter: withPartHandle((realHandle) =>
             wrapTransferHandle(realHandle, {
               write: async (chunk) => {
                 archiveFailCalls++
@@ -1488,6 +1497,7 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
                 throw new Error('ENOSPC: archive disk full')
               },
             }),
+          ),
         },
       ),
     ).rejects.toThrow(/ENOSPC/)
@@ -1501,13 +1511,14 @@ describe('HostFileTransferService short-write and persistence guards (#7526)', (
         'host-1',
         { paths: [srcFile], destPath: zipDest },
         {
-          wrapPartHandle: (realHandle) =>
+          openPartWriter: withPartHandle((realHandle) =>
             wrapTransferHandle(realHandle, {
               write: async (chunk) => {
                 await realHandle.write(chunk.subarray(0, 4))
                 return { bytesWritten: chunk.byteLength }
               },
             }),
+          ),
         },
       ),
     ).rejects.toThrow(/Persisted file size mismatch/)

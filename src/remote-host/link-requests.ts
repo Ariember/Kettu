@@ -12,6 +12,13 @@ import { MAX_UPLOAD_BYTES } from '@shared/remote/streams'
 import { portError } from '@shared/hosts-text'
 import type { PortError } from '@shared/port-rpc'
 import { inflateRaw, RemoteCodecError } from './native-codec'
+import {
+  createByteAssembler,
+  isNativeTransferError,
+  MAX_TRANSFER_ASSEMBLER_BYTES,
+  toExactArrayBuffer,
+  type NativeByteAssemblerHandle,
+} from './native-transfer'
 
 /** Bytes the transport may hold before an upload waits for them to leave. */
 const HIGH_WATER = 256 * 1024
@@ -55,18 +62,14 @@ type Download =
   | {
       kind: 'field'
       place: Place
-      size: number
-      received: number
-      chunks: Uint8Array[]
+      assembler: NativeByteAssemblerHandle
       awaited: Awaited
     }
   | {
-      /** 大响应整体通过字节流分块传回（支持可选 raw deflate 压缩）。 */
+      /** Large response streamed as framed bytes (with optional raw deflate compression). */
       kind: 'response'
       encoding?: 'deflate'
-      size: number
-      received: number
-      chunks: Uint8Array[]
+      assembler: NativeByteAssemblerHandle
       awaited: Awaited
     }
 
@@ -199,6 +202,7 @@ export class LinkRequests {
     }
     this.outgoing.clear()
     this.byWire.clear()
+    for (const download of this.downloads.values()) download.assembler.reset()
     this.downloads.clear()
     this.uploads.clear()
     this.syncWaiting()
@@ -224,11 +228,14 @@ export class LinkRequests {
   bytes(stream: number, data: Uint8Array): void {
     const download = this.downloads.get(stream)
     if (!download) return
-    if (download.received + data.length > download.size) {
-      return this.fail(download.awaited, internal('The host sent more bytes than it said'))
+    try {
+      download.assembler.push(data)
+    } catch (error) {
+      if (isNativeTransferError(error, 'size_overflow')) {
+        return this.fail(download.awaited, internal('The host sent more bytes than it said'))
+      }
+      return this.fail(download.awaited, internal('Failed to buffer incoming stream bytes'))
     }
-    download.chunks.push(data.slice())
-    download.received += data.length
   }
 
   private post(wire: RequestWire, outgoing: Outgoing): void {
@@ -317,12 +324,33 @@ export class LinkRequests {
     for (const place of places) {
       const { $stream, size } = place.holder[place.key] as { $stream: number; size: number }
       awaited.streams.push($stream)
-      this.downloads.set($stream, { kind: 'field', place, size, received: 0, chunks: [], awaited })
+      try {
+        const assembler = createByteAssembler(size, MAX_TRANSFER_ASSEMBLER_BYTES)
+        this.downloads.set($stream, { kind: 'field', place, assembler, awaited })
+      } catch {
+        for (const stream of awaited.streams) {
+          const existing = this.downloads.get(stream)
+          if (existing) {
+            existing.assembler.reset()
+            this.downloads.delete(stream)
+          }
+          this.wire?.send({ type: 'stream.cancel', stream })
+        }
+        this.syncWaiting()
+        this.deliver(() =>
+          this.toMain({
+            type: 'error',
+            id: outgoing.id,
+            error: internal('The host sent an invalid streamed field size'),
+          }),
+        )
+        return
+      }
     }
     this.syncWaiting()
   }
 
-  /** 注册一条大响应流：先于后续 bytes 帧到达，收齐后解压并还原为常规 response 交付主进程。 */
+  /** Registers a large response stream before bytes arrive, then reassembles and decodes it. */
   private streamedResponse(value: Record<string, unknown>): void {
     const outgoing = typeof value.id === 'number' ? this.byWire.get(value.id) : undefined
     if (!outgoing) return
@@ -355,12 +383,11 @@ export class LinkRequests {
     }
     const message: Record<string, unknown> = { type: 'response', id: outgoing.id }
     const awaited: Awaited = { message, streams: [stream], left: 1 }
+    const assembler = createByteAssembler(size, MAX_MESSAGE)
     this.downloads.set(stream, {
       kind: 'response',
       ...(encoding === 'deflate' ? { encoding: 'deflate' } : {}),
-      size,
-      received: 0,
-      chunks: [],
+      assembler,
       awaited,
     })
     this.syncWaiting()
@@ -370,22 +397,27 @@ export class LinkRequests {
     const download = typeof stream === 'number' ? this.downloads.get(stream) : undefined
     if (!download) return
     const { awaited } = download
-    if (download.received !== download.size) {
-      return this.fail(awaited, portError('internal', 'remote.streamShort'))
+    let assembled: Uint8Array
+    try {
+      assembled = download.assembler.finish()
+    } catch (error) {
+      if (isNativeTransferError(error, 'size_mismatch')) {
+        return this.fail(awaited, portError('internal', 'remote.streamShort'))
+      }
+      return this.fail(awaited, internal('Failed to finalize incoming stream bytes'))
     }
     this.downloads.delete(stream as number)
     if (download.kind === 'response') {
-      const joinedBytes = new Uint8Array(joined(download.chunks, download.size))
       if (download.encoding === 'deflate') {
-        this.deliver(() => this.inflateStreamedResponse(awaited, joinedBytes))
+        this.deliver(() => this.inflateStreamedResponse(awaited, assembled))
         return
       }
       this.syncWaiting()
-      this.deliver(() => this.deliverDecodedResponse(awaited, joinedBytes))
+      this.deliver(() => this.deliverDecodedResponse(awaited, assembled))
       return
     }
     this.syncWaiting()
-    download.place.holder[download.place.key] = joined(download.chunks, download.size)
+    download.place.holder[download.place.key] = toExactArrayBuffer(assembled)
     if (--awaited.left === 0) this.deliver(() => this.toMain(awaited.message))
   }
 
@@ -440,6 +472,7 @@ export class LinkRequests {
     }
     const download = this.downloads.get(stream)
     if (!download) return
+    download.assembler.reset()
     this.downloads.delete(stream)
     this.syncWaiting()
     this.fail(download.awaited, reason)
@@ -448,7 +481,10 @@ export class LinkRequests {
   /** An answer whose bytes did not all come fails, and the host stops sending the rest. */
   private fail(awaited: Awaited, error: PortError): void {
     for (const stream of awaited.streams) {
-      if (!this.downloads.delete(stream)) continue
+      const existing = this.downloads.get(stream)
+      if (!existing) continue
+      existing.assembler.reset()
+      this.downloads.delete(stream)
       this.wire?.send({ type: 'stream.cancel', stream })
     }
     this.syncWaiting()
@@ -489,14 +525,4 @@ function withRefs(value: unknown, uploads: Upload[], depth: number): unknown {
   const copy: Record<string, unknown> = {}
   for (const [key, item] of Object.entries(value)) copy[key] = withRefs(item, uploads, depth + 1)
   return copy
-}
-
-function joined(chunks: Uint8Array[], size: number): ArrayBuffer {
-  const out = new Uint8Array(size)
-  let offset = 0
-  for (const chunk of chunks) {
-    out.set(chunk, offset)
-    offset += chunk.length
-  }
-  return out.buffer
 }

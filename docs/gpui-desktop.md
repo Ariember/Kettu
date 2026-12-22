@@ -96,8 +96,9 @@ The [service adapter](../native/desktop/preview/live-services.ts) and [GPUI disp
 | Owner                     | Responsibility                                                                                                      |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------- |
 | GPUI                      | Window, sidebar, split panes, conversation, Markdown, tools, permission cards, composer, files, Git views and menus |
-| Bundled Node.js runtime   | Local adapter, workers, terminal and agent services                                                                 |
-| Existing TypeScript hosts | Agent protocols, session state, persistence, search, terminal processes, plugins and remote connections             |
+| Rust host kernel          | File I/O and undo, processes, Git worktrees, SQLite, search, usage accounting, transfers, ZIP streams and WSL       |
+| Bundled Node.js runtime   | Local adapter, worker threads, agent SDKs and plugins                                                              |
+| TypeScript hosts          | Agent protocols, session coordination, permissions, connection policy and service events                           |
 
 ## Later interface work
 

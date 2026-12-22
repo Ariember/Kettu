@@ -19,7 +19,7 @@ import { type ArtifactTypeInfo, isArtifactTypeName } from '@shared/artifact-type
 import type { ArtifactBrief } from '@shared/host-control'
 import { OUTLINE_TEXT } from '@shared/outline'
 import { isRoutineRun, type RoutineRun } from '@shared/routines'
-import { countMatchSpans, foldBulk } from '@shared/search-fold'
+import { MAX_MATCH_SPANS } from '@shared/search-fold'
 import {
   isThreadEntry,
   stripLegacyBotContextFromEntry,
@@ -48,7 +48,12 @@ import type {
 import type { RuntimeCall } from '../artifacts/runtime/calls'
 import type { RoutineCall, RoutineCalls, RoutineRunStats } from '../routines/calls'
 import type { SessionMatch } from '../search/index'
-import { indexedMessage, type IndexedMessage } from '../search/messages'
+import type { IndexedMessage } from '../search/messages'
+import {
+  ASCII_SIMPLE_LOWER,
+  fromNativeIndexedMessage,
+  type NativeIndexedMessage,
+} from '../search/native-search'
 import { isDiskFullError } from '../disk-full'
 import { hostKernel } from '../native-kernel'
 import {
@@ -111,7 +116,6 @@ export const SCHEMA_VERSION = 17
  */
 export const COMPRESS_ENTRY_MIN_CHARS = 4 * 1024
 const ENTRY_GZIP_PREFIX = 'KTGZ:'
-const ASCII_SIMPLE_LOWER = 'I'.toLocaleLowerCase() === 'i'
 
 function parseStoredSessionJson(raw: unknown): StoredSession | null {
   if (raw === null || raw === undefined) return null
@@ -379,13 +383,34 @@ export interface NativeThreadSqliteHandle extends NativeSqliteDatabaseHandle {
     windowTurns: number,
     chunkTargetBytes: number,
   ): NativeEncodedThread | null
-  threadMessagesInRaw(
+  threadMessagesIn(sessionId: string, from: number, to: number): NativeIndexedMessage[]
+  threadMessagesInMatching(
     sessionId: string,
     from: number,
     to: number,
-    filterWords: readonly string[] | null,
-    asciiSimpleLower: boolean,
-  ): NativeRawEntryRow[]
+    words: readonly string[],
+    maxSpans: number,
+    asciiSimpleLower?: boolean,
+  ): { pos: number; entryId: string; role: string; occurrences: number }[]
+  threadFindIn(
+    sessionId: string,
+    words: readonly string[],
+    limit: number,
+    maxSpans: number,
+    asciiSimpleLower?: boolean,
+  ): {
+    matches: { pos: number; entryId: string; role: string; occurrences: number }[]
+    capped: boolean
+  }
+  threadMarks(): { sessionId: string; updatedAt: number }[]
+  threadState(sessionId: string): { nextPos: number; updatedAt: number } | null
+  threadCount(): number
+  threadRemove(sessionIds: readonly string[]): void
+  threadSetOutlineTitles(
+    sessionId: string,
+    titles: readonly { pos: number; title: string }[],
+  ): boolean
+  threadNextSessionIds(afterSessionId: string | null, limit: number): string[]
   threadBackfillKtgzBatch(
     sessionId: string,
     kind: string,
@@ -412,7 +437,15 @@ const REQUIRED_THREAD_QUERY_METHODS = [
   'threadReadEntry',
   'threadEncodeLoad',
   'threadEncodeWindow',
-  'threadMessagesInRaw',
+  'threadMessagesIn',
+  'threadMessagesInMatching',
+  'threadFindIn',
+  'threadMarks',
+  'threadState',
+  'threadCount',
+  'threadRemove',
+  'threadSetOutlineTitles',
+  'threadNextSessionIds',
   'threadBackfillKtgzBatch',
 ] as const
 
@@ -995,9 +1028,6 @@ function prepareAll(db: SqliteDatabase) {
       'SELECT pos, kind, turn FROM entries WHERE session_id = ? AND pos < ? ORDER BY pos DESC LIMIT 1',
     ),
     byId: sql('SELECT pos FROM entries WHERE session_id = ? AND entry_id = ?'),
-    threadState: sql('SELECT next_pos, updated_at FROM threads WHERE session_id = ?'),
-    threadMarks: sql('SELECT session_id, updated_at FROM threads'),
-    storedThreads: sql('SELECT count(*) AS n FROM threads'),
     titles: sql('SELECT pos, title FROM outline_titles WHERE session_id = ?'),
     userAt: sql("SELECT 1 FROM entries WHERE session_id = ? AND pos = ? AND kind = 'user'"),
     putTitle: sql(`
@@ -1033,7 +1063,6 @@ function prepareAll(db: SqliteDatabase) {
     putOrigin: sql(`
       INSERT INTO origins (session_id, seq, text, json)
       SELECT ?, COALESCE(MAX(seq), -1) + 1, ?, ? FROM origins WHERE session_id = ?`),
-    deleteOrigins: sql('DELETE FROM origins WHERE session_id = ?'),
     insertBlob: sql(
       'INSERT OR IGNORE INTO blobs (session_id, hash, mime, data) VALUES (?, ?, ?, ?)',
     ),
@@ -1224,10 +1253,6 @@ function prepareAll(db: SqliteDatabase) {
       INSERT INTO maintenance_state (key, value, updated_at) VALUES (?, ?, ?)
       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`),
     deleteMaintenance: sql('DELETE FROM maintenance_state WHERE key = ?'),
-    firstSessions: sql('SELECT session_id FROM threads ORDER BY session_id ASC LIMIT ?'),
-    sessionsAfter: sql(
-      'SELECT session_id FROM threads WHERE session_id > ? ORDER BY session_id ASC LIMIT ?',
-    ),
     largeToolEntries: sql(`
       SELECT pos, json
       FROM entries INDEXED BY entries_by_kind
@@ -1732,44 +1757,27 @@ export class ThreadDb {
     }, null)
   }
 
+  /** Native SQLite handle for direct cross-connection Rust batch indexing. */
+  nativeHandle(): NativeThreadSqliteHandle | null {
+    return this.raw
+  }
+
   /** When each stored thread last changed, which the search index is kept in step with. */
   threadMarks(): Map<string, number> {
     return this.guard(
-      (sql) =>
-        new Map(
-          sql.threadMarks.all().map((row) => [String(row.session_id), Number(row.updated_at)]),
-        ),
+      (_sql, _db, raw) => new Map(raw.threadMarks().map((row) => [row.sessionId, row.updatedAt])),
       new Map(),
     )
   }
 
   /** The number of stored threads. */
   threadCount(): number {
-    return this.guard((sql) => Number(sql.storedThreads.get()?.n ?? 0), 0)
+    return this.guard((_sql, _db, raw) => raw.threadCount(), 0)
   }
 
   /** Where a thread's entries end and when it last changed; null without a stored thread. */
   threadState(sessionId: string): { nextPos: number; updatedAt: number } | null {
-    return this.guard((sql) => {
-      const row = sql.threadState.get(sessionId)
-      return row ? { nextPos: Number(row.next_pos), updatedAt: Number(row.updated_at) } : null
-    }, null)
-  }
-
-  private extractIndexedMessages(rows: readonly NativeRawEntryRow[]): IndexedMessage[] {
-    const out: IndexedMessage[] = []
-    for (const row of rows) {
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(row.json)
-      } catch {
-        continue
-      }
-      if (!isThreadEntry(parsed)) continue
-      const indexed = indexedMessage(row.pos, parsed, { includeStreaming: true })
-      if (indexed) out.push(indexed)
-    }
-    return out
+    return this.guard((_sql, _db, raw) => raw.threadState(sessionId), null)
   }
 
   /**
@@ -1778,18 +1786,14 @@ export class ThreadDb {
    */
   messagesIn(sessionId: string, from: number, to: number): IndexedMessage[] {
     return this.guard(
-      (_sql, _db, raw) =>
-        this.extractIndexedMessages(
-          raw.threadMessagesInRaw(sessionId, from, to, null, ASCII_SIMPLE_LOWER),
-        ),
+      (_sql, _db, raw) => raw.threadMessagesIn(sessionId, from, to).map(fromNativeIndexedMessage),
       [],
     )
   }
 
   /**
    * Like `messagesIn`, restricted to messages whose folded text holds every folded word in
-   * `words`: Rust prefilters provably non-matching rows before crossing N-API, and JS verifies
-   * the surviving candidates with `foldBulk` for exact Unicode and field semantics.
+   * `words`, decoded, extracted, Unicode-folded, and counted directly in Rust.
    */
   messagesInMatching(
     sessionId: string,
@@ -1798,23 +1802,45 @@ export class ThreadDb {
     words: readonly string[],
   ): SessionMatch[] {
     if (words.length === 0) return []
-    return this.guard((_sql, _db, raw) => {
-      const candidates = this.extractIndexedMessages(
-        raw.threadMessagesInRaw(sessionId, from, to, words, ASCII_SIMPLE_LOWER),
-      )
-      const matches: SessionMatch[] = []
-      for (const { text, pos, entryId, role } of candidates) {
-        const folded = foldBulk(text)
-        if (!words.every((word) => folded.includes(word))) continue
-        matches.push({
-          pos,
-          entryId,
-          role,
-          occurrences: Math.max(1, countMatchSpans(folded, words)),
-        })
-      }
-      return matches
-    }, [])
+    return this.guard(
+      (_sql, _db, raw) =>
+        raw
+          .threadMessagesInMatching(sessionId, from, to, words, MAX_MATCH_SPANS, ASCII_SIMPLE_LOWER)
+          .map((match): SessionMatch => ({
+            pos: match.pos,
+            entryId: match.entryId,
+            role: match.role === 'user' ? 'user' : 'agent',
+            occurrences: match.occurrences,
+          })),
+      [],
+    )
+  }
+
+  /**
+   * Direct single-session reverse scan over `threads.db`, keeping the newest `limit` matches
+   * in oldest-first order. Used when a session is excluded from the derived search index.
+   */
+  findIn(
+    sessionId: string,
+    words: readonly string[],
+    limit: number,
+  ): { matches: SessionMatch[]; capped: boolean } {
+    if (words.length === 0 || limit <= 0) return { matches: [], capped: false }
+    return this.guard(
+      (_sql, _db, raw) => {
+        const found = raw.threadFindIn(sessionId, words, limit, MAX_MATCH_SPANS, ASCII_SIMPLE_LOWER)
+        return {
+          matches: found.matches.map((match): SessionMatch => ({
+            pos: match.pos,
+            entryId: match.entryId,
+            role: match.role === 'user' ? 'user' : 'agent',
+            occurrences: match.occurrences,
+          })),
+          capped: found.capped,
+        }
+      },
+      { matches: [], capped: false },
+    )
   }
 
   /** What the session made, from its stored thread; null without one. */
@@ -1896,15 +1922,7 @@ export class ThreadDb {
 
   /** Stores the outline's titles of a session's messages; false when it has no stored thread. */
   setOutlineTitles(sessionId: string, titles: readonly { pos: number; title: string }[]): boolean {
-    return this.guard(
-      (sql, db) =>
-        this.transaction(db, () => {
-          if (!sql.thread.get(sessionId)) return false
-          for (const { pos, title } of titles) sql.putTitle.run(sessionId, pos, title)
-          return true
-        }),
-      false,
-    )
+    return this.guard((_sql, _db, raw) => raw.threadSetOutlineTitles(sessionId, titles), false)
   }
 
   /** 仅读取单条会话头与 `StoredSession`（单行查询），供只需配置或存在性判断的调用方避免全量 `load`。 */
@@ -2334,16 +2352,7 @@ export class ThreadDb {
   /** Drops the threads of these sessions, with their images, and returns the space. */
   remove(sessionIds: readonly string[]): void {
     for (const sessionId of sessionIds) this.outputsRefCache.delete(sessionId)
-    this.guard((sql, db) => {
-      this.transaction(db, () => {
-        for (const sessionId of sessionIds) {
-          sql.deleteThread.run(sessionId)
-          sql.deleteOrigins.run(sessionId)
-        }
-      })
-      // 限制单次增量回收页数，防止批量删除会话时全库搬页阻塞 writer worker。
-      db.exec('PRAGMA incremental_vacuum(200)')
-    }, undefined)
+    this.guard((_sql, _db, raw) => raw.threadRemove(sessionIds), undefined)
   }
 
   // Artifacts.
@@ -3388,13 +3397,7 @@ export class ThreadDb {
   /** Lists up to `limit` stored session ids in ascending order, optionally strictly after a cursor. */
   nextSessionIds(afterSessionId: string | null, limit: number): string[] {
     const count = Math.max(1, Math.floor(limit))
-    return this.guard((sql) => {
-      const rows =
-        afterSessionId === null
-          ? sql.firstSessions.all(count)
-          : sql.sessionsAfter.all(afterSessionId, count)
-      return rows.map((row) => String(row.session_id))
-    }, [])
+    return this.guard((_sql, _db, raw) => raw.threadNextSessionIds(afterSessionId, count), [])
   }
 
   /**

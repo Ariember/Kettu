@@ -2,6 +2,7 @@
 // is in a repository, and through a bounded walk of the folder when it is not.
 
 import type { Stats } from 'node:fs'
+import type { FileHandle } from 'node:fs/promises'
 import path from 'node:path'
 import {
   FILE_LIST_LIMIT,
@@ -137,206 +138,16 @@ export type VersionedFileContent =
   | (Extract<FileContent, { kind: 'binary' }> & { version: string })
   | (Extract<FileContent, { kind: 'too-large' }> & { version: string })
 
-// Filesystems without POSIX mode support (e.g. WSL 9P shares, DrvFS without metadata, SMB/CIFS,
-// FAT/exFAT, and some FUSE mounts) reject fchmod on a freshly written temporary file.
-const CHMOD_UNSUPPORTED: ReadonlySet<string> = new Set([
-  'EPERM',
-  'ENOTSUP',
-  'EOPNOTSUPP',
-  'EINVAL',
-  'ENOSYS',
-])
-
-/**
- * Restores POSIX mode bits on an open temporary file handle where supported. Windows has no POSIX
- * umask or permission bits and 9P/UNC redirectors reject fchmod, so it is skipped on win32; on
- * POSIX, unsupported-filesystem errors are ignored while real I/O errors propagate.
- */
-export async function preserveFileMode(
-  handle: { chmod(mode: number): Promise<void> },
-  mode: number,
-  platform: Platform,
-): Promise<void> {
-  if (platform === 'win32') return
-  const bits = mode & 0o7777
-  if (bits === 0) return
-  try {
-    await handle.chmod(bits)
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? ''
-    if (!CHMOD_UNSUPPORTED.has(code)) throw error
-  }
-}
-
-export interface InPlaceHandle {
-  stat(): Promise<Pick<Stats, 'size'>>
-  read(
-    buffer: Uint8Array,
-    offset: number,
-    length: number,
-    position: number,
-  ): Promise<{ bytesRead: number }>
-  write(
-    buffer: Uint8Array,
-    offset: number,
-    length: number,
-    position: number,
-  ): Promise<{ bytesWritten: number }>
-  truncate(len: number): Promise<void>
-  sync(): Promise<void>
-}
-
-interface InPlaceBackup {
-  bytes: Buffer
-  complete: boolean
-}
-
-const BACKUP_CHUNK_BYTES = 64 * 1024
-
-export async function readBytes(
-  handle: Pick<InPlaceHandle, 'read'>,
-  length: number,
-): Promise<Buffer> {
-  return readBytesAt(handle, 0, length)
-}
-
-async function readBytesAt(
-  handle: Pick<InPlaceHandle, 'read'>,
-  position: number,
-  length: number,
-): Promise<Buffer> {
+/** Bounded read from an already authorized media or artifact handle. */
+export async function readBytes(handle: Pick<FileHandle, 'read'>, length: number): Promise<Buffer> {
   const buffer = Buffer.allocUnsafe(length)
   let filled = 0
   while (filled < length) {
-    const { bytesRead } = await handle.read(buffer, filled, length - filled, position + filled)
+    const { bytesRead } = await handle.read(buffer, filled, length - filled, filled)
     if (bytesRead === 0) break
     filled += bytesRead
   }
   return buffer.subarray(0, filled)
-}
-
-/** Writes all of `data` starting at `startOffset`, looping across short writes and failing on zero progress. */
-export async function writeAll(
-  handle: Pick<InPlaceHandle, 'write'>,
-  data: Uint8Array,
-  startOffset = 0,
-): Promise<void> {
-  if (!Number.isInteger(startOffset) || startOffset < 0) {
-    throw new RangeError(`Invalid write start offset: ${startOffset}`)
-  }
-  let written = 0
-  while (written < data.byteLength) {
-    const remaining = data.byteLength - written
-    const { bytesWritten } = await handle.write(data, written, remaining, startOffset + written)
-    if (!Number.isInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > remaining) {
-      throw new Error(
-        bytesWritten === 0
-          ? `Short write made no progress at offset ${startOffset + written} (${remaining} bytes remaining)`
-          : `Invalid bytesWritten (${bytesWritten}) at offset ${startOffset + written} (${remaining} bytes remaining)`,
-      )
-    }
-    written += bytesWritten
-  }
-}
-
-/**
- * Captures the original bytes before an in-place overwrite, bounded by `maxBackupBytes`.
- * When the existing file exceeds the cap, captures only the prefix that `writeAll` will overwrite
- * so mid-write failures remain recoverable without unbounded memory use.
- */
-async function readInPlaceBackup(
-  handle: Pick<InPlaceHandle, 'stat' | 'read'>,
-  writeLength: number,
-  maxBackupBytes: number,
-): Promise<InPlaceBackup> {
-  const before = await handle.stat()
-  if (before.size <= maxBackupBytes) {
-    const cap = maxBackupBytes + 1
-    const firstLength = Math.min(before.size + 1, cap)
-    const first = await readBytes(handle, firstLength)
-    if (first.byteLength <= before.size) {
-      return { bytes: first, complete: true }
-    }
-    if (first.byteLength >= cap) {
-      return { bytes: first.subarray(0, Math.min(writeLength, first.byteLength)), complete: false }
-    }
-    const chunks: Buffer[] = [first]
-    let total = first.byteLength
-    while (total < cap) {
-      const want = Math.min(BACKUP_CHUNK_BYTES, cap - total)
-      const chunk = Buffer.allocUnsafe(want)
-      const { bytesRead } = await handle.read(chunk, 0, want, total)
-      if (bytesRead === 0) break
-      chunks.push(chunk.subarray(0, bytesRead))
-      total += bytesRead
-    }
-    const combined = Buffer.concat(chunks, total)
-    if (total <= maxBackupBytes) {
-      return { bytes: combined, complete: true }
-    }
-    return { bytes: combined.subarray(0, Math.min(writeLength, total)), complete: false }
-  }
-  const prefixLength = Math.min(writeLength, before.size)
-  const bytes = prefixLength === 0 ? Buffer.alloc(0) : await readBytes(handle, prefixLength)
-  return { bytes, complete: prefixLength > 0 && bytes.byteLength < prefixLength }
-}
-
-async function rollbackInPlace(
-  handle: Pick<InPlaceHandle, 'stat' | 'write' | 'truncate' | 'sync'>,
-  backup: InPlaceBackup,
-): Promise<void> {
-  try {
-    let needsFinalTruncate = backup.complete
-    if (backup.complete) {
-      const current = await handle.stat().catch(() => null)
-      if (current !== null) {
-        needsFinalTruncate = false
-        if (current.size > backup.bytes.byteLength) {
-          // Trim excess growth first so recovery has room even after ENOSPC.
-          await handle.truncate(backup.bytes.byteLength).catch(() => {
-            needsFinalTruncate = true
-          })
-        }
-      }
-    }
-    await writeAll(handle, backup.bytes, 0)
-    if (needsFinalTruncate) {
-      await handle.truncate(backup.bytes.byteLength)
-    }
-  } finally {
-    await handle.sync().catch(() => {})
-  }
-}
-
-/**
- * Overwrites an already-open file handle in place without pre-truncating: snapshots original bytes,
- * writes the full payload, trims any old tail only after all bytes land, syncs, verifies the synced
- * size on disk, and rolls back on failure without masking the original error.
- */
-export async function writeHandleInPlace(
-  handle: InPlaceHandle,
-  bytes: Uint8Array,
-  maxBackupBytes: number,
-): Promise<void> {
-  const backup = await readInPlaceBackup(handle, bytes.byteLength, maxBackupBytes)
-  let truncated = false
-  try {
-    await writeAll(handle, bytes, 0)
-    await handle.truncate(bytes.byteLength)
-    truncated = true
-    await handle.sync()
-    const synced = await handle.stat()
-    if (synced.size !== bytes.byteLength) {
-      throw new Error(
-        `In-place write size mismatch: expected ${bytes.byteLength} bytes, got ${synced.size}`,
-      )
-    }
-  } catch (error) {
-    if (backup.complete || !truncated) {
-      await rollbackInPlace(handle, backup).catch(() => {})
-    }
-    throw error
-  }
 }
 
 /** What `upload` puts in the project: bytes a window or device sent, or a path main granted. */

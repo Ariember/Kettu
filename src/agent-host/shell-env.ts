@@ -18,7 +18,7 @@ import type { AgentId } from '@shared/thread'
 import { deleteEnv, findCommand, getEnv, pathEntries, pathProbe, type Env } from './find-command'
 import { t, translate, type HostMessage } from './i18n'
 import { runSystemCommand } from './native-exec'
-import { runTool } from './process-tree'
+import { killUnixProcessGroup, runTool } from './process-tree'
 import {
   withPosixToolchainPaths,
   type NpmGlobalPrefixReader,
@@ -510,6 +510,7 @@ function runProbe(shell: string, options: ResolveOptions, timeoutMs: number): Pr
       env: { ...options.baseEnv, ...options.nodeRuntime.env },
       windowsHide: true,
     })
+    const startedAt = Date.now()
     let stdout = ''
     let stderr = ''
     let settled = false
@@ -521,10 +522,20 @@ function runProbe(shell: string, options: ResolveOptions, timeoutMs: number): Pr
       else resolve(env!)
     }
     const timer = setTimeout(() => {
-      try {
-        if (child.pid) process.kill(-child.pid, 'SIGKILL')
-      } catch {
-        child.kill('SIGKILL')
+      if (settled) return
+      if (child.pid) {
+        void killUnixProcessGroup(child.pid, {
+          graceMs: 0,
+          forceOnly: true,
+          expectedStartedAtMs: startedAt,
+          fallbackToPid: true,
+        }).catch(() => {
+          try {
+            child.kill('SIGKILL')
+          } catch {
+            // Already gone.
+          }
+        })
       }
       finish(new Error(t('environment.shellTimeout', { seconds: timeoutMs / 1000 })))
     }, timeoutMs)

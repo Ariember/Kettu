@@ -293,11 +293,18 @@ export class AgentTrees {
     ]
     this.stopping.add(held)
     this.save()
-    void control.delay(graceMs).then(() => {
-      this.logFailures(what, killSurvivors(control, terminated))
-      this.stopping.delete(held)
-      this.save()
-    })
+    void control
+      .delay(graceMs)
+      .then(async () => {
+        const failures = await killSurvivors(control, terminated)
+        this.logFailures(what, failures)
+        if (failures.length > 0) return
+        this.stopping.delete(held)
+        this.save()
+      })
+      .catch((error: unknown) => {
+        log('warn', `Could not finish stopping processes ${what}: ${(error as Error).message}`)
+      })
   }
 
   flush(): Promise<void> {

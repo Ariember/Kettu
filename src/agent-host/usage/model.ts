@@ -4,6 +4,7 @@
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import type { UsageSource } from '@shared/usage'
+import { estimateRowCostNative, normalizeModelNative, priceForNative } from './native-stats'
 import prices from './prices.json'
 
 export type { UsageSource }
@@ -92,39 +93,13 @@ export function rowTotal(
   return row.input + row.output + (row.reasoning ?? 0) + row.cacheRead + row.cacheWrite
 }
 
-const EFFORTS = new Set([
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'x-high',
-  'extra-high',
-  'max',
-  'persistent',
-  'none',
-  'off',
-])
-
-const TRAILING_TAG =
-  /(?:\s*\[[^\]]*\]|\s*\((?:extra-high|x-high|minimal|low|medium|high|xhigh|max|persistent|thinking|tiered|none|off)\))$/
-
 /**
  * One name per model across agents: lower-cased, without a provider prefix (`openai/`), a
  * reasoning effort (`/high`, `(persistent)`), a context tag (`[1m]`) or a date suffix
  * (`-20250929`, `-2026-03-05`).
  */
 export function normalizeModel(name: string | null | undefined): string {
-  let model = (name ?? '').trim().toLowerCase()
-  for (let i = 0; i < 3; i++) {
-    const next = model.replace(TRAILING_TAG, '').trim()
-    if (next === model) break
-    model = next
-  }
-  const parts = model.split('/').filter(Boolean)
-  if (parts.length > 1 && EFFORTS.has(parts[parts.length - 1]!)) parts.pop()
-  model = parts[parts.length - 1] ?? ''
-  return model.replace(/-\d{8}$/, '').replace(/-\d{4}-\d{2}-\d{2}$/, '')
+  return normalizeModelNative(name)
 }
 
 /** One model's prices, in dollars per token. */
@@ -146,46 +121,12 @@ export interface PriceList {
 
 export const PRICES: PriceList = prices
 
-const TRAILING_VARIANT =
-  /(?:[-:](?:extra-high|x-high|minimal|low|medium|high|xhigh|max|persistent|thinking|tiered|none|off)|-[a-z]|-\d{8}|-\d{4}-\d{2}-\d{2})$/
-
-function lookupPrice(candidate: string): ModelPrice | null {
-  if (!candidate) return null
-  const exact = PRICES.models[candidate]
-  if (exact) return exact
-  const dotted = candidate.replace(/(?<=\d)-(?=\d)/g, '.')
-  if (dotted !== candidate && PRICES.models[dotted]) return PRICES.models[dotted]!
-  const dashed = candidate.replace(/(?<=\d)\.(?=\d)/g, '-')
-  if (dashed !== candidate && PRICES.models[dashed]) return PRICES.models[dashed]!
-  return null
-}
-
 /**
- * Finds the public API pricing for a model name: tries exact match, normalizes provider/tag
- * wrappers, matches hyphen/dot version spelling, strips trailing reasoning effort / thinking /
- * routing / date suffixes, and finally falls back to `-preview`.
+ * Finds the public API pricing for a model name via the native host kernel.
  * Returns null for any model not listed in `PRICES`.
  */
 export function priceFor(model: string): ModelPrice | null {
-  if (!model) return null
-  const exact = PRICES.models[model]
-  if (exact) return exact
-
-  const normalized = normalizeModel(model)
-  const direct = lookupPrice(normalized)
-  if (direct) return direct
-
-  // Strip trailing reasoning effort, thinking, routing, or date suffixes (e.g. -persistent, -high, -n).
-  let base = normalized
-  for (let i = 0; i < 4; i++) {
-    const next = base.replace(TRAILING_VARIANT, '')
-    if (next === base) break
-    base = next
-    const matched = lookupPrice(base)
-    if (matched) return matched
-  }
-
-  return lookupPrice(`${base}-preview`)
+  return priceForNative(model)
 }
 
 /**
@@ -205,22 +146,5 @@ export function estimateRowCost(
     | 'cost'
   >,
 ): { costUsd: number | null; fromPriceList: boolean } {
-  if (typeof row.cost === 'number' && Number.isFinite(row.cost) && row.cost >= 0) {
-    return { costUsd: row.cost, fromPriceList: false }
-  }
-  const price = priceFor(row.model)
-  if (!price) return { costUsd: null, fromPriceList: false }
-  const reasoning = row.reasoning ?? 0
-  const write1h = Math.min(Math.max(0, row.cacheWrite1h), Math.max(0, row.cacheWrite))
-  const write5m = Math.max(0, row.cacheWrite - write1h)
-  const hourPrice = price.cacheWrite1h ?? price.cacheWrite
-  const cost =
-    row.input * price.input +
-    (row.output + reasoning) * price.output +
-    row.cacheRead * price.cacheRead +
-    write5m * price.cacheWrite +
-    write1h * hourPrice
-  return Number.isFinite(cost) && cost >= 0
-    ? { costUsd: cost, fromPriceList: true }
-    : { costUsd: null, fromPriceList: false }
+  return estimateRowCostNative(row)
 }

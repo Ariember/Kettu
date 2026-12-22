@@ -6,7 +6,7 @@ import { WORKTREE_DEFAULT_REPO_LIMIT } from '@shared/git'
 import type { HostTargetProject } from '@shared/host-dispatch'
 import type { Platform } from '@shared/platform'
 import { folderName, isInside, pathKey, samePath } from '../paths'
-import { folderNameFor, insideRoot } from './names'
+import { insideRoot } from './names'
 import {
   nativeCountContainerExtraFiles,
   nativeErrnoError,
@@ -15,7 +15,6 @@ import {
 } from './native'
 
 export const TASK_FOLDER_CONCURRENCY = 4
-const MAX_PROJECT_PREFIX = 24
 
 const api = (platform: Platform): path.PlatformPath =>
   platform === 'win32' ? path.win32 : path.posix
@@ -32,20 +31,6 @@ function splitPath(value: string, platform: Platform): { root: string; segments:
   const sep = platform === 'win32' ? /[\\/]+/ : /\/+/
   const segments = rest.split(sep).filter(Boolean)
   return { root: parsed.root, segments }
-}
-
-/**
- * Safe single-component container folder name: `<projectName>-<branchSlug>-<hash>`.
- * Reuses `folderNameFor` so branch names remain collision-free and safe on every platform.
- */
-export function taskFolderNameFor(projectName: string, branch: string, platform: Platform): string {
-  const branchPart = folderNameFor(branch, platform)
-  const unsafe = platform === 'win32' ? /[^A-Za-z0-9_-]+/g : /[^A-Za-z0-9._-]+/g
-  const trim = (value: string): string => value.replace(/^[.-]+|[.-]+$/g, '')
-  const projectPart = trim(
-    trim(projectName.replace(unsafe, '-').replace(/-+/g, '-')).slice(0, MAX_PROJECT_PREFIX),
-  )
-  return projectPart === '' ? branchPart : `${projectPart}-${branchPart}`
 }
 
 /**
@@ -263,150 +248,6 @@ function inferCommonRoot(
   }
   const prefix = srcSplit.segments.slice(0, offset)
   return prefix.length === 0 ? srcSplit.root : p.join(srcSplit.root, ...prefix)
-}
-
-function stripTrailingRelative(
-  target: string,
-  relPath: string,
-  containerRoot: string,
-  platform: Platform,
-): string | null {
-  const p = api(platform)
-  const relParts = relPath.split(/[\\/]/).filter(Boolean)
-  if (relParts.length === 0) {
-    return samePath(target, containerRoot, platform) || insideRoot(containerRoot, target, platform)
-      ? target
-      : null
-  }
-  const targetSplit = splitPath(target, platform)
-  if (relParts.length > targetSplit.segments.length) return null
-  const offset = targetSplit.segments.length - relParts.length
-  for (let i = 0; i < relParts.length; i++) {
-    if (
-      foldSegment(targetSplit.segments[offset + i]!, platform) !==
-      foldSegment(relParts[i]!, platform)
-    ) {
-      return null
-    }
-  }
-  const prefix = targetSplit.segments.slice(0, offset)
-  const candidate = prefix.length === 0 ? targetSplit.root : p.join(targetSplit.root, ...prefix)
-  return samePath(candidate, containerRoot, platform) ||
-    insideRoot(containerRoot, candidate, platform)
-    ? candidate
-    : null
-}
-
-/**
- * Infers where `projectRoot` maps inside an existing multi-repo task container using the recorded
- * cwd and repository mappings, falling back to `computeTaskFolderLayout`.
- */
-export function inferTaskFolderProjectRoot(input: {
-  containerRoot: string
-  projectRoot: string
-  sessionCwd: string
-  existingCwd: string
-  repositories: readonly { repo: string; path: string }[]
-  platform: Platform
-}): string {
-  const { platform } = input
-  const p = api(platform)
-  const containerRoot = p.resolve(input.containerRoot)
-  const projectRoot = p.resolve(input.projectRoot)
-  const sessionCwd = p.resolve(input.sessionCwd)
-  const existingCwd = p.resolve(input.existingCwd)
-
-  if (samePath(projectRoot, sessionCwd, platform)) {
-    if (
-      samePath(existingCwd, containerRoot, platform) ||
-      insideRoot(containerRoot, existingCwd, platform)
-    ) {
-      return existingCwd
-    }
-  } else if (isInside(sessionCwd, projectRoot, platform)) {
-    const inferred = stripTrailingRelative(
-      existingCwd,
-      p.relative(projectRoot, sessionCwd),
-      containerRoot,
-      platform,
-    )
-    if (inferred !== null) return inferred
-  }
-
-  for (const entry of input.repositories) {
-    const repo = p.resolve(entry.repo)
-    const target = p.resolve(entry.path)
-    if (samePath(repo, projectRoot, platform)) {
-      if (
-        samePath(target, containerRoot, platform) ||
-        insideRoot(containerRoot, target, platform)
-      ) {
-        return target
-      }
-      continue
-    }
-    if (isInside(repo, projectRoot, platform)) {
-      const inferred = stripTrailingRelative(
-        target,
-        p.relative(projectRoot, repo),
-        containerRoot,
-        platform,
-      )
-      if (inferred !== null) return inferred
-    }
-  }
-
-  return computeTaskFolderLayout({
-    containerRoot,
-    projectRoot,
-    sessionCwd,
-    repositories: input.repositories.map((entry) => entry.repo),
-    platform,
-  }).projectRoot
-}
-
-/**
- * Splits items into nesting layers so ancestor directories always run before their descendants
- * when creating worktrees concurrently.
- */
-export function groupByNestingLayers<T>(
-  items: readonly T[],
-  pathOf: (item: T) => string,
-  platform: Platform,
-): T[][] {
-  const remaining = [...items]
-  const layers: T[][] = []
-  while (remaining.length > 0) {
-    const layer: T[] = []
-    const next: T[] = []
-    for (const item of remaining) {
-      const target = pathOf(item)
-      const hasParentInRemaining = remaining.some(
-        (other) => other !== item && isInside(target, pathOf(other), platform),
-      )
-      if (hasParentInRemaining) next.push(item)
-      else layer.push(item)
-    }
-    // Defensive fallback in case of unexpected duplicate paths.
-    if (layer.length === 0) {
-      layers.push(next)
-      break
-    }
-    layers.push(layer)
-    remaining.length = 0
-    remaining.push(...next)
-  }
-  return layers
-}
-
-/** Orders entries by path depth so deeper nested repositories are removed before their parents. */
-export function sortDeepestFirst<T>(
-  items: readonly T[],
-  pathOf: (item: T) => string,
-  platform: Platform,
-): T[] {
-  const depthOf = (value: string): number => splitPath(value, platform).segments.length
-  return [...items].sort((a, b) => depthOf(pathOf(b)) - depthOf(pathOf(a)))
 }
 
 export interface SelectRepositoriesInput {

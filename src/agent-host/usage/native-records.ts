@@ -140,9 +140,8 @@ export interface NativeAntigravityTranscriptRequest {
 export interface NativeAntigravityTranscriptStep {
   stepIndex: number
   at: number
-  responseModel: string | null
+  key: string | null
   model: string | null
-  modelDisplayName: string | null
   input: number
   output: number
   thinking: number | null

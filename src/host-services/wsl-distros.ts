@@ -9,7 +9,9 @@ import {
   type WslDistros,
 } from '@shared/remote/hosts'
 import {
+  classifyNativeWslDiscoveryOutput,
   execNativeWslProbe,
+  isNativeInternalWslDistro,
   parseNativeWslQuietList,
   parseNativeWslVerboseOutput,
   WSL_PROBE_MAX_BUFFER,
@@ -19,16 +21,8 @@ import { decodeWslOutput, resolveWslExecutable } from '../remote-host/wsl-progra
 /** How long a single `wsl.exe` discovery query may run before timing out. */
 export const WSL_LIST_TIMEOUT_MS = 10_000
 
-/** Internal runtime distributions (Docker/Rancher) that are not user development environments. */
-const INTERNAL_DISTROS: ReadonlySet<string> = new Set([
-  'docker-desktop',
-  'docker-desktop-data',
-  'rancher-desktop',
-  'rancher-desktop-data',
-])
-
 export function isInternalWslDistro(name: string): boolean {
-  return INTERNAL_DISTROS.has(name.trim().toLowerCase())
+  return isNativeInternalWslDistro(name)
 }
 
 /** Parses `wsl.exe --list --quiet` output into trimmed non-empty distro names. */
@@ -71,22 +65,6 @@ function defaultExec(program: string, signal?: AbortSignal): WslExecFn {
       signal,
     })
 }
-
-const NO_DISTRO_PATTERNS = [
-  /has no installed distributions/i,
-  /没有已安装的分发/,
-  /沒有已安裝的發佈版本/,
-  /インストールされているディストリビューションはありません/,
-  /설치된 배포판이 없습니다/,
-]
-
-const WSL_NOT_INSTALLED_PATTERNS = [
-  /not recognized as an internal or external command/i,
-  /wsl is not installed/i,
-  /windows subsystem for linux has no/i,
-  /0x8007019e/i, // WSL optional component not enabled
-  /0x80040326/i, // WSL service not installed
-]
 
 export interface ListWslDistrosOptions {
   platform?: NodeJS.Platform
@@ -139,10 +117,11 @@ export async function listWslDistros(options: ListWslDistrosOptions = {}): Promi
   }
 
   if (verbose.code !== 0) {
-    if (NO_DISTRO_PATTERNS.some((re) => re.test(combined))) {
+    const classification = classifyNativeWslDiscoveryOutput(combined)
+    if (classification === 'no_distros') {
       return { state: 'ok', distros: [] }
     }
-    if (WSL_NOT_INSTALLED_PATTERNS.some((re) => re.test(combined))) {
+    if (classification === 'wsl_missing') {
       return { state: 'failed', reason: 'wsl_missing', detail: combined.slice(0, 512) }
     }
     const detail = (combined || verbose.spawnErrorMessage || '').slice(0, 512)
@@ -153,7 +132,7 @@ export async function listWslDistros(options: ListWslDistrosOptions = {}): Promi
     }
   }
 
-  if (NO_DISTRO_PATTERNS.some((re) => re.test(stdoutText))) {
+  if (classifyNativeWslDiscoveryOutput(stdoutText) === 'no_distros') {
     return { state: 'ok', distros: [] }
   }
 

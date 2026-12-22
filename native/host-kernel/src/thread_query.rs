@@ -13,6 +13,11 @@ use serde_json::Value;
 
 use crate::entry_codec::{decode_entry_json, encode_entry_json};
 use crate::js_text::{is_js_whitespace, trim_js, utf16_len};
+use crate::search::extract::{
+    NativeIndexedMessage, indexed_message_from_value, is_valid_searchable_entry,
+};
+use crate::search::unicode_fold::fold_bulk;
+use crate::search::{SearchFindInResult, SearchSessionMatch, count_hits};
 
 const ENTRY_GZIP_PREFIX: &str = "KTGZ:";
 const OUTPUT_REFERENCES_LIMIT: usize = 50;
@@ -241,6 +246,27 @@ pub struct NativeKtgzBackfillBatch {
     pub last_pos: Option<i64>,
     pub done_kind: bool,
     pub stored_bytes_saved: i64,
+}
+
+#[napi(object, object_from_js = false)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeThreadMark {
+    pub session_id: String,
+    pub updated_at: i64,
+}
+
+#[napi(object, object_from_js = false)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeThreadState {
+    pub next_pos: i64,
+    pub updated_at: i64,
+}
+
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct NativeOutlineTitleInput {
+    pub pos: i64,
+    pub title: String,
 }
 
 #[derive(Debug)]
@@ -2480,31 +2506,79 @@ pub fn thread_encode_window(
     )?))
 }
 
-/// Reads searchable entries in `[from, to)` and decodes KTGZ in Rust.
-/// When `filter_words` is provided (from `IndexReads.findInThreadDb`), skips rows that are
-/// provably incapable of matching all ASCII+CJK literal words without false negatives or
-/// per-row heap allocations.
-pub fn thread_messages_in_raw(
+fn build_prefilter_words(words: &[String], ascii_simple_lower: bool) -> Vec<&[u8]> {
+    words
+        .iter()
+        .filter(|w| {
+            !w.is_empty()
+                && is_json_literal_safe(w)
+                && is_fast_foldable(w)
+                && (ascii_simple_lower || !w.as_bytes().iter().any(u8::is_ascii_alphabetic))
+        })
+        .map(String::as_bytes)
+        .collect()
+}
+
+fn build_hit_words(words: &[String]) -> Vec<String> {
+    let mut hit_words: Vec<String> = words
+        .iter()
+        .filter(|word| !word.is_empty())
+        .cloned()
+        .collect();
+    hit_words.sort_unstable();
+    hit_words.dedup();
+    hit_words
+}
+
+fn match_entry_row(
+    pos: i64,
+    raw: &str,
+    words: &[String],
+    hit_words: &[String],
+    prefilter: &[&[u8]],
+    max_spans: u32,
+    ascii_simple_lower: bool,
+) -> Option<SearchSessionMatch> {
+    let decoded = decode_entry_raw(raw)?;
+    // Sound zero-alloc prefilter: only skip when raw JSON has no `\uXXXX` escapes and
+    // contains only NFD-invariant / case-inert non-ASCII characters.
+    if !prefilter.is_empty()
+        && memmem::find(decoded.as_bytes(), b"\\u").is_none()
+        && is_fold_inert_for_prefilter(&decoded)
+        && prefilter
+            .iter()
+            .any(|word| !contains_ascii_ci(decoded.as_bytes(), word))
+    {
+        return None;
+    }
+    let Value::Object(map) = serde_json::from_str::<Value>(&decoded).ok()? else {
+        return None;
+    };
+    if !is_valid_searchable_entry(&map) {
+        return None;
+    }
+    let indexed = indexed_message_from_value(pos, &map, true)?;
+    let folded = fold_bulk(&indexed.text, ascii_simple_lower);
+    if !words.iter().all(|word| folded.contains(word.as_str())) {
+        return None;
+    }
+    let occurrences = count_hits(&folded, hit_words, max_spans as usize).max(1) as u32;
+    Some(SearchSessionMatch {
+        pos: indexed.pos,
+        entry_id: indexed.entry_id,
+        role: indexed.role,
+        occurrences,
+    })
+}
+
+/// Reads searchable entries in `[from, to)`, decodes KTGZ, validates searchable entry shape,
+/// and extracts `NativeIndexedMessage` directly in Rust.
+pub fn thread_messages_in(
     conn: &Connection,
     session_id: &str,
     from: i64,
     to: i64,
-    filter_words: Option<&[String]>,
-    ascii_simple_lower: bool,
-) -> Result<Vec<NativeRawEntryRow>> {
-    let prefilter: Vec<&[u8]> = match filter_words {
-        Some(words) => words
-            .iter()
-            .filter(|w| {
-                !w.is_empty()
-                    && is_json_literal_safe(w)
-                    && is_fast_foldable(w)
-                    && (ascii_simple_lower || !w.as_bytes().iter().any(u8::is_ascii_alphabetic))
-            })
-            .map(String::as_bytes)
-            .collect(),
-        None => Vec::new(),
-    };
+) -> Result<Vec<NativeIndexedMessage>> {
     let mut stmt = conn.prepare_cached(
         "SELECT pos, json FROM entries \
          WHERE session_id = ? AND pos >= ? AND pos < ? \
@@ -2519,23 +2593,234 @@ pub fn thread_messages_in_raw(
         let Some(decoded) = decode_entry_raw(raw) else {
             continue;
         };
-        // Sound zero-alloc prefilter: only skip when the raw JSON has no `\uXXXX` escapes and
-        // contains only NFD-invariant / case-inert non-ASCII characters (CJK, common punctuation,
-        // box drawing, emoji). Accented Latin, math symbols like `!=` (U+2260), Hangul, Greek,
-        // and escaped Unicode bypass the prefilter and undergo full JS folding.
-        if !prefilter.is_empty()
-            && memmem::find(decoded.as_bytes(), b"\\u").is_none()
-            && is_fold_inert_for_prefilter(&decoded)
-            && prefilter
-                .iter()
-                .any(|word| !contains_ascii_ci(decoded.as_bytes(), word))
-        {
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&decoded) else {
+            continue;
+        };
+        if !is_valid_searchable_entry(&map) {
             continue;
         }
-        out.push(NativeRawEntryRow {
+        if let Some(indexed) = indexed_message_from_value(pos, &map, true) {
+            out.push(indexed);
+        }
+    }
+    Ok(out)
+}
+
+/// Reads searchable entries in `[from, to)`, extracts text, folds Unicode, matches every
+/// folded word, and counts occurrences directly in Rust.
+pub fn thread_messages_in_matching(
+    conn: &Connection,
+    session_id: &str,
+    from: i64,
+    to: i64,
+    words: &[String],
+    max_spans: u32,
+    ascii_simple_lower: bool,
+) -> Result<Vec<SearchSessionMatch>> {
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefilter = build_prefilter_words(words, ascii_simple_lower);
+    let hit_words = build_hit_words(words);
+    let mut stmt = conn.prepare_cached(
+        "SELECT pos, json FROM entries \
+         WHERE session_id = ? AND pos >= ? AND pos < ? \
+           AND kind IN ('user', 'agent', 'tool', 'thought', 'genui', 'decision') \
+         ORDER BY pos",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![session_id, from, to])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let pos: i64 = row.get(0)?;
+        let raw = row.get_ref(1)?.as_str()?;
+        if let Some(matched) = match_entry_row(
             pos,
-            json: decoded.into_owned(),
+            raw,
+            words,
+            &hit_words,
+            &prefilter,
+            max_spans,
+            ascii_simple_lower,
+        ) {
+            out.push(matched);
+        }
+    }
+    Ok(out)
+}
+
+/// Direct single-session reverse scan over `threads.db` for sessions excluded from the search
+/// index, returning the newest `limit` matches in oldest-first order.
+pub fn thread_find_in(
+    conn: &Connection,
+    session_id: &str,
+    words: &[String],
+    limit: i32,
+    max_spans: u32,
+    ascii_simple_lower: bool,
+) -> Result<SearchFindInResult> {
+    if words.is_empty() || limit <= 0 {
+        return Ok(SearchFindInResult {
+            matches: Vec::new(),
+            capped: false,
         });
+    }
+    let effective_limit = limit as usize;
+    let prefilter = build_prefilter_words(words, ascii_simple_lower);
+    let hit_words = build_hit_words(words);
+    let mut stmt = conn.prepare_cached(
+        "SELECT pos, json FROM entries \
+         WHERE session_id = ? \
+           AND kind IN ('user', 'agent', 'tool', 'thought', 'genui', 'decision') \
+         ORDER BY pos DESC",
+    )?;
+    let mut rows = stmt.query([session_id])?;
+    let mut matches = Vec::with_capacity(effective_limit.min(64));
+    let mut capped = false;
+    while let Some(row) = rows.next()? {
+        let pos: i64 = row.get(0)?;
+        let raw = row.get_ref(1)?.as_str()?;
+        if let Some(matched) = match_entry_row(
+            pos,
+            raw,
+            words,
+            &hit_words,
+            &prefilter,
+            max_spans,
+            ascii_simple_lower,
+        ) {
+            if matches.len() >= effective_limit {
+                capped = true;
+                break;
+            }
+            matches.push(matched);
+        }
+    }
+    matches.reverse();
+    Ok(SearchFindInResult { matches, capped })
+}
+
+pub fn thread_marks(conn: &Connection) -> Result<Vec<NativeThreadMark>> {
+    let mut stmt = conn.prepare_cached("SELECT session_id, updated_at FROM threads")?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(NativeThreadMark {
+            session_id: row.get(0)?,
+            updated_at: row.get(1)?,
+        });
+    }
+    Ok(out)
+}
+
+pub fn thread_state(conn: &Connection, session_id: &str) -> Result<Option<NativeThreadState>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT next_pos, updated_at FROM threads WHERE session_id = ?")?;
+    let mut rows = stmt.query([session_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(NativeThreadState {
+            next_pos: row.get(0)?,
+            updated_at: row.get(1)?,
+        })),
+        None => Ok(None),
+    }
+}
+
+pub fn thread_count(conn: &Connection) -> Result<i64> {
+    let mut stmt = conn.prepare_cached("SELECT count(*) FROM threads")?;
+    stmt.query_row([], |row| row.get(0))
+}
+
+pub fn thread_remove(conn: &Connection, session_ids: &[String]) -> Result<()> {
+    conn.execute_batch("BEGIN")?;
+    let res = (|| -> Result<()> {
+        let mut del_thread = conn.prepare_cached("DELETE FROM threads WHERE session_id = ?")?;
+        let mut del_origins = conn.prepare_cached("DELETE FROM origins WHERE session_id = ?")?;
+        for session_id in session_ids {
+            del_thread.execute([session_id.as_str()])?;
+            del_origins.execute([session_id.as_str()])?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn.execute_batch("COMMIT")?,
+        Err(err) => {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            return Err(err);
+        }
+    }
+    // Limit incremental vacuum pages so bulk deletes do not block the writer worker.
+    let mut vacuum = conn.prepare_cached("PRAGMA incremental_vacuum(200)")?;
+    let mut rows = vacuum.raw_query();
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
+pub fn thread_set_outline_titles(
+    conn: &Connection,
+    session_id: &str,
+    titles: &[NativeOutlineTitleInput],
+) -> Result<bool> {
+    conn.execute_batch("BEGIN")?;
+    let res = (|| -> Result<bool> {
+        let exists = {
+            let mut stmt =
+                conn.prepare_cached("SELECT 1 FROM threads WHERE session_id = ? LIMIT 1")?;
+            let mut rows = stmt.query([session_id])?;
+            rows.next()?.is_some()
+        };
+        if !exists {
+            return Ok(false);
+        }
+        let mut put = conn.prepare_cached(
+            "INSERT INTO outline_titles (session_id, pos, title) VALUES (?, ?, ?) \
+             ON CONFLICT (session_id, pos) DO UPDATE SET title = excluded.title",
+        )?;
+        for item in titles {
+            put.execute(rusqlite::params![session_id, item.pos, item.title.as_str()])?;
+        }
+        Ok(true)
+    })();
+    match res {
+        Ok(updated) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(updated)
+        }
+        Err(err) => {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            Err(err)
+        }
+    }
+}
+
+pub fn thread_next_session_ids(
+    conn: &Connection,
+    after_session_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<String>> {
+    let count = limit.max(1);
+    let mut out = Vec::new();
+    match after_session_id {
+        None => {
+            let mut stmt = conn
+                .prepare_cached("SELECT session_id FROM threads ORDER BY session_id ASC LIMIT ?")?;
+            let mut rows = stmt.query([count])?;
+            while let Some(row) = rows.next()? {
+                out.push(row.get(0)?);
+            }
+        }
+        Some(cursor) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT session_id FROM threads WHERE session_id > ? ORDER BY session_id ASC LIMIT ?",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![cursor, count])?;
+            while let Some(row) = rows.next()? {
+                out.push(row.get(0)?);
+            }
+        }
     }
     Ok(out)
 }
@@ -2981,7 +3266,7 @@ mod tests {
     }
 
     #[test]
-    fn messages_in_prefilter_handles_cjk_emoji_and_bypasses_decomposable_or_locale_sensitive() {
+    fn messages_in_matching_and_find_in_handle_accents_unicode_escaped_and_limit() {
         let db = make_thread_db();
         db.execute(
             "INSERT INTO threads VALUES ('s1', 'claude-code', 'acp', '{}', 5, 10)",
@@ -2995,7 +3280,7 @@ mod tests {
         .unwrap();
         db.execute(
             "INSERT INTO entries VALUES ('s1', 1, 0, 'a1', 'agent', ?)",
-            [r#"{"kind":"agent","id":"a1","markdown":"CAFÉ menu","attachments":[],"streaming":false}"#],
+            [r#"{"kind":"agent","id":"a1","markdown":"CAFÉ menu and cafe","attachments":[],"streaming":false}"#],
         )
         .unwrap();
         db.execute(
@@ -3014,18 +3299,32 @@ mod tests {
         )
         .unwrap();
 
-        // Row 0 is skipped despite CJK punctuation, em-dash, and emoji; rows 1, 2, 3 (NFD `!=`), and 4 pass.
-        let rows =
-            thread_messages_in_raw(&db, "s1", 0, 10, Some(&["cafe".to_owned()]), true).unwrap();
+        let all = thread_messages_in(&db, "s1", 0, 10).unwrap();
+        assert_eq!(all.len(), 5);
+
+        let matched =
+            thread_messages_in_matching(&db, "s1", 0, 10, &["cafe".to_owned()], 2000, true)
+                .unwrap();
         assert_eq!(
-            rows.iter().map(|r| r.pos).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4]
+            matched
+                .iter()
+                .map(|m| (m.pos, m.occurrences))
+                .collect::<Vec<_>>(),
+            vec![(1, 2), (2, 1), (4, 1)]
         );
 
-        // Under non-simple-ASCII locale (e.g. Turkish), ASCII letter words bypass prefiltering.
-        let turkish =
-            thread_messages_in_raw(&db, "s1", 0, 10, Some(&["cafe".to_owned()]), false).unwrap();
-        assert_eq!(turkish.len(), 5);
+        // Math symbol ≠ decomposes under NFD + mark strip to `=`.
+        let math_hit =
+            thread_messages_in_matching(&db, "s1", 0, 10, &["=".to_owned()], 2000, true).unwrap();
+        assert_eq!(math_hit.iter().map(|m| m.pos).collect::<Vec<_>>(), vec![3]);
+
+        // Reverse-scan find_in keeps the newest `limit` matches in oldest-first order.
+        let found = thread_find_in(&db, "s1", &["cafe".to_owned()], 2, 2000, true).unwrap();
+        assert!(found.capped);
+        assert_eq!(
+            found.matches.iter().map(|m| m.pos).collect::<Vec<_>>(),
+            vec![2, 4]
+        );
 
         assert!(contains_ascii_ci(b"Hello World", b"world"));
         assert!(!contains_ascii_ci(b"Hello World", b"worlds"));

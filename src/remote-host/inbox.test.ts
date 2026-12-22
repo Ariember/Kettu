@@ -3,7 +3,7 @@
 // 文件名穿越与符号链接逃逸拦截、冲突自动递增重命名绝不覆盖、磁盘余量拦截以及人工确认策略。
 
 import { createHash } from 'node:crypto'
-import { mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { link, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -16,6 +16,7 @@ import { DataLaneRouter } from './data-lane'
 import { DeviceStore } from './devices'
 import { HostStore } from './hosts'
 import {
+  computeFileSha256,
   HostInboxService,
   InboxTransferError,
   sendBytesToInbox,
@@ -504,5 +505,170 @@ describe('主机内置流式文件收件箱原语 (core:inbox)', () => {
       }),
     ).rejects.toThrow(/cancelled-before-send/)
     expect(await readdir(env.inboxDir)).toEqual(['memory-blob.bin'])
+  })
+
+  it('blocks hardlink and sidecar symlink attacks without modifying outside files', async () => {
+    const env = await setupInboxEnv()
+    const payload = Buffer.from('attacker-overwrite-attempt')
+    const srcFile = path.join(env.dir, 'payload.txt')
+    await writeFile(srcFile, payload)
+
+    // Ensure the inbox directory exists before planting links.
+    const seedFile = path.join(env.dir, 'seed.txt')
+    await writeFile(seedFile, 'seed')
+    await sendFileToInbox(env.openDataStream, env.knownHost.id, seedFile)
+
+    const outsideSecret = path.join(env.dir, 'hardlink-secret.txt')
+    await writeFile(outsideSecret, 'KEEP-INTACT-SECRET')
+
+    // 1) Pre-planted hardlink at .part must be rejected without truncating outsideSecret.
+    const hlPartId = 'hardlink-part-attack'
+    const hlPartPath = path.join(
+      env.inboxDir,
+      `${INBOX_PART_PREFIX}${hlPartId}${INBOX_PART_SUFFIX}`,
+    )
+    await link(outsideSecret, hlPartPath)
+    await expect(
+      sendFileToInbox(env.openDataStream, env.knownHost.id, srcFile, {
+        transferId: hlPartId,
+        filename: 'innocent.txt',
+      }),
+    ).rejects.toMatchObject({ name: 'InboxTransferError', code: 'io_error' })
+    expect(await readFile(outsideSecret, 'utf8')).toBe('KEEP-INTACT-SECRET')
+
+    // 2) Pre-planted hardlink at .part.json must be rejected without overwriting outsideSecret.
+    const hlMetaId = 'hardlink-meta-attack'
+    const hlMetaPath = path.join(
+      env.inboxDir,
+      `${INBOX_PART_PREFIX}${hlMetaId}${INBOX_META_SUFFIX}`,
+    )
+    await link(outsideSecret, hlMetaPath)
+    await expect(
+      sendFileToInbox(env.openDataStream, env.knownHost.id, srcFile, {
+        transferId: hlMetaId,
+        filename: 'innocent-meta.txt',
+      }),
+    ).rejects.toMatchObject({ name: 'InboxTransferError', code: 'io_error' })
+    expect(await readFile(outsideSecret, 'utf8')).toBe('KEEP-INTACT-SECRET')
+
+    // 3) Pre-planted symlink at .part.json must be rejected without overwriting outsideSecret.
+    const symMetaId = 'symlink-meta-attack'
+    const symMetaPath = path.join(
+      env.inboxDir,
+      `${INBOX_PART_PREFIX}${symMetaId}${INBOX_META_SUFFIX}`,
+    )
+    await symlink(outsideSecret, symMetaPath)
+    await expect(
+      sendFileToInbox(env.openDataStream, env.knownHost.id, srcFile, {
+        transferId: symMetaId,
+        filename: 'innocent-sym-meta.txt',
+      }),
+    ).rejects.toMatchObject({ name: 'InboxTransferError', code: 'io_error' })
+    expect(await readFile(outsideSecret, 'utf8')).toBe('KEEP-INTACT-SECRET')
+  })
+
+  it('preserves partial state on early EOF size_mismatch so a retry resumes cleanly', async () => {
+    const env = await setupInboxEnv()
+    const payload = Buffer.alloc(128 * 1024)
+    for (let i = 0; i < payload.length; i++) payload[i] = (i * 19 + 3) & 0xff
+    const fullHash = sha256Hex(payload)
+    const srcFile = path.join(env.dir, 'early-eof.bin')
+    await writeFile(srcFile, payload)
+
+    const transferId = 'early-eof-resume-001'
+    const firstSlice = 48 * 1024
+    const stream = await env.openDataStream(
+      env.knownHost.id,
+      { kind: 'core', service: 'inbox' },
+      {
+        transferId,
+        filename: 'early-eof.bin',
+        sizeBytes: payload.length,
+        sha256: fullHash,
+      },
+    )
+
+    const replies: string[] = []
+    const streamClosed = new Promise<void>((resolve) => {
+      let buf = ''
+      stream.onData((chunk) => {
+        stream.consume(chunk.length)
+        buf += new TextDecoder().decode(chunk)
+        for (;;) {
+          const nl = buf.indexOf('\n')
+          if (nl < 0) break
+          replies.push(buf.slice(0, nl))
+          buf = buf.slice(nl + 1)
+        }
+      })
+      stream.onEnd(() => resolve())
+      stream.onClose(() => resolve())
+    })
+
+    await vi.waitFor(() => expect(replies.length).toBeGreaterThanOrEqual(1))
+    expect(JSON.parse(replies[0]!)).toEqual({ ok: true, resumeOffset: 0 })
+
+    await stream.write(payload.subarray(0, firstSlice))
+    await stream.end()
+    await streamClosed
+
+    expect(replies.length).toBeGreaterThanOrEqual(2)
+    expect(JSON.parse(replies[1]!)).toMatchObject({ done: false, error: 'size_mismatch' })
+    await vi.waitFor(() => expect(env.service.activeCount).toBe(0))
+
+    const resumed = await sendFileToInbox(env.openDataStream, env.knownHost.id, srcFile, {
+      transferId,
+      chunkBytes: 16 * 1024,
+    })
+    expect(resumed).toEqual({
+      transferId,
+      savedName: 'early-eof.bin',
+      bytesWritten: payload.length,
+      sha256: fullHash,
+      resumedFrom: firstSlice,
+    })
+    expect((await readFile(path.join(env.inboxDir, 'early-eof.bin'))).equals(payload)).toBe(true)
+    expect(await readdir(env.inboxDir)).toEqual(['early-eof.bin'])
+  })
+
+  it('computes file SHA-256 via native reader and enforces busy limits', async () => {
+    let releaseConfirm!: (ok: boolean) => void
+    const env = await setupInboxEnv({
+      inboxConfig: { requireConfirm: true },
+      serviceOptions: {
+        maxConcurrentPerDevice: 1,
+        requestConfirmation: () =>
+          new Promise<boolean>((resolve) => {
+            releaseConfirm = resolve
+          }),
+      },
+    })
+
+    const payload = Buffer.from('native-sha-and-concurrency')
+    const srcFile = path.join(env.dir, 'check.txt')
+    await writeFile(srcFile, payload)
+
+    expect(await computeFileSha256(srcFile)).toBe(sha256Hex(payload))
+    const aborted = new AbortController()
+    aborted.abort(new Error('hash-aborted'))
+    await expect(computeFileSha256(srcFile, aborted.signal)).rejects.toThrow(/hash-aborted/)
+
+    // First transfer occupies the single per-device concurrency slot while waiting for confirmation.
+    const first = sendFileToInbox(env.openDataStream, env.knownHost.id, srcFile, {
+      transferId: 'slot-1',
+    })
+    await vi.waitFor(() => expect(env.service.activeCount).toBe(1))
+
+    // Second concurrent transfer from the same device is rejected as busy.
+    await expect(
+      sendFileToInbox(env.openDataStream, env.knownHost.id, srcFile, {
+        transferId: 'slot-2',
+      }),
+    ).rejects.toThrow(/busy|concurrent/i)
+
+    releaseConfirm(true)
+    const done = await first
+    expect(done.savedName).toBe('check.txt')
+    expect(env.service.activeCount).toBe(0)
   })
 })

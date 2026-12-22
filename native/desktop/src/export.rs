@@ -131,10 +131,31 @@ impl Transcript {
     }
 }
 
+// The picker does not reserve a name. Publish only after all bytes are durable
+// and never replace a file that appeared while the export was running.
+fn publish_new(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".kettu-export-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Match File::create_new and let the user's umask restrict the mode.
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut tmp = builder.tempfile_in(parent)?;
+    write(tmp.as_file_mut())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(crate) fn save_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    publish_new(path, |file| file.write_all(bytes))
+}
+
 pub(crate) fn save(path: &Path, text: &str) -> io::Result<()> {
-    let mut f = File::create_new(path)?;
-    f.write_all(text.as_bytes())?;
-    f.flush()
+    save_bytes(path, text.as_bytes())
 }
 
 impl Workbench {
@@ -270,5 +291,28 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+    }
+
+    #[test]
+    fn failed_and_racing_exports_leave_no_partial_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        let error = publish_new(&path, |file| {
+            file.write_all(b"partial")?;
+            assert!(!path.exists());
+            Err(io::ErrorKind::StorageFull.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let error = publish_new(&path, |file| {
+            file.write_all(b"new")?;
+            std::fs::write(&path, b"concurrent")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"concurrent");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

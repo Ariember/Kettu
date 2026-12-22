@@ -6,19 +6,26 @@
 // - `push-file`: stream any file from a paired device directly into either the host's inbox or an
 //   explicit target directory on the host using `.part` atomic writes and optional resume offset.
 
-import { createHash, randomUUID } from 'node:crypto'
-import { constants as fsConstants } from 'node:fs'
-import { mkdir, open, realpath, rename, rm, stat, type FileHandle } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdir, realpath } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { isDirectoryReadError } from '@shared/files'
 import { PortRequestError, type PortError } from '@shared/port-rpc'
 import type { LaneTarget } from '@shared/remote/data-lane'
-import { formatCollisionFilename, sanitizeInboxFilename } from '@shared/remote/inbox'
+import { sanitizeInboxFilename } from '@shared/remote/inbox'
 import type { MuxStream } from '@shared/remote/stream-mux'
 import { DEFAULT_INBOX_DIR_NAME, type RemoteInboxSettings } from '@shared/settings'
 import type { LogFn } from '../agent-host/storage'
 import type { DataLaneRouter, IncomingLaneRequest, OpenDataStreamOptions } from './data-lane'
+import {
+  isNativeTransferError,
+  openTransferDownload,
+  openTransferPartWriter,
+  TRANSFER_CHUNK_BYTES,
+  type NativeTransferReaderHandle,
+  type NativeTransferWriterHandle,
+} from './native-transfer'
 import {
   ZipArchiveError,
   buildZipInputTargets,
@@ -30,10 +37,9 @@ import {
   type ResolvedZipEntry,
 } from './zip-stream'
 
-const CHUNK_BYTES = 64 * 1024
+const CHUNK_BYTES = TRANSFER_CHUNK_BYTES
 const MAX_CONTROL_FRAME_BYTES = 16 * 1024
 const MAX_ARCHIVE_PATHS = 200
-const MAX_COLLISION_ATTEMPTS = 10_000
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
 
@@ -105,24 +111,11 @@ export interface TransferErrorFrame {
   message?: string
 }
 
-export interface TransferWriteHandle {
-  write(
-    buffer: Uint8Array,
-    offset?: number,
-    length?: number,
-    position?: number | null,
-  ): Promise<{ bytesWritten: number }>
-  sync(): Promise<void>
-  stat(): Promise<{ size: number }>
-  close(): Promise<void>
-}
-
 export interface HostFileTransferServiceOptions {
   getInboxConfig: () => RemoteInboxSettings
   defaultInboxDir?: () => string
   log?: LogFn
-  /** Wraps the temporary `.part` FileHandle opened for incoming uploads, for tests. */
-  wrapPartHandle?: (handle: FileHandle, partPath: string) => TransferWriteHandle
+  openPartWriter?: typeof openTransferPartWriter
 }
 
 const defaultInboxDir = (): string => path.join(os.homedir(), 'Downloads', DEFAULT_INBOX_DIR_NAME)
@@ -253,16 +246,6 @@ export class HostFileTransferService {
       request.reject({ code: 'invalid_params', message: 'Invalid file path' })
       return
     }
-    const scoped = await verifyProjectScopedRealPath(resolved, rawPath, projectPath)
-    if (!scoped.ok) {
-      request.reject(
-        scoped.reason === 'not_found'
-          ? { code: 'not_found', message: 'File not found' }
-          : { code: 'invalid_params', message: 'File path escapes project root' },
-      )
-      return
-    }
-    const targetPath = scoped.fsPath
     const offset =
       typeof meta.offset === 'number' && Number.isSafeInteger(meta.offset) && meta.offset >= 0
         ? meta.offset
@@ -272,36 +255,31 @@ export class HostFileTransferService {
         ? meta.length
         : undefined
 
-    let info
+    let reader: NativeTransferReaderHandle
     try {
-      info = await stat(targetPath)
-    } catch {
-      request.reject({ code: 'not_found', message: 'File not found' })
-      return
-    }
-    if (info.isDirectory()) {
-      request.reject({
-        code: 'invalid_params',
-        message: 'Target path is a directory',
-        data: { reason: 'is_directory' },
+      reader = await openTransferDownload(resolved, {
+        offset,
+        ...(requestedLen === undefined ? {} : { length: requestedLen }),
+        ...(projectPath ? { projectPath, rawPath } : {}),
       })
-      return
-    }
-    if (!info.isFile()) {
-      request.reject({ code: 'invalid_params', message: 'Target path is not a regular file' })
-      return
-    }
-    if (offset > info.size) {
-      request.reject({ code: 'invalid_params', message: 'offset exceeds file size' })
-      return
-    }
-    const length = Math.min(requestedLen ?? info.size - offset, info.size - offset)
-
-    let handle: FileHandle
-    try {
-      handle = await open(targetPath, 'r')
-    } catch {
-      request.reject({ code: 'forbidden', message: 'Unable to open file for reading' })
+    } catch (error) {
+      if (isNativeTransferError(error, 'outside')) {
+        request.reject({ code: 'invalid_params', message: 'File path escapes project root' })
+      } else if (isNativeTransferError(error, 'not_found')) {
+        request.reject({ code: 'not_found', message: 'File not found' })
+      } else if (isNativeTransferError(error, 'is_directory')) {
+        request.reject({
+          code: 'invalid_params',
+          message: 'Target path is a directory',
+          data: { reason: 'is_directory' },
+        })
+      } else if (isNativeTransferError(error, 'not_file')) {
+        request.reject({ code: 'invalid_params', message: 'Target path is not a regular file' })
+      } else if (isNativeTransferError(error, 'offset_exceeds_size')) {
+        request.reject({ code: 'invalid_params', message: 'offset exceeds file size' })
+      } else {
+        request.reject({ code: 'forbidden', message: 'Unable to open file for reading' })
+      }
       return
     }
 
@@ -309,43 +287,26 @@ export class HostFileTransferService {
     let cancelled = false
     stream.onClose(() => {
       cancelled = true
+      reader.cancel()
     })
 
     try {
       const ack: PullFileAck = {
         ok: true,
         filename: path.basename(resolved),
-        sizeBytes: info.size,
-        offset,
-        length,
-        mtimeMs: info.mtimeMs,
+        sizeBytes: reader.size,
+        offset: reader.offset,
+        length: reader.length,
+        mtimeMs: reader.mtimeMs,
       }
       await stream.write(encodeNdjson(ack))
 
-      const buf = Buffer.allocUnsafe(CHUNK_BYTES)
-      let remaining = length
-      let pos = offset
-      while (remaining > 0 && !cancelled && !stream.closed) {
-        const toRead = Math.min(CHUNK_BYTES, remaining)
-        const { bytesRead } = await handle.read(buf, 0, toRead, pos)
-        if (cancelled || stream.closed) break
-        if (bytesRead === 0) {
-          throw new Error(
-            `File ended early while reading (sent ${length - remaining} of ${length} bytes)`,
-          )
-        }
-        const chunk = new Uint8Array(bytesRead)
-        chunk.set(buf.subarray(0, bytesRead))
+      while (!cancelled && !stream.closed) {
+        const chunk = await reader.readNext(CHUNK_BYTES)
+        if (!chunk || cancelled || stream.closed) break
         await stream.write(chunk)
-        pos += bytesRead
-        remaining -= bytesRead
       }
       if (!cancelled && !stream.closed) {
-        if (remaining !== 0) {
-          throw new Error(
-            `File ended early while reading (sent ${length - remaining} of ${length} bytes)`,
-          )
-        }
         await stream.end()
       }
     } catch (error) {
@@ -356,7 +317,7 @@ export class HostFileTransferService {
         })
       }
     } finally {
-      await handle.close().catch(() => {})
+      await reader.close().catch(() => {})
     }
   }
 
@@ -498,11 +459,6 @@ export class HostFileTransferService {
         ? meta.sha256.toLowerCase()
         : null
     const overwrite = meta.overwrite === 'replace' ? 'replace' : 'rename'
-    const transferId =
-      typeof meta.transferId === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(meta.transferId)
-        ? meta.transferId
-        : randomUUID()
-
     let targetRoot: string
     if (typeof meta.targetDir === 'string' && meta.targetDir.trim() !== '') {
       const projectPath = typeof meta.projectPath === 'string' ? meta.projectPath : undefined
@@ -527,28 +483,28 @@ export class HostFileTransferService {
       return
     }
 
-    const partPath = path.join(targetRoot, `.kettu-upload-${transferId}.part`)
+    // Push always starts at offset zero. Each request owns a fresh staging
+    // file, even if two peers happen to send the same transfer id.
+    const partPath = path.join(targetRoot, `.kettu-upload-${randomUUID()}.part`)
     const stream = request.accept()
-    let handle: TransferWriteHandle | null = null
-    const hasher = createHash('sha256')
-    let bytesWritten = 0
+    let writer: NativeTransferWriterHandle | null = null
     let writeError: Error | null = null
     let aborted = false
     let writeChain: Promise<void> = Promise.resolve()
 
-    const closeHandle = async (): Promise<void> => {
-      const active = handle
-      handle = null
-      await active?.close().catch(() => {})
+    const abortWriter = async (): Promise<void> => {
+      const active = writer
+      writer = null
+      await active?.abort().catch(() => {})
     }
 
     try {
-      handle = await openPartHandle(
+      writer = await (this.options.openPartWriter ?? openTransferPartWriter)({
         partPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC,
-        0o600,
-        this.options.wrapPartHandle,
-      )
+        declaredSize: sizeBytes,
+        computeSha256: true,
+        mode: 0o600,
+      })
       await stream.write(encodeNdjson({ ok: true, resumeOffset: 0 } satisfies PushFileAck))
 
       await new Promise<void>((resolve) => {
@@ -559,16 +515,14 @@ export class HostFileTransferService {
           }
           writeChain = writeChain.then(async () => {
             try {
-              if (writeError || aborted || !handle) return
-              if (bytesWritten + chunk.byteLength > sizeBytes) {
-                writeError = new Error('Received more bytes than declared sizeBytes')
-                return
-              }
-              const written = await writeAll(handle, chunk, bytesWritten)
-              hasher.update(chunk)
-              bytesWritten += written
+              if (writeError || aborted || !writer) return
+              await writer.writeChunk(chunk)
             } catch (err) {
-              writeError = err instanceof Error ? err : new Error(String(err))
+              if (isNativeTransferError(err, 'size_overflow')) {
+                writeError = new Error('Received more bytes than declared sizeBytes')
+              } else {
+                writeError = err instanceof Error ? err : new Error(String(err))
+              }
             } finally {
               stream.consume(chunk.byteLength)
             }
@@ -584,46 +538,32 @@ export class HostFileTransferService {
       await writeChain
 
       if (aborted) {
-        await closeHandle()
-        await rm(partPath, { force: true }).catch(() => {})
+        await abortWriter()
         return
       }
       const failedWrite = writeError as Error | null
       if (failedWrite) {
-        await closeHandle()
-        await rm(partPath, { force: true }).catch(() => {})
+        await abortWriter()
         await stream.write(
           encodeNdjson({ done: false, error: 'io_error', message: failedWrite.message }),
         )
         await stream.end()
         return
       }
-      if (bytesWritten !== sizeBytes) {
-        await closeHandle()
-        await rm(partPath, { force: true }).catch(() => {})
+      if (!writer || writer.bytesWritten !== sizeBytes) {
+        await abortWriter()
         await stream.write(
           encodeNdjson({ done: false, error: 'size_mismatch', message: 'Incomplete file upload' }),
         )
         await stream.end()
         return
       }
-      const actualSha = hasher.digest('hex')
-      if (expectedSha256 && actualSha !== expectedSha256) {
-        await closeHandle()
-        await rm(partPath, { force: true }).catch(() => {})
-        await stream.write(
-          encodeNdjson({ done: false, error: 'checksum_mismatch', message: 'SHA-256 mismatch' }),
-        )
-        await stream.end()
-        return
-      }
 
+      let finished
       try {
-        const activeHandle = handle
-        handle = null
-        await finalizePartHandle(activeHandle, sizeBytes)
+        finished = await writer.finish(true)
       } catch (err) {
-        await rm(partPath, { force: true }).catch(() => {})
+        await abortWriter()
         await stream.write(
           encodeNdjson({
             done: false,
@@ -635,20 +575,31 @@ export class HostFileTransferService {
         return
       }
 
-      const final = await this.finalizeUpload(partPath, targetRoot, rawName, overwrite)
+      const actualSha = finished.sha256
+      if (!actualSha) throw new Error('Missing upload digest')
+      if (expectedSha256 && actualSha !== expectedSha256) {
+        await abortWriter()
+        await stream.write(
+          encodeNdjson({ done: false, error: 'checksum_mismatch', message: 'SHA-256 mismatch' }),
+        )
+        await stream.end()
+        return
+      }
+
+      const final = await writer.commitToDir(targetRoot, rawName, overwrite === 'replace')
+      writer = null
       await stream.write(
         encodeNdjson({
           done: true,
           savedPath: final.savedPath,
           savedName: final.savedName,
-          bytesWritten,
+          bytesWritten: finished.bytesWritten,
           sha256: actualSha,
         } satisfies PushFileDone),
       )
       await stream.end()
     } catch (error) {
-      await closeHandle()
-      await rm(partPath, { force: true }).catch(() => {})
+      await abortWriter()
       if (!stream.closed) {
         void stream.cancel({
           code: 'internal',
@@ -656,29 +607,6 @@ export class HostFileTransferService {
         })
       }
     }
-  }
-
-  private async finalizeUpload(
-    partPath: string,
-    root: string,
-    safeName: string,
-    overwrite: 'rename' | 'replace',
-  ): Promise<{ savedName: string; savedPath: string }> {
-    if (overwrite === 'replace') {
-      const dest = path.join(root, safeName)
-      await rename(partPath, dest)
-      return { savedName: safeName, savedPath: dest }
-    }
-    for (let i = 0; i < MAX_COLLISION_ATTEMPTS; i++) {
-      const candidate = formatCollisionFilename(safeName, i)
-      const dest = path.join(root, candidate)
-      const exists = await stat(dest).catch(() => null)
-      if (!exists) {
-        await rename(partPath, dest)
-        return { savedName: candidate, savedPath: dest }
-      }
-    }
-    throw new Error('Too many filename collisions in target directory')
   }
 }
 
@@ -689,81 +617,6 @@ function transferCancelledError(signal?: AbortSignal): Error {
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw transferCancelledError(signal)
-}
-
-/** Writes all bytes of `data`, looping across short writes and failing on zero progress or invalid counts. */
-export async function writeAll(
-  handle: Pick<TransferWriteHandle, 'write'>,
-  data: Uint8Array,
-  startOffset?: number,
-  signal?: AbortSignal,
-): Promise<number> {
-  if (startOffset !== undefined && (!Number.isSafeInteger(startOffset) || startOffset < 0)) {
-    throw new RangeError(`Invalid write start offset: ${startOffset}`)
-  }
-  let written = 0
-  while (written < data.byteLength) {
-    throwIfAborted(signal)
-    const remaining = data.byteLength - written
-    const slice = written === 0 ? data : data.subarray(written)
-    const result =
-      startOffset !== undefined
-        ? await handle.write(slice, 0, remaining, startOffset + written)
-        : await handle.write(slice, 0, remaining)
-    const bytesWritten = result?.bytesWritten
-    if (!Number.isInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > remaining) {
-      throw new Error(
-        bytesWritten === 0
-          ? `Short write made no progress (${written} of ${data.byteLength} bytes written)`
-          : `Invalid bytesWritten (${bytesWritten}) while writing ${remaining} remaining bytes`,
-      )
-    }
-    written += bytesWritten
-  }
-  return written
-}
-
-async function openPartHandle(
-  partPath: string,
-  flags: string | number,
-  mode: number,
-  wrapPartHandle?: (handle: FileHandle, partPath: string) => TransferWriteHandle,
-): Promise<TransferWriteHandle> {
-  const rawHandle = await open(partPath, flags, mode)
-  if (!wrapPartHandle) return rawHandle
-  try {
-    return wrapPartHandle(rawHandle, partPath)
-  } catch (err) {
-    await rawHandle.close().catch(() => {})
-    throw err
-  }
-}
-
-/** Flushes a temporary `.part` handle, verifies its on-disk byte length, and closes it. */
-async function finalizePartHandle(
-  handle: TransferWriteHandle,
-  expectedBytes: number,
-  signal?: AbortSignal,
-): Promise<void> {
-  let closed = false
-  try {
-    throwIfAborted(signal)
-    await handle.sync()
-    throwIfAborted(signal)
-    const { size: diskBytes } = await handle.stat()
-    if (diskBytes !== expectedBytes) {
-      throw new Error(
-        `Persisted file size mismatch: expected ${expectedBytes} bytes on disk, found ${diskBytes}`,
-      )
-    }
-    throwIfAborted(signal)
-    closed = true
-    await handle.close()
-  } finally {
-    if (!closed) {
-      await handle.close().catch(() => {})
-    }
-  }
 }
 
 async function openTransferStream(
@@ -836,100 +689,60 @@ function parsePullFileAck(rawHeader: unknown): PullFileAck {
   return rawHeader as unknown as PullFileAck
 }
 
-/** Reads the first NDJSON control line from a MuxStream and preserves any trailing binary bytes. */
-async function readFirstFrameAndRemainder<T>(
+/** Wait for the full response. The ACK can share its packet with the first body bytes. */
+function readFirstFrameAndRemainder<T extends PullFileAck | PullArchiveAck>(
   stream: MuxStream,
   parseHeader: (raw: unknown) => T,
   onBodyChunk: (chunk: Uint8Array) => Promise<void>,
-  onDone: () => void,
-  onAbort: (err: Error) => void,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
-    let headerSettled = false
+    let header: T | undefined
     let failed = false
     let headerBuf = new Uint8Array(0)
-    let chain: Promise<void> = Promise.resolve()
-
-    const fail = (err: Error): void => {
-      if (failed) return
+    let chain = Promise.resolve()
+    const fail = (error: unknown): void => {
       failed = true
-      if (!headerSettled) {
-        headerSettled = true
-        reject(err)
-      } else {
-        onAbort(err)
-      }
+      reject(error)
     }
-
     stream.onData((chunk) => {
-      chain = chain.then(async () => {
-        try {
-          if (failed) return
-          if (!headerSettled) {
-            const merged = new Uint8Array(headerBuf.length + chunk.length)
-            merged.set(headerBuf)
-            merged.set(chunk, headerBuf.length)
-            const nl = merged.indexOf(10)
-            if (nl < 0) {
-              if (merged.length > MAX_CONTROL_FRAME_BYTES) {
-                fail(new Error('Control frame exceeded limit'))
+      chain = chain
+        .then(async () => {
+          try {
+            if (failed) return
+            let body = chunk
+            if (!header) {
+              const nl = chunk.indexOf(10)
+              const prefix = nl < 0 ? chunk : chunk.subarray(0, nl)
+              if (headerBuf.length + prefix.length > MAX_CONTROL_FRAME_BYTES) {
+                throw new Error('Control frame exceeded limit')
+              }
+              const merged = new Uint8Array(headerBuf.length + prefix.length)
+              merged.set(headerBuf)
+              merged.set(prefix, headerBuf.length)
+              if (nl < 0) {
+                headerBuf = merged
                 return
               }
-              headerBuf = merged
-              return
+              header = parseHeader(JSON.parse(textDecoder.decode(merged)))
+              body = chunk.subarray(nl + 1)
             }
-            const line = textDecoder.decode(merged.subarray(0, nl))
-            const rest = merged.subarray(nl + 1)
-            let parsed: T
-            try {
-              const raw = JSON.parse(line) as unknown
-              parsed = parseHeader(raw)
-            } catch (err) {
-              fail(err instanceof Error ? err : new Error('Malformed control frame'))
-              return
-            }
-            headerSettled = true
-            resolve(parsed)
-            if (rest.length > 0) {
-              await onBodyChunk(rest)
-            }
-            return
+            if (body.length) await onBodyChunk(body)
+          } finally {
+            stream.consume(chunk.byteLength)
           }
-          await onBodyChunk(chunk)
-        } catch (err) {
-          fail(err instanceof Error ? err : new Error(String(err)))
-        } finally {
-          stream.consume(chunk.byteLength)
-        }
-      })
+        })
+        .catch(fail)
     })
-
     stream.onEnd(() => {
       void chain.then(() => {
         if (failed) return
-        if (!headerSettled) {
-          fail(new Error('Stream ended before control header'))
-          return
-        }
-        onDone()
+        if (header) resolve(header)
+        else fail(new Error('Stream ended before control header'))
       })
     })
-
     stream.onClose((error) => {
       if (error || !stream.remoteEnded) {
-        if (failed) return
-        failed = true
-        const err = new PortRequestError(
-          error ?? { code: 'unavailable', message: 'Transfer cancelled' },
-        )
-        void chain.then(() => {
-          if (!headerSettled) {
-            headerSettled = true
-            reject(err)
-          } else {
-            onAbort(err)
-          }
-        })
+        fail(new PortRequestError(error ?? { code: 'unavailable', message: 'Transfer cancelled' }))
       }
     })
   })
@@ -992,22 +805,7 @@ export async function probeRemoteFileTarget(
   signal?.addEventListener('abort', onAbortSignal, { once: true })
 
   try {
-    let doneResolve!: () => void
-    let doneReject!: (err: Error) => void
-    const finished = new Promise<void>((res, rej) => {
-      doneResolve = res
-      doneReject = rej
-    })
-    finished.catch(() => {})
-
-    await readFirstFrameAndRemainder(
-      stream,
-      (rawHeader) => parsePullFileAck(rawHeader),
-      async () => {},
-      () => doneResolve(),
-      (err) => doneReject(err),
-    )
-    await finished
+    await readFirstFrameAndRemainder(stream, parsePullFileAck, async () => {})
     await stream.end()
     return 'file'
   } catch {
@@ -1020,94 +818,79 @@ export async function probeRemoteFileTarget(
   }
 }
 
-/** Pulls any remote file over Data Lane directly into `destPath` on local disk. */
-export async function pullRemoteFileToPath(
+interface PullToPathOptions {
+  signal?: AbortSignal
+  onProgress?: (progress: PullTransferProgress) => void
+  openPartWriter?: typeof openTransferPartWriter
+}
+
+/** Keep protocol flow control tied to the actual completion of each disk write. */
+async function pullRemoteToPath<T extends PullFileAck | PullArchiveAck>(
   openDataStream: FileTransferOpenStreamFn,
   hostId: string,
-  params: { path: string; projectPath?: string; destPath: string },
-  options?: {
-    signal?: AbortSignal
-    onProgress?: (progress: PullTransferProgress) => void
-    /** Wraps the temporary `.part` FileHandle opened for downloads, for tests. */
-    wrapPartHandle?: (handle: FileHandle, partPath: string) => TransferWriteHandle
-  },
-): Promise<{ filename: string; bytesWritten: number; sha256: string }> {
+  meta: Extract<FileTransferMeta, { op: 'pull-file' | 'pull-archive' }>,
+  destPath: string,
+  parse: (raw: unknown) => T,
+  options?: PullToPathOptions,
+): Promise<{ ack: T; bytesWritten: number; sha256: string | null }> {
   const signal = options?.signal
-  const stream = await openTransferStream(
-    openDataStream,
-    hostId,
-    {
-      op: 'pull-file',
-      path: params.path,
-      ...(params.projectPath ? { projectPath: params.projectPath } : {}),
-    },
-    signal,
-  )
-  const onAbortSignal = (): void => {
-    if (!stream.closed) {
-      void stream.cancel({ code: 'unavailable', message: 'Cancelled by user' })
-    }
+  const stream = await openTransferStream(openDataStream, hostId, meta, signal)
+  let writer: NativeTransferWriterHandle | undefined
+  const onAbort = (): void => {
+    writer?.cancel()
+    if (!stream.closed) void stream.cancel({ code: 'unavailable', message: 'Cancelled by user' })
   }
-  signal?.addEventListener('abort', onAbortSignal, { once: true })
-
-  const partPath = `${params.destPath}.kettu-dl-${randomUUID()}.part`
-  let handle: TransferWriteHandle | null = null
-  let renamed = false
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     throwIfAborted(signal)
-    await mkdir(path.dirname(params.destPath), { recursive: true })
-    throwIfAborted(signal)
-    handle = await openPartHandle(partPath, 'w', 0o644, options?.wrapPartHandle)
-    throwIfAborted(signal)
-
-    const hasher = createHash('sha256')
-    let bytesWritten = 0
-    let expectedLength: number | null = null
-    let doneResolve!: () => void
-    let doneReject!: (err: Error) => void
-    const finished = new Promise<void>((res, rej) => {
-      doneResolve = res
-      doneReject = rej
+    const part = await (options?.openPartWriter ?? openTransferPartWriter)({
+      partPath: path.join(path.dirname(destPath), `.kettu-dl-${randomUUID()}.part`),
+      computeSha256: meta.op === 'pull-file',
+      mode: 0o644,
+      createParentDir: true,
     })
-    finished.catch(() => {})
-
+    writer = part
+    throwIfAborted(signal)
+    let totalBytes: number | null = null
     const ack = await readFirstFrameAndRemainder(
       stream,
-      (rawHeader) => {
-        const parsed = parsePullFileAck(rawHeader)
-        expectedLength = parsed.length
-        return parsed
+      (raw) => {
+        const header = parse(raw)
+        if ('length' in header) {
+          totalBytes = header.length
+          part.setExpectedSize(totalBytes)
+          options?.onProgress?.({ bytesReceived: 0, totalBytes })
+        }
+        return header
       },
       async (chunk) => {
         throwIfAborted(signal)
-        if (expectedLength !== null && bytesWritten + chunk.byteLength > expectedLength) {
-          throw new Error(`Remote file download exceeded declared length (${expectedLength} bytes)`)
+        try {
+          const bytesReceived = await part.writeChunk(chunk)
+          throwIfAborted(signal)
+          options?.onProgress?.({ bytesReceived, totalBytes })
+        } catch (error) {
+          if (isNativeTransferError(error, 'size_overflow')) {
+            throw new Error(`Remote file download exceeded declared length (${totalBytes} bytes)`, {
+              cause: error,
+            })
+          }
+          throw error
         }
-        const written = await writeAll(handle!, chunk, bytesWritten, signal)
-        hasher.update(chunk)
-        bytesWritten += written
-        options?.onProgress?.({ bytesReceived: bytesWritten, totalBytes: expectedLength })
       },
-      () => doneResolve(),
-      (err) => doneReject(err),
     )
-    options?.onProgress?.({ bytesReceived: bytesWritten, totalBytes: ack.length })
-    await finished
     throwIfAborted(signal)
-    if (bytesWritten !== ack.length) {
+    if ('length' in ack && part.bytesWritten !== ack.length) {
       throw new Error(
-        `Incomplete remote file download: received ${bytesWritten} of ${ack.length} bytes`,
+        `Incomplete remote file download: received ${part.bytesWritten} of ${ack.length} bytes`,
       )
     }
-    const activeHandle = handle
-    handle = null
-    await finalizePartHandle(activeHandle, ack.length, signal)
-    // Half-close local sending direction so both endpoints release the logical stream slot.
+    const persisted = await part.finish(true)
+    if (meta.op === 'pull-file' && !persisted.sha256) throw new Error('Missing file digest')
     await stream.end()
     throwIfAborted(signal)
-    await rename(partPath, params.destPath)
-    renamed = true
-    return { filename: ack.filename, bytesWritten, sha256: hasher.digest('hex') }
+    await part.commitToPath(destPath)
+    return { ack, ...persisted }
   } catch (err) {
     if (!stream.closed) {
       void stream.cancel({
@@ -1115,15 +898,33 @@ export async function pullRemoteFileToPath(
         message: err instanceof Error ? err.message : 'Transfer failed',
       })
     }
-    await handle?.close().catch(() => {})
-    handle = null
-    if (!renamed) {
-      await rm(partPath, { force: true }).catch(() => {})
-    }
-    throw err
+    await writer?.abort()
+    throw signal?.aborted ? transferCancelledError(signal) : err
   } finally {
-    signal?.removeEventListener('abort', onAbortSignal)
+    signal?.removeEventListener('abort', onAbort)
   }
+}
+
+/** Pulls any remote file over Data Lane directly into `destPath` on local disk. */
+export async function pullRemoteFileToPath(
+  openDataStream: FileTransferOpenStreamFn,
+  hostId: string,
+  params: { path: string; projectPath?: string; destPath: string },
+  options?: PullToPathOptions,
+): Promise<{ filename: string; bytesWritten: number; sha256: string }> {
+  const { ack, bytesWritten, sha256 } = await pullRemoteToPath(
+    openDataStream,
+    hostId,
+    {
+      op: 'pull-file',
+      path: params.path,
+      ...(params.projectPath ? { projectPath: params.projectPath } : {}),
+    },
+    params.destPath,
+    parsePullFileAck,
+    options,
+  )
+  return { filename: ack.filename, bytesWritten, sha256: sha256! }
 }
 
 /** Pulls one or more remote files/directories as a streaming ZIP directly into `destPath`. */
@@ -1131,15 +932,9 @@ export async function pullRemoteArchiveToPath(
   openDataStream: FileTransferOpenStreamFn,
   hostId: string,
   params: { paths: string[]; projectPath?: string; archiveName?: string; destPath: string },
-  options?: {
-    signal?: AbortSignal
-    onProgress?: (progress: PullTransferProgress) => void
-    /** Wraps the temporary `.part` FileHandle opened for archive downloads, for tests. */
-    wrapPartHandle?: (handle: FileHandle, partPath: string) => TransferWriteHandle
-  },
+  options?: PullToPathOptions,
 ): Promise<{ archiveName: string; entryCount: number; bytesWritten: number }> {
-  const signal = options?.signal
-  const stream = await openTransferStream(
+  const { ack, bytesWritten } = await pullRemoteToPath(
     openDataStream,
     hostId,
     {
@@ -1149,82 +944,27 @@ export async function pullRemoteArchiveToPath(
       ...(params.projectPath ? { projectPath: params.projectPath } : {}),
       ...(params.archiveName ? { archiveName: params.archiveName } : {}),
     },
-    signal,
+    params.destPath,
+    (raw): PullArchiveAck => {
+      if (
+        !isPlainObject(raw) ||
+        raw.ok !== true ||
+        typeof raw.archiveName !== 'string' ||
+        typeof raw.entryCount !== 'number' ||
+        !Number.isSafeInteger(raw.entryCount) ||
+        raw.entryCount < 0
+      ) {
+        throw new Error(
+          isPlainObject(raw) && typeof raw.message === 'string'
+            ? raw.message
+            : 'Remote archive pull rejected',
+        )
+      }
+      return { ok: true, archiveName: raw.archiveName, entryCount: raw.entryCount }
+    },
+    options,
   )
-  const onAbortSignal = (): void => {
-    if (!stream.closed) {
-      void stream.cancel({ code: 'unavailable', message: 'Cancelled by user' })
-    }
-  }
-  signal?.addEventListener('abort', onAbortSignal, { once: true })
-
-  const partPath = `${params.destPath}.kettu-dl-${randomUUID()}.part`
-  let handle: TransferWriteHandle | null = null
-  let renamed = false
-  try {
-    throwIfAborted(signal)
-    await mkdir(path.dirname(params.destPath), { recursive: true })
-    throwIfAborted(signal)
-    handle = await openPartHandle(partPath, 'w', 0o644, options?.wrapPartHandle)
-    throwIfAborted(signal)
-
-    let bytesWritten = 0
-    let doneResolve!: () => void
-    let doneReject!: (err: Error) => void
-    const finished = new Promise<void>((res, rej) => {
-      doneResolve = res
-      doneReject = rej
-    })
-    finished.catch(() => {})
-
-    const ack = await readFirstFrameAndRemainder(
-      stream,
-      (rawHeader) => {
-        if (!isPlainObject(rawHeader) || rawHeader.ok !== true) {
-          throw new Error(
-            isPlainObject(rawHeader) && typeof rawHeader.message === 'string'
-              ? rawHeader.message
-              : 'Remote archive pull rejected',
-          )
-        }
-        return rawHeader as unknown as PullArchiveAck
-      },
-      async (chunk) => {
-        throwIfAborted(signal)
-        const written = await writeAll(handle!, chunk, bytesWritten, signal)
-        bytesWritten += written
-        options?.onProgress?.({ bytesReceived: bytesWritten, totalBytes: null })
-      },
-      () => doneResolve(),
-      (err) => doneReject(err),
-    )
-    await finished
-    throwIfAborted(signal)
-    const activeHandle = handle
-    handle = null
-    await finalizePartHandle(activeHandle, bytesWritten, signal)
-    // Half-close local sending direction so both endpoints release the logical stream slot.
-    await stream.end()
-    throwIfAborted(signal)
-    await rename(partPath, params.destPath)
-    renamed = true
-    return { archiveName: ack.archiveName, entryCount: ack.entryCount, bytesWritten }
-  } catch (err) {
-    if (!stream.closed) {
-      void stream.cancel({
-        code: 'unavailable',
-        message: err instanceof Error ? err.message : 'Transfer failed',
-      })
-    }
-    await handle?.close().catch(() => {})
-    handle = null
-    if (!renamed) {
-      await rm(partPath, { force: true }).catch(() => {})
-    }
-    throw err
-  } finally {
-    signal?.removeEventListener('abort', onAbortSignal)
-  }
+  return { archiveName: ack.archiveName, entryCount: ack.entryCount, bytesWritten }
 }
 
 /** Pushes any local file directly to a remote host's targetDir (or default inbox) over Data Lane. */
@@ -1245,138 +985,138 @@ export async function pushLocalFileToRemote(
 ): Promise<PushFileDone> {
   const signal = options?.signal
   throwIfAborted(signal)
-  const info = await stat(params.localPath)
-  if (!info.isFile()) throw new Error('Only regular files can be pushed')
-  throwIfAborted(signal)
 
-  // Compute SHA-256 first for end-to-end integrity.
-  const hasher = createHash('sha256')
-  const hashHandle = await open(params.localPath, 'r')
+  let reader: NativeTransferReaderHandle
   try {
-    const buf = Buffer.allocUnsafe(CHUNK_BYTES)
-    for (;;) {
-      throwIfAborted(signal)
-      const { bytesRead } = await hashHandle.read(buf, 0, buf.length, null)
-      if (bytesRead === 0) break
-      hasher.update(buf.subarray(0, bytesRead))
+    reader = await openTransferDownload(params.localPath)
+  } catch (error) {
+    if (isNativeTransferError(error, 'is_directory') || isNativeTransferError(error, 'not_file')) {
+      throw new Error('Only regular files can be pushed', { cause: error })
     }
-  } finally {
-    await hashHandle.close()
+    throw error
   }
-  const sha256 = hasher.digest('hex')
-  const filename = params.filename ?? path.basename(params.localPath)
 
-  const stream = await openTransferStream(
-    openDataStream,
-    hostId,
-    {
-      op: 'push-file',
-      transferId: randomUUID(),
-      filename,
-      sizeBytes: info.size,
-      sha256,
-      ...(params.targetDir ? { targetDir: params.targetDir } : {}),
-      ...(params.projectPath ? { projectPath: params.projectPath } : {}),
-      ...(params.overwrite ? { overwrite: params.overwrite } : {}),
-    },
-    signal,
-  )
-  const onAbortSignal = (): void => {
-    if (!stream.closed) {
-      void stream.cancel({ code: 'unavailable', message: 'Cancelled by user' })
+  const onAbortReader = (): void => {
+    reader.cancel()
+  }
+  signal?.addEventListener('abort', onAbortReader, { once: true })
+
+  try {
+    throwIfAborted(signal)
+    // Compute SHA-256 on the open native reader before streaming for end-to-end integrity.
+    const sha256 = await reader.hashSha256()
+    throwIfAborted(signal)
+    const fileSize = reader.size
+    const filename = params.filename ?? path.basename(params.localPath)
+
+    const stream = await openTransferStream(
+      openDataStream,
+      hostId,
+      {
+        op: 'push-file',
+        transferId: randomUUID(),
+        filename,
+        sizeBytes: fileSize,
+        sha256,
+        ...(params.targetDir ? { targetDir: params.targetDir } : {}),
+        ...(params.projectPath ? { projectPath: params.projectPath } : {}),
+        ...(params.overwrite ? { overwrite: params.overwrite } : {}),
+      },
+      signal,
+    )
+    const onAbortSignal = (): void => {
+      reader.cancel()
+      if (!stream.closed) {
+        void stream.cancel({ code: 'unavailable', message: 'Cancelled by user' })
+      }
     }
-  }
-  signal?.addEventListener('abort', onAbortSignal, { once: true })
+    signal?.addEventListener('abort', onAbortSignal, { once: true })
 
-  const frames: unknown[] = []
-  let frameWaiter: (() => void) | null = null
-  let streamError: Error | null = null
-  let buf = ''
-  stream.onData((chunk) => {
-    buf += textDecoder.decode(chunk, { stream: true })
-    stream.consume(chunk.byteLength)
-    for (;;) {
-      const nl = buf.indexOf('\n')
-      if (nl < 0) break
-      const line = buf.slice(0, nl).trim()
-      buf = buf.slice(nl + 1)
-      if (line) {
-        try {
-          frames.push(JSON.parse(line))
-        } catch (err) {
-          streamError = err instanceof Error ? err : new Error('Malformed server frame')
+    const frames: unknown[] = []
+    let frameWaiter: (() => void) | null = null
+    let streamError: Error | null = null
+    let buf = ''
+    stream.onData((chunk) => {
+      buf += textDecoder.decode(chunk, { stream: true })
+      stream.consume(chunk.byteLength)
+      for (;;) {
+        const nl = buf.indexOf('\n')
+        if (nl < 0) break
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (line) {
+          try {
+            frames.push(JSON.parse(line))
+          } catch (err) {
+            streamError = err instanceof Error ? err : new Error('Malformed server frame')
+          }
+          frameWaiter?.()
         }
+      }
+    })
+    stream.onClose((error) => {
+      if (error || frames.length === 0) {
+        streamError = new PortRequestError(
+          error ?? { code: 'unavailable', message: 'Upload cancelled' },
+        )
         frameWaiter?.()
       }
-    }
-  })
-  stream.onClose((error) => {
-    if (error || frames.length === 0) {
-      streamError = new PortRequestError(
-        error ?? { code: 'unavailable', message: 'Upload cancelled' },
-      )
-      frameWaiter?.()
-    }
-  })
+    })
 
-  const nextFrame = async (): Promise<unknown> => {
-    while (frames.length === 0) {
-      if (streamError) throw streamError
-      throwIfAborted(signal)
-      await new Promise<void>((res) => {
-        frameWaiter = () => {
-          frameWaiter = null
-          res()
-        }
-      })
+    const nextFrame = async (): Promise<unknown> => {
+      while (frames.length === 0) {
+        if (streamError) throw streamError
+        throwIfAborted(signal)
+        await new Promise<void>((res) => {
+          frameWaiter = () => {
+            frameWaiter = null
+            res()
+          }
+        })
+      }
+      return frames.shift()
     }
-    return frames.shift()
-  }
 
-  try {
-    throwIfAborted(signal)
-    const ack = await nextFrame()
-    if (!isPlainObject(ack) || ack.ok !== true) {
-      throw new Error(
-        isPlainObject(ack) && typeof ack.message === 'string' ? ack.message : 'Upload rejected',
-      )
-    }
-    const readHandle = await open(params.localPath, 'r')
-    let bytesSent = 0
     try {
-      const chunkBuf = Buffer.allocUnsafe(CHUNK_BYTES)
+      throwIfAborted(signal)
+      const ack = await nextFrame()
+      if (!isPlainObject(ack) || ack.ok !== true) {
+        throw new Error(
+          isPlainObject(ack) && typeof ack.message === 'string' ? ack.message : 'Upload rejected',
+        )
+      }
+      let bytesSent = 0
       for (;;) {
         throwIfAborted(signal)
-        const { bytesRead } = await readHandle.read(chunkBuf, 0, chunkBuf.length, null)
-        if (bytesRead === 0) break
-        const slice = new Uint8Array(bytesRead)
-        slice.set(chunkBuf.subarray(0, bytesRead))
-        await stream.write(slice, signal ? { signal } : undefined)
-        bytesSent += bytesRead
-        options?.onProgress?.({ bytesSent, totalBytes: info.size })
+        const chunk = await reader.readNext(CHUNK_BYTES)
+        if (!chunk) break
+        await stream.write(chunk, signal ? { signal } : undefined)
+        bytesSent += chunk.byteLength
+        options?.onProgress?.({ bytesSent, totalBytes: fileSize })
       }
-    } finally {
-      await readHandle.close()
-    }
-    throwIfAborted(signal)
-    await stream.end()
+      throwIfAborted(signal)
+      await stream.end()
 
-    const done = await nextFrame()
-    if (!isPlainObject(done) || done.done !== true) {
-      throw new Error(
-        isPlainObject(done) && typeof done.message === 'string' ? done.message : 'Upload failed',
-      )
+      const done = await nextFrame()
+      if (!isPlainObject(done) || done.done !== true) {
+        throw new Error(
+          isPlainObject(done) && typeof done.message === 'string' ? done.message : 'Upload failed',
+        )
+      }
+      return done as unknown as PushFileDone
+    } catch (err) {
+      if (!stream.closed) {
+        void stream.cancel({
+          code: 'unavailable',
+          message: err instanceof Error ? err.message : 'Upload failed',
+        })
+      }
+      throw err
+    } finally {
+      signal?.removeEventListener('abort', onAbortSignal)
     }
-    return done as unknown as PushFileDone
-  } catch (err) {
-    if (!stream.closed) {
-      void stream.cancel({
-        code: 'unavailable',
-        message: err instanceof Error ? err.message : 'Upload failed',
-      })
-    }
-    throw err
   } finally {
-    signal?.removeEventListener('abort', onAbortSignal)
+    signal?.removeEventListener('abort', onAbortReader)
+    await reader.close().catch(() => {})
   }
 }

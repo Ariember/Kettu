@@ -12,7 +12,7 @@ import type { Platform } from '@shared/platform'
 import { spawnArguments } from '../agent-process'
 import { deleteEnv, needsShell, type Env } from '../find-command'
 import { runNativeExec } from '../native-exec'
-import { runTool } from '../process-tree'
+import { killUnixProcessGroup, runTool } from '../process-tree'
 
 /** A process a harness starts on its own for a session on a model provider and leaves running. */
 export interface ProviderDaemon {
@@ -568,6 +568,7 @@ export function runGatewayStopCommand(
       resolve()
       return
     }
+    const startedAt = Date.now()
     let settled = false
     let timedOut = false
     let killDone = false
@@ -591,7 +592,7 @@ export function runGatewayStopCommand(
       if (!child.pid) finish()
     }
     const timer = setTimeout(() => {
-      if (settled) return
+      if (settled || childExited) return
       timedOut = true
       const pid = child.pid
       let killing: Promise<void> = Promise.resolve()
@@ -599,15 +600,20 @@ export function runGatewayStopCommand(
         if (platform === 'win32') {
           killing = Promise.resolve(killTree(pid)).catch(() => {})
         } else {
-          try {
-            process.kill(-pid, 'SIGKILL')
-          } catch {
-            try {
-              child.kill('SIGKILL')
-            } catch {
-              // Already gone.
-            }
-          }
+          killing = killUnixProcessGroup(pid, {
+            graceMs: 0,
+            forceOnly: true,
+            expectedStartedAtMs: startedAt,
+            fallbackToPid: true,
+          })
+            .then(() => undefined)
+            .catch(() => {
+              try {
+                child.kill('SIGKILL')
+              } catch {
+                // Already gone.
+              }
+            })
         }
       }
       void killing.finally(() => {

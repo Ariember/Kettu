@@ -355,6 +355,55 @@ describe('createExec on the native kernel path', () => {
     expect(fake.requests[4]!.command).toBe('C:\\Git2\\cmd\\git.exe')
   })
 
+  it('shares local Git slots, Windows resolution and disposal with native worktrees', async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const kernel = makeFakeKernel(async () => makeOutput({ code: 0 }))
+    const runner = createExec(() => ({ Path: 'C:\\tools', GIT_TERMINAL_PROMPT: '1' }), {
+      platform: 'win32',
+      find: async () => 'C:\\tools\\git.exe',
+      maxConcurrency: 1,
+      kernel: kernel.kernel,
+    })
+    const job = runner.withNativeGit(async (context) => {
+      started.resolve()
+      expect(context.binary).toBe('C:\\tools\\git.exe')
+      expect(context.env.GIT_TERMINAL_PROMPT).toBe('0')
+      expect(context.concurrency).toBe(1)
+      expect(context.hostStatus).toBe(false)
+      await release.promise
+      return context.signal.aborted
+    })
+    await started.promise
+    const queued = runner.exec('git', ['rev-parse', 'HEAD'], { timeoutMs: GIT_TIMEOUT_MS })
+    const another = runner.withNativeGit(async () => 'unexpected')
+    await Promise.resolve()
+    const stopped = vi.fn()
+    const stopping = runner.killAll().then(stopped)
+    await expect(queued).resolves.toMatchObject({ failure: 'killed' })
+    await expect(another).rejects.toMatchObject({ result: { failure: 'killed' } })
+    expect(stopped).not.toHaveBeenCalled()
+    release.resolve()
+    await expect(job).resolves.toBe(true)
+    await stopping
+    expect(stopped).toHaveBeenCalledOnce()
+  })
+
+  it('returns native Git slots on failure and separates status scans', async () => {
+    const fake = makeFakeKernel(async () => makeOutput({ code: 0 }))
+    const runner = createExec(() => ({}), { platform: 'linux', kernel: fake.kernel })
+    await expect(
+      runner.withNativeGit(async ({ hostStatus, concurrency }) => {
+        expect(hostStatus).toBe(true)
+        expect(concurrency).toBeGreaterThan(1)
+        throw new Error('failed checkout')
+      }),
+    ).rejects.toThrow('failed checkout')
+    const capacity = await runner.withNativeGit(async ({ concurrency }) => concurrency)
+    expect(capacity).toBe(3)
+    await runner.killAll()
+  })
+
   it('killAll cancels queued and running native commands and waits for release', async () => {
     let releaseRunning!: () => void
     const gate = new Promise<void>((resolve) => {

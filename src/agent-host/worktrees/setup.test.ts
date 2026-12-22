@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ProcessControl, ProcessRow } from '../process-tree'
 import type {
-  NativeWorktreeKernel,
+  NativeWorktreeSetupKernel,
   NativeWorktreeSetupOutput,
   NativeWorktreeSetupRequest,
 } from './native'
@@ -70,7 +70,7 @@ describe('shellCommand', () => {
 describe('runSetup', () => {
   it('skips spawning when AbortSignal is already aborted', async () => {
     let spawnCount = 0
-    const kernel: NativeWorktreeKernel = {
+    const kernel: NativeWorktreeSetupKernel = {
       spawnWorktreeSetup: async () => {
         spawnCount += 1
         throw new Error('should not spawn')
@@ -98,7 +98,7 @@ describe('runSetup', () => {
   it('forwards KETTU_* env vars, streams chunks via nextChunk, and reports exit status', async () => {
     let captured: NativeWorktreeSetupRequest | undefined
     const chunks = ['step 1\n', 'step 2\n']
-    const kernel: NativeWorktreeKernel = {
+    const kernel: NativeWorktreeSetupKernel = {
       spawnWorktreeSetup: async (request) => {
         captured = request
         let idx = 0
@@ -159,7 +159,7 @@ describe('runSetup', () => {
     const waitPromise = new Promise<NativeWorktreeSetupOutput>((resolve) => {
       releaseWait = resolve
     })
-    const kernel: NativeWorktreeKernel = {
+    const kernel: NativeWorktreeSetupKernel = {
       spawnWorktreeSetup: async () => ({
         pid: 9001,
         nextChunk: async () => null,
@@ -193,7 +193,7 @@ describe('runSetup', () => {
     expect(result).toEqual({ exitCode: null, timedOut: false, tail: 'partial' })
 
     // Spawn errors are reported in the result without rejecting.
-    const failingKernel: NativeWorktreeKernel = {
+    const failingKernel: NativeWorktreeSetupKernel = {
       spawnWorktreeSetup: async () => {
         throw new Error('Failed to start setup command (ENOENT)')
       },
@@ -227,7 +227,7 @@ describe('runSetup', () => {
       releaseWait = resolve
     })
     let chunkSent = false
-    const kernel: NativeWorktreeKernel = {
+    const kernel: NativeWorktreeSetupKernel = {
       spawnWorktreeSetup: async () => ({
         pid: 7777,
         nextChunk: async () => {
@@ -298,7 +298,7 @@ describe('runSetup', () => {
     })
 
     let cancelled = 0
-    const kernel: NativeWorktreeKernel = {
+    const kernel: NativeWorktreeSetupKernel = {
       spawnWorktreeSetup: async () => ({
         pid: 5000,
         nextChunk: async () => null,
@@ -359,7 +359,7 @@ describe('runSetup', () => {
     const waitPromise = new Promise<NativeWorktreeSetupOutput>((resolve) => {
       releaseWait = resolve
     })
-    const kernel: NativeWorktreeKernel = {
+    const kernel: NativeWorktreeSetupKernel = {
       spawnWorktreeSetup: async () => ({
         pid: 6000,
         nextChunk: async () => null,

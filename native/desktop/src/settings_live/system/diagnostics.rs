@@ -13,8 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
-    fs::File,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -112,9 +111,7 @@ fn save_report(path: &Path, data: &str) -> io::Result<()> {
     let bytes = crate::base64::decode_base64(data, MAX_ZIP)
         .filter(|data| data.starts_with(b"PK\x03\x04"))
         .ok_or(io::ErrorKind::InvalidData)?;
-    let mut file = File::create_new(path)?;
-    file.write_all(&bytes)?;
-    file.flush()
+    crate::export::save_bytes(path, &bytes)
 }
 
 impl Workbench {

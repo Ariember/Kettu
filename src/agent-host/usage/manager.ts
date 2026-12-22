@@ -11,7 +11,6 @@ import {
   type TurnUsage,
 } from '@shared/thread'
 import {
-  partsTotal,
   type ClockRequest,
   type ScanProgress,
   type UsageLogStatus,
@@ -19,7 +18,6 @@ import {
   type UsageStatus,
   type UsageSummary,
   type UsageSummaryFilter,
-  type ProjectUsage,
   type UsageTotal,
 } from '@shared/usage'
 import type { LogFn } from '../storage'
@@ -32,6 +30,12 @@ import {
 import type { DbSummaryFilter, SourceMap, SourceStats, UsageDbStatus } from './db'
 import { deduplicateReaderLocations, type RealpathFn } from './locations'
 import { PRICES, type LogReader, type UsageRow } from './model'
+import {
+  aggregateTotalsNative,
+  computeDedupeDiffNative,
+  mergeProjectsNative,
+  resolveSourcesNative,
+} from './native-stats'
 import type { ScanResult } from './protocol'
 import type { UsageStore } from './store'
 
@@ -82,16 +86,6 @@ interface DedupeDiff {
   changedLocations: AgentId[]
   unshared: AgentId[]
   sharedChanged: boolean
-}
-
-function sameStringList(a: readonly string[] | undefined, b: readonly string[]): boolean {
-  return a !== undefined && a.length === b.length && a.every((item, i) => item === b[i])
-}
-
-function sameAgentMap(a: ReadonlyMap<AgentId, AgentId>, b: ReadonlyMap<AgentId, AgentId>): boolean {
-  if (a.size !== b.size) return false
-  for (const [key, value] of a) if (b.get(key) !== value) return false
-  return true
 }
 
 export class UsageManager {
@@ -574,43 +568,29 @@ export class UsageManager {
       return { changedLocations: [], unshared: [], sharedChanged: false }
     }
 
-    const changedLocations: AgentId[] = []
-    const unshared: AgentId[] = []
-    const resetLogs = new Set<AgentId>(result.sharedWith.keys())
-    for (const reader of this.activeReaders) {
-      const id = reader.agentId
-      const prevKeys = this.canonicalKeys.get(id)
-      const nextKeys = result.canonicalKeys.get(id)
-      const wasShared = this.sharedWith.has(id)
-      const isShared = result.sharedWith.has(id)
-      if (nextKeys === undefined) {
-        this.pendingFullScan.delete(id)
-        if (wasShared || prevKeys !== undefined) resetLogs.add(id)
-        continue
-      }
-      if (wasShared && !isShared) {
-        unshared.push(id)
-        this.pendingFullScan.add(id)
-      } else if (!wasShared && isShared) {
-        const owner = result.sharedWith.get(id)
-        if (
-          owner &&
-          (prevKeys !== undefined || this.stats.some((s) => s.agentId === id && s.source === 'log'))
-        ) {
-          this.pendingFullScan.add(owner)
-        }
-      } else if (!isShared && prevKeys !== undefined && !sameStringList(prevKeys, nextKeys)) {
-        changedLocations.push(id)
-      }
+    const diff = computeDedupeDiffNative({
+      activeReaders: this.activeReaders.map((r) => r.agentId),
+      prevSharedWith: this.sharedWith,
+      nextSharedWith: result.sharedWith,
+      prevCanonicalKeys: this.canonicalKeys,
+      nextCanonicalKeys: result.canonicalKeys,
+      stats: this.stats,
+    })
+    for (const id of diff.pendingFullScanRemove) {
+      this.pendingFullScan.delete(id as AgentId)
     }
-    const sharedChanged = !sameAgentMap(this.sharedWith, result.sharedWith)
+    for (const id of diff.pendingFullScanAdd) {
+      this.pendingFullScan.add(id as AgentId)
+    }
     this.sharedWith = result.sharedWith
     this.canonicalKeys = result.canonicalKeys
 
-    for (const id of [...resetLogs, ...changedLocations, ...unshared]) {
+    const changedLocations = diff.changedLocations as AgentId[]
+    const unshared = diff.unshared as AgentId[]
+    for (const id of [...(diff.resetLogs as AgentId[]), ...changedLocations, ...unshared]) {
       if (this.logs.has(id)) this.logs.set(id, { found: null, syncedAt: null, error: null })
     }
-    return { changedLocations, unshared, sharedChanged }
+    return { changedLocations, unshared, sharedChanged: diff.sharedChanged }
   }
 
   private applyResults(results: ScanResult[]): void {
@@ -685,46 +665,24 @@ export class UsageManager {
 
   /** The source each agent counts from in a scope. */
   sources(scope: UsageScope): SourceMap {
-    const map: SourceMap = {}
-    // Every agent with usage, removed and added ones too, and those whose logs are read.
-    const agentIds = new Set<AgentId>([
-      ...this.stats.map((s) => s.agentId),
-      ...[...this.logs.keys()].filter((id) => !this.sharedWith.has(id)),
-    ])
-    for (const agentId of agentIds) {
-      map[agentId] = scope === 'computer' && this.countsLogs(agentId) ? 'log' : 'kettu'
-    }
-    return map
-  }
-
-  private countsLogs(agentId: AgentId): boolean {
-    if (!this.fromComputer) return false
-    if (this.disabledLogAgents.has(agentId)) return false
-    // Deduplicated instances follow their folder owner so Kettu turns are not double-counted.
-    const owner = this.sharedWith.get(agentId)
-    if (owner) return this.countsLogs(owner)
-
-    const state = this.logs.get(agentId)
-    if (state) {
-      // Before this run's first scan, or after a scan failure, logs imported earlier still count.
-      if (state.found === null) {
-        return this.stats.some((s) => s.agentId === agentId && s.source === 'log')
+    const baseReaders: AgentId[] = []
+    const dynamicBaseReaders: AgentId[] = []
+    for (const [id, reader] of this.readerById) {
+      if (!id.includes('~')) {
+        baseReaders.push(id)
+        if (reader.forAgent) dynamicBaseReaders.push(id)
       }
-      return state.found
     }
-    const base = harnessOf(agentId)
-    if (base === agentId) return false
-    if (this.disabledLogAgents.has(base)) return false
-    const baseReader = this.readerById.get(base)
-    if (!baseReader) return false
-    // Removed dynamic instances keep counting previously imported logs regardless of default logs.
-    if (baseReader.forAgent) {
-      return this.stats.some((s) => s.agentId === agentId && s.source === 'log')
-    }
-    // Shared-reader added accounts (e.g. antigravity~*) count from logs while the base reader is active.
-    const baseState = this.logs.get(base)
-    if (!baseState || baseState.found === false) return false
-    return this.stats.some((s) => s.agentId === agentId && s.source === 'log')
+    return resolveSourcesNative({
+      scope,
+      fromComputer: this.fromComputer,
+      disabledLogAgents: [...this.disabledLogAgents],
+      sharedWith: this.sharedWith,
+      logs: this.logs,
+      stats: this.stats,
+      baseReaders,
+      dynamicBaseReaders,
+    })
   }
 
   async summary(
@@ -774,7 +732,7 @@ export class UsageManager {
       }
     }
     const summary = await store.summary(dayStarts, from, to, sources, clock, dbFilter)
-    const projects = mergeProjects(
+    const projects = mergeProjectsNative(
       summary.projects.map((p) => ({
         ...p,
         project: (p.project !== null && this.deps.worktreeProject?.(p.project)) || p.project,
@@ -807,28 +765,7 @@ export class UsageManager {
       }
     }
     const rows = await store.totals(from, to, this.sources('computer'))
-    const byAgent: UsageTotal['byAgent'] = {}
-    const sum: UsageTotal = {
-      total: 0,
-      byAgent,
-      requests: 0,
-      turns: 0,
-      cost: null,
-      unpricedTokens: 0,
-      cacheSaved: 0,
-    }
-    for (const row of rows) {
-      const tokens = partsTotal(row)
-      byAgent[row.agentId] = (byAgent[row.agentId] ?? 0) + tokens
-      sum.total += tokens
-      sum.requests += row.requests
-      sum.turns += row.turns
-      sum.unpricedTokens += row.unpricedTokens
-      sum.cacheSaved += row.cacheSaved
-      // A priced agent adds up; the cost stays null while every agent it holds is unpriced.
-      if (row.cost !== null) sum.cost = (sum.cost ?? 0) + row.cost
-    }
-    return sum
+    return aggregateTotalsNative(rows)
   }
 
   status(): UsageStatus {
@@ -884,29 +821,4 @@ function normalizeCustomLogPaths(
     if (cleaned.length > 0) out[id as AgentId] = cleaned
   }
   return out
-}
-
-/** Sums the rows of an agent that now name the same project, as a worktree's do its project's. */
-function mergeProjects(rows: ProjectUsage[]): ProjectUsage[] {
-  const merged = new Map<string, ProjectUsage>()
-  for (const row of rows) {
-    const key = `${row.agentId}\0${row.project ?? ''}`
-    const known = merged.get(key)
-    if (!known) {
-      merged.set(key, { ...row })
-      continue
-    }
-    known.requests += row.requests
-    known.turns += row.turns
-    known.cost =
-      known.cost === null && row.cost === null ? null : (known.cost ?? 0) + (row.cost ?? 0)
-    known.unpricedTokens += row.unpricedTokens
-    known.cacheSaved += row.cacheSaved
-    known.input += row.input
-    known.output += row.output
-    known.reasoning += row.reasoning
-    known.cacheRead += row.cacheRead
-    known.cacheWrite += row.cacheWrite
-  }
-  return [...merged.values()]
 }

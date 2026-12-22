@@ -3156,6 +3156,7 @@ export class AgentHost {
     this.worktrees = new WorktreeManager({
       git: createWorktreeGit({
         exec: this.execRunner.exec,
+        withNativeGit: this.execRunner.withNativeGit,
         platform,
         homeDir: options.homeDir ?? os.homedir(),
         log,

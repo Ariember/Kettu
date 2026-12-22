@@ -1,11 +1,9 @@
-// Codex's usage from its rollout logs. The native host kernel decodes rollouts, computes
-// running-total deltas, and matches replayed fork history; this module discovers rollouts,
+// Codex's usage from its rollout logs. The native host kernel discovers rollouts, decodes
+// lines, computes running-total deltas, and matches replayed fork history; this module
 // resolves parent timelines and continuation baselines, tracks deferrals, and commits rows.
 // Ported from cc-switch, https://github.com/farion1231/cc-switch/blob/7da2553/src-tauri/src/services/session_usage_codex.rs
 // Copyright (c) 2025 Jason Young. MIT License.
 
-import type { Dirent } from 'node:fs'
-import { readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
@@ -17,6 +15,7 @@ import {
   scanCodexRolloutNative,
   scanCodexTimelineNative,
 } from '../native-records'
+import { discoverCodexRolloutsNative } from '../native-stats'
 
 type Json = Record<string, unknown>
 
@@ -117,34 +116,30 @@ export function createCodexReader(agentId: AgentId = 'codex'): LogReader {
     async scan(ctx) {
       const root = codexHome(ctx.env, ctx.home, ctx.platform)
       const extra = resolveExtraCodexRoots(ctx.extraPaths, ctx.home, ctx.platform)
-      const allFiles: Rollout[] = []
-      let foundAny = false
-      const primary = await listRollouts(root, ctx)
-      if (primary) {
-        foundAny = true
-        allFiles.push(...primary)
-      }
-      for (const h of extra.homes) {
-        const listed = await listRollouts(h, ctx)
-        if (listed) {
-          foundAny = true
-          allFiles.push(...listed)
-        }
-      }
-      for (const dir of extra.directDirs) {
-        const listed = await listRolloutsInDir(dir, ctx)
-        if (listed) {
-          foundAny = true
-          allFiles.push(...listed)
-        }
-      }
-      if (!foundAny) return false
-      const files = allFiles
+      const discovered = await discoverCodexRolloutsNative(
+        [root, ...extra.homes],
+        extra.directDirs,
+        ctx.platform,
+      )
+      for (const warning of discovered.warnings) ctx.log('warn', warning)
+      if (!discovered.foundAny) return false
+
+      const files: Rollout[] = discovered.files.map((item) => ({
+        path: item.path,
+        name: item.name,
+        rolloutId: item.rolloutId,
+        leadingId: item.leadingId,
+        compressed: item.compressed,
+        size: item.size,
+        mtimeNs: BigInt(item.mtimeNs),
+        ino: BigInt(item.ino),
+      }))
       const index = indexRollouts(files)
       const listed = new Set(files.map((file) => file.path))
       for (const key of deferred.keys()) if (!listed.has(key)) deferred.delete(key)
 
-      const toRead = pickRollouts(files).filter((file) => {
+      const picked = discovered.pickedIndices.map((i) => files[i]!)
+      const toRead = picked.filter((file) => {
         const rawCursor = ctx.cursor(codexCursorId(agentId, file.name))
         const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
         if (unchanged(cursor, file.size, file.mtimeNs) && hasCurrentState(cursor?.state ?? null)) {
@@ -214,143 +209,6 @@ export function codexHome(
   return value ? p.resolve(home, value) : p.join(home, '.codex')
 }
 
-// Finding the rollouts
-
-/** sessions/YYYY/MM/DD */
-const SESSION_LEVELS = 3
-
-/** Every rollout under one direct sessions folder; null when the folder does not exist. */
-async function listRolloutsInDir(dir: string, ctx: ScanContext): Promise<Rollout[] | null> {
-  const root = await rootEntries(dir)
-  if (!root) return null
-  const paths: string[] = []
-  await addEntries(root, SESSION_LEVELS, paths, ctx)
-  paths.sort()
-  const all = new Set(paths)
-  const kept = paths.filter((file) => !file.endsWith('.zst') || !all.has(file.slice(0, -4)))
-  const stats = await Promise.all(
-    kept.map((file) =>
-      stat(file, { bigint: true }).then(
-        (info) => info,
-        () => null,
-      ),
-    ),
-  )
-  const files: Rollout[] = []
-  kept.forEach((file, i) => {
-    const info = stats[i]
-    const name = rolloutName(path.basename(file))
-    const rolloutId = name && trailingId(name)
-    if (!info?.isFile() || !name || !rolloutId) return
-    files.push({
-      path: file,
-      name,
-      rolloutId,
-      leadingId: leadingId(name),
-      compressed: file.endsWith('.zst'),
-      size: Number(info.size),
-      mtimeNs: info.mtimeNs,
-      ino: info.ino,
-    })
-  })
-  return files
-}
-
-/** Every rollout under `sessions` and `archived_sessions`; null when neither folder exists. */
-async function listRollouts(root: string, ctx: ScanContext): Promise<Rollout[] | null> {
-  const paths: string[] = []
-  const sessions = await rootEntries(path.join(root, 'sessions'))
-  const archived = await rootEntries(path.join(root, 'archived_sessions'))
-  if (!sessions && !archived) return null
-  if (sessions) await addEntries(sessions, SESSION_LEVELS, paths, ctx)
-  if (archived) await addEntries(archived, 0, paths, ctx)
-  paths.sort()
-  // While Codex compresses or inflates a rollout both forms exist; the plain one is the newer.
-  const all = new Set(paths)
-  const kept = paths.filter((file) => !file.endsWith('.zst') || !all.has(file.slice(0, -4)))
-  const stats = await Promise.all(
-    kept.map((file) =>
-      stat(file, { bigint: true }).then(
-        (info) => info,
-        () => null,
-      ),
-    ),
-  )
-  const files: Rollout[] = []
-  kept.forEach((file, i) => {
-    const info = stats[i]
-    const name = rolloutName(path.basename(file))
-    const rolloutId = name && trailingId(name)
-    if (!info?.isFile() || !name || !rolloutId) return
-    files.push({
-      path: file,
-      name,
-      rolloutId,
-      leadingId: leadingId(name),
-      compressed: file.endsWith('.zst'),
-      size: Number(info.size),
-      mtimeNs: info.mtimeNs,
-      ino: info.ino,
-    })
-  })
-  return files
-}
-
-async function rootEntries(dir: string): Promise<{ dir: string; entries: Dirent[] } | null> {
-  try {
-    return { dir, entries: await readdir(dir, { withFileTypes: true }) }
-  } catch (error) {
-    if (isMissing(error)) return null
-    throw error
-  }
-}
-
-async function addEntries(
-  { dir, entries }: { dir: string; entries: Dirent[] },
-  levels: number,
-  paths: string[],
-  ctx: ScanContext,
-): Promise<void> {
-  await Promise.all(
-    entries.map(async (entry) => {
-      const full = path.join(dir, entry.name)
-      const isDir = entry.isSymbolicLink()
-        ? await stat(full).then(
-            (info) => info.isDirectory(),
-            () => false,
-          )
-        : entry.isDirectory()
-      if (!isDir) {
-        if (rolloutName(entry.name)) paths.push(full)
-        return
-      }
-      if (levels <= 0) return
-      try {
-        const children = await readdir(full, { withFileTypes: true })
-        await addEntries({ dir: full, entries: children }, levels - 1, paths, ctx)
-      } catch (error) {
-        if (!isMissing(error)) ctx.log('warn', `Cannot list ${full}: ${message(error)}`)
-      }
-    }),
-  )
-}
-
-/** One file per rollout name: copies left in both folders would otherwise share one cursor. */
-function pickRollouts(files: readonly Rollout[]): Rollout[] {
-  const picked = new Map<string, Rollout>()
-  for (const file of files) {
-    const other = picked.get(file.name)
-    if (
-      !other ||
-      (other.compressed && !file.compressed) ||
-      (other.compressed === file.compressed && file.mtimeNs > other.mtimeNs)
-    ) {
-      picked.set(file.name, file)
-    }
-  }
-  return [...picked.values()].sort((a, b) => compare(a.path, b.path))
-}
-
 /** The files of each thread id: a page `<thread>_<rollout>` is listed under both ids. */
 function indexRollouts(files: readonly Rollout[]): Map<string, Rollout[]> {
   const index = new Map<string, Rollout[]>()
@@ -377,26 +235,6 @@ function fingerprint(
         .join('\n'),
     )
     .join('\t')
-}
-
-/** The cursor id of a rollout's file name, or null when it is not one. */
-function rolloutName(fileName: string): string | null {
-  const name = fileName.endsWith('.jsonl.zst') ? fileName.slice(0, -4) : fileName
-  return name.startsWith('rollout-') && name.endsWith('.jsonl') && trailingId(name) ? name : null
-}
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-function trailingId(name: string): string | null {
-  const id = name.slice(0, -'.jsonl'.length).slice(-36)
-  return UUID.test(id) ? id.toLowerCase() : null
-}
-
-function leadingId(name: string): string | null {
-  const stem = name.slice(0, -'.jsonl'.length)
-  if (stem.length < 73 || stem[stem.length - 37] !== '_') return null
-  const id = stem.slice(-73, -37)
-  return UUID.test(id) ? id.toLowerCase() : null
 }
 
 // Reading one rollout
@@ -558,11 +396,6 @@ function asObject(value: unknown): Json | null {
 
 function compare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
-}
-
-function isMissing(error: unknown): boolean {
-  const code = asObject(error)?.code
-  return code === 'ENOENT' || code === 'ENOTDIR'
 }
 
 function message(error: unknown): string {

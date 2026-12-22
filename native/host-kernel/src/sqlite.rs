@@ -16,13 +16,15 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Batch, CachedStatement, Connection, OpenFlags, Row, Rows, Statement};
 
 use crate::search::{
-    SearchCandidate, SearchFindInResult, SearchSnippetPick, SearchSnippetRow, SearchUpsertInput,
+    DualDbError, NativeIndexedMessage, SearchBuildProgress, SearchCandidate, SearchDeferredMark,
+    SearchFindInResult, SearchMarkRow, SearchPragmas, SearchReconcilePlan, SearchSessionMatch,
+    SearchSnippetPick, SearchSnippetRow, SearchUpsertInput,
 };
 use crate::thread_query::{
     BackfillError, EncodedThreadResult, NativeKtgzBackfillBatch, NativeLatestTurnReply,
-    NativeRawEntryRow, NativeThreadEntriesRead, NativeThreadEntryRead, NativeThreadHistory,
-    NativeThreadLoadRead, NativeThreadOutline, NativeThreadOutputs, NativeThreadPageRead,
-    NativeThreadPageWindowRead, NativeThreadUsageRow,
+    NativeOutlineTitleInput, NativeThreadEntriesRead, NativeThreadEntryRead, NativeThreadHistory,
+    NativeThreadLoadRead, NativeThreadMark, NativeThreadOutline, NativeThreadOutputs,
+    NativeThreadPageRead, NativeThreadPageWindowRead, NativeThreadState, NativeThreadUsageRow,
 };
 
 const STATEMENT_CACHE_CAPACITY: usize = 256;
@@ -35,6 +37,10 @@ type JsSqlParam<'env> =
     Either6<Null, f64, BigInt, String, BufferSlice<'env>, Uint8ArraySlice<'env>>;
 
 fn sqlite_error(env: &Env, error: rusqlite::Error) -> Error {
+    sqlite_error_tagged(env, error, false)
+}
+
+fn sqlite_error_tagged(env: &Env, error: rusqlite::Error, source_db: bool) -> Error {
     // The stores use the low byte of errcode for conflicts and recovery. Never
     // include the SQL, bound values or database path in the JS exception.
     let (code, message) = match error {
@@ -62,7 +68,17 @@ fn sqlite_error(env: &Env, error: rusqlite::Error) -> Error {
     if let Err(err) = object.set("errcode", code.extended_code) {
         return err;
     }
+    if source_db && let Err(err) = object.set("sourceDb", true) {
+        return err;
+    }
     Error::from(object.to_unknown())
+}
+
+fn dual_db_error(env: &Env, error: DualDbError) -> Error {
+    match error {
+        DualDbError::Source(err) => sqlite_error_tagged(env, err, true),
+        DualDbError::Target(err) => sqlite_error_tagged(env, err, false),
+    }
 }
 
 #[napi(object)]
@@ -506,9 +522,15 @@ impl NativeSqliteDatabase {
         env: &Env,
         word: String,
         picks: Vec<SearchSnippetPick>,
+        ascii_simple_lower: Option<bool>,
     ) -> Result<Vec<SearchSnippetRow>> {
-        crate::search::snippets(self.connection()?, &word, &picks)
-            .map_err(|err| sqlite_error(env, err))
+        crate::search::snippets(
+            self.connection()?,
+            &word,
+            &picks,
+            ascii_simple_lower.unwrap_or(true),
+        )
+        .map_err(|err| sqlite_error(env, err))
     }
 
     #[napi]
@@ -523,6 +545,7 @@ impl NativeSqliteDatabase {
         mark_mode: u32,
         mark_from: Option<i64>,
         mark_to: i64,
+        ascii_simple_lower: Option<bool>,
     ) -> Result<()> {
         crate::search::apply(
             self.connection()?,
@@ -533,6 +556,7 @@ impl NativeSqliteDatabase {
             mark_mode,
             mark_from,
             mark_to,
+            ascii_simple_lower.unwrap_or(true),
         )
         .map_err(|err| sqlite_error(env, err))
     }
@@ -544,9 +568,16 @@ impl NativeSqliteDatabase {
         session_id: String,
         upserts: Vec<SearchUpsertInput>,
         updated_at: i64,
+        ascii_simple_lower: Option<bool>,
     ) -> Result<i64> {
-        crate::search::replace(self.connection()?, &session_id, &upserts, updated_at)
-            .map_err(|err| sqlite_error(env, err))
+        crate::search::replace(
+            self.connection()?,
+            &session_id,
+            &upserts,
+            updated_at,
+            ascii_simple_lower.unwrap_or(true),
+        )
+        .map_err(|err| sqlite_error(env, err))
     }
 
     #[napi]
@@ -555,15 +586,96 @@ impl NativeSqliteDatabase {
         env: &Env,
         session_id: String,
         upserts: Vec<SearchUpsertInput>,
+        ascii_simple_lower: Option<bool>,
     ) -> Result<()> {
-        crate::search::add(self.connection()?, &session_id, &upserts)
-            .map_err(|err| sqlite_error(env, err))
+        crate::search::add(
+            self.connection()?,
+            &session_id,
+            &upserts,
+            ascii_simple_lower.unwrap_or(true),
+        )
+        .map_err(|err| sqlite_error(env, err))
     }
 
     #[napi]
     pub fn search_remove(&self, env: &Env, session_ids: Vec<String>) -> Result<i64> {
         crate::search::remove(self.connection()?, &session_ids)
             .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_marks(&self, env: &Env) -> Result<Vec<SearchMarkRow>> {
+        crate::search::marks(self.connection()?).map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_mark(&self, env: &Env, session_id: String) -> Result<Option<i64>> {
+        crate::search::mark(self.connection()?, &session_id).map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_set_mark(&self, env: &Env, session_id: String, updated_at: i64) -> Result<()> {
+        crate::search::set_mark(self.connection()?, &session_id, updated_at)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_clear(&self, env: &Env, session_id: String) -> Result<()> {
+        crate::search::clear(self.connection()?, &session_id).map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_build(&self, env: &Env) -> Result<Option<SearchBuildProgress>> {
+        crate::search::build(self.connection()?).map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_set_build(&self, env: &Env, progress: Option<SearchBuildProgress>) -> Result<()> {
+        crate::search::set_build(self.connection()?, progress.as_ref())
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_pragmas(&self, env: &Env) -> Result<SearchPragmas> {
+        crate::search::pragmas(self.connection()?).map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_index_thread_window(
+        &self,
+        env: &Env,
+        threads_db: &NativeSqliteDatabase,
+        session_id: String,
+        from: i64,
+        to: i64,
+        ascii_simple_lower: Option<bool>,
+    ) -> Result<u32> {
+        crate::search::index_thread_window(
+            self.connection()?,
+            threads_db.connection()?,
+            &session_id,
+            from,
+            to,
+            ascii_simple_lower.unwrap_or(true),
+        )
+        .map_err(|err| dual_db_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_reconcile_plan(
+        &self,
+        env: &Env,
+        threads_db: &NativeSqliteDatabase,
+        excluded_session_ids: Vec<String>,
+        deferred_marks: Vec<SearchDeferredMark>,
+    ) -> Result<SearchReconcilePlan> {
+        crate::search::reconcile_plan(
+            self.connection()?,
+            threads_db.connection()?,
+            &excluded_session_ids,
+            &deferred_marks,
+        )
+        .map_err(|err| dual_db_error(env, err))
     }
 
     #[napi]
@@ -810,22 +922,106 @@ impl NativeSqliteDatabase {
     }
 
     #[napi]
-    pub fn thread_messages_in_raw(
+    pub fn thread_messages_in(
         &self,
         env: &Env,
         session_id: String,
         from: i64,
         to: i64,
-        filter_words: Option<Vec<String>>,
-        ascii_simple_lower: bool,
-    ) -> Result<Vec<NativeRawEntryRow>> {
-        crate::thread_query::thread_messages_in_raw(
+    ) -> Result<Vec<NativeIndexedMessage>> {
+        crate::thread_query::thread_messages_in(self.connection()?, &session_id, from, to)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub fn thread_messages_in_matching(
+        &self,
+        env: &Env,
+        session_id: String,
+        from: i64,
+        to: i64,
+        words: Vec<String>,
+        max_spans: u32,
+        ascii_simple_lower: Option<bool>,
+    ) -> Result<Vec<SearchSessionMatch>> {
+        crate::thread_query::thread_messages_in_matching(
             self.connection()?,
             &session_id,
             from,
             to,
-            filter_words.as_deref(),
-            ascii_simple_lower,
+            &words,
+            max_spans,
+            ascii_simple_lower.unwrap_or(true),
+        )
+        .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_find_in(
+        &self,
+        env: &Env,
+        session_id: String,
+        words: Vec<String>,
+        limit: i32,
+        max_spans: u32,
+        ascii_simple_lower: Option<bool>,
+    ) -> Result<SearchFindInResult> {
+        crate::thread_query::thread_find_in(
+            self.connection()?,
+            &session_id,
+            &words,
+            limit,
+            max_spans,
+            ascii_simple_lower.unwrap_or(true),
+        )
+        .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_marks(&self, env: &Env) -> Result<Vec<NativeThreadMark>> {
+        crate::thread_query::thread_marks(self.connection()?).map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_state(&self, env: &Env, session_id: String) -> Result<Option<NativeThreadState>> {
+        crate::thread_query::thread_state(self.connection()?, &session_id)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_count(&self, env: &Env) -> Result<i64> {
+        crate::thread_query::thread_count(self.connection()?).map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_remove(&self, env: &Env, session_ids: Vec<String>) -> Result<()> {
+        crate::thread_query::thread_remove(self.connection()?, &session_ids)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_set_outline_titles(
+        &self,
+        env: &Env,
+        session_id: String,
+        titles: Vec<NativeOutlineTitleInput>,
+    ) -> Result<bool> {
+        crate::thread_query::thread_set_outline_titles(self.connection()?, &session_id, &titles)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_next_session_ids(
+        &self,
+        env: &Env,
+        after_session_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<String>> {
+        crate::thread_query::thread_next_session_ids(
+            self.connection()?,
+            after_session_id.as_deref(),
+            limit,
         )
         .map_err(|err| sqlite_error(env, err))
     }

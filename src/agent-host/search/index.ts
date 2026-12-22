@@ -4,28 +4,25 @@
 
 import { mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
-import { foldBulk, MAX_MATCH_SPANS } from '@shared/search-fold'
+import { MAX_MATCH_SPANS } from '@shared/search-fold'
 import {
   openNativeSqlite,
   type NativeSqliteDatabaseHandle,
   type SqliteDatabase,
   type SqliteRow,
-  type SqliteStatement,
 } from '../native-sqlite'
-import { transaction } from '../sqlite'
 import type { IndexedMessage } from './messages'
-import { snippetOf } from './snippet'
+import { ASCII_SIMPLE_LOWER } from './native-search'
 
-/** 索引库表与存储格式版本；升级格式时使用独立文件名，便于安全重建并释放旧版膨胀库空间。 */
+/** Index schema and storage format version; upgrades use a new file name for safe rebuilds. */
 export const INDEX_FORMAT = 4
 export const INDEX_FILE = `search-${INDEX_FORMAT}.db`
 
-const ASCII_SIMPLE_LOWER = 'I'.toLocaleLowerCase() === 'i'
-// 限制单连接页缓存上限为 16 MB，并将临时表落盘，防止检索操作推高工作线程内存。
+// Cap per-connection page cache at 16 MB and spill temporary tables to disk.
 const SEARCH_DB_CACHE_PRAGMAS = 'PRAGMA cache_size = -16000; PRAGMA temp_store = FILE;'
-// SQLite PRAGMA auto_vacuum 的枚举值：2 表示 INCREMENTAL。
+// SQLite PRAGMA auto_vacuum value for INCREMENTAL.
 const AUTO_VACUUM_INCREMENTAL = 2
-// 单次增量回收最多搬运的空闲页数，与 threads/db.ts 惯例一致，避免阻塞 writer worker。
+// Maximum freed pages moved per incremental vacuum slice to avoid blocking the writer worker.
 const INCREMENTAL_VACUUM_PAGES = 200
 
 const SQLITE_CORRUPT = 11
@@ -46,9 +43,7 @@ export interface NativeSearchSnippetRow {
   pos: number
   entryId: string
   role: string
-  snippet: string | null
-  rawText: string | null
-  rawFolded: string | null
+  snippet: string
 }
 
 export interface NativeSearchFindInResult {
@@ -61,6 +56,30 @@ export interface NativeSearchFindInResult {
   capped: boolean
 }
 
+export interface NativeSearchMarkRow {
+  sessionId: string
+  updatedAt: number
+}
+
+export interface NativeSearchPragmas {
+  autoVacuum: number
+  cacheSize: number
+  tempStore: number
+  pageCount: number
+  freelistCount: number
+}
+
+export interface NativeSearchDeferredMark {
+  sessionId: string
+  baseMark: number | null
+}
+
+export interface NativeSearchReconcilePlan {
+  staleSessionIds: string[]
+  removedSessions: string[]
+  deletedRows: number
+}
+
 export interface NativeSearchSqliteHandle extends NativeSqliteDatabaseHandle {
   searchFind(words: readonly string[], hasFts: boolean): Candidate[]
   searchFindIn(
@@ -69,7 +88,11 @@ export interface NativeSearchSqliteHandle extends NativeSqliteDatabaseHandle {
     limit: number,
     maxSpans: number,
   ): NativeSearchFindInResult
-  searchSnippets(word: string, picks: readonly SnippetPick[]): NativeSearchSnippetRow[]
+  searchSnippets(
+    word: string,
+    picks: readonly SnippetPick[],
+    asciiSimpleLower?: boolean,
+  ): NativeSearchSnippetRow[]
   searchApply(
     sessionId: string,
     upserts: readonly NativeSearchUpsertInput[],
@@ -78,14 +101,39 @@ export interface NativeSearchSqliteHandle extends NativeSqliteDatabaseHandle {
     markMode: number,
     markFrom: number | null,
     markTo: number,
+    asciiSimpleLower?: boolean,
   ): void
   searchReplace(
     sessionId: string,
     upserts: readonly NativeSearchUpsertInput[],
     updatedAt: number,
+    asciiSimpleLower?: boolean,
   ): number
-  searchAdd(sessionId: string, upserts: readonly NativeSearchUpsertInput[]): void
+  searchAdd(
+    sessionId: string,
+    upserts: readonly NativeSearchUpsertInput[],
+    asciiSimpleLower?: boolean,
+  ): void
   searchRemove(sessionIds: readonly string[]): number
+  searchMarks(): NativeSearchMarkRow[]
+  searchMark(sessionId: string): number | null
+  searchSetMark(sessionId: string, updatedAt: number): void
+  searchClear(sessionId: string): void
+  searchBuild(): BuildProgress | null
+  searchSetBuild(progress: BuildProgress | null): void
+  searchPragmas(): NativeSearchPragmas
+  searchIndexThreadWindow(
+    threadsDb: NativeSqliteDatabaseHandle,
+    sessionId: string,
+    from: number,
+    to: number,
+    asciiSimpleLower?: boolean,
+  ): number
+  searchReconcilePlan(
+    threadsDb: NativeSqliteDatabaseHandle,
+    excludedSessionIds: readonly string[],
+    deferredMarks: readonly NativeSearchDeferredMark[],
+  ): NativeSearchReconcilePlan
 }
 
 const REQUIRED_SEARCH_METHODS = [
@@ -96,6 +144,15 @@ const REQUIRED_SEARCH_METHODS = [
   'searchReplace',
   'searchAdd',
   'searchRemove',
+  'searchMarks',
+  'searchMark',
+  'searchSetMark',
+  'searchClear',
+  'searchBuild',
+  'searchSetBuild',
+  'searchPragmas',
+  'searchIndexThreadWindow',
+  'searchReconcilePlan',
 ] as const
 
 export function assertNativeSearchHandle(
@@ -112,32 +169,11 @@ export function assertNativeSearchHandle(
   }
 }
 
-function isFastFoldable(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i)
-    if (code < 0x80 || (code >= 0x4e00 && code <= 0x9fff)) continue
-    return false
-  }
-  return true
-}
-
 function toNativeUpserts(messages: readonly IndexedMessage[]): NativeSearchUpsertInput[] {
   const out: NativeSearchUpsertInput[] = new Array(messages.length)
   for (let i = 0; i < messages.length; i++) {
     const { pos, entryId, role, text, global } = messages[i]!
-    const isGlobal = global !== false
-    if (ASCII_SIMPLE_LOWER && isFastFoldable(text)) {
-      out[i] = { pos, entryId, role, isGlobal, text }
-    } else {
-      out[i] = {
-        pos,
-        entryId,
-        role,
-        isGlobal,
-        text: isGlobal ? text : '',
-        folded: foldBulk(text),
-      }
-    }
+    out[i] = { pos, entryId, role, isGlobal: global !== false, text }
   }
   return out
 }
@@ -225,6 +261,7 @@ function resultCode(error: unknown): number | null {
 
 /** Whether the file is damaged, or not an index of this format: it is built again. */
 export function isIndexDamaged(error: unknown): boolean {
+  if ((error as { sourceDb?: unknown } | null)?.sourceDb === true) return false
   const code = resultCode(error)
   return code === SQLITE_CORRUPT || code === SQLITE_NOTADB || error instanceof WrongIndexError
 }
@@ -246,8 +283,6 @@ function runsTrigram(db: SqliteDatabase): boolean {
 }
 
 export class SearchIndex {
-  private readonly statements = new Map<string, SqliteStatement>()
-
   private constructor(
     private readonly db: SqliteDatabase,
     private readonly raw: NativeSearchSqliteHandle,
@@ -343,7 +378,7 @@ export class SearchIndex {
         }
         return new SearchIndex(db, raw, fts, false)
       }
-      // auto_vacuum 仅在首次建表与写入页头之前设置才生效。
+      // auto_vacuum takes effect only before the first table and page header are written.
       db.exec('PRAGMA auto_vacuum = INCREMENTAL')
       const autoVacuum = Number(db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum ?? 0)
       if (autoVacuum !== AUTO_VACUUM_INCREMENTAL) {
@@ -373,18 +408,7 @@ export class SearchIndex {
   }
 
   close(): void {
-    this.statements.clear()
     this.db.close()
-  }
-
-  private sql(text: string): SqliteStatement {
-    let statement = this.statements.get(text)
-    if (!statement) this.statements.set(text, (statement = this.db.prepare(text)))
-    return statement
-  }
-
-  private transaction<T>(run: () => T): T {
-    return transaction(this.db, run)
   }
 
   // Writing.
@@ -414,31 +438,61 @@ export class SearchIndex {
       markMode,
       mark?.from ?? null,
       mark?.to ?? 0,
+      ASCII_SIMPLE_LOWER,
     )
   }
 
   /** Replaces everything a session has with these messages, as after its thread was rewritten. */
   replace(sessionId: string, messages: readonly IndexedMessage[], updatedAt: number): void {
-    const deleted = this.raw.searchReplace(sessionId, toNativeUpserts(messages), updatedAt)
+    const deleted = this.raw.searchReplace(
+      sessionId,
+      toNativeUpserts(messages),
+      updatedAt,
+      ASCII_SIMPLE_LOWER,
+    )
     if (deleted > 0) this.reclaim()
   }
 
   /** Drops a session's messages before they are read in again; its mark stays until then. */
   clear(sessionId: string): void {
-    this.sql('DELETE FROM message WHERE session_id = ?').run(sessionId)
+    this.raw.searchClear(sessionId)
   }
 
   /** Puts messages read from the thread database, idempotently. */
   add(sessionId: string, messages: readonly IndexedMessage[]): void {
     if (messages.length === 0) return
-    this.raw.searchAdd(sessionId, toNativeUpserts(messages))
+    this.raw.searchAdd(sessionId, toNativeUpserts(messages), ASCII_SIMPLE_LOWER)
+  }
+
+  /**
+   * Batch-indexes one position window `[from, to)` directly from the open `threads.db` handle
+   * into the search index inside Rust without materializing intermediate JS rows.
+   */
+  indexThreadWindow(
+    threadsHandle: NativeSqliteDatabaseHandle,
+    sessionId: string,
+    from: number,
+    to: number,
+  ): number {
+    return this.raw.searchIndexThreadWindow(threadsHandle, sessionId, from, to, ASCII_SIMPLE_LOWER)
+  }
+
+  /**
+   * Compares thread and search marks in Rust, drops gone/excluded sessions in one transaction,
+   * and returns stale session IDs ordered newest-first.
+   */
+  reconcilePlan(
+    threadsHandle: NativeSqliteDatabaseHandle,
+    excludedSessionIds: readonly string[],
+    deferredMarks: readonly NativeSearchDeferredMark[],
+  ): NativeSearchReconcilePlan {
+    const plan = this.raw.searchReconcilePlan(threadsHandle, excludedSessionIds, deferredMarks)
+    if (plan.deletedRows > 0) this.reclaim()
+    return plan
   }
 
   setMark(sessionId: string, updatedAt: number): void {
-    this.sql(
-      `INSERT INTO source (session_id, updated_at) VALUES (?, ?)
-       ON CONFLICT (session_id) DO UPDATE SET updated_at = excluded.updated_at`,
-    ).run(sessionId, updatedAt)
+    this.raw.searchSetMark(sessionId, updatedAt)
   }
 
   remove(sessionIds: readonly string[]): void {
@@ -447,7 +501,7 @@ export class SearchIndex {
     if (deleted > 0) this.reclaim()
   }
 
-  /** 增量回收最多 `pages` 个空闲页，避免删除或重建会话索引后长期占据磁盘空间且不阻塞 writer worker。 */
+  /** Incrementally reclaims up to `pages` free pages without blocking the writer worker. */
   reclaim(pages = INCREMENTAL_VACUUM_PAGES): void {
     if (this.readOnly) return
     const count = Math.max(1, Math.trunc(pages))
@@ -466,61 +520,30 @@ export class SearchIndex {
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE)')
   }
 
-  /** 读取当前 SQLite 连接的空间与缓存参数（auto_vacuum/cache_size/temp_store 及页统计）。 */
-  pragmas(): {
-    autoVacuum: number
-    cacheSize: number
-    tempStore: number
-    pageCount: number
-    freelistCount: number
-  } {
-    return {
-      autoVacuum: Number(this.sql('PRAGMA auto_vacuum').get()?.auto_vacuum ?? 0),
-      cacheSize: Number(this.sql('PRAGMA cache_size').get()?.cache_size ?? 0),
-      tempStore: Number(this.sql('PRAGMA temp_store').get()?.temp_store ?? 0),
-      pageCount: Number(this.sql('PRAGMA page_count').get()?.page_count ?? 0),
-      freelistCount: Number(this.sql('PRAGMA freelist_count').get()?.freelist_count ?? 0),
-    }
+  /** Reads SQLite storage and cache pragmas (auto_vacuum, cache_size, temp_store, page stats). */
+  pragmas(): NativeSearchPragmas {
+    return this.raw.searchPragmas()
   }
 
   /** When each indexed session's thread last changed, as the index saw it. */
   marks(): Map<string, number> {
-    const rows = this.sql('SELECT session_id, updated_at FROM source').all()
-    return new Map(rows.map((row) => [String(row.session_id), Number(row.updated_at)]))
+    return new Map(this.raw.searchMarks().map((row) => [row.sessionId, row.updatedAt]))
   }
 
   mark(sessionId: string): number | null {
-    const row = this.sql('SELECT updated_at FROM source WHERE session_id = ?').get(sessionId)
-    return row ? Number(row.updated_at) : null
+    return this.raw.searchMark(sessionId)
   }
 
   /** Records how far a build is, or that none is under way. */
   setBuild(progress: BuildProgress | null): void {
-    this.transaction(() => {
-      if (progress === null) {
-        this.sql("DELETE FROM meta WHERE key IN ('build_done', 'build_total')").run()
-        return
-      }
-      const put = this.sql(
-        `INSERT INTO meta (key, value) VALUES (?, ?)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-      )
-      put.run('build_done', String(progress.done))
-      put.run('build_total', String(progress.total))
-    })
+    this.raw.searchSetBuild(progress)
   }
 
   // Reading.
 
   /** The build under way, or null when the index is complete. */
   build(): BuildProgress | null {
-    const rows = this.sql(
-      "SELECT key, value FROM meta WHERE key IN ('build_done', 'build_total')",
-    ).all()
-    const meta = new Map(rows.map((row) => [String(row.key), Number(row.value)]))
-    const done = meta.get('build_done')
-    const total = meta.get('build_total')
-    return done === undefined || total === undefined ? null : { done, total }
+    return this.raw.searchBuild()
   }
 
   /**
@@ -560,13 +583,13 @@ export class SearchIndex {
   snippets(words: readonly string[], picks: readonly SnippetPick[]): Snippet[] {
     if (words.length === 0 || picks.length === 0) return []
     const word = words[0]!
-    const rows = this.raw.searchSnippets(word, picks)
+    const rows = this.raw.searchSnippets(word, picks, ASCII_SIMPLE_LOWER)
     return rows.map((row) => ({
       sessionId: row.sessionId,
       pos: row.pos,
       entryId: row.entryId,
       role: row.role === 'user' ? 'user' : 'agent',
-      snippet: row.snippet ?? snippetOf(row.rawText ?? '', row.rawFolded ?? '', word),
+      snippet: row.snippet,
     }))
   }
 }

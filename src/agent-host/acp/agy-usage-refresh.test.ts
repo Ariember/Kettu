@@ -518,7 +518,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
       env: new EnvironmentService({
         platform,
         nodeRuntime,
-        baseEnv: { HOME: root, PATH: process.env.PATH ?? '' },
+        baseEnv: { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? '' },
         resolve: async ({ baseEnv }) => ({
           env: baseEnv,
           source: 'inherited',
@@ -1551,7 +1551,7 @@ describe('Antigravity transient EOF hidden-probe and refreshAccount protection (
       env: new EnvironmentService({
         platform,
         nodeRuntime,
-        baseEnv: { HOME: root, PATH: process.env.PATH ?? '' },
+        baseEnv: { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? '' },
         resolve: async ({ baseEnv }) => ({
           env: baseEnv,
           source: 'inherited',
@@ -1927,7 +1927,7 @@ describe('Antigravity model catalog refresh on upgrade, manual refresh, and degr
       env: new EnvironmentService({
         platform,
         nodeRuntime,
-        baseEnv: { HOME: root, PATH: process.env.PATH ?? '' },
+        baseEnv: { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? '' },
         resolve: async ({ baseEnv }) => ({
           env: baseEnv,
           source: 'inherited',

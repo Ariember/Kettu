@@ -34,7 +34,7 @@ struct InPlaceBackup {
 
 /// Low-level operations on an open file used during hardlink in-place overwrites.
 /// Production uses [`RealInPlaceFile`]; tests wrap it to inject short writes and I/O faults.
-pub(super) trait InPlaceFileOps {
+pub(crate) trait InPlaceFileOps {
     fn file_len(&mut self) -> io::Result<u64>;
     fn read_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>>;
     fn write_once(&mut self, offset: u64, data: &[u8]) -> io::Result<usize>;
@@ -98,11 +98,13 @@ impl ReplaceOps for RealReplaceOps {
 /// Returns true when the file has multiple hard links OR when its link count could not be
 /// determined (e.g. a Windows volume where `GetFileInformationByHandle` failed). Never assume
 /// a single link and replace via rename, which would break hard-linked sibling paths.
-pub(super) fn should_write_in_place(nlink: Option<u64>) -> bool {
+pub(crate) fn should_write_in_place(nlink: Option<u64>) -> bool {
     nlink != Some(1)
 }
 
-fn unique_hex_token(byte_len: usize) -> String {
+pub(crate) fn unique_hex_token(byte_len: usize) -> String {
+    use std::hash::{BuildHasher, RandomState};
+
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -114,6 +116,7 @@ fn unique_hex_token(byte_len: usize) -> String {
     hasher.update(pid.to_le_bytes());
     hasher.update(nanos.to_le_bytes());
     hasher.update(seq.to_le_bytes());
+    hasher.update(RandomState::new().hash_one(seq).to_le_bytes());
     let digest = hasher.finalize();
     let mut out = String::with_capacity(byte_len * 2);
     for byte in &digest[..byte_len.min(digest.len())] {
@@ -123,7 +126,43 @@ fn unique_hex_token(byte_len: usize) -> String {
     out
 }
 
-fn open_exclusive_file(path: &Path, mode: u32) -> io::Result<File> {
+/// Explicitly closes a file descriptor/handle so delayed writeback errors (e.g. NFS/FUSE
+/// `ENOSPC` or `EIO` returned on `close`) are surfaced before atomic rename.
+pub(crate) fn close_file(file: File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::IntoRawFd;
+        let fd = file.into_raw_fd();
+        // SAFETY: `fd` is uniquely owned here and `file` has relinquished ownership.
+        let rc = unsafe { libc::close(fd) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            // Never retry close; the fd may already have been recycled.
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        let handle = file.into_raw_handle();
+        // SAFETY: `handle` is uniquely owned here and `file` has relinquished ownership.
+        let rc = unsafe { CloseHandle(handle) };
+        if rc != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        drop(file);
+        Ok(())
+    }
+}
+
+pub(crate) fn open_exclusive_file(path: &Path, mode: u32) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -237,7 +276,7 @@ fn rollback_in_place(ops: &mut dyn InPlaceFileOps, backup: &InPlaceBackup) {
     let _ = ops.sync_all();
 }
 
-pub(super) fn write_in_place_with(
+pub(crate) fn write_in_place_with(
     ops: &mut dyn InPlaceFileOps,
     bytes: &[u8],
     max_backup_bytes: u64,
@@ -284,7 +323,7 @@ pub(super) fn write_in_place_with(
     }
 }
 
-pub(super) fn write_in_place(
+pub(crate) fn write_in_place(
     real: &Path,
     bytes: &[u8],
     max_backup_bytes: u64,
@@ -402,7 +441,7 @@ pub(super) fn replace_atomic_with(
     Ok((sha256_hex(bytes), bytes.len() as u64))
 }
 
-fn replace_atomic(
+pub(crate) fn replace_atomic(
     real: &str,
     bytes: &[u8],
     mode: u32,
@@ -1127,6 +1166,21 @@ mod tests {
         assert_eq!(err.os_code(), Some("EPERM"));
         assert_eq!(fs::read_to_string(&target).unwrap(), "kept");
         assert_eq!(dir.entry_names(), vec!["locked.txt"]);
+    }
+
+    #[test]
+    fn positional_short_writes_continue_at_the_actual_offset() {
+        let dir = TestDir::new("short-write");
+        let path = dir.join("file.txt");
+        fs::write(&path, "head").unwrap();
+        let file = open_rw(&path);
+        let mut ops = FaultInPlace::new(&file);
+        ops.chunk_limit = Some(3);
+        write_all_ops(&mut ops, b"", 10).unwrap();
+        assert!(ops.events.is_empty());
+        write_all_ops(&mut ops, b"abcdefgh", 4).unwrap();
+        assert_eq!(ops.events, ["write:3@4", "write:3@7", "write:2@10"]);
+        assert_eq!(fs::read(path).unwrap(), b"headabcdefgh");
     }
 
     #[test]

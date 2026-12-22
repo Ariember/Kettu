@@ -1,8 +1,7 @@
 //! Single-file artifact export over `artifacts.export`, background base64 decoding,
-//! strict destination validation, and no-overwrite disk writes (`File::create_new`).
+//! strict destination validation, and atomic no-overwrite disk writes.
 use std::{
-    fs::File,
-    io::{self, Write},
+    io,
     path::{Component, Path, PathBuf},
 };
 
@@ -323,15 +322,13 @@ pub(crate) fn decode_and_save_export(
     if bytes.len() != ready.size || (ready.format.requires_non_empty() && bytes.is_empty()) {
         return Err(ExportSaveError::DecodeFailed);
     }
-    let mut file = File::create_new(&dest).map_err(|err| {
+    crate::export::save_bytes(&dest, &bytes).map_err(|err| {
         if err.kind() == io::ErrorKind::AlreadyExists {
             ExportSaveError::AlreadyExists
         } else {
             ExportSaveError::Io
         }
     })?;
-    file.write_all(&bytes).map_err(|_| ExportSaveError::Io)?;
-    file.flush().map_err(|_| ExportSaveError::Io)?;
     Ok(dest)
 }
 

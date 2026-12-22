@@ -55,13 +55,13 @@ fn is_lightweight_agent_config_dir(name: &str) -> bool {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AgentDirCopyLimitsInput {
+pub(crate) struct AgentDirCopyLimitsInput {
     #[serde(default)]
-    max_bytes: Option<u64>,
+    pub(crate) max_bytes: Option<u64>,
     #[serde(default)]
-    max_files: Option<usize>,
+    pub(crate) max_files: Option<usize>,
     #[serde(default)]
-    max_depth: Option<usize>,
+    pub(crate) max_depth: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -73,45 +73,45 @@ struct ResolvedAgentDirCopyLimits {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SharePlainEntriesInput {
-    source_dir: String,
-    target_dir: String,
+pub(crate) struct SharePlainEntriesInput {
+    pub(crate) source_dir: String,
+    pub(crate) target_dir: String,
     #[serde(default)]
-    repository_roots: Vec<String>,
-    platform: String,
+    pub(crate) repository_roots: Vec<String>,
+    pub(crate) platform: String,
     #[serde(default)]
-    share_mode: Option<String>,
+    pub(crate) share_mode: Option<String>,
     #[serde(default)]
-    agent_dir_copy_limits: Option<AgentDirCopyLimitsInput>,
+    pub(crate) agent_dir_copy_limits: Option<AgentDirCopyLimitsInput>,
 }
 
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SharePlainEntriesOutput {
-    linked: Vec<String>,
-    copied: Vec<String>,
-    failed: Vec<String>,
-    warnings: Vec<String>,
+pub(crate) struct SharePlainEntriesOutput {
+    pub(crate) linked: Vec<String>,
+    pub(crate) copied: Vec<String>,
+    pub(crate) failed: Vec<String>,
+    pub(crate) warnings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SharedRootInput {
-    source_dir: String,
-    target_dir: String,
+pub(crate) struct SharedRootInput {
+    pub(crate) source_dir: String,
+    pub(crate) target_dir: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CountExtraFilesInput {
-    container_root: String,
+pub(crate) struct CountExtraFilesInput {
+    pub(crate) container_root: String,
     #[serde(default)]
-    repository_paths: Vec<String>,
-    platform: String,
+    pub(crate) repository_paths: Vec<String>,
+    pub(crate) platform: String,
     #[serde(default)]
-    shared_root: Option<SharedRootInput>,
+    pub(crate) shared_root: Option<SharedRootInput>,
     #[serde(default)]
-    share_mode: Option<String>,
+    pub(crate) share_mode: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,19 +122,19 @@ struct CountExtraFilesOutput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RemoveContainerSafelyInput {
-    container_root: String,
-    platform: String,
+pub(crate) struct RemoveContainerSafelyInput {
+    pub(crate) container_root: String,
+    pub(crate) platform: String,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct RemoveContainerSafelyOutput {
-    ok: bool,
+pub(crate) struct RemoveContainerSafelyOutput {
+    pub(crate) ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_code: Option<String>,
+    pub(crate) error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_message: Option<String>,
+    pub(crate) error_message: Option<String>,
 }
 
 pub fn run(method: &str, input: Value) -> Result<Value, String> {
@@ -177,7 +177,7 @@ fn parse_share_mode(raw: Option<&str>, is_windows: bool) -> Result<bool, String>
     }
 }
 
-fn share_plain_entries(
+pub(crate) fn share_plain_entries(
     req: &SharePlainEntriesInput,
     is_windows: bool,
 ) -> Result<SharePlainEntriesOutput, String> {
@@ -953,7 +953,7 @@ fn is_unmodified_windows_shared_copy(
     same_file_content(Path::new(file_path), Path::new(&source_file))
 }
 
-fn count_container_extra_files(
+pub(crate) fn count_container_extra_files(
     req: &CountExtraFilesInput,
     is_windows: bool,
 ) -> Result<usize, String> {
@@ -1048,7 +1048,9 @@ fn remove_container(target: &Path) -> io::Result<()> {
     }
 }
 
-fn remove_container_safely(req: &RemoveContainerSafelyInput) -> RemoveContainerSafelyOutput {
+pub(crate) fn remove_container_safely(
+    req: &RemoveContainerSafelyInput,
+) -> RemoveContainerSafelyOutput {
     match remove_container(Path::new(&req.container_root)) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => {
             let code = match err.kind() {

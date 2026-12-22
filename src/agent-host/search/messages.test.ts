@@ -1,12 +1,21 @@
 import { describe, expect, it } from 'vitest'
-import type { ToolContent, ToolEntry } from '@shared/thread'
-import { indexedMessage, isGlobalToolCard, MAX_ORDINARY_TOOL_CHARS, messageText } from './messages'
+import type { ThreadEntry, ToolContent, ToolEntry } from '@shared/thread'
+import {
+  indexedMessage,
+  isDeferredEntry,
+  isGlobalToolCard,
+  MAX_ORDINARY_TOOL_CHARS,
+  messageChanges,
+  messageText,
+} from './messages'
 import {
   extractMessageDiffLines,
   extractStructuredMessageDiffLines,
   resolveNativeMessageDiffKernel,
   type NativeMessageDiffKernel,
 } from './native-diff'
+import { resolveNativeSearchKernel, type NativeSearchKernel } from './native-search'
+import { snippetOf } from './snippet'
 
 function makeTool(content: ToolContent[], overrides: Partial<ToolEntry> = {}): ToolEntry {
   return {
@@ -160,6 +169,77 @@ describe('search message diff extraction', () => {
   it('fails loudly when the native kernel binding is missing instead of falling back in TS', () => {
     expect(() => resolveNativeMessageDiffKernel({} as NativeMessageDiffKernel)).toThrow(
       /message diff extraction/i,
+    )
+    expect(() => resolveNativeSearchKernel({} as Partial<NativeSearchKernel>)).toThrow(
+      /extractSearchMessageText/i,
+    )
+  })
+
+  it('extracts workflow gateway/shell cards, deferred states, messageChanges, and Unicode snippets via Rust', () => {
+    const gatewayWorkflow = makeTool([], {
+      title: 'mcp__kettu__call_kettu_tool',
+      status: 'in_progress',
+      rawInput: JSON.stringify({
+        server: 'kettu',
+        tool: 'suggest_workflow',
+        arguments: { title: 'Release Pipeline' },
+      }),
+    })
+    expect(isGlobalToolCard(gatewayWorkflow)).toBe(true)
+    expect(isDeferredEntry(gatewayWorkflow)).toBe(false)
+    expect(messageText(gatewayWorkflow)).toContain('Release Pipeline')
+
+    const shellHelp = makeTool([], {
+      title: '$ mcp__kettu__suggest_workflow --help',
+      status: 'in_progress',
+    })
+    expect(isGlobalToolCard(shellHelp)).toBe(false)
+    expect(isDeferredEntry(shellHelp)).toBe(true)
+
+    const userWithBotContext: ThreadEntry = {
+      kind: 'user',
+      id: 'u-bot',
+      content: [
+        {
+          type: 'text',
+          text: '<kettu-bot-context>preamble</kettu-bot-context>\n\nReal user prompt',
+        },
+      ],
+    }
+    const streamingAgent: ThreadEntry = {
+      kind: 'agent',
+      id: 'a-stream',
+      markdown: 'partial',
+      attachments: [],
+      streaming: true,
+    }
+    const notice: ThreadEntry = {
+      kind: 'notice',
+      id: 'n-1',
+      severity: 'info',
+      title: 'Ignored notice',
+    }
+    const changes = messageChanges([
+      { pos: 0, entry: userWithBotContext },
+      { pos: 1, entry: streamingAgent },
+      { pos: 2, entry: notice },
+    ])
+    expect(changes).toEqual({
+      upserts: [{ pos: 0, entryId: 'u-bot', role: 'user', text: 'Real user prompt' }],
+      removed: [2],
+      deferred: [1],
+    })
+
+    const kernel = resolveNativeSearchKernel()
+    expect(kernel.foldSearchText('Fix CAFÉ ΣΟΦΟΣ ≠', true)).toBe('fix cafe σοφοσ =')
+    expect(kernel.foldSearchText('I İ Ì', false)).toBe('ı ı ı')
+    expect(kernel.matchSearchSpansUtf16('🦊foobar 🦊foo', ['foo', 'foobar'], 10)).toEqual([
+      { start: 2, end: 8 },
+      { start: 11, end: 14 },
+    ])
+    const accented = `${'intro '.repeat(12)}Cafe\u0301 target item`
+    expect(snippetOf(accented, kernel.foldSearchText(accented, true), 'cafe')).toContain(
+      'Cafe\u0301 target',
     )
   })
 })

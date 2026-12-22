@@ -1,85 +1,71 @@
-//! WSL output decoding and distribution discovery parsing for Kettu's native host kernel.
-//!
-//! Decodes raw `wsl.exe` buffers (UTF-16LE with or without BOM and UTF-8) and parses
-//! localized `wsl.exe --list --verbose` and `--list --running --quiet` outputs while
-//! filtering internal container runtime distributions. Subprocess execution for WSL
-//! discovery reuses `exec::create_exec_cancel`.
+//! WSL output decoding, distribution discovery parsing, and managed WSL
+//! subprocess lifecycle (one-shot script execution, stdin file transfer,
+//! loopback bridge forwarding, and keepalive supervision with circuit breaking)
+//! for Kettu's native host kernel.
+
+mod common;
+mod forward;
+mod keepalive;
+mod run;
 
 use std::collections::HashSet;
 
-use crate::js_text::utf16_len;
-use napi::bindgen_prelude::Uint8Array;
+use napi::bindgen_prelude::{Error, Result, Uint8Array};
 use napi_derive::napi;
 
-const MAX_WSL_DISTRO_UTF16: usize = 255;
+pub use forward::{NativeWslForward, WslForwardExitStatus, WslForwardRequest, spawn_wsl_forward};
+pub use keepalive::{
+    NativeWslKeepalive, WslKeepaliveConfig, WslKeepaliveExit, WslKeepaliveSpawn,
+    create_wsl_keepalive,
+};
+pub use run::{
+    NativeWslRunCancel, WslPipeFileRequest, WslRunResult, WslRunScriptRequest,
+    create_wsl_run_cancel,
+};
 
-const INTERNAL_DISTROS: &[&str] = &[
-    "docker-desktop",
-    "docker-desktop-data",
-    "rancher-desktop",
-    "rancher-desktop-data",
-];
-
-fn normalize_wsl_text(raw: &str) -> String {
-    let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-    let mut out = String::with_capacity(stripped.len());
-    let mut chars = stripped.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\0' => {}
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    let _ = chars.next();
-                }
-                out.push('\n');
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn decode_wsl_output_bytes(data: &[u8]) -> String {
-    if data.is_empty() {
-        return String::new();
-    }
-    let has_utf16_le_bom = data.len() >= 2 && data[0] == 0xff && data[1] == 0xfe;
-    let has_nul = data.contains(&0);
-    if has_utf16_le_bom || has_nul {
-        let mut units = Vec::with_capacity(data.len() / 2);
-        for pair in data.as_chunks::<2>().0 {
-            units.push(u16::from_le_bytes(*pair));
-        }
-        let decoded = String::from_utf16_lossy(&units);
-        normalize_wsl_text(&decoded)
-    } else {
-        let decoded = String::from_utf8_lossy(data);
-        normalize_wsl_text(&decoded)
-    }
-}
+use common::{
+    build_wsl_exec_args_inner, classify_wsl_discovery_output_inner, classify_wsl_problem_inner,
+    decode_wsl_output_bytes, is_internal_wsl_distro_inner, is_wsl_unsupported_install_output_inner,
+    parse_wsl_distro_name, parse_wsl_systemd_flag_inner,
+};
 
 #[napi]
 pub fn decode_wsl_output(data: Uint8Array) -> String {
     decode_wsl_output_bytes(data.as_ref())
 }
 
-fn is_internal_wsl_distro(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    INTERNAL_DISTROS.contains(&lower.as_str())
+#[napi]
+pub fn is_internal_wsl_distro(name: String) -> bool {
+    is_internal_wsl_distro_inner(&name)
 }
 
-fn parse_wsl_distro_name(raw: &str) -> Option<String> {
-    let name = raw.trim();
-    if name.is_empty() || utf16_len(name) > MAX_WSL_DISTRO_UTF16 || name.starts_with('-') {
-        return None;
-    }
-    if name
-        .chars()
-        .any(|ch| matches!(ch as u32, 0x00..=0x1f | 0x7f))
-    {
-        return None;
-    }
-    Some(name.to_string())
+#[napi]
+pub fn classify_wsl_problem(output: String) -> Option<String> {
+    classify_wsl_problem_inner(&output).map(str::to_string)
+}
+
+#[napi]
+pub fn is_wsl_unsupported_install_output(output: String) -> bool {
+    is_wsl_unsupported_install_output_inner(&output)
+}
+
+#[napi]
+pub fn classify_wsl_discovery_output(output: String) -> Option<String> {
+    classify_wsl_discovery_output_inner(&output).map(str::to_string)
+}
+
+#[napi]
+pub fn parse_wsl_systemd_flag(stdout: String) -> Option<bool> {
+    parse_wsl_systemd_flag_inner(&stdout)
+}
+
+#[napi]
+pub fn build_wsl_exec_args(
+    program_args: Vec<String>,
+    distro: String,
+    command: Vec<String>,
+) -> Result<Vec<String>> {
+    build_wsl_exec_args_inner(&program_args, &distro, &command).map_err(Error::from_reason)
 }
 
 fn classify_wsl_state(
@@ -238,7 +224,7 @@ fn parse_wsl_verbose_output_inner(
         let Some(name) = parse_wsl_distro_name(raw_name) else {
             continue;
         };
-        if is_internal_wsl_distro(&name) {
+        if is_internal_wsl_distro_inner(&name) {
             continue;
         }
         let key = name.to_lowercase();

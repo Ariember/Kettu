@@ -2,12 +2,12 @@
 // media files it reads. Each goes a frame at a time, so the channel's JSON slips in between, and
 // waits while the transport holds more than a little, so a device that stops reading stops it.
 
-import type { FileHandle } from 'node:fs/promises'
 import { words } from '@shared/hosts-text'
 import type { PortError } from '@shared/port-rpc'
 import { BYTES_PER_FRAME, type Channel } from '@shared/remote/channel'
 import type { StreamCancel, StreamEnd } from '@shared/remote/streams'
 import type { Transport } from '@shared/remote/transport'
+import { NativeTransferError, type NativeTransferReaderHandle } from './native-transfer'
 
 /** What the transport may hold before a stream waits for it to drain. */
 export const HIGH_WATER = 256 * 1024
@@ -16,6 +16,8 @@ export interface DownloadSource {
   readonly size: number
   /** `length` bytes from `offset`; fewer only when a file ends early. */
   read(offset: number, length: number): Promise<Uint8Array>
+  /** Optional immediate abort hook invoked when the receiver cancels the download. */
+  abort?(): void
   close(): Promise<void>
 }
 
@@ -54,26 +56,13 @@ export function bytesSource(data: Uint8Array): DownloadSource {
   }
 }
 
-/** `length` bytes of an open file from `start`, read as they go; the file closes with it. */
-export function fileSource(handle: FileHandle, start: number, length: number): DownloadSource {
+/** Authorized byte range of an open native file reader, read chunk-by-chunk off the event loop. */
+export function nativeFileSource(reader: NativeTransferReaderHandle): DownloadSource {
   return {
-    size: length,
-    read: async (offset, count) => {
-      const buffer = Buffer.allocUnsafe(count)
-      let filled = 0
-      while (filled < count) {
-        const { bytesRead } = await handle.read(
-          buffer,
-          filled,
-          count - filled,
-          start + offset + filled,
-        )
-        if (bytesRead === 0) break
-        filled += bytesRead
-      }
-      return buffer.subarray(0, filled)
-    },
-    close: () => handle.close(),
+    size: reader.length,
+    read: (offset, count) => reader.readAt(offset, count),
+    abort: () => reader.cancel(),
+    close: () => reader.close(),
   }
 }
 
@@ -103,6 +92,7 @@ class EndedEarly extends Error {}
 
 /** What went wrong, as a system error's code or an error's name, which hold no path. */
 function errorCode(error: unknown): string {
+  if (error instanceof NativeTransferError) return error.errno ?? error.code
   return (
     (error as NodeJS.ErrnoException | undefined)?.code ??
     (error as Error | undefined)?.name ??
@@ -155,7 +145,7 @@ export class Downloads {
     const download = this.downloads.get(stream)
     if (!download || download.over) return
     download.over = true
-    if (download.source.size === null) download.source.abort?.()
+    download.source.abort?.()
     download.cancel()
     // One never started has no pump to close its source.
     if (!download.started) void this.settle(download)

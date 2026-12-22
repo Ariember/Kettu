@@ -10,7 +10,13 @@ import { spawnArguments } from './agent-process'
 import { needsShell, type Env } from './find-command'
 import { staleInstalls } from './harness-versions'
 import { t } from './i18n'
-import { processControl, QUIT_REASON, type ProcessControl, type ToolOptions } from './process-tree'
+import {
+  killUnixProcessGroup,
+  processControl,
+  QUIT_REASON,
+  type ProcessControl,
+  type ToolOptions,
+} from './process-tree'
 import { TextRing } from './ring'
 import { compareVersions } from './versions'
 
@@ -234,6 +240,7 @@ export interface NpmOptions extends Omit<ProgramOptions, 'program'> {
 function stopTree(
   pid: number,
   platform: Platform,
+  startedAt: number,
   exited: Promise<unknown>,
   tools: ToolOptions,
   control: ProcessControl = processControl(platform),
@@ -242,16 +249,18 @@ function stopTree(
     void control.taskkill([pid], tools).catch(() => {})
     return
   }
-  const signal = (name: NodeJS.Signals): void => {
-    try {
-      process.kill(-pid, name)
-    } catch {
-      // Already gone.
-    }
+  const ac = new AbortController()
+  void exited.then(() => ac.abort())
+  const options = {
+    graceMs: 3_000,
+    expectedStartedAtMs: startedAt,
+    fallbackToPid: true,
+    signal: ac.signal,
   }
-  signal('SIGTERM')
-  const timer = setTimeout(() => signal('SIGKILL'), 3_000)
-  void exited.then(() => clearTimeout(timer))
+  const stop = control.killUnixProcessGroup
+    ? control.killUnixProcessGroup(pid, options)
+    : killUnixProcessGroup(pid, options)
+  void stop.catch(() => {})
 }
 
 /** Runs a tool such as npm or brew to its end, its time limit, or the signal's abort. */
@@ -290,6 +299,7 @@ export function runProgram(options: ProgramOptions): Promise<ProgramRun> {
       resolve({ code: null, signal: null, error: message, timedOut, aborted, output, stdout })
       return
     }
+    const startedAt = Date.now()
     // A program that exits before reading it all closes the pipe, which is no failure of ours.
     child.stdin.on('error', () => {})
     if (options.keepStdinOpen) {
@@ -297,7 +307,14 @@ export function runProgram(options: ProgramOptions): Promise<ProgramRun> {
     } else {
       child.stdin.end(options.input)
     }
-    const exited = new Promise<void>((done) => child.once('close', () => done()))
+    let closed = false
+    let stopping = false
+    const exited = new Promise<void>((done) =>
+      child.once('close', () => {
+        closed = true
+        done()
+      }),
+    )
     const take = (text: string): void => {
       output.push(text)
       options.onOutput?.(text)
@@ -310,7 +327,9 @@ export function runProgram(options: ProgramOptions): Promise<ProgramRun> {
     child.stderr.setEncoding('utf8').on('data', take)
     const stop = (tools: ToolOptions): void => {
       if (options.keepStdinOpen && !child.stdin.writableEnded) child.stdin.end()
-      if (child.pid) stopTree(child.pid, platform, exited, tools, options.control)
+      if (closed || stopping || !child.pid) return
+      stopping = true
+      stopTree(child.pid, platform, startedAt, exited, tools, options.control)
     }
     const timer = setTimeout(() => {
       timedOut = true

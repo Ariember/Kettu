@@ -3,9 +3,6 @@
 // leaves without bytes or unnamed for a minute, and every one of a connection that ends goes too.
 // While the disk lags behind what a device sends, its connections stop reading.
 
-import { randomBytes } from 'node:crypto'
-import { mkdir, open, readFile, rm, type FileHandle } from 'node:fs/promises'
-import path from 'node:path'
 import { loggedPortError } from '@shared/hosts-text'
 import type { PortError } from '@shared/port-rpc'
 import {
@@ -15,14 +12,19 @@ import {
   UPLOAD_IDLE_MS,
 } from '@shared/remote/streams'
 import type { Transport } from '@shared/remote/transport'
+import {
+  clearTransferUploads,
+  openUploadTemp,
+  toExactArrayBuffer,
+  type NativeTransferWriterHandle,
+} from './native-transfer'
 
 /** Bytes a device's uploads may hold, received and not yet written, before it is read no more. */
 export const MAX_UNWRITTEN = 1024 * 1024
 
 /** Empties the upload folder of what an earlier run left, and makes it when there is none. */
 export async function clearUploads(folder: string): Promise<void> {
-  await rm(folder, { recursive: true, force: true })
-  await mkdir(folder, { recursive: true, mode: 0o700 })
+  await clearTransferUploads(folder)
 }
 
 /** Uploads in flight per device, over all its connections, and their bytes not yet written. */
@@ -107,9 +109,9 @@ interface Upload {
   stream: number
   size: number
   received: number
-  file: string
-  /** Each step on the file after the one before, from its creation; null when it was not made. */
-  writing: Promise<FileHandle | null>
+  writer: NativeTransferWriterHandle | null
+  /** Each step on the native temp file after the one before, from creation; null when it failed. */
+  writing: Promise<NativeTransferWriterHandle | null>
   complete: boolean
   claimed: boolean
   timer: ReturnType<typeof setTimeout> | null
@@ -190,7 +192,7 @@ export class Uploads {
     const lagging = counts.received(deviceId, data.length)
     this.queue(
       upload,
-      (handle) => write(handle, data),
+      (writer) => writer.writeChunk(data),
       () => counts.written(deviceId, data.length),
     )
     if (lagging) this.stopReading()
@@ -205,8 +207,8 @@ export class Uploads {
       return this.fail(upload, protocolError(message))
     }
     upload.complete = true
-    this.queue(upload, async (handle) => {
-      await handle.close()
+    this.queue(upload, async (writer) => {
+      await writer.finish(false)
       upload.settle.resolve()
     })
     this.watch(upload)
@@ -233,10 +235,12 @@ export class Uploads {
     this.watch(upload)
     try {
       await upload.done
-      const data = await readFile(upload.file)
-      return data.buffer.byteLength === data.byteLength
-        ? (data.buffer as ArrayBuffer)
-        : new Uint8Array(data).buffer
+      const writer = upload.writer ?? (await upload.writing)
+      if (!writer) {
+        throw new UploadError(loggedPortError('internal', 'remote.uploadUnreadable'))
+      }
+      const data = await writer.readAndCleanup()
+      return toExactArrayBuffer(data)
     } catch (error) {
       if (error instanceof UploadError) throw error
       throw new UploadError(loggedPortError('internal', 'remote.uploadUnreadable'))
@@ -266,7 +270,6 @@ export class Uploads {
   }
 
   private start(stream: number, size: number): void {
-    const file = path.join(this.options.folder, `${randomBytes(16).toString('hex')}.part`)
     let settle!: Upload['settle']
     const done = new Promise<void>((resolve, reject) => (settle = { resolve, reject }))
     // An upload given up before a request names it has nobody to tell.
@@ -275,7 +278,7 @@ export class Uploads {
       stream,
       size,
       received: 0,
-      file,
+      writer: null,
       writing: Promise.resolve(null),
       complete: false,
       claimed: false,
@@ -283,32 +286,37 @@ export class Uploads {
       done,
       settle,
     }
-    upload.writing = open(file, 'wx', 0o600).catch(() => {
-      this.fail(upload, loggedPortError('internal', 'remote.uploadUnwritable'))
-      return null
-    })
+    upload.writing = openUploadTemp(this.options.folder, size)
+      .then((writer) => {
+        upload.writer = writer
+        return writer
+      })
+      .catch(() => {
+        this.fail(upload, loggedPortError('internal', 'remote.uploadUnwritable'))
+        return null
+      })
     this.uploads.set(stream, upload)
     this.watch(upload)
   }
 
   /**
-   * Runs `step` on the upload's file after every step before it, while the upload is kept, then
-   * `settled` whether it ran or not.
+   * Runs `step` on the upload's native writer after every step before it, while the upload is
+   * kept, then `settled` whether it ran or not.
    */
   private queue(
     upload: Upload,
-    step: (handle: FileHandle) => Promise<unknown>,
+    step: (writer: NativeTransferWriterHandle) => Promise<unknown>,
     settled?: () => void,
   ): void {
-    upload.writing = upload.writing.then(async (handle) => {
+    upload.writing = upload.writing.then(async (writer) => {
       try {
-        if (handle && this.uploads.get(upload.stream) === upload) await step(handle)
+        if (writer && this.uploads.get(upload.stream) === upload) await step(writer)
       } catch {
         this.fail(upload, loggedPortError('internal', 'remote.uploadUnwritable'))
       } finally {
         settled?.()
       }
-      return handle
+      return writer
     })
   }
 
@@ -345,29 +353,19 @@ export class Uploads {
     this.options.cancelled(upload.stream, error)
   }
 
-  /** Forgets an upload and deletes its file; a request waiting for it fails with `error`. */
+  /** Forgets an upload and deletes its temp file; a request waiting for it fails with `error`. */
   private drop(upload: Upload, error: PortError | null): void {
     if (this.uploads.get(upload.stream) !== upload) return
     this.uploads.delete(upload.stream)
     this.options.counts.release(this.options.deviceId)
     if (upload.timer) clearTimeout(upload.timer)
     if (error) upload.settle.reject(new UploadError(error))
-    const { file } = upload
+    upload.writer?.cancel()
     upload.writing = upload.writing
-      .then((handle) => handle?.close())
-      .catch(() => {})
-      .then(() => rm(file, { force: true }))
+      .then((writer) => writer?.abort())
       .then(
         () => null,
         () => null,
       )
-  }
-}
-
-async function write(handle: FileHandle, data: Uint8Array): Promise<void> {
-  let written = 0
-  while (written < data.length) {
-    const { bytesWritten } = await handle.write(data, written, data.length - written)
-    written += bytesWritten
   }
 }

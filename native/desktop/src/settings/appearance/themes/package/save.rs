@@ -2,11 +2,10 @@
 //! the OS picker supplies an absolute destination. A failed export removes
 //! solely the new files and empty directories created by this operation.
 use super::*;
-use crate::base64::decode_base64;
+use crate::{base64::decode_base64, export::save_bytes};
 use std::{
     collections::HashSet,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -193,7 +192,7 @@ impl Transfer {
             {
                 return Err(io::Error::other("Expected a ZIP archive"));
             }
-            write_new(&self.target, &self.data)?;
+            save_bytes(&self.target, &self.data)?;
             return Ok((self.info, self.target));
         }
         if inventory(&self.info.files) != Some(self.data.len())
@@ -228,7 +227,7 @@ impl Transfer {
                         return Err(io::Error::other("Wrong theme manifest"));
                     }
                 }
-                write_new(&path, bytes)?;
+                save_bytes(&path, bytes)?;
                 created.push(path);
                 offset += entry.size;
             }
@@ -261,16 +260,6 @@ fn new_dir(parent: &Path, stem: &str) -> io::Result<PathBuf> {
         }
     }
     Err(io::ErrorKind::AlreadyExists.into())
-}
-
-fn write_new(target: &Path, data: &[u8]) -> io::Result<()> {
-    let mut file = fs::File::create_new(target)?;
-    if let Err(error) = file.write_all(data).and_then(|_| file.flush()) {
-        drop(file);
-        fs::remove_file(target)?;
-        return Err(error);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -23,11 +23,11 @@ pub(super) const OVERSIZE_VERSION_PREFIX: &str = "stat:";
 const OVERSIZE_SAMPLE_BYTES: usize = 8 * 1024;
 const MAX_SAFE_JS_INT: u64 = 9_007_199_254_740_991;
 
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn is_binary(bytes: &[u8]) -> bool {
+pub(crate) fn is_binary(bytes: &[u8]) -> bool {
     let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
     memchr::memchr(0, &bytes[..probe_len]).is_some()
 }
@@ -88,7 +88,7 @@ pub(super) fn ensure_regular_file(meta: &EntryMetadata, subject: &str) -> FileIo
     }
 }
 
-pub(super) fn open_resolved_file(real: &Path, write: bool) -> std::io::Result<File> {
+pub(crate) fn open_resolved_file(real: &Path, write: bool) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(write);
     #[cfg(unix)]

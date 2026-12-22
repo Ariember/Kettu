@@ -8,7 +8,6 @@
 
 import { addLogSecret, logLevel, writeLog } from '@shared/log/process-log'
 import { randomBytes } from 'node:crypto'
-import { open, realpath, stat, type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
 import type { HostMethod, HostResult } from '@shared/agent-host'
 import type { AdminAnswer } from '@shared/host-control'
@@ -142,12 +141,17 @@ import { DeviceRemoteDesktop, isRemoteDesktopRpcMethod } from './device-remote-d
 import type { DiscoveryRequests, DiscoverySlot } from './discovery'
 import { DeviceTerminal, isTerminalMethod, notAllowed } from './device-terminal'
 import type { DeviceStore, RemovedDevice } from './devices'
-import { bytesSource, chunkStreamSource, Downloads, fileSource } from './downloads'
+import { bytesSource, chunkStreamSource, Downloads, nativeFileSource } from './downloads'
 import {
   defaultArchiveFilename,
   resolveHostPath,
   verifyProjectScopedRealPath,
 } from './file-transfer'
+import {
+  isNativeTransferError,
+  openTransferDownload,
+  type NativeTransferReaderHandle,
+} from './native-transfer'
 import {
   ZipArchiveError,
   buildZipInputTargets,
@@ -2276,18 +2280,25 @@ class DeviceSession {
         return reply({ type: 'response', id, result: { kind: answer.kind } })
       }
       const { path: real, ...media } = answer.file
-      const opened = await openMedia(real)
-      if (!opened || !this.live) {
-        await opened?.handle.close()
+      let reader: NativeTransferReaderHandle
+      try {
+        reader = await openTransferDownload(real, {
+          offset: range.offset,
+          ...(range.length === null ? {} : { length: range.length }),
+          verifyExactRealpath: true,
+        })
+      } catch (error) {
+        if (isNativeTransferError(error, 'offset_exceeds_size')) {
+          return fail({ code: 'invalid_params', message: 'offset is past the end of the file' })
+        }
         return reply({ type: 'response', id, result: { kind: 'not_found' } })
       }
-      const { handle, size, mtimeMs, ctimeMs } = opened
-      if (range.offset > size) {
-        await handle.close()
-        return fail({ code: 'invalid_params', message: 'offset is past the end of the file' })
+      if (!this.live) {
+        await reader.close().catch(() => {})
+        return reply({ type: 'response', id, result: { kind: 'not_found' } })
       }
-      const length = Math.min(range.length ?? size, size - range.offset)
-      const { stream, finished } = this.downloads.open(fileSource(handle, range.offset, length))
+      const { size, mtimeMs, ctimeMs, offset, length } = reader
+      const { stream, finished } = this.downloads.open(nativeFileSource(reader))
       streaming = true
       void finished.then(() => this.mediaReads--)
       const changedSinceAuthorize =
@@ -2300,7 +2311,7 @@ class DeviceSession {
           mtimeMs,
           ...(changedSinceAuthorize ? { version: `${size}:${mtimeMs}:${ctimeMs}` } : {}),
         },
-        offset: range.offset,
+        offset,
         length,
         bytes: { $stream: stream, size: length },
       }
@@ -2341,94 +2352,73 @@ class DeviceSession {
     if (!resolved) {
       return fail({ code: 'invalid_params', message: 'Invalid file path' })
     }
-    const scoped = await verifyProjectScopedRealPath(resolved, rawPath, projectPath)
-    if (!scoped.ok) {
-      if (scoped.reason === 'outside') {
-        return fail({ code: 'invalid_params', message: 'File path escapes project root' })
-      }
-      return reply({ type: 'response', id, result: { kind: 'not_found' } satisfies FileReadResult })
-    }
-    const targetPath = scoped.fsPath
     if (this.fileReads >= MAX_FILE_STREAMS) {
       const message = t('remote.mediaBusy')
       return fail({ code: 'busy', message })
     }
     this.fileReads++
     let streaming = false
-    let handle: FileHandle | null = null
+    let reader: NativeTransferReaderHandle | null = null
     try {
-      let info
       try {
-        info = await stat(targetPath)
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException | undefined)?.code
-        const kind: FileReadResult['kind'] =
-          code === 'EACCES' || code === 'EPERM' ? 'forbidden' : 'not_found'
-        return reply({ type: 'response', id, result: { kind } satisfies FileReadResult })
-      }
-      if (info.isDirectory()) {
-        return reply({
-          type: 'response',
-          id,
-          result: { kind: 'is_directory' } satisfies FileReadResult,
+        reader = await openTransferDownload(resolved, {
+          offset: range.offset,
+          ...(range.length === null ? {} : { length: range.length }),
+          ...(projectPath ? { projectPath, rawPath } : {}),
         })
-      }
-      if (!info.isFile()) {
-        return reply({
-          type: 'response',
-          id,
-          result: { kind: 'not_found' } satisfies FileReadResult,
-        })
-      }
-      try {
-        handle = await open(targetPath, 'r')
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException | undefined)?.code
-        const kind: FileReadResult['kind'] =
-          code === 'EACCES' || code === 'EPERM' ? 'forbidden' : 'not_found'
-        return reply({ type: 'response', id, result: { kind } satisfies FileReadResult })
+      } catch (error) {
+        if (isNativeTransferError(error, 'outside')) {
+          return fail({ code: 'invalid_params', message: 'File path escapes project root' })
+        }
+        if (isNativeTransferError(error, 'offset_exceeds_size')) {
+          return fail({ code: 'invalid_params', message: 'offset is past the end of the file' })
+        }
+        if (isNativeTransferError(error, 'is_directory')) {
+          return reply({
+            type: 'response',
+            id,
+            result: { kind: 'is_directory' } satisfies FileReadResult,
+          })
+        }
+        if (isNativeTransferError(error, 'forbidden')) {
+          return reply({
+            type: 'response',
+            id,
+            result: { kind: 'forbidden' } satisfies FileReadResult,
+          })
+        }
+        if (isNativeTransferError(error, 'not_found') || isNativeTransferError(error, 'not_file')) {
+          return reply({
+            type: 'response',
+            id,
+            result: { kind: 'not_found' } satisfies FileReadResult,
+          })
+        }
+        throw error
       }
       if (!this.live) {
-        await handle.close().catch(() => {})
-        handle = null
+        await reader.close().catch(() => {})
+        reader = null
         return
       }
-      const statInfo = await handle.stat()
-      if (!statInfo.isFile()) {
-        await handle.close().catch(() => {})
-        handle = null
-        return reply({
-          type: 'response',
-          id,
-          result: { kind: 'not_found' } satisfies FileReadResult,
-        })
-      }
-      if (range.offset > statInfo.size) {
-        await handle.close().catch(() => {})
-        handle = null
-        return fail({ code: 'invalid_params', message: 'offset is past the end of the file' })
-      }
-      const length = Math.min(range.length ?? statInfo.size, statInfo.size - range.offset)
-      const ownedHandle = handle
-      handle = null
-      const { stream, finished } = this.downloads.open(
-        fileSource(ownedHandle, range.offset, length),
-      )
+      const ownedReader = reader
+      reader = null
+      const { stream, finished } = this.downloads.open(nativeFileSource(ownedReader))
       streaming = true
       void finished.then(() => this.fileReads--)
       const result: FileReadResult = {
         kind: 'granted',
         name: path.basename(resolved),
-        size: statInfo.size,
-        mtimeMs: statInfo.mtimeMs,
-        offset: range.offset,
-        length,
-        bytes: { $stream: stream, size: length },
+        size: ownedReader.size,
+        mtimeMs: ownedReader.mtimeMs,
+        offset: ownedReader.offset,
+        length: ownedReader.length,
+        bytes: { $stream: stream, size: ownedReader.length },
       }
       reply({ type: 'response', id, result })
       this.downloads.start(stream)
     } catch (error) {
-      await handle?.close().catch(() => {})
+      await reader?.close().catch(() => {})
       fail(isPortError(error) ? error : { code: 'internal', message: t('remote.fileUnreadable') })
     } finally {
       if (!streaming) this.fileReads--
@@ -2847,26 +2837,5 @@ function mediaRange(params: unknown): { offset: number; length: number | null } 
   return {
     offset: (offset as number | undefined) ?? 0,
     length: (length as number | undefined) ?? null,
-  }
-}
-
-/**
- * The file the agent host authorized, open, when it is still a regular file at the same real
- * path; null otherwise, as when it was swapped for a link since.
- */
-async function openMedia(
-  real: string,
-): Promise<{ handle: FileHandle; size: number; mtimeMs: number; ctimeMs: number } | null> {
-  try {
-    if ((await realpath(real)) !== real) return null
-    const handle = await open(real, 'r')
-    const info = await handle.stat().catch(() => null)
-    if (info?.isFile()) {
-      return { handle, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs }
-    }
-    await handle.close()
-    return null
-  } catch {
-    return null
   }
 }

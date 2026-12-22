@@ -1,18 +1,22 @@
-//! Search index queries, match counting, snippet extraction, and batch writes
-//! running directly on the worker's existing SQLite connection.
+//! Search index queries, Unicode folding, message extraction, match counting,
+//! snippet generation, and batch writes running directly on SQLite connections.
+
+pub(crate) mod extract;
+pub(crate) mod unicode_fold;
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use napi_derive::napi;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Error, Result, Statement, functions::FunctionFlags};
+use serde_json::Value;
 
-use crate::js_text::{is_js_whitespace, utf16_len};
+pub use extract::{NativeIndexedMessage, NativeMessageChanges};
+pub use unicode_fold::SearchTextSpan;
 
 const TRIGRAM_MIN_CHARS: usize = 3;
-const SNIPPET_LEAD_UNITS: usize = 24;
-const SNIPPET_SPAN_UNITS: usize = 160;
+const DEFAULT_MAX_MATCH_SPANS: u32 = 2_000;
 
 #[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,18 +50,14 @@ pub struct SearchSnippetPick {
     pub pos: i64,
 }
 
-#[napi(object, object_from_js = false, use_nullable = true)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchSnippetRow {
     pub session_id: String,
     pub pos: i64,
     pub entry_id: String,
     pub role: String,
-    /// Pre-built snippet when `utf16_len(text) == utf16_len(folded)`.
-    pub snippet: Option<String>,
-    /// Provided only when folding changed UTF-16 length so JS maps offsets with `fold(text)`.
-    pub raw_text: Option<String>,
-    pub raw_folded: Option<String>,
+    pub snippet: String,
 }
 
 #[napi(object)]
@@ -68,8 +68,139 @@ pub struct SearchUpsertInput {
     pub role: String,
     pub is_global: bool,
     pub text: String,
-    /// Pre-folded text from JS for non-fast-foldable inputs, or `None` when Rust should ASCII-fold `text`.
+    /// Optional pre-folded text; when `None`, Rust applies full Unicode folding.
     pub folded: Option<String>,
+}
+
+#[napi(object, object_from_js = false)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMarkRow {
+    pub session_id: String,
+    pub updated_at: i64,
+}
+
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchBuildProgress {
+    pub done: i64,
+    pub total: i64,
+}
+
+#[napi(object, object_from_js = false)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPragmas {
+    pub auto_vacuum: i64,
+    pub cache_size: i64,
+    pub temp_store: i64,
+    pub page_count: i64,
+    pub freelist_count: i64,
+}
+
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct SearchDeferredMark {
+    pub session_id: String,
+    pub base_mark: Option<i64>,
+}
+
+#[napi(object, object_from_js = false)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchReconcilePlan {
+    pub stale_session_ids: Vec<String>,
+    pub removed_sessions: Vec<String>,
+    pub deleted_rows: i64,
+}
+
+/// Distinguishes read-side `threads.db` errors from write-side `search.db` errors
+/// during cross-connection batch indexing and reconciliation.
+#[derive(Debug)]
+pub enum DualDbError {
+    Source(rusqlite::Error),
+    Target(rusqlite::Error),
+}
+
+// Standalone N-API helpers for live message extraction, Unicode folding, snippets,
+// and UTF-16 match spans.
+
+#[napi]
+pub fn extract_search_message_text(entry_json: String) -> String {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&entry_json) else {
+        return String::new();
+    };
+    extract::message_text_from_value(&map)
+}
+
+#[napi]
+pub fn is_search_global_tool_card(entry_json: String) -> bool {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&entry_json) else {
+        return false;
+    };
+    extract::is_global_tool_card(&map)
+}
+
+#[napi]
+pub fn is_search_deferred_entry(entry_json: String) -> bool {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&entry_json) else {
+        return false;
+    };
+    extract::is_deferred_entry(&map)
+}
+
+#[napi]
+pub fn extract_search_indexed_message(
+    pos: i64,
+    entry_json: String,
+    include_streaming: Option<bool>,
+) -> Option<NativeIndexedMessage> {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&entry_json) else {
+        return None;
+    };
+    extract::indexed_message_from_value(pos, &map, include_streaming.unwrap_or(false))
+}
+
+#[napi]
+pub fn extract_search_message_changes(entries_json: String) -> NativeMessageChanges {
+    extract::extract_message_changes_from_json(&entries_json)
+}
+
+#[napi]
+pub fn fold_search_text(text: String, ascii_simple_lower: Option<bool>) -> String {
+    unicode_fold::fold_bulk(&text, ascii_simple_lower.unwrap_or(true))
+}
+
+#[napi]
+pub fn build_search_snippet(
+    text: String,
+    folded: String,
+    word: String,
+    ascii_simple_lower: Option<bool>,
+) -> String {
+    unicode_fold::build_snippet(&text, &folded, &word, ascii_simple_lower.unwrap_or(true))
+}
+
+#[napi]
+pub fn count_search_match_spans(folded: String, words: Vec<String>, limit: Option<u32>) -> u32 {
+    let mut unique: Vec<String> = words.into_iter().filter(|w| !w.is_empty()).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    count_hits(
+        &folded,
+        &unique,
+        limit.unwrap_or(DEFAULT_MAX_MATCH_SPANS) as usize,
+    ) as u32
+}
+
+#[napi]
+pub fn match_search_spans_utf16(
+    folded: String,
+    words: Vec<String>,
+    limit: Option<u32>,
+) -> Vec<SearchTextSpan> {
+    unicode_fold::match_spans_utf16(
+        &folded,
+        &words,
+        limit.unwrap_or(DEFAULT_MAX_MATCH_SPANS) as usize,
+    )
 }
 
 pub fn register(db: &Connection) -> Result<()> {
@@ -295,91 +426,13 @@ pub fn find_in(
     Ok(SearchFindInResult { matches, capped })
 }
 
-/// Builds a one-line snippet matching `src/agent-host/search/snippet.ts` when
-/// `utf16_len(text) == utf16_len(folded)`.
-pub(crate) fn build_equal_length_snippet(text: &str, folded: &str, word: &str) -> String {
-    let text_u16_len = utf16_len(text);
-    let at_u16 = match folded.find(word) {
-        Some(byte_idx) => utf16_len(&folded[..byte_idx]),
-        None => 0,
-    };
-    let mut start_u16 = at_u16.saturating_sub(SNIPPET_LEAD_UNITS);
-    let mut end_u16 = at_u16.saturating_add(SNIPPET_SPAN_UNITS).min(text_u16_len);
-
-    // Map UTF-16 cut offsets to UTF-8 byte indices, adjusting surrogate-pair cuts identically
-    // to JS `isLowSurrogate(text.charCodeAt(start))` -> `start++` / `end--`.
-    let mut start_byte = if start_u16 == 0 { 0 } else { text.len() };
-    let mut end_byte = if end_u16 == 0 { 0 } else { text.len() };
-    let mut found_start = start_u16 == 0;
-    let mut found_end = end_u16 == 0 || end_u16 >= text_u16_len;
-
-    if !found_start || !found_end {
-        let mut u16_pos = 0usize;
-        for (byte_idx, ch) in text.char_indices() {
-            let w = ch.len_utf16();
-            if !found_start {
-                if start_u16 == u16_pos {
-                    start_byte = byte_idx;
-                    found_start = true;
-                } else if w == 2 && start_u16 == u16_pos + 1 {
-                    start_u16 += 1;
-                    start_byte = byte_idx + ch.len_utf8();
-                    found_start = true;
-                }
-            }
-            if !found_end {
-                if end_u16 == u16_pos {
-                    end_byte = byte_idx;
-                    found_end = true;
-                } else if w == 2 && end_u16 == u16_pos + 1 {
-                    end_u16 -= 1;
-                    end_byte = byte_idx;
-                    found_end = true;
-                }
-            }
-            if found_start && found_end {
-                break;
-            }
-            u16_pos += w;
-        }
-    }
-
-    let slice = if start_byte < end_byte {
-        &text[start_byte..end_byte]
-    } else {
-        ""
-    };
-    let mut out = String::with_capacity(slice.len().min(256) + 6);
-    if start_u16 > 0 {
-        out.push('\u{2026}');
-    }
-    let mut in_space = false;
-    let mut wrote_any = false;
-    for ch in slice.chars() {
-        if is_js_whitespace(ch) {
-            if wrote_any {
-                in_space = true;
-            }
-        } else {
-            if in_space {
-                out.push(' ');
-                in_space = false;
-            }
-            out.push(ch);
-            wrote_any = true;
-        }
-    }
-    if end_u16 < text_u16_len {
-        out.push('\u{2026}');
-    }
-    out
-}
-
-/// Fetches snippets for a batch of `(sessionId, pos)` picks in a single SQLite pass.
+/// Fetches snippets for a batch of `(sessionId, pos)` picks in a single SQLite pass,
+/// building all equal-length and unequal-length Unicode snippets in Rust.
 pub fn snippets(
     conn: &Connection,
     word: &str,
     picks: &[SearchSnippetPick],
+    ascii_simple_lower: bool,
 ) -> Result<Vec<SearchSnippetRow>> {
     if picks.is_empty() {
         return Ok(Vec::new());
@@ -410,28 +463,14 @@ pub fn snippets(
         } else {
             text_raw
         };
-        if utf16_len(text) == utf16_len(folded) {
-            let snippet = build_equal_length_snippet(text, folded, word);
-            out.push(SearchSnippetRow {
-                session_id: pick.session_id.clone(),
-                pos: pick.pos,
-                entry_id,
-                role,
-                snippet: Some(snippet),
-                raw_text: None,
-                raw_folded: None,
-            });
-        } else {
-            out.push(SearchSnippetRow {
-                session_id: pick.session_id.clone(),
-                pos: pick.pos,
-                entry_id,
-                role,
-                snippet: None,
-                raw_text: Some(text.to_owned()),
-                raw_folded: Some(folded.to_owned()),
-            });
-        }
+        let snippet = unicode_fold::build_snippet(text, folded, word, ascii_simple_lower);
+        out.push(SearchSnippetRow {
+            session_id: pick.session_id.clone(),
+            pos: pick.pos,
+            entry_id,
+            role,
+            snippet,
+        });
     }
     Ok(out)
 }
@@ -451,6 +490,7 @@ fn upsert_messages(
     conn: &Connection,
     session_id: &str,
     upserts: &[SearchUpsertInput],
+    ascii_simple_lower: bool,
 ) -> Result<()> {
     if upserts.is_empty() {
         return Ok(());
@@ -463,7 +503,7 @@ fn upsert_messages(
         let folded: &str = match msg.folded.as_deref() {
             Some(pre_folded) => pre_folded,
             None => {
-                owned_folded = msg.text.to_ascii_lowercase();
+                owned_folded = unicode_fold::fold_bulk(&msg.text, ascii_simple_lower);
                 owned_folded.as_str()
             }
         };
@@ -475,6 +515,34 @@ fn upsert_messages(
         stmt.raw_bind_parameter(5, is_global)?;
         stmt.raw_bind_parameter(6, stored_text)?;
         stmt.raw_bind_parameter(7, folded)?;
+        let mut rows = stmt.raw_query();
+        while rows.next()?.is_some() {}
+    }
+    Ok(())
+}
+
+fn upsert_indexed_messages(
+    conn: &Connection,
+    session_id: &str,
+    messages: &[NativeIndexedMessage],
+    ascii_simple_lower: bool,
+) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare_cached(UPSERT_SQL)?;
+    for msg in messages {
+        let is_global: i64 = if msg.is_global { 1 } else { 0 };
+        let stored_text = if msg.is_global { msg.text.as_str() } else { "" };
+        let folded = unicode_fold::fold_bulk(&msg.text, ascii_simple_lower);
+        stmt.clear_bindings();
+        stmt.raw_bind_parameter(1, session_id)?;
+        stmt.raw_bind_parameter(2, msg.pos)?;
+        stmt.raw_bind_parameter(3, msg.entry_id.as_str())?;
+        stmt.raw_bind_parameter(4, msg.role.as_str())?;
+        stmt.raw_bind_parameter(5, is_global)?;
+        stmt.raw_bind_parameter(6, stored_text)?;
+        stmt.raw_bind_parameter(7, folded.as_str())?;
         let mut rows = stmt.raw_query();
         while rows.next()?.is_some() {}
     }
@@ -494,6 +562,7 @@ pub fn apply(
     mark_mode: u32,
     mark_from: Option<i64>,
     mark_to: i64,
+    ascii_simple_lower: bool,
 ) -> Result<()> {
     if upserts.is_empty() && removed.is_empty() && cut.is_none() && mark_mode == 0 {
         return Ok(());
@@ -504,7 +573,7 @@ pub fn apply(
                 conn.prepare_cached("DELETE FROM message WHERE session_id = ? AND pos >= ?")?;
             stmt.execute(rusqlite::params![session_id, cut_pos])?;
         }
-        upsert_messages(conn, session_id, upserts)?;
+        upsert_messages(conn, session_id, upserts, ascii_simple_lower)?;
         if !removed.is_empty() {
             let mut drop_stmt =
                 conn.prepare_cached("DELETE FROM message WHERE session_id = ? AND pos = ?")?;
@@ -545,13 +614,14 @@ pub fn replace(
     session_id: &str,
     upserts: &[SearchUpsertInput],
     updated_at: i64,
+    ascii_simple_lower: bool,
 ) -> Result<i64> {
     in_transaction(conn, || {
         let deleted = {
             let mut del = conn.prepare_cached("DELETE FROM message WHERE session_id = ?")?;
             del.execute(rusqlite::params![session_id])? as i64
         };
-        upsert_messages(conn, session_id, upserts)?;
+        upsert_messages(conn, session_id, upserts, ascii_simple_lower)?;
         let mut mark = conn.prepare_cached(
             "INSERT INTO source (session_id, updated_at) VALUES (?, ?) \
              ON CONFLICT (session_id) DO UPDATE SET updated_at = excluded.updated_at",
@@ -562,11 +632,18 @@ pub fn replace(
 }
 
 /// Idempotently inserts/updates a batch of messages in one transaction.
-pub fn add(conn: &Connection, session_id: &str, upserts: &[SearchUpsertInput]) -> Result<()> {
+pub fn add(
+    conn: &Connection,
+    session_id: &str,
+    upserts: &[SearchUpsertInput],
+    ascii_simple_lower: bool,
+) -> Result<()> {
     if upserts.is_empty() {
         return Ok(());
     }
-    in_transaction(conn, || upsert_messages(conn, session_id, upserts))
+    in_transaction(conn, || {
+        upsert_messages(conn, session_id, upserts, ascii_simple_lower)
+    })
 }
 
 /// Deletes all indexed messages and source marks for `session_ids` in one transaction,
@@ -584,6 +661,191 @@ pub fn remove(conn: &Connection, session_ids: &[String]) -> Result<i64> {
             del_sources.execute(rusqlite::params![session_id])?;
         }
         Ok(deleted)
+    })
+}
+
+pub fn marks(conn: &Connection) -> Result<Vec<SearchMarkRow>> {
+    let mut stmt = conn.prepare_cached("SELECT session_id, updated_at FROM source")?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(SearchMarkRow {
+            session_id: row.get(0)?,
+            updated_at: row.get(1)?,
+        });
+    }
+    Ok(out)
+}
+
+pub fn mark(conn: &Connection, session_id: &str) -> Result<Option<i64>> {
+    let mut stmt = conn.prepare_cached("SELECT updated_at FROM source WHERE session_id = ?")?;
+    let mut rows = stmt.query([session_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(row.get(0)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn set_mark(conn: &Connection, session_id: &str, updated_at: i64) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO source (session_id, updated_at) VALUES (?, ?) \
+         ON CONFLICT (session_id) DO UPDATE SET updated_at = excluded.updated_at",
+    )?;
+    stmt.execute(rusqlite::params![session_id, updated_at])?;
+    Ok(())
+}
+
+pub fn clear(conn: &Connection, session_id: &str) -> Result<()> {
+    let mut stmt = conn.prepare_cached("DELETE FROM message WHERE session_id = ?")?;
+    stmt.execute([session_id])?;
+    Ok(())
+}
+
+pub fn build(conn: &Connection) -> Result<Option<SearchBuildProgress>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT key, value FROM meta WHERE key IN ('build_done', 'build_total')")?;
+    let mut rows = stmt.query([])?;
+    let mut done: Option<i64> = None;
+    let mut total: Option<i64> = None;
+    while let Some(row) = rows.next()? {
+        let key = row.get_ref(0)?.as_str()?;
+        let val = row.get_ref(1)?.as_str()?;
+        if let Ok(parsed) = val.parse::<i64>() {
+            match key {
+                "build_done" => done = Some(parsed),
+                "build_total" => total = Some(parsed),
+                _ => {}
+            }
+        }
+    }
+    match (done, total) {
+        (Some(done), Some(total)) => Ok(Some(SearchBuildProgress { done, total })),
+        _ => Ok(None),
+    }
+}
+
+pub fn set_build(conn: &Connection, progress: Option<&SearchBuildProgress>) -> Result<()> {
+    in_transaction(conn, || match progress {
+        None => {
+            let mut stmt =
+                conn.prepare_cached("DELETE FROM meta WHERE key IN ('build_done', 'build_total')")?;
+            stmt.execute([])?;
+            Ok(())
+        }
+        Some(p) => {
+            let mut stmt = conn.prepare_cached(
+                "INSERT INTO meta (key, value) VALUES (?, ?) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            )?;
+            stmt.execute(rusqlite::params!["build_done", p.done.to_string()])?;
+            stmt.execute(rusqlite::params!["build_total", p.total.to_string()])?;
+            Ok(())
+        }
+    })
+}
+
+fn pragma_i64(conn: &Connection, sql: &str) -> Result<i64> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query([])?;
+    match rows.next()? {
+        Some(row) => row.get(0),
+        None => Ok(0),
+    }
+}
+
+pub fn pragmas(conn: &Connection) -> Result<SearchPragmas> {
+    Ok(SearchPragmas {
+        auto_vacuum: pragma_i64(conn, "PRAGMA auto_vacuum")?,
+        cache_size: pragma_i64(conn, "PRAGMA cache_size")?,
+        temp_store: pragma_i64(conn, "PRAGMA temp_store")?,
+        page_count: pragma_i64(conn, "PRAGMA page_count")?,
+        freelist_count: pragma_i64(conn, "PRAGMA freelist_count")?,
+    })
+}
+
+/// Reads a bounded position window `[from, to)` directly from `threads_conn`, decodes KTGZ,
+/// extracts searchable messages, folds Unicode, and batch-upserts into `search_conn` in one
+/// transaction without crossing N-API per row.
+pub fn index_thread_window(
+    search_conn: &Connection,
+    threads_conn: &Connection,
+    session_id: &str,
+    from: i64,
+    to: i64,
+    ascii_simple_lower: bool,
+) -> std::result::Result<u32, DualDbError> {
+    let extracted = crate::thread_query::thread_messages_in(threads_conn, session_id, from, to)
+        .map_err(DualDbError::Source)?;
+    if extracted.is_empty() {
+        return Ok(0);
+    }
+    in_transaction(search_conn, || {
+        upsert_indexed_messages(search_conn, session_id, &extracted, ascii_simple_lower)
+    })
+    .map_err(DualDbError::Target)?;
+    Ok(extracted.len() as u32)
+}
+
+/// Compares `threads_conn` marks against `search_conn` marks, deletes gone/excluded sessions
+/// from `search_conn` in one transaction, and returns stale session IDs ordered newest-first.
+pub fn reconcile_plan(
+    search_conn: &Connection,
+    threads_conn: &Connection,
+    excluded_session_ids: &[String],
+    deferred_marks: &[SearchDeferredMark],
+) -> std::result::Result<SearchReconcilePlan, DualDbError> {
+    let thread_marks =
+        crate::thread_query::thread_marks(threads_conn).map_err(DualDbError::Source)?;
+    let known_marks = marks(search_conn).map_err(DualDbError::Target)?;
+
+    let excluded: HashSet<&str> = excluded_session_ids.iter().map(String::as_str).collect();
+    let thread_map: HashMap<&str, i64> = thread_marks
+        .iter()
+        .map(|row| (row.session_id.as_str(), row.updated_at))
+        .collect();
+    let known_map: HashMap<&str, i64> = known_marks
+        .iter()
+        .map(|row| (row.session_id.as_str(), row.updated_at))
+        .collect();
+    let deferred_map: HashMap<&str, Option<i64>> = deferred_marks
+        .iter()
+        .map(|row| (row.session_id.as_str(), row.base_mark))
+        .collect();
+
+    let removed_sessions: Vec<String> = known_marks
+        .iter()
+        .filter(|row| {
+            !thread_map.contains_key(row.session_id.as_str())
+                || excluded.contains(row.session_id.as_str())
+        })
+        .map(|row| row.session_id.clone())
+        .collect();
+
+    let deleted_rows = remove(search_conn, &removed_sessions).map_err(DualDbError::Target)?;
+
+    let mut stale: Vec<(i64, String)> = Vec::new();
+    for row in &thread_marks {
+        let id = row.session_id.as_str();
+        if excluded.contains(id) {
+            continue;
+        }
+        let indexed = known_map.get(id).copied();
+        if indexed == Some(row.updated_at) {
+            continue;
+        }
+        if let Some(&base_mark) = deferred_map.get(id)
+            && indexed == base_mark
+        {
+            continue;
+        }
+        stale.push((row.updated_at, row.session_id.clone()));
+    }
+    stale.sort_by_key(|(updated, _)| std::cmp::Reverse(*updated));
+
+    Ok(SearchReconcilePlan {
+        stale_session_ids: stale.into_iter().map(|(_, id)| id).collect(),
+        removed_sessions,
+        deleted_rows,
     })
 }
 
@@ -673,16 +935,17 @@ mod tests {
                     &db,
                     "s1",
                     &[
-                        upsert(0, "Alpha Beta 中文测试", true),
+                        upsert(0, "Alpha Beta 中文测试 CAFÉ", true),
                         upsert(1, "Internal tool ENOENT_TOKEN", false),
                         upsert(2, "Second alpha entry with alpha again", true),
                     ],
-                    100
+                    100,
+                    true
                 )
                 .unwrap(),
                 0
             );
-            replace(&db, "s2", &[upsert(5, "Newer alpha hit", true)], 200).unwrap();
+            replace(&db, "s2", &[upsert(5, "Newer alpha hit", true)], 200, true).unwrap();
 
             let found = find(&db, &["alpha".to_owned()], has_fts).unwrap();
             assert_eq!(
@@ -702,6 +965,11 @@ mod tests {
                     },
                 ]
             );
+            // Accented Latin folded natively in Rust matches without pre-folded JS input.
+            let accent_found = find(&db, &["cafe".to_owned()], has_fts).unwrap();
+            assert_eq!(accent_found.len(), 1);
+            assert_eq!(accent_found[0].session_id, "s1");
+
             // Global=0 rows stay out of global find but appear in find_in.
             assert!(
                 find(&db, &["enoent_token".to_owned()], has_fts)
@@ -734,6 +1002,7 @@ mod tests {
                 2,
                 Some(100),
                 150,
+                true,
             )
             .unwrap();
             let after_cut = find(&db, &["alpha".to_owned()], has_fts).unwrap();
@@ -746,33 +1015,25 @@ mod tests {
     }
 
     #[test]
-    fn snippets_handle_surrogate_pairs_whitespace_and_unequal_folded_lengths() {
+    fn snippets_build_all_unicode_and_surrogate_cases_in_rust() {
         let db = make_index_db(true);
         let emoji_prefix = format!("{}needle_here   \n\t  tail", "🦊".repeat(20));
+        let hangul = format!(
+            "{}한글 검색어 확인{}",
+            "머리말 ".repeat(12),
+            " 꼬리말".repeat(30)
+        );
         replace(
             &db,
             "s1",
             &[
                 upsert(0, &emoji_prefix, true),
-                SearchUpsertInput {
-                    pos: 1,
-                    entry_id: "e1".to_owned(),
-                    role: "user".to_owned(),
-                    is_global: true,
-                    text: "Cafe\u{0301} menu".to_owned(),
-                    folded: Some("cafe menu".to_owned()),
-                },
+                upsert(1, "Cafe\u{0301} menu", true),
                 upsert(2, "GlobalZero FALLBACK", false),
-                SearchUpsertInput {
-                    pos: 3,
-                    entry_id: "e3".to_owned(),
-                    role: "agent".to_owned(),
-                    is_global: true,
-                    text: "Cafe\u{0301} needle_here menu".to_owned(),
-                    folded: Some("cafe needle_here menu".to_owned()),
-                },
+                upsert(3, &hangul, true),
             ],
             10,
+            true,
         )
         .unwrap();
 
@@ -786,54 +1047,124 @@ mod tests {
                 },
                 SearchSnippetPick {
                     session_id: "s1".to_owned(),
-                    pos: 1,
-                },
-                SearchSnippetPick {
-                    session_id: "s1".to_owned(),
                     pos: 2,
-                },
-                SearchSnippetPick {
-                    session_id: "s1".to_owned(),
-                    pos: 3,
                 },
                 SearchSnippetPick {
                     session_id: "s1".to_owned(),
                     pos: 99,
                 },
             ],
+            true,
         )
         .unwrap();
 
-        assert_eq!(rows.len(), 4);
-        let s0 = rows[0].snippet.as_deref().unwrap();
-        assert!(s0.starts_with('\u{2026}'));
-        assert!(s0.contains("needle_here tail"));
-        assert!(!s0.contains('\n'));
-        // Row 1 has unequal UTF-16 length (decomposed accent), so raw text/folded are returned.
-        assert!(rows[1].snippet.is_none());
-        assert_eq!(rows[1].raw_text.as_deref(), Some("Cafe\u{0301} menu"));
-        assert_eq!(rows[1].raw_folded.as_deref(), Some("cafe menu"));
-        // Row 2 has global=0 (empty text column), falls back to folded text.
-        assert_eq!(rows[2].snippet.as_deref(), Some("globalzero fallback"));
-        // Row 3 has unequal UTF-16 length and matches `word`, so JS folds for exact offsets.
-        assert!(rows[3].snippet.is_none());
-        assert_eq!(
-            rows[3].raw_text.as_deref(),
-            Some("Cafe\u{0301} needle_here menu")
-        );
-        assert_eq!(rows[3].raw_folded.as_deref(), Some("cafe needle_here menu"));
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].snippet.starts_with('\u{2026}'));
+        assert!(rows[0].snippet.contains("needle_here tail"));
+        assert!(!rows[0].snippet.contains('\n'));
+        assert_eq!(rows[1].snippet, "globalzero fallback");
+
+        let accent = snippets(
+            &db,
+            "cafe",
+            &[SearchSnippetPick {
+                session_id: "s1".to_owned(),
+                pos: 1,
+            }],
+            true,
+        )
+        .unwrap();
+        assert_eq!(accent[0].snippet, "Cafe\u{0301} menu");
+
+        let hangul_word = unicode_fold::fold_bulk("검색어", true);
+        let hangul_snip = snippets(
+            &db,
+            &hangul_word,
+            &[SearchSnippetPick {
+                session_id: "s1".to_owned(),
+                pos: 3,
+            }],
+            true,
+        )
+        .unwrap();
+        assert!(hangul_snip[0].snippet.contains("한글 검색어 확인"));
     }
 
     #[test]
-    fn equal_length_snippet_never_splits_surrogate_pairs_at_start_or_end() {
-        // Place a 2-unit emoji right across the start cut (at - 24) and end cut (at + 160).
-        let before = format!("a{}needle", "🦊".repeat(15));
-        let after = format!("{}z", "🦊".repeat(90));
-        let text = format!("{before}{after}");
-        let folded = text.to_ascii_lowercase();
-        let snip = build_equal_length_snippet(&text, &folded, "needle");
-        assert!(snip.starts_with('\u{2026}'));
-        assert!(snip.ends_with('\u{2026}'));
-        assert!(snip.contains("needle"));
+    fn batch_indexes_from_threads_db_and_computes_reconcile_plan() {
+        let search_db = make_index_db(true);
+        let threads_db = Connection::open_in_memory().unwrap();
+        threads_db
+            .execute_batch(
+                "CREATE TABLE threads (
+                   session_id TEXT PRIMARY KEY,
+                   agent_id TEXT NOT NULL,
+                   acp_session_id TEXT NOT NULL,
+                   session_json TEXT NOT NULL,
+                   next_pos INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL
+                 ) STRICT;
+                 CREATE TABLE entries (
+                   session_id TEXT NOT NULL,
+                   pos INTEGER NOT NULL,
+                   turn INTEGER NOT NULL,
+                   entry_id TEXT NOT NULL,
+                   kind TEXT NOT NULL,
+                   json TEXT NOT NULL,
+                   PRIMARY KEY (session_id, pos)
+                 ) STRICT, WITHOUT ROWID;",
+            )
+            .unwrap();
+        threads_db
+            .execute(
+                "INSERT INTO threads VALUES ('s1', 'claude-code', 'acp', '{}', 2, 100)",
+                [],
+            )
+            .unwrap();
+        threads_db
+            .execute(
+                "INSERT INTO threads VALUES ('s2', 'claude-code', 'acp', '{}', 1, 200)",
+                [],
+            )
+            .unwrap();
+        threads_db
+            .execute(
+                "INSERT INTO entries VALUES ('s1', 0, 0, 'u0', 'user', ?)",
+                [r#"{"kind":"user","id":"u0","content":[{"type":"text","text":"CAFÉ batch prompt"}]}"#],
+            )
+            .unwrap();
+        threads_db
+            .execute(
+                "INSERT INTO entries VALUES ('s1', 1, 0, 't1', 'tool', ?)",
+                [r#"{"kind":"tool","id":"t1","title":"Shell","toolKind":"execute","status":"completed","content":[{"type":"markdown","markdown":"TOOL_ONLY_TOKEN"}],"locations":[]}"#],
+            )
+            .unwrap();
+
+        replace(&search_db, "gone", &[upsert(0, "old", true)], 50, true).unwrap();
+        let plan = reconcile_plan(&search_db, &threads_db, &["s2".to_owned()], &[]).unwrap();
+        assert_eq!(plan.stale_session_ids, vec!["s1".to_owned()]);
+        assert_eq!(plan.removed_sessions, vec!["gone".to_owned()]);
+        assert_eq!(plan.deleted_rows, 1);
+
+        let indexed = index_thread_window(&search_db, &threads_db, "s1", 0, 10, true).unwrap();
+        assert_eq!(indexed, 2);
+        set_mark(&search_db, "s1", 100).unwrap();
+
+        assert_eq!(
+            find(&search_db, &["cafe".to_owned()], true).unwrap().len(),
+            1
+        );
+        assert!(
+            find(&search_db, &["tool_only_token".to_owned()], true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            find_in(&search_db, "s1", &["tool_only_token".to_owned()], 10, 2000)
+                .unwrap()
+                .matches
+                .len(),
+            1
+        );
     }
 }

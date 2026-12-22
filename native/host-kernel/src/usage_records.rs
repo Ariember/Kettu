@@ -5,7 +5,7 @@
 mod antigravity;
 mod claude;
 mod codex;
-mod common;
+pub(crate) mod common;
 mod grok;
 mod pi;
 mod stream;

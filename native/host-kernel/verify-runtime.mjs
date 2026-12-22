@@ -88,6 +88,50 @@ async function verifyFileTransfer(dir, load) {
   const current = await files.read(root, name, true)
   assert.equal(current.version, saved.version)
   assert.equal(current.text, 'updated')
+
+  // Restore the original bytes, then stream the same file through the two
+  // native adapters used for remote archives and local exports.
+  const target = join(root, name)
+  const undo = load('undo')
+  const change = {
+    kind: 'tool',
+    id: 'edit',
+    title: 'Edit',
+    toolKind: 'edit',
+    status: 'completed',
+    content: [{ type: 'diff', path: target, oldText: original.text, newText: current.text }],
+  }
+  const input = { workRoot: root, platform: process.platform, entries: [change] }
+  const preview = await undo.previewTurnUndo(input)
+  assert.equal(preview.canApply, true)
+  const result = await undo.applyTurnUndo({ ...input, expectedDigests: preview.fileDigests })
+  assert.equal(result.status, 'applied')
+  assert.deepEqual(result.revertedFiles, [name])
+
+  const { collectZipEntries, streamZipEntries } = load('zipStream')
+  const signal = new globalThis.AbortController().signal
+  const entries = await collectZipEntries([{ fsPath: target, archiveName: name }], signal)
+  const archive = join(root, 'export.zip')
+  await load('exports').streamExportFileAtomic(archive, async (write) => {
+    for await (const chunk of streamZipEntries(entries, signal)) await write(chunk)
+  })
+  const reader = await load('kernel').hostKernel().openZipFile(archive)
+  try {
+    assert.deepEqual(
+      reader.entries(0).map((entry) => entry.path),
+      [name],
+    )
+    await reader.openEntry(0, bytes.length)
+    const chunks = []
+    for (;;) {
+      const chunk = await reader.readChunk(8192)
+      if (chunk === null) break
+      chunks.push(chunk)
+    }
+    assert.deepEqual(Buffer.concat(chunks), bytes)
+  } finally {
+    await reader.close()
+  }
 }
 
 // Exercise the same worker boundary as the desktop, including large transferable

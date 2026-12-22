@@ -1,5 +1,16 @@
 import { execFile } from 'node:child_process'
-import { chmod, lstat, mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -683,5 +694,141 @@ describe('zip-stream', () => {
       'A/empty/',
       'A/note.txt',
     ])
+  })
+
+  it('aborts mid-stream without EOCD and releases handles on early break', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-zip-cancel-'))
+    temps.push(root)
+
+    const bigFile = path.join(root, 'big.bin')
+    await writeFile(bigFile, Buffer.alloc(3 * 64 * 1024 + 19, 0x5a))
+
+    const preAborted = new AbortController()
+    preAborted.abort()
+    await expect(
+      collectZipEntries([{ fsPath: bigFile, archiveName: 'big.bin' }], preAborted.signal),
+    ).rejects.toThrow(/Archive cancelled/)
+
+    const entries = await collectZipEntries([{ fsPath: bigFile, archiveName: 'big.bin' }])
+    expect(entries).toHaveLength(1)
+
+    await expect(
+      (async () => {
+        for await (const chunk of streamZipEntries(entries, preAborted.signal)) {
+          void chunk
+        }
+      })(),
+    ).rejects.toThrow(/Archive cancelled/)
+
+    // Mid-stream abort stops streaming immediately without writing an EOCD trailer.
+    const midAbort = new AbortController()
+    const partialChunks: Uint8Array[] = []
+    await expect(
+      (async () => {
+        for await (const chunk of streamZipEntries(entries, midAbort.signal)) {
+          expect(chunk.byteLength).toBeLessThanOrEqual(64 * 1024 + 512)
+          partialChunks.push(chunk)
+          midAbort.abort()
+        }
+      })(),
+    ).rejects.toThrow(/Archive cancelled/)
+    expect(partialChunks).toHaveLength(1)
+    expect(Buffer.concat(partialChunks).includes(Buffer.from([0x50, 0x4b, 0x05, 0x06]))).toBe(false)
+
+    // Breaking early out of consumption closes the native file handle immediately (verifiable on Windows).
+    let seen = 0
+    for await (const chunk of streamZipEntries(entries)) {
+      expect(chunk.byteLength).toBeGreaterThan(0)
+      seen++
+      break
+    }
+    expect(seen).toBe(1)
+    await rm(bigFile)
+  })
+
+  it('skips nested symlinks and cycles while following a top-level symlink', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-zip-symlink-'))
+    temps.push(root)
+
+    const outside = path.join(root, 'outside')
+    const bundle = path.join(root, 'bundle')
+    await mkdir(outside)
+    await mkdir(bundle)
+    const secretFile = path.join(outside, 'secret.txt')
+    const okFile = path.join(bundle, 'ok.txt')
+    await writeFile(secretFile, 'do-not-leak', 'utf8')
+    await writeFile(okFile, 'safe-content', 'utf8')
+
+    // Directory junction on Windows / symlink on POSIX pointing back to bundle creates a cycle.
+    const cycleLink = path.join(bundle, 'loop')
+    const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir'
+    await symlink(bundle, cycleLink, dirLinkType)
+
+    let fileSymlinkSupported = true
+    try {
+      await symlink(secretFile, path.join(bundle, 'escape.txt'), 'file')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+        fileSymlinkSupported = false
+      } else {
+        throw error
+      }
+    }
+
+    const entries = await collectZipEntries([{ fsPath: bundle, archiveName: 'bundle' }])
+    expect(entries.map((e) => e.archivePath)).toEqual(['bundle/ok.txt'])
+
+    if (fileSymlinkSupported) {
+      const topLink = path.join(root, 'top-link.txt')
+      await symlink(okFile, topLink, 'file')
+      const topEntries = await collectZipEntries([{ fsPath: topLink, archiveName: 'top-link.txt' }])
+      expect(topEntries.map((e) => e.archivePath)).toEqual(['top-link.txt'])
+      const chunks: Uint8Array[] = []
+      for await (const chunk of streamZipEntries(topEntries)) {
+        chunks.push(chunk)
+      }
+      const zip = await JSZip.loadAsync(Buffer.concat(chunks), { checkCRC32: true })
+      expect(await zip.file('top-link.txt')!.async('string')).toBe('safe-content')
+    }
+  })
+
+  it('rejects a directory swapped for a link between collection and streaming', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-zip-race-'))
+    temps.push(root)
+    const nested = path.join(root, 'bundle', 'child')
+    const outside = path.join(root, 'outside')
+    await mkdir(nested, { recursive: true })
+    await mkdir(outside)
+    await writeFile(path.join(nested, 'entry'), 'selected')
+    await writeFile(path.join(outside, 'entry'), 'unselected')
+    const entries = await collectZipEntries([
+      { fsPath: path.dirname(nested), archiveName: 'bundle' },
+    ])
+    await rename(nested, path.join(root, 'original'))
+    await symlink(outside, nested, process.platform === 'win32' ? 'junction' : 'dir')
+    const stream = streamZipEntries(entries)
+    await expect(stream.next()).rejects.toMatchObject({ archivePath: 'bundle/child/entry' })
+  })
+
+  it('fails fast with ZipArchiveError when a collected file disappears', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-zip-gone-'))
+    temps.push(root)
+
+    const filePath = path.join(root, 'gone.txt')
+    await writeFile(filePath, 'ephemeral', 'utf8')
+    const entries = await collectZipEntries([{ fsPath: filePath, archiveName: 'gone.txt' }])
+    await rm(filePath)
+
+    const chunks: Uint8Array[] = []
+    const err = await (async () => {
+      for await (const chunk of streamZipEntries(entries)) {
+        chunks.push(chunk)
+      }
+      return null
+    })().catch((e: unknown) => e)
+
+    expect(err).toBeInstanceOf(ZipArchiveError)
+    expect(err).toMatchObject({ code: 'ENOENT', archivePath: 'gone.txt' })
+    expect(chunks).toEqual([])
   })
 })

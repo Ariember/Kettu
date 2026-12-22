@@ -5,10 +5,15 @@
 //! - managed setup command execution on Tokio with streaming output and process-tree cleanup
 
 mod copy;
+mod git_exec;
+mod layout;
+mod ops;
+mod rollback;
 mod setup;
 mod task_folder;
 mod verify;
 
+pub use ops::{NativeWorktreeOp, WorktreeHostCall, start_worktree_op};
 pub use setup::{
     NativeWorktreeSetup, WorktreeSetupOutput, WorktreeSetupRequest, spawn_worktree_setup,
 };
@@ -41,12 +46,42 @@ pub fn run(method: &str, input: Value) -> Result<Value, String> {
     }
 }
 
-pub(crate) fn validate_platform(platform: &str) -> Result<bool, String> {
-    match platform {
-        "win32" => Ok(true),
-        "darwin" | "linux" => Ok(false),
-        other => Err(format!("unsupported worktrees platform: {other}")),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlatformKind {
+    Win32,
+    Darwin,
+    Linux,
+}
+
+impl PlatformKind {
+    pub(crate) fn parse(platform: &str) -> Result<Self, String> {
+        match platform {
+            "win32" => Ok(Self::Win32),
+            "darwin" => Ok(Self::Darwin),
+            "linux" => Ok(Self::Linux),
+            other => Err(format!("unsupported worktrees platform: {other}")),
+        }
     }
+
+    pub(crate) fn is_windows(self) -> bool {
+        matches!(self, Self::Win32)
+    }
+
+    pub(crate) fn is_case_insensitive_fs(self) -> bool {
+        matches!(self, Self::Win32 | Self::Darwin)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Win32 => "win32",
+            Self::Darwin => "darwin",
+            Self::Linux => "linux",
+        }
+    }
+}
+
+pub(crate) fn validate_platform(platform: &str) -> Result<bool, String> {
+    PlatformKind::parse(platform).map(PlatformKind::is_windows)
 }
 
 pub(crate) fn same_path(a: &str, b: &str, is_windows: bool) -> bool {
@@ -62,7 +97,7 @@ pub(crate) fn inside_root(root: &str, target: &str, is_windows: bool) -> bool {
 }
 
 /// Splits a normalized path into `(root_prefix, segments)` matching Node's `path.parse().root`.
-fn split_root_and_segments(value: &str, is_windows: bool) -> (&str, Vec<&str>) {
+pub(crate) fn split_root_and_segments(value: &str, is_windows: bool) -> (&str, Vec<&str>) {
     let root_len = if !is_windows {
         usize::from(value.starts_with('/'))
     } else {
@@ -112,6 +147,56 @@ fn split_root_and_segments(value: &str, is_windows: bool) -> (&str, Vec<&str>) {
         .filter(|seg| !seg.is_empty())
         .collect();
     (root, segments)
+}
+
+/// Trims trailing path separators while preserving the root prefix.
+pub(crate) fn trim_trailing_seps(value: &str, is_windows: bool) -> String {
+    let (root, _) = split_root_and_segments(value, is_windows);
+    let root_len = root.len();
+    let bytes = value.as_bytes();
+    let mut end = bytes.len();
+    while end > root_len && (bytes[end - 1] == b'/' || (is_windows && bytes[end - 1] == b'\\')) {
+        end -= 1;
+    }
+    value[..end].to_string()
+}
+
+/// Matches Node's `path.win32.relative(from, to)` / `path.posix.relative(from, to)`.
+pub(crate) fn relative_path(from: &str, to: &str, is_windows: bool) -> String {
+    let from_norm = resolve_path(from, "", is_windows);
+    let to_norm = resolve_path(to, "", is_windows);
+    if same_path(&from_norm, &to_norm, is_windows) {
+        return String::new();
+    }
+    let (from_root, from_segs) = split_root_and_segments(&from_norm, is_windows);
+    let (to_root, to_segs) = split_root_and_segments(&to_norm, is_windows);
+    let roots_match = if is_windows {
+        from_root.to_lowercase() == to_root.to_lowercase()
+    } else {
+        from_root == to_root
+    };
+    if !roots_match {
+        return to_norm;
+    }
+    let mut common = 0usize;
+    let min_len = from_segs.len().min(to_segs.len());
+    while common < min_len {
+        let eq = if is_windows {
+            from_segs[common].to_lowercase() == to_segs[common].to_lowercase()
+        } else {
+            from_segs[common] == to_segs[common]
+        };
+        if !eq {
+            break;
+        }
+        common += 1;
+    }
+    let sep = if is_windows { "\\" } else { "/" };
+    let mut parts: Vec<&str> =
+        Vec::with_capacity((from_segs.len() - common) + (to_segs.len() - common));
+    parts.resize(from_segs.len() - common, "..");
+    parts.extend_from_slice(&to_segs[common..]);
+    parts.join(sep)
 }
 
 /// Matches `folderName(value, platform)` in `src/agent-host/paths.ts`:

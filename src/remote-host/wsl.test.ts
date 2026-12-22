@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { pipeNativeFileToWsl } from './native-wsl'
 import { remotePackageFile } from './ssh'
 import {
   decodeWslBuffer,
@@ -13,6 +14,7 @@ import {
   relayInstallOverWsl,
   runWsl,
   WSL_CIRCUIT_MAX_EXITS,
+  WSL_CIRCUIT_WINDOW_MS,
   wslExecArgs,
   WslForward,
   WslKeepalive,
@@ -736,5 +738,203 @@ process.stdin.on('end', () => process.exit(0));
       expect(missing.status).toBe(127)
       expect(missing.stderr).toContain('kettu: command not found')
     }
+  })
+
+  it('runWsl handles timeout, abort, missing executable, and rejects unsafe distro names', async () => {
+    const sleeper: WslProgram = {
+      command: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 1000)', '--'],
+    }
+
+    const timedOut = await runWsl(sleeper, 'Ubuntu', 'sleep 10\n', { timeoutMs: 120 })
+    expect(timedOut).not.toBeNull()
+    expect(timedOut?.code).toBeNull()
+    expect(timedOut?.stderr).toContain('Timed out waiting for WSL command')
+
+    const preAborted = new AbortController()
+    preAborted.abort()
+    expect(
+      await runWsl(sleeper, 'Ubuntu', 'echo hi\n', {
+        timeoutMs: 5_000,
+        signal: preAborted.signal,
+      }),
+    ).toBeNull()
+
+    const midAbort = new AbortController()
+    const abortTimer = setTimeout(() => midAbort.abort(), 60)
+    try {
+      expect(
+        await runWsl(sleeper, 'Ubuntu', 'sleep 10\n', {
+          timeoutMs: 5_000,
+          signal: midAbort.signal,
+        }),
+      ).toBeNull()
+    } finally {
+      clearTimeout(abortTimer)
+    }
+
+    const missing = await runWsl(
+      { command: path.join(os.tmpdir(), 'kettu-nonexistent-wsl-bin-xyz'), args: [] },
+      'Ubuntu',
+      'echo hi\n',
+      { timeoutMs: 5_000 },
+    )
+    expect(missing?.code).toBeNull()
+    expect(missing?.problem).toBe('missing')
+
+    expect(() => wslExecArgs({ args: [] }, '--shutdown', ['sh', '-s'])).toThrow()
+    await expect(runWsl(sleeper, '--shutdown', 'echo hi\n', { timeoutMs: 5_000 })).rejects.toThrow()
+  })
+
+  it('pipeNativeFileToWsl streams multi-chunk files, surfaces missing file errors safely, and respects abort', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'kettu-wsl-pipe-'))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const payload = Buffer.alloc(160 * 1024, 0x4b)
+    const expectedSha = createHash('sha256').update(payload).digest('hex')
+    const filePath = path.join(dir, 'payload.bin')
+    writeFileSync(filePath, payload)
+
+    const hashReceiver: WslProgram = {
+      command: process.execPath,
+      args: [
+        '-e',
+        `
+        const { createHash } = require('node:crypto');
+        const hash = createHash('sha256');
+        process.stdin.on('data', (c) => hash.update(c));
+        process.stdin.on('end', () => {
+          process.stdout.write(hash.digest('hex') + '\\n');
+          process.exit(0);
+        });
+        `,
+        '--',
+      ],
+    }
+
+    const ok = await pipeNativeFileToWsl({
+      program: hashReceiver,
+      distro: 'Ubuntu',
+      shellCommand: 'cat > /dev/null',
+      filePath,
+      timeoutMs: 5_000,
+    })
+    expect(ok?.code).toBe(0)
+    expect(ok?.stdout.trim()).toBe(expectedSha)
+
+    const earlyExit = await pipeNativeFileToWsl({
+      program: { command: process.execPath, args: ['-e', 'process.exit(0)', '--'] },
+      distro: 'Ubuntu',
+      shellCommand: 'cat > /dev/null',
+      filePath,
+      timeoutMs: 5_000,
+    })
+    expect(earlyExit?.code).toBe(1)
+    expect(earlyExit?.stderr).toContain('before the transfer completed')
+
+    const secretMissingPath = path.join(dir, 'secret-missing-archive.tar.gz')
+    const missingFile = await pipeNativeFileToWsl({
+      program: hashReceiver,
+      distro: 'Ubuntu',
+      shellCommand: 'cat > /dev/null',
+      filePath: secretMissingPath,
+      timeoutMs: 5_000,
+    })
+    expect(missingFile?.code).toBe(1)
+    expect(missingFile?.stderr).toContain('ENOENT')
+    expect(missingFile?.stderr).not.toContain('secret-missing-archive')
+
+    const sleeper: WslProgram = {
+      command: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 1000)', '--'],
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 60)
+    try {
+      const aborted = await pipeNativeFileToWsl({
+        program: sleeper,
+        distro: 'Ubuntu',
+        shellCommand: 'cat > /dev/null',
+        filePath,
+        timeoutMs: 5_000,
+        signal: controller.signal,
+      })
+      expect(aborted).toBeNull()
+    } finally {
+      clearTimeout(timer)
+    }
+  })
+
+  it('WslForward enforces loopback targets and reports missing and refused diagnostics', async () => {
+    const refusedProgram: WslProgram = {
+      command: process.execPath,
+      args: [
+        '-e',
+        `process.stderr.write('kettu bridge: cannot reach 127.0.0.1:41234 (ECONNREFUSED)\\n'); process.exit(1);`,
+        '--',
+      ],
+    }
+    const forward = new WslForward(refusedProgram, 'Ubuntu')
+    await expect(
+      forward.connect({ host: '10.0.0.2', port: 41234 }, new AbortController().signal),
+    ).rejects.toThrow(/loopback/i)
+    await expect(
+      forward.connect({ host: '127.0.0.1', port: 0 }, new AbortController().signal),
+    ).rejects.toThrow(/port/i)
+
+    const transport = await forward.connect(
+      { host: '127.0.0.1', port: 41234 },
+      new AbortController().signal,
+    )
+    cleanups.push(() => transport.close())
+    await vi.waitFor(() => expect(forward.problem()).toBe('refused'))
+    expect(forward.detail()).toContain('ECONNREFUSED')
+
+    const missingForward = new WslForward(
+      { command: path.join(os.tmpdir(), 'kettu-nonexistent-wsl-forward-xyz'), args: [] },
+      'Ubuntu',
+    )
+    await expect(
+      missingForward.connect({ host: '127.0.0.1', port: 41234 }, new AbortController().signal),
+    ).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(missingForward.problem()).toBe('missing')
+  })
+
+  it('WslKeepalive expires old circuit-breaker exits and supports resetCircuit()', async () => {
+    const exits: Array<{ code: number | null; tripped: boolean }> = []
+    let nowMs = 1_000
+
+    const immediateExit: WslProgram = {
+      command: process.execPath,
+      args: ['-e', 'process.exit(1)', '--'],
+    }
+    const keepalive = new WslKeepalive({
+      program: immediateExit,
+      distro: 'Ubuntu',
+      managedRun: false,
+      onUnexpectedExit: (code, tripped) => exits.push({ code, tripped }),
+      now: () => nowMs,
+      platform: 'linux',
+    })
+
+    // Two exits within window, then jump past WSL_CIRCUIT_WINDOW_MS so history expires.
+    keepalive.ensure()
+    await vi.waitFor(() => expect(exits.length).toBe(1))
+    nowMs += 1_000
+    keepalive.ensure()
+    await vi.waitFor(() => expect(exits.length).toBe(2))
+
+    nowMs += WSL_CIRCUIT_WINDOW_MS + 5_000
+    keepalive.ensure()
+    await vi.waitFor(() => expect(exits.length).toBe(3))
+    expect(exits.map((e) => e.tripped)).toEqual([false, false, false])
+
+    // Explicit reset clears the exit above, so two more exits do not trip until the third.
+    keepalive.resetCircuit()
+    for (let i = 0; i < WSL_CIRCUIT_MAX_EXITS; i++) {
+      nowMs += 500
+      keepalive.ensure()
+      await vi.waitFor(() => expect(exits.length).toBe(4 + i))
+    }
+    expect(exits.slice(3).map((e) => e.tripped)).toEqual([false, false, true])
   })
 })

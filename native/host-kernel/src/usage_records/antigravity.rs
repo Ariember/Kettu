@@ -1,7 +1,6 @@
 //! Antigravity `transcript.jsonl` fallback usage scanner.
 //! Streams JSONL lines containing `_tokens"`, filters cloned `origin_cascade_id`
-//! entries, tracks `step_index` / `nextLineIndex`, and returns compact raw step
-//! records so TypeScript resolves model placeholders from its single source of truth.
+//! entries, tracks step indices and resolves model names before crossing N-API.
 
 use std::sync::atomic::AtomicBool;
 
@@ -27,20 +26,7 @@ pub struct NativeAntigravityTranscriptRequest {
     pub max_inflated: Option<f64>,
 }
 
-#[napi(object, object_from_js = false, use_nullable = true)]
-#[derive(Debug, Clone)]
-pub struct NativeAntigravityTranscriptStep {
-    pub step_index: f64,
-    pub at: f64,
-    pub response_model: Option<String>,
-    pub model: Option<String>,
-    pub model_display_name: Option<String>,
-    pub input: f64,
-    pub output: f64,
-    pub thinking: Option<f64>,
-    pub cache_read: f64,
-    pub cache_write: f64,
-}
+pub use crate::usage_stats::NativeAgyStepInput as NativeAntigravityTranscriptStep;
 
 #[napi(object, object_from_js = false, use_nullable = true)]
 #[derive(Debug, Clone)]
@@ -179,21 +165,12 @@ pub(crate) fn scan_antigravity_transcript_sync(
                 steps.push(NativeAntigravityTranscriptStep {
                     step_index: step_index as f64,
                     at: at as f64,
-                    response_model: record
-                        .response_model
-                        .as_ref()
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    model: record
-                        .model
-                        .as_ref()
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    model_display_name: record
-                        .model_display_name
-                        .as_ref()
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    key: None,
+                    model: crate::usage_stats::transcript_model(
+                        record.response_model.as_ref().and_then(Value::as_str),
+                        record.model.as_ref().and_then(Value::as_str),
+                        record.model_display_name.as_ref().and_then(Value::as_str),
+                    ),
                     input: input as f64,
                     output: output as f64,
                     thinking: non_neg_trunc_opt(record.thinking_tokens.as_ref()).map(|v| v as f64),

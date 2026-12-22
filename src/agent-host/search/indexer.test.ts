@@ -559,4 +559,52 @@ describe('Indexer streaming deferral and crash recovery', () => {
       db.close()
     }
   })
+
+  it('batch-indexes multi-window sessions directly from threads.db with Unicode and KTGZ entries', async () => {
+    const { threadFile, indexFile } = tempPaths()
+    const db = ThreadDb.open(threadFile, () => {})
+    const entries: { pos: number; entry: ThreadEntry }[] = []
+    for (let pos = 0; pos < 125; pos++) {
+      entries.push({
+        pos,
+        entry:
+          pos === 5
+            ? user(`u-${pos}`, 'CAFÉ multi-window start prompt')
+            : pos === 120
+              ? agent(
+                  `a-${pos}`,
+                  `${'KTGZ filler line.\n'.repeat(300)}MULTI_WINDOW_TAIL_TOKEN`,
+                  false,
+                )
+              : agent(`a-${pos}`, `Filler reply ${pos}`, false),
+      })
+    }
+    db.write('s-batch', { head, entries })
+
+    let resolveIdle: (() => void) | null = null
+    const idle = new Promise<void>((resolve) => {
+      resolveIdle = resolve
+    })
+    const index = SearchIndex.open(indexFile, () => {})
+    const indexer = new Indexer(db, index, indexFile, () => {}, {
+      startDelayMs: 0,
+      sliceRestMs: 0,
+      onIdle: () => resolveIdle?.(),
+    })
+
+    try {
+      indexer.start()
+      await idle
+      expect(index.mark('s-batch')).toBe(db.threadState('s-batch')!.updatedAt)
+      expect(index.find(queryWords('cafe multi-window')).map((c) => [c.sessionId, c.pos])).toEqual([
+        ['s-batch', 5],
+      ])
+      expect(
+        index.find(queryWords('MULTI_WINDOW_TAIL_TOKEN')).map((c) => [c.sessionId, c.pos]),
+      ).toEqual([['s-batch', 120]])
+    } finally {
+      indexer.stop()
+      db.close()
+    }
+  })
 })

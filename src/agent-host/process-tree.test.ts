@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { MAX_OS_PID } from '../terminal-host/native-process'
+import { MAX_OS_PID, MAX_UNIX_PID } from '../terminal-host/native-process'
 import { spawnAgent } from './agent-process'
 import { AgentTrees } from './agent-trees'
 import {
@@ -1230,3 +1230,73 @@ process.stdin.on('end', () => {
     )
   },
 )
+
+describe('native Unix process-group cleanup via processControl', () => {
+  it('rechecks captured identities natively at both tree phases and passes no command text', async () => {
+    const root = { pid: 421, ppid: 1, pgid: 421, startedAt: 100_000 }
+    const child = { pid: 422, ppid: 421, pgid: 421, startedAt: 100_100 }
+    const signalUnixTree = vi.fn(async () => [])
+    const stopUnixCommand = vi.fn(async () => ({ failed: false, failures: [] }))
+    const control = processControl('linux', {
+      kernel: {
+        listProcessTreeRows: async () => [
+          { ...root, command: 'agent' },
+          { ...child, command: 'worker' },
+        ],
+        killWindowsProcessTree: async () => ({ terminated: 0, timedOut: false, failedPids: [] }),
+        signalUnixTree,
+        stopUnixCommand,
+      },
+    })
+    await stopTrees(control, [root], 0)
+    expect(signalUnixTree).toHaveBeenNthCalledWith(1, [root, child], [421, 422], false)
+    expect(signalUnixTree).toHaveBeenNthCalledWith(2, [root, child], [421, 422], true)
+    await expect(
+      stopCommandInTree(control, root, 'worker', child.startedAt, {
+        graceMs: 155,
+        boundProcess: child,
+      }),
+    ).resolves.toEqual({ status: 'stopped', pids: [422], failures: [] })
+    expect(stopUnixCommand).toHaveBeenCalledWith([child], 155)
+  })
+
+  it('forwards killUnixProcessGroup through injected kernel, enforces PID bounds, and wires cancellation', async () => {
+    const cancel = vi.fn()
+    const dispose = vi.fn()
+    const run = vi.fn(async () => ({
+      signalledTerm: true,
+      signalledKill: false,
+      exited: true,
+      cancelled: false,
+      pidReused: false,
+      permissionDenied: false,
+      usedPidFallback: false,
+    }))
+    const control = processControl('darwin', {
+      kernel: {
+        listProcessTreeRows: async () => [],
+        killWindowsProcessTree: async () => ({ terminated: 0, timedOut: false, failedPids: [] }),
+        createUnixProcessGroupKill: () => ({ run, cancel, dispose }),
+      },
+    })
+
+    await expect(control.killUnixProcessGroup!(MAX_UNIX_PID + 1)).rejects.toThrow(RangeError)
+    expect(run).not.toHaveBeenCalled()
+
+    const ac = new AbortController()
+    const result = await control.killUnixProcessGroup!(4242, {
+      graceMs: 3_000,
+      expectedStartedAtMs: 1_700_000_000_000,
+      fallbackToPid: true,
+      signal: ac.signal,
+    })
+    expect(result).toMatchObject({ signalledTerm: true, exited: true })
+    expect(run).toHaveBeenCalledWith({
+      pid: 4242,
+      graceMs: 3_000,
+      expectedStartedAtMs: 1_700_000_000_000,
+      fallbackToPid: true,
+    })
+    expect(dispose).toHaveBeenCalledTimes(1)
+  })
+})

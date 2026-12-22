@@ -27,7 +27,7 @@ struct VerifyDotGitInput {
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
-enum VerifyDotGitOutput {
+pub(crate) enum VerifyDotGitOutput {
     Ok {
         ok: bool,
         #[serde(rename = "gitDir")]
@@ -71,14 +71,14 @@ struct IsIntactOutput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IsSafeLeftoverDirInput {
-    canonical_repo: String,
-    canonical_repo_root: String,
-    target_path: String,
-    home_dir: String,
+pub(crate) struct IsSafeLeftoverDirInput {
+    pub(crate) canonical_repo: String,
+    pub(crate) canonical_repo_root: String,
+    pub(crate) target_path: String,
+    pub(crate) home_dir: String,
     #[serde(default)]
-    container_root: Option<String>,
-    platform: String,
+    pub(crate) container_root: Option<String>,
+    pub(crate) platform: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -98,13 +98,13 @@ struct ParseWorktreeListInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ListedWorktree {
-    path: String,
-    head: Option<String>,
-    branch: Option<String>,
-    bare: bool,
-    detached: bool,
-    prunable: bool,
+pub(crate) struct ListedWorktree {
+    pub(crate) path: String,
+    pub(crate) head: Option<String>,
+    pub(crate) branch: Option<String>,
+    pub(crate) bare: bool,
+    pub(crate) detached: bool,
+    pub(crate) prunable: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,15 +124,15 @@ struct CountStatusEntriesOutput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ProbeExplicitRepoInput {
-    resolved: String,
-    canonical_owner_root: String,
-    raw_top_level: String,
-    raw_git_dir: String,
-    raw_common_dir: String,
+pub(crate) struct ProbeExplicitRepoInput {
+    pub(crate) resolved: String,
+    pub(crate) canonical_owner_root: String,
+    pub(crate) raw_top_level: String,
+    pub(crate) raw_git_dir: String,
+    pub(crate) raw_common_dir: String,
     #[serde(default)]
-    enclosing_module_roots: Vec<String>,
-    platform: String,
+    pub(crate) enclosing_module_roots: Vec<String>,
+    pub(crate) platform: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -150,36 +150,36 @@ struct PrepareAddTargetInput {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PrepareAddTargetOutput {
-    status: &'static str,
+pub(crate) struct PrepareAddTargetOutput {
+    pub(crate) status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_code: Option<String>,
+    pub(crate) error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_message: Option<String>,
+    pub(crate) error_message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EnsureRootInput {
+pub(crate) struct EnsureRootInput {
     #[serde(default)]
-    root: Option<String>,
+    pub(crate) root: Option<String>,
     #[serde(default)]
-    beside: Option<String>,
+    pub(crate) beside: Option<String>,
     #[serde(default)]
-    fallback: Option<String>,
-    platform: String,
+    pub(crate) fallback: Option<String>,
+    pub(crate) platform: String,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct EnsureRootOutput {
-    ok: bool,
+pub(crate) struct EnsureRootOutput {
+    pub(crate) ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    root: Option<String>,
+    pub(crate) root: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_code: Option<String>,
+    pub(crate) error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_message: Option<String>,
+    pub(crate) error_message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,13 +191,13 @@ struct PathStateInput {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PathStateOutput {
-    exists: bool,
-    is_directory: bool,
+pub(crate) struct PathStateOutput {
+    pub(crate) exists: bool,
+    pub(crate) is_directory: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_code: Option<String>,
+    pub(crate) error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_message: Option<String>,
+    pub(crate) error_message: Option<String>,
 }
 
 pub fn run(method: &str, input: Value) -> Result<Value, String> {
@@ -327,7 +327,7 @@ fn read_regular_dot_git_text(dot_git: &Path) -> Result<String, &'static str> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn verify_dot_git(worktree_path: &str, is_windows: bool) -> VerifyDotGitOutput {
+pub(crate) fn verify_dot_git(worktree_path: &str, is_windows: bool) -> VerifyDotGitOutput {
     let dot_git_str = join_path(worktree_path, ".git", is_windows);
     let dot_git = Path::new(&dot_git_str);
     let content = match read_regular_dot_git_text(dot_git) {
@@ -377,13 +377,13 @@ fn verify_dot_git(worktree_path: &str, is_windows: bool) -> VerifyDotGitOutput {
     }
 }
 
-fn read_dot_git_pointer(dir: &str, is_windows: bool) -> Option<String> {
+pub(crate) fn read_dot_git_pointer(dir: &str, is_windows: bool) -> Option<String> {
     let dot_git_str = join_path(dir, ".git", is_windows);
     let content = read_regular_dot_git_text(Path::new(&dot_git_str)).ok()?;
     parse_dot_git_pointer(&content)
 }
 
-fn is_directory(path: &str) -> bool {
+pub(crate) fn is_directory(path: &str) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
@@ -416,7 +416,7 @@ fn is_intact(req: &IsIntactInput, is_windows: bool) -> bool {
     )
 }
 
-fn is_safe_leftover_dir(req: &IsSafeLeftoverDirInput, is_windows: bool) -> bool {
+pub(crate) fn is_safe_leftover_dir(req: &IsSafeLeftoverDirInput, is_windows: bool) -> bool {
     let target = Path::new(&req.target_path);
     let Ok(info) = fs::symlink_metadata(target) else {
         return false;
@@ -470,7 +470,7 @@ fn is_safe_leftover_dir(req: &IsSafeLeftoverDirInput, is_windows: bool) -> bool 
     false
 }
 
-fn is_commit_oid(value: &str) -> bool {
+pub(crate) fn is_commit_oid(value: &str) -> bool {
     let len = value.len();
     (len == 40 || len == 64)
         && value
@@ -478,7 +478,11 @@ fn is_commit_oid(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-fn parse_worktree_list(output: &str, is_windows: bool, canonicalize: bool) -> Vec<ListedWorktree> {
+pub(crate) fn parse_worktree_list(
+    output: &str,
+    is_windows: bool,
+    canonicalize: bool,
+) -> Vec<ListedWorktree> {
     let mut listed: Vec<ListedWorktree> = Vec::new();
     for field in output.split('\0') {
         if let Some(wt_path) = field.strip_prefix("worktree ") {
@@ -517,7 +521,11 @@ fn parse_worktree_list(output: &str, is_windows: bool, canonicalize: bool) -> Ve
     listed
 }
 
-fn count_status_entries(output: &str, managed_child_paths: &[String], is_windows: bool) -> usize {
+pub(crate) fn count_status_entries(
+    output: &str,
+    managed_child_paths: &[String],
+    is_windows: bool,
+) -> usize {
     let managed: HashSet<String> = managed_child_paths
         .iter()
         .map(|value| {
@@ -575,7 +583,7 @@ fn dot_git_kind(folder: &str, is_windows: bool) -> Option<&'static str> {
     }
 }
 
-fn probe_explicit_repo(req: &ProbeExplicitRepoInput, is_windows: bool) -> bool {
+pub(crate) fn probe_explicit_repo(req: &ProbeExplicitRepoInput, is_windows: bool) -> bool {
     if !is_directory(&req.resolved) {
         return false;
     }
@@ -621,7 +629,7 @@ fn probe_explicit_repo(req: &ProbeExplicitRepoInput, is_windows: bool) -> bool {
     false
 }
 
-fn prepare_add_target(target_path: &str, is_windows: bool) -> PrepareAddTargetOutput {
+pub(crate) fn prepare_add_target(target_path: &str, is_windows: bool) -> PrepareAddTargetOutput {
     let target = Path::new(target_path);
     let status = match fs::symlink_metadata(target) {
         Ok(meta) => {
@@ -758,7 +766,7 @@ fn ensure_root_err(err: &io::Error, context: &'static str) -> EnsureRootOutput {
     }
 }
 
-fn ensure_root(req: &EnsureRootInput, is_windows: bool) -> EnsureRootOutput {
+pub(crate) fn ensure_root(req: &EnsureRootInput, is_windows: bool) -> EnsureRootOutput {
     if let Some(root) = req.root.as_deref() {
         if let Err(err) = fs::create_dir_all(root) {
             return ensure_root_err(&err, "Could not create worktree root");
@@ -823,7 +831,7 @@ fn ensure_root(req: &EnsureRootInput, is_windows: bool) -> EnsureRootOutput {
     }
 }
 
-fn path_state(path: &str) -> PathStateOutput {
+pub(crate) fn path_state(path: &str) -> PathStateOutput {
     let (exists, error_code, error_message) = match fs::symlink_metadata(path) {
         Ok(_) => (true, None, None),
         Err(err) if matches!(os_error_code(&err), "ENOENT" | "ENOTDIR") => (false, None, None),

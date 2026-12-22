@@ -1,7 +1,13 @@
-//! Pure in-memory reverse-application kernel for turn undo planning.
-//!
-//! This module never receives filesystem paths or performs I/O. The host owns path
-//! validation, disk reads/writes, digests, and rollback.
+//! Turn undo reverse-application kernel, safe disk snapshots, planning,
+//! fingerprinting, atomic/in-place filesystem apply, and conditional rollback.
+
+mod apply;
+mod plan;
+
+pub use apply::{
+    NativeTurnUndoSession, turn_undo_apply, turn_undo_collect_ops, turn_undo_diff_digests,
+    turn_undo_open_apply, turn_undo_preview,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,6 +52,26 @@ pub enum TurnUndoReason {
     UnsupportedOperation,
 }
 
+impl TurnUndoReason {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContentMismatch => "content_mismatch",
+            Self::AmbiguousMatch => "ambiguous_match",
+            Self::ModifiedAfterTurn => "modified_after_turn",
+            Self::FileMissing => "file_missing",
+            Self::FileAlreadyExists => "file_already_exists",
+            Self::MissingBeforeSnapshot => "missing_before_snapshot",
+            Self::ReplaceAllUnsupported => "replace_all_unsupported",
+            Self::BinaryOrUnreadable => "binary_or_unreadable",
+            Self::OutsideWorkspace => "outside_workspace",
+            Self::SymlinkNotAllowed => "symlink_not_allowed",
+            Self::DirectoryInWay => "directory_in_way",
+            Self::TooLarge => "too_large",
+            Self::UnsupportedOperation => "unsupported_operation",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskState {
@@ -53,7 +79,7 @@ pub struct DiskState {
     pub text: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum FileOp {
     #[serde(rename_all = "camelCase")]
@@ -64,7 +90,7 @@ pub enum FileOp {
     Edit {
         old_text: String,
         new_text: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         hunks: Option<Vec<DiffHunk>>,
     },
     #[serde(rename_all = "camelCase")]
@@ -449,7 +475,7 @@ fn reverse_single_edit(
     reverse_line_hunks(current_text, old_text, new_text)
 }
 
-fn infer_action(ops: &[FileOp]) -> TurnUndoAction {
+pub(crate) fn infer_action(ops: &[FileOp]) -> TurnUndoAction {
     let first = ops.first();
     let last = ops.last();
     if matches!(first, Some(FileOp::Create { .. })) && !matches!(last, Some(FileOp::Delete { .. }))

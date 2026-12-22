@@ -23,7 +23,7 @@ import {
   HTML_PREVIEW_LIMIT,
   isDirectoryReadError,
 } from '@shared/files'
-import { FilesService, preserveFileMode, writeAll, type FilesLimits } from './files'
+import { FilesService, type FilesLimits } from './files'
 import { createExec, type Exec } from './git/exec'
 import { tempFolder } from './testing/temp'
 
@@ -1324,89 +1324,6 @@ describe('FilesService read and write size limits', () => {
   })
 })
 
-function errno(code: string, syscall = 'fchmod'): NodeJS.ErrnoException {
-  return Object.assign(new Error(`${code}: ${syscall} failed`), { code, syscall })
-}
-
-describe('preserveFileMode', () => {
-  it('skips fchmod on win32 without calling handle.chmod', async () => {
-    let calls = 0
-    await preserveFileMode(
-      {
-        chmod: async () => {
-          calls++
-          throw errno('EPERM')
-        },
-      },
-      0o100644,
-      'win32',
-    )
-    expect(calls).toBe(0)
-  })
-
-  it('ignores unsupported-filesystem fchmod errors on POSIX', async () => {
-    for (const platform of ['linux', 'darwin'] as const) {
-      for (const code of ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EINVAL', 'ENOSYS']) {
-        const seenModes: number[] = []
-        await preserveFileMode(
-          {
-            chmod: async (mode) => {
-              seenModes.push(mode)
-              throw errno(code)
-            },
-          },
-          0o100644,
-          platform,
-        )
-        expect(seenModes).toEqual([0o644])
-      }
-    }
-  })
-
-  it('skips fchmod when mode has no permission bits', async () => {
-    let calls = 0
-    await preserveFileMode(
-      {
-        chmod: async () => {
-          calls++
-        },
-      },
-      0o100000,
-      'linux',
-    )
-    expect(calls).toBe(0)
-  })
-
-  it('rethrows non-permission I/O errors from fchmod on POSIX', async () => {
-    for (const code of ['EIO', 'ENOSPC', 'EBADF', 'EACCES']) {
-      const error = errno(code)
-      await expect(
-        preserveFileMode(
-          {
-            chmod: async () => {
-              throw error
-            },
-          },
-          0o644,
-          'linux',
-        ),
-      ).rejects.toBe(error)
-    }
-    const unexpected = new Error('unexpected chmod failure')
-    await expect(
-      preserveFileMode(
-        {
-          chmod: async () => {
-            throw unexpected
-          },
-        },
-        0o644,
-        'darwin',
-      ),
-    ).rejects.toBe(unexpected)
-  })
-})
-
 describe('FilesService write mode preservation', () => {
   it.skipIf(process.platform === 'win32')(
     'preserves POSIX permission bits on native filesystems when fchmod succeeds',
@@ -1421,40 +1338,6 @@ describe('FilesService write mode preservation', () => {
       expect((await stat(script)).mode & 0o777).toBe(0o755)
     },
   )
-})
-
-describe('writeAll', () => {
-  it('loops across short writes from a non-zero startOffset and skips empty payloads', async () => {
-    const writes: Array<{ chunk: string; position: number }> = []
-    const handle = {
-      write: async (buffer: Uint8Array, offset: number, length: number, position: number) => {
-        const take = Math.min(length, 3)
-        writes.push({
-          chunk: Buffer.from(buffer.subarray(offset, offset + take)).toString('utf8'),
-          position,
-        })
-        return { bytesWritten: take }
-      },
-    }
-
-    await writeAll(handle, Buffer.alloc(0), 10)
-    expect(writes).toEqual([])
-
-    await writeAll(handle, Buffer.from('abcdefgh', 'utf8'), 4)
-    expect(writes).toEqual([
-      { chunk: 'abc', position: 4 },
-      { chunk: 'def', position: 7 },
-      { chunk: 'gh', position: 10 },
-    ])
-  })
-
-  it('throws on zero-progress or out-of-range bytesWritten', async () => {
-    for (const bad of [0, -1, Number.NaN, 9]) {
-      await expect(
-        writeAll({ write: async () => ({ bytesWritten: bad }) }, Buffer.from('abcdefgh', 'utf8')),
-      ).rejects.toThrow()
-    }
-  })
 })
 
 describe('FilesService in-place hardlink writes (#7464)', () => {

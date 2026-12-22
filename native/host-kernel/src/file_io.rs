@@ -8,9 +8,9 @@
 //! file contents in error messages.
 
 mod mutate;
-mod platform;
-mod read;
-mod write;
+pub(crate) mod platform;
+pub(crate) mod read;
+pub(crate) mod write;
 
 use std::fs;
 use std::io;
@@ -45,7 +45,7 @@ pub(crate) enum PlatformKind {
 }
 
 impl PlatformKind {
-    fn parse(value: &str) -> FileIoResult<Self> {
+    pub(crate) fn parse(value: &str) -> FileIoResult<Self> {
         match value {
             "win32" => Ok(Self::Win32),
             "darwin" => Ok(Self::Darwin),
@@ -157,7 +157,7 @@ impl FileIoError {
 
 pub type FileIoResult<T> = std::result::Result<T, FileIoError>;
 
-fn to_napi_error(env: &Env, error: FileIoError) -> Error {
+pub(crate) fn to_napi_error(env: &Env, error: FileIoError) -> Error {
     let reason = error.format_message();
     let Ok(mut object) = env.create_error(Error::from_reason(reason.clone())) else {
         return Error::from_reason(reason);
@@ -199,7 +199,7 @@ fn to_napi_error(env: &Env, error: FileIoError) -> Error {
     Error::from(object.to_unknown())
 }
 
-fn parse_limit(value: f64) -> FileIoResult<u64> {
+pub(crate) fn parse_limit(value: f64) -> FileIoResult<u64> {
     if !value.is_finite() || value < 0.0 || value > MAX_SAFE_JS_INT_F64 {
         return Err(FileIoError::internal("invalid byte limit"));
     }
@@ -251,7 +251,7 @@ pub(crate) fn normalize_relative(value: &str, platform: PlatformKind) -> FileIoR
     Ok(segments.join("/"))
 }
 
-fn git_segment(segment: &str, platform: PlatformKind) -> bool {
+pub(crate) fn git_segment(segment: &str, platform: PlatformKind) -> bool {
     if platform == PlatformKind::Linux {
         segment == ".git"
     } else {

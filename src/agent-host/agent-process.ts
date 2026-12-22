@@ -153,6 +153,23 @@ export function spawnAgent(spec: LaunchSpec, options: SpawnOptions): SpawnedAgen
   let taskkilling: Promise<void> | null = null
   // What a stop that did not end the agent reports: the last step it took, or the one that failed.
   let failure = 'did not exit after SIGKILL'
+  const signalAgent = async (pid: number, signal: 'SIGTERM' | 'SIGKILL'): Promise<void> => {
+    try {
+      if (!terminated) {
+        await signalGroup(control, pid, signal, startedAt)
+        return
+      }
+      const failures =
+        signal === 'SIGKILL' ? await killSurvivors(control, terminated) : terminated.failures
+      for (const item of failures) {
+        failure = `${signal} failed for ${item.target}: ${item.error}`
+        options.onEvent?.('process cleanup failed', failure)
+      }
+    } catch (error) {
+      failure = `${signal} failed: ${(error as Error).message}`
+      options.onEvent?.('process cleanup failed', failure)
+    }
+  }
   // It still runs after EOF, so its tree goes as a whole, found while the links to it hold.
   const endTree = async (pid: number, tools: ToolOptions): Promise<void> => {
     if (platform === 'win32') {
@@ -182,11 +199,10 @@ export function spawnAgent(spec: LaunchSpec, options: SpawnOptions): SpawnedAgen
       return null
     })
     // Without a listing, its own process group still goes.
-    if (!terminated) signalGroup(control, pid, 'SIGTERM')
+    await signalAgent(pid, 'SIGTERM')
     if (await waitForExit(exited, timings.termMs)) return
     options.onEvent?.('SIGKILL')
-    if (terminated) killSurvivors(control, terminated)
-    else signalGroup(control, pid, 'SIGKILL')
+    await signalAgent(pid, 'SIGKILL')
     await waitForExit(exited, timings.termMs)
   }
 
@@ -218,8 +234,7 @@ export function spawnAgent(spec: LaunchSpec, options: SpawnOptions): SpawnedAgen
       }
     } else {
       options.onEvent?.('SIGKILL')
-      if (terminated) killSurvivors(control, terminated)
-      else signalGroup(control, child.pid, 'SIGKILL')
+      await signalAgent(child.pid, 'SIGKILL')
     }
     await waitForExit(exited, KILL_WAIT_MS)
   }
@@ -238,11 +253,27 @@ export function spawnAgent(spec: LaunchSpec, options: SpawnOptions): SpawnedAgen
   }
 }
 
-function signalGroup(control: ProcessControl, pid: number, signal: NodeJS.Signals): void {
+async function signalGroup(
+  control: ProcessControl,
+  pid: number,
+  signal: 'SIGTERM' | 'SIGKILL',
+  startedAt: number,
+): Promise<void> {
+  if (control.killUnixProcessGroup) {
+    const result = await control.killUnixProcessGroup(pid, {
+      graceMs: 0,
+      ...(signal === 'SIGKILL' ? { forceOnly: true } : { termOnly: true }),
+      expectedStartedAtMs: startedAt,
+      fallbackToPid: true,
+    })
+    if (result.permissionDenied)
+      throw new Error('Permission denied signalling the Unix process group')
+    return
+  }
   try {
     // A negative pid addresses the process group the detached child leads.
     control.kill(-pid, signal)
-  } catch {
-    // Already gone.
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
   }
 }

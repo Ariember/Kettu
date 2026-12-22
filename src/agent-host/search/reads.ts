@@ -75,26 +75,7 @@ export class IndexReads {
     words: readonly string[],
     limit: number,
   ): { matches: SessionMatch[]; capped: boolean } {
-    if (words.length === 0 || limit <= 0) return { matches: [], capped: false }
-    const state = this.db.threadState(sessionId)
-    if (!state || state.nextPos <= 0) return { matches: [], capped: false }
-    const WINDOW = 200
-    const collected: SessionMatch[] = []
-    let capped = false
-    for (let to = state.nextPos; to > 0; to -= WINDOW) {
-      const from = Math.max(0, to - WINDOW)
-      const batch = this.db.messagesInMatching(sessionId, from, to, words)
-      for (let i = batch.length - 1; i >= 0; i--) {
-        if (collected.length >= limit) {
-          capped = true
-          break
-        }
-        collected.push(batch[i]!)
-      }
-      if (capped) break
-    }
-    collected.reverse()
-    return { matches: collected, capped }
+    return this.db.findIn(sessionId, words, limit)
   }
 
   snippets(words: readonly string[], picks: readonly SnippetPick[]): Snippet[] {

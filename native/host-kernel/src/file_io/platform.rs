@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EntryKind {
+pub(crate) enum EntryKind {
     File,
     Directory,
     Symlink,
@@ -25,7 +25,7 @@ impl EntryKind {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct EntryMetadata {
+pub(crate) struct EntryMetadata {
     /// `(dev, ino)` when reliably reported by the OS; `None` if unavailable.
     pub file_id: Option<(u64, u64)>,
     pub mode: u32,
@@ -39,7 +39,7 @@ pub(super) struct EntryMetadata {
     pub kind: EntryKind,
 }
 
-pub(super) fn code_description(code: &'static str) -> &'static str {
+pub(crate) fn code_description(code: &'static str) -> &'static str {
     match code {
         "ENOENT" => "no such file or directory",
         "EACCES" => "permission denied",
@@ -66,6 +66,9 @@ pub(super) fn code_description(code: &'static str) -> &'static str {
         "EOPNOTSUPP" => "operation not supported on socket",
         "ENOSYS" => "function not implemented",
         "EBADF" => "bad file descriptor",
+        "EPIPE" => "broken pipe",
+        "ESPIPE" => "invalid seek",
+        "ABORT_ERR" => "The operation was aborted",
         _ => "i/o error",
     }
 }
@@ -82,12 +85,13 @@ fn common_error_code(err: &io::Error) -> &'static str {
         io::ErrorKind::IsADirectory => "EISDIR",
         io::ErrorKind::ResourceBusy => "EBUSY",
         io::ErrorKind::Unsupported => "ENOTSUP",
+        io::ErrorKind::BrokenPipe => "EPIPE",
         _ => "EIO",
     }
 }
 
 #[cfg(windows)]
-pub(super) fn os_error_code(err: &io::Error) -> &'static str {
+pub(crate) fn os_error_code(err: &io::Error) -> &'static str {
     match err.raw_os_error() {
         Some(2 | 3 | 15) => "ENOENT",
         Some(4) => "EMFILE",
@@ -101,9 +105,11 @@ pub(super) fn os_error_code(err: &io::Error) -> &'static str {
         Some(50) => "ENOTSUP",
         Some(80 | 183) => "EEXIST",
         Some(87 | 123 | 161 | 4390) => "EINVAL",
+        Some(109 | 232) => "EPIPE",
         Some(120) => "ENOSYS",
         Some(145) => "ENOTEMPTY",
         Some(206) => "ENAMETOOLONG",
+        Some(223) => "EFBIG",
         Some(267) => "ENOTDIR",
         Some(1314) => "EPERM",
         Some(1921) => "ELOOP",
@@ -112,7 +118,7 @@ pub(super) fn os_error_code(err: &io::Error) -> &'static str {
 }
 
 #[cfg(unix)]
-pub(super) fn os_error_code(err: &io::Error) -> &'static str {
+pub(crate) fn os_error_code(err: &io::Error) -> &'static str {
     match err.raw_os_error() {
         Some(libc::ENOENT) => "ENOENT",
         Some(libc::EACCES) => "EACCES",
@@ -137,6 +143,8 @@ pub(super) fn os_error_code(err: &io::Error) -> &'static str {
         Some(libc::EDQUOT) => "EDQUOT",
         Some(libc::ENXIO) => "ENXIO",
         Some(libc::ENOSYS) => "ENOSYS",
+        Some(libc::EPIPE) => "EPIPE",
+        Some(libc::ESPIPE) => "ESPIPE",
         Some(libc::EIO) => "EIO",
         Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP => "ENOTSUP",
         _ => common_error_code(err),
@@ -144,21 +152,21 @@ pub(super) fn os_error_code(err: &io::Error) -> &'static str {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn os_error_code(err: &io::Error) -> &'static str {
+pub(crate) fn os_error_code(err: &io::Error) -> &'static str {
     common_error_code(err)
 }
 
-pub(super) fn is_gone_io(err: &io::Error) -> bool {
+pub(crate) fn is_gone_io(err: &io::Error) -> bool {
     matches!(os_error_code(err), "ENOENT" | "ENOTDIR")
 }
 
-pub(super) fn is_taken_io(err: &io::Error) -> bool {
+pub(crate) fn is_taken_io(err: &io::Error) -> bool {
     os_error_code(err) == "EEXIST"
 }
 
 /// Prevent a concurrent creator from losing its data between the last stat and the move.
 #[cfg(windows)]
-pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
@@ -203,6 +211,28 @@ pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     fs::rename(from, to)
+}
+
+/// Atomically publish a regular file without overwriting a concurrent writer.
+#[cfg(windows)]
+pub(crate) use rename_new as move_file_new;
+
+#[cfg(not(windows))]
+pub(crate) fn move_file_new(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match rename_new(from, to) {
+        Err(err)
+            if matches!(
+                os_error_code(&err),
+                "ENOSYS" | "ENOTSUP" | "EOPNOTSUPP" | "EINVAL"
+            ) => {}
+        result => return result,
+    }
+
+    // Older file systems may not support an exclusive rename. A hard link
+    // also publishes the complete file only if the name is still free.
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
 }
 
 pub(super) fn is_rename_refused(err: &io::Error) -> bool {
@@ -282,19 +312,19 @@ fn metadata_to_entry(meta: &fs::Metadata) -> EntryMetadata {
 }
 
 #[cfg(unix)]
-pub(super) fn stat_path(path: &Path) -> io::Result<EntryMetadata> {
+pub(crate) fn stat_path(path: &Path) -> io::Result<EntryMetadata> {
     let meta = fs::metadata(path)?;
     Ok(metadata_to_entry(&meta))
 }
 
 #[cfg(unix)]
-pub(super) fn lstat_path(path: &Path) -> io::Result<EntryMetadata> {
+pub(crate) fn lstat_path(path: &Path) -> io::Result<EntryMetadata> {
     let meta = fs::symlink_metadata(path)?;
     Ok(metadata_to_entry(&meta))
 }
 
 #[cfg(unix)]
-pub(super) fn fstat_file(file: &File) -> io::Result<EntryMetadata> {
+pub(crate) fn fstat_file(file: &File) -> io::Result<EntryMetadata> {
     let meta = file.metadata()?;
     Ok(metadata_to_entry(&meta))
 }
@@ -487,17 +517,17 @@ fn windows_stat_inner(path: &Path, follow: bool) -> io::Result<EntryMetadata> {
 }
 
 #[cfg(windows)]
-pub(super) fn stat_path(path: &Path) -> io::Result<EntryMetadata> {
+pub(crate) fn stat_path(path: &Path) -> io::Result<EntryMetadata> {
     windows_stat_inner(path, true)
 }
 
 #[cfg(windows)]
-pub(super) fn lstat_path(path: &Path) -> io::Result<EntryMetadata> {
+pub(crate) fn lstat_path(path: &Path) -> io::Result<EntryMetadata> {
     windows_stat_inner(path, false)
 }
 
 #[cfg(windows)]
-pub(super) fn fstat_file(file: &File) -> io::Result<EntryMetadata> {
+pub(crate) fn fstat_file(file: &File) -> io::Result<EntryMetadata> {
     use std::os::windows::io::AsRawHandle;
     let meta = file.metadata()?;
     Ok(windows_entry_from_handle(file.as_raw_handle(), &meta))
@@ -529,21 +559,21 @@ fn fallback_entry(meta: &fs::Metadata) -> EntryMetadata {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn stat_path(path: &Path) -> io::Result<EntryMetadata> {
+pub(crate) fn stat_path(path: &Path) -> io::Result<EntryMetadata> {
     Ok(fallback_entry(&fs::metadata(path)?))
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn lstat_path(path: &Path) -> io::Result<EntryMetadata> {
+pub(crate) fn lstat_path(path: &Path) -> io::Result<EntryMetadata> {
     Ok(fallback_entry(&fs::symlink_metadata(path)?))
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn fstat_file(file: &File) -> io::Result<EntryMetadata> {
+pub(crate) fn fstat_file(file: &File) -> io::Result<EntryMetadata> {
     Ok(fallback_entry(&file.metadata()?))
 }
 
-pub(super) fn read_bytes_at(file: &File, position: u64, length: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bytes_at(file: &File, position: u64, length: usize) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; length];
     let mut filled = 0usize;
     while filled < length {
@@ -557,7 +587,7 @@ pub(super) fn read_bytes_at(file: &File, position: u64, length: usize) -> io::Re
     Ok(buf)
 }
 
-fn read_once_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
+pub(crate) fn read_once_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -589,7 +619,7 @@ fn read_once_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-pub(super) fn write_once_at(file: &File, src: &[u8], offset: u64) -> io::Result<usize> {
+pub(crate) fn write_once_at(file: &File, src: &[u8], offset: u64) -> io::Result<usize> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -658,7 +688,7 @@ where
     }
 }
 
-pub(super) fn preserve_file_mode_fd(file: &File, mode: u32, is_windows: bool) -> io::Result<()> {
+pub(crate) fn preserve_file_mode_fd(file: &File, mode: u32, is_windows: bool) -> io::Result<()> {
     preserve_file_mode_with(mode, is_windows, |bits| fchmod_raw(file, bits))
 }
 

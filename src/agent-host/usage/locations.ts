@@ -1,11 +1,14 @@
 // Canonicalization and cross-instance deduplication for local usage log folders.
 
-import { realpath as fsRealpath } from 'node:fs/promises'
 import path from 'node:path'
-import { harnessOf } from '@shared/agents'
 import type { Platform } from '@shared/platform'
-import type { AgentId, HarnessId } from '@shared/thread'
+import type { AgentId } from '@shared/thread'
 import { pathKey } from '../paths'
+import {
+  canonicalLocationKeyNative,
+  deduplicateCanonicalLocationsNative,
+  deduplicateReaderLocationsNative,
+} from './native-stats'
 
 export type RealpathFn = (value: string) => Promise<string>
 
@@ -13,11 +16,7 @@ function pathApi(platform: Platform): path.PlatformPath {
   return platform === 'win32' ? path.win32 : path.posix
 }
 
-/**
- * Resolves symlinks on the deepest existing ancestor of `resolved`, then re-joins any missing
- * trailing segments so a symlinked config folder matches even before its logs subfolder exists.
- */
-async function resolveExistingAncestor(
+async function resolveWithCustomRealpath(
   resolved: string,
   p: path.PlatformPath,
   resolveRealpath: RealpathFn,
@@ -49,10 +48,12 @@ export async function canonicalLocationKey(
   platform: Platform,
   resolveRealpath?: RealpathFn,
 ): Promise<string> {
+  if (!resolveRealpath) {
+    return canonicalLocationKeyNative(rawPath, home, platform)
+  }
   const p = pathApi(platform)
   const resolved = p.resolve(home, rawPath.trim())
-  const useRealpath = resolveRealpath ?? (platform === process.platform ? fsRealpath : undefined)
-  const canonical = useRealpath ? await resolveExistingAncestor(resolved, p, useRealpath) : resolved
+  const canonical = await resolveWithCustomRealpath(resolved, p, resolveRealpath)
   return pathKey(canonical, platform)
 }
 
@@ -68,6 +69,21 @@ export interface DedupeResult {
   canonicalKeys: Map<AgentId, string[]>
 }
 
+function toDedupeMaps(raw: {
+  sharedWith: Record<string, string>
+  canonicalKeys: Record<string, string[]>
+}): DedupeResult {
+  const sharedWith = new Map<AgentId, AgentId>()
+  for (const [agent, owner] of Object.entries(raw.sharedWith)) {
+    sharedWith.set(agent as AgentId, owner as AgentId)
+  }
+  const canonicalKeys = new Map<AgentId, string[]>()
+  for (const [agent, keys] of Object.entries(raw.canonicalKeys)) {
+    canonicalKeys.set(agent as AgentId, keys)
+  }
+  return { sharedWith, canonicalKeys }
+}
+
 /**
  * Deduplicates log locations across instances of the same harness in priority order (default
  * instance first, then added instances in settings order). An instance whose log folders are all
@@ -79,42 +95,16 @@ export async function deduplicateReaderLocations(
   platform: Platform,
   resolveRealpath?: RealpathFn,
 ): Promise<DedupeResult> {
-  const sharedWith = new Map<AgentId, AgentId>()
-  const canonicalKeys = new Map<AgentId, string[]>()
-  const claimedByHarness = new Map<HarnessId, Map<string, AgentId>>()
-
-  const resolvedKeys = await Promise.all(
-    entries.map((entry) =>
-      Promise.all(
+  if (!resolveRealpath) {
+    return toDedupeMaps(await deduplicateReaderLocationsNative(entries, home, platform))
+  }
+  const canonicalEntries = await Promise.all(
+    entries.map(async (entry) => ({
+      agentId: entry.agentId,
+      locations: await Promise.all(
         entry.locations.map((loc) => canonicalLocationKey(loc, home, platform, resolveRealpath)),
       ),
-    ),
+    })),
   )
-
-  for (let i = 0; i < entries.length; i++) {
-    const { agentId } = entries[i]!
-    const keys = resolvedKeys[i]!
-    canonicalKeys.set(agentId, keys)
-    if (keys.length === 0) continue
-
-    const harness = harnessOf(agentId)
-    let claimed = claimedByHarness.get(harness)
-    if (!claimed) {
-      claimed = new Map<string, AgentId>()
-      claimedByHarness.set(harness, claimed)
-    }
-
-    const owners = keys
-      .map((key) => claimed.get(key))
-      .filter((owner): owner is AgentId => owner !== undefined)
-    if (owners.length === keys.length) {
-      sharedWith.set(agentId, owners[0]!)
-      continue
-    }
-    for (const key of keys) {
-      if (!claimed.has(key)) claimed.set(key, agentId)
-    }
-  }
-
-  return { sharedWith, canonicalKeys }
+  return toDedupeMaps(deduplicateCanonicalLocationsNative(canonicalEntries))
 }

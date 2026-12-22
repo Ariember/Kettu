@@ -9,8 +9,23 @@ use napi::bindgen_prelude::{Env, Error, PromiseRaw, Result};
 use napi_derive::napi;
 
 mod busy;
+mod unix_group;
 
 pub use busy::{NativeUnixBusyTerminalInput, NativeUnixBusyTerminalResult};
+pub use unix_group::{
+    NativeSignalFailure, NativeStopCommandResult, NativeUnixKillGroupRequest,
+    NativeUnixKillGroupResult, UnixProcessGroupKillCancel, create_unix_process_group_kill,
+    signal_unix_tree, stop_unix_command,
+};
+
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub(super) struct UnixProcessIdentity {
+    pub started_at_ms: f64,
+    pub pgid: u32,
+    pub dead: bool,
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const MAX_PROCESS_ENTRIES: usize = 65_536;
@@ -1287,6 +1302,24 @@ mod platform_linux {
             .collect();
         (!argv.is_empty()).then_some(argv)
     }
+
+    pub fn read_process_identity(pid: u32) -> Option<super::UnixProcessIdentity> {
+        if pid == 0 {
+            return None;
+        }
+        let stat_path = format!("/proc/{pid}/stat");
+        let stat_text = read_bounded_string(Path::new(&stat_path), MAX_PROC_STAT_BYTES)?;
+        let parsed = parse_linux_proc_stat(&stat_text, Some(pid))?;
+        let started_at_ms = parsed
+            .start_ticks
+            .map(|ticks| linux_start_time_ms(boot_time_secs(), ticks, clk_tck()))
+            .unwrap_or(0.0);
+        Some(super::UnixProcessIdentity {
+            started_at_ms,
+            pgid: parsed.pgrp,
+            dead: is_dead_unix_state(&parsed.state),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1539,6 +1572,19 @@ mod platform_macos {
         }
         proc_name_for_pid(tpgid).map(|name| vec![name])
     }
+
+    pub fn read_process_identity(pid: u32) -> Option<super::UnixProcessIdentity> {
+        let raw_pid = i32::try_from(pid).ok()?;
+        let info = proc_bsdinfo_for_pid(raw_pid)?;
+        let started_at_ms =
+            (info.pbi_start_tvsec as f64) * 1_000.0 + (info.pbi_start_tvusec as f64) / 1_000.0;
+        let dead = is_dead_unix_state(macos_status_label(info.pbi_status));
+        Some(super::UnixProcessIdentity {
+            started_at_ms,
+            pgid: info.pbi_pgid,
+            dead,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1632,6 +1678,23 @@ fn read_foreground_command_line_sync(shell_pid: u32) -> Option<Vec<String>> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = shell_pid;
+        None
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn read_unix_process_identity_sync(pid: u32) -> Option<UnixProcessIdentity> {
+    #[cfg(target_os = "linux")]
+    {
+        platform_linux::read_process_identity(pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        platform_macos::read_process_identity(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
         None
     }
 }

@@ -50,8 +50,17 @@ export type Exec = (
   options: ExecOptions,
 ) => Promise<ExecResult>
 
+export interface NativeGitContext {
+  binary: string
+  env: Record<string, string>
+  concurrency: number
+  hostStatus: boolean
+  signal: AbortSignal
+}
+
 export interface ExecRunner {
   exec: Exec
+  withNativeGit<T>(run: (context: NativeGitContext) => Promise<T>): Promise<T>
   /** Terminates every running child tree and makes later results report `killed`. */
   killAll(): Promise<void>
 }
@@ -417,8 +426,57 @@ export function createExec(
     }
   }
 
+  // One native worktree operation may issue several independent local Git
+  // commands. Claim one normal slot, then borrow only currently idle slots.
+  // A single operation can use at most half the pool, rounded up.
+  async function withNativeGit<T>(run: (context: NativeGitContext) => Promise<T>): Promise<T> {
+    const early = cancelledResult(undefined)
+    if (early) throw new CommandError('git', early)
+    const deadline = Date.now() + GIT_TIMEOUT_MS
+    const env = mergeExecEnv([getEnv(), CHILD_ENV], platform)
+    let binary: string | null
+    try {
+      binary = await commandPath('git', env)
+    } catch (error) {
+      throw new CommandError(
+        'git',
+        cancelledResult(undefined) ?? failed('spawn', controlledNativeErrorMessage(error)),
+      )
+    }
+    if (binary === null)
+      throw new CommandError('git', failed('not-found', 'Command was not found on PATH'))
+    const pool = pools.local
+    const slot = await acquireSlot(pool, GIT_TIMEOUT_MS, deadline, undefined, 'normal')
+    if (!slot.granted) throw new CommandError('git', slot.result)
+    const extra = pool.waiters.length
+      ? 0
+      : Math.min(Math.ceil(pool.limit / 2) - 1, pool.limit - pool.active)
+    pool.active += extra
+    const controller = new AbortController()
+    const done = Promise.withResolvers<void>()
+    const active = { cancel: () => controller.abort(), done: done.promise }
+    try {
+      const afterSlot = cancelledResult(undefined)
+      if (afterSlot) throw new CommandError('git', afterSlot)
+      activeNative.add(active)
+      return await run({
+        binary,
+        env,
+        concurrency: 1 + extra,
+        hostStatus: pools.status !== pool,
+        signal: controller.signal,
+      })
+    } finally {
+      activeNative.delete(active)
+      slot.release()
+      for (let i = 0; i < extra; i++) releaseSlot(pool)
+      done.resolve()
+    }
+  }
+
   return {
     exec,
+    withNativeGit,
     killAll() {
       stopped = true
       for (const pool of allPools) {

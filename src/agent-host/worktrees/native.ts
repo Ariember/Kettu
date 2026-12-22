@@ -1,7 +1,9 @@
-// Native host-kernel bridge for Git worktree verification, local-file copying,
+// Native host-kernel bridge for Git worktree orchestration, verification, local-file copying,
 // multi-repository task-folder operations, and managed setup command execution.
 
+import type { BranchProblem } from '@shared/branch-name'
 import type { Platform } from '@shared/platform'
+import { GIT_TIMEOUT_MS, type Exec, type ExecResult } from '../git/exec'
 import { hostKernel, nativeTask } from '../native-kernel'
 import type { CopyResult } from './api'
 
@@ -32,37 +34,83 @@ export interface NativeWorktreeSetupHandle {
   cancel(): void
 }
 
-export interface NativeWorktreeKernel {
+export interface NativeWorktreeHostCall {
+  id: number
+  kind: 'git' | 'takenByPullRequest' | 'realpath' | 'readDotGitPointer'
+  cwd: string | null
+  args: string[] | null
+  timeoutMs: number | null
+  value: string | null
+}
+
+export interface NativeWorktreeOpHandle {
+  nextCall(): Promise<NativeWorktreeHostCall | null>
+  respond(id: number, payloadJson: string): void
+  finish(): Promise<string>
+  cancel(): void
+}
+
+export interface NativeWorktreeSetupKernel {
   spawnWorktreeSetup(request: NativeWorktreeSetupRequest): Promise<NativeWorktreeSetupHandle>
+}
+
+export interface NativeWorktreeOpsKernel {
+  startWorktreeOp(
+    requestJson: string,
+    gitEnv?: Record<string, string> | null,
+  ): Promise<NativeWorktreeOpHandle>
+}
+
+export interface NativeWorktreeKernel extends NativeWorktreeSetupKernel, NativeWorktreeOpsKernel {}
+
+export interface NativeGitExecResult {
+  code: number | null
+  stdout: string
+  stderr: string
+  failure: string | null
+  message: string
+}
+
+export type NativeWorktreeOpError =
+  | { kind: 'repoUnborn'; path: string }
+  | { kind: 'baseNotFound'; base: string }
+  | { kind: 'outsideRoot' }
+  | { kind: 'namesTaken'; first: string; last: string }
+  | { kind: 'tooManyRepos'; available: string[]; projectRoot: string }
+  | { kind: 'repoNotInProject'; path: string }
+  | { kind: 'noValidRepos' }
+  | { kind: 'ambiguousRepo'; input: string; candidates: string[] }
+  | { kind: 'unusableBranch'; name: string; reason: BranchProblem }
+  | { kind: 'invalidBase'; field: string; reason: string; max: number }
+  | { kind: 'changedSinceInspected' }
+  | { kind: 'notOfProject' }
+  | { kind: 'notTaskFolder' }
+  | { kind: 'targetExists'; path: string }
+  | { kind: 'branchGone'; branch: string }
+  | { kind: 'branchDeleteFailed'; branch: string; result: NativeGitExecResult }
+  | { kind: 'gitCommandFailed'; label: string; result: NativeGitExecResult }
+  | { kind: 'rawGitError'; message: string }
+  | { kind: 'errno'; code: string; message: string }
+  | { kind: 'cancelled' }
+
+export interface NativeKeptRepository {
+  repo: string
+  path: string
+  kind: 'uncommitted' | 'nested'
+  repoName: string
+  count?: number
+}
+
+export interface NativeRemoveWorktreeOutput {
+  branchDeleted: boolean
+  kept?: NativeKeptRepository[]
 }
 
 export type NativeVerifyDotGitResult = { ok: true; gitDir: string } | { ok: false; reason: string }
 
-export interface NativeListedWorktree {
-  path: string
-  head: string | null
-  branch: string | null
-  bare: boolean
-  detached: boolean
-  prunable: boolean
-}
-
-export interface NativePrepareAddTargetResult {
-  status: 'missing' | 'unlinked_symlink' | 'empty_dir' | 'conflict' | 'error'
-  errorCode?: string
-  errorMessage?: string
-}
-
 export interface NativeEnsureRootResult {
   ok: boolean
   root?: string
-  errorCode?: string
-  errorMessage?: string
-}
-
-export interface NativePathState {
-  exists: boolean
-  isDirectory: boolean
   errorCode?: string
   errorMessage?: string
 }
@@ -96,6 +144,25 @@ export interface NativeRemoveContainerResult {
   errorMessage?: string
 }
 
+interface WorktreeOpOutcome<T> {
+  ok: boolean
+  result?: T
+  error?: NativeWorktreeOpError
+  warnings: string[]
+}
+
+export interface RunNativeWorktreeOpOptions {
+  request: Record<string, unknown>
+  gitEnv?: Record<string, string> | null
+  exec?: Exec
+  signal?: AbortSignal
+  takenByPullRequest?: (branch: string) => boolean
+  realpath?: (value: string) => Promise<string>
+  readDotGitPointer?: (dir: string) => Promise<string | null>
+  log?: (level: 'info' | 'warn' | 'error', message: string) => void
+  kernel?: NativeWorktreeOpsKernel
+}
+
 export function nativeErrnoError(code?: string, message?: string): NodeJS.ErrnoException {
   const err = new Error(
     message ?? `Native worktree operation failed (${code ?? 'EIO'})`,
@@ -106,9 +173,142 @@ export function nativeErrnoError(code?: string, message?: string): NodeJS.ErrnoE
 
 export function spawnNativeWorktreeSetup(
   request: NativeWorktreeSetupRequest,
-  kernel: NativeWorktreeKernel = hostKernel(),
+  kernel: NativeWorktreeSetupKernel = hostKernel(),
 ): Promise<NativeWorktreeSetupHandle> {
   return kernel.spawnWorktreeSetup(request)
+}
+
+export async function runNativeWorktreeOp<T>(
+  options: RunNativeWorktreeOpOptions,
+  mapError: (error: NativeWorktreeOpError) => Error,
+): Promise<T> {
+  const kernel: NativeWorktreeOpsKernel = options.kernel ?? hostKernel()
+  if (options.signal?.aborted) throw mapError({ kind: 'cancelled' })
+  const handle = await kernel.startWorktreeOp(
+    JSON.stringify(options.request),
+    options.gitEnv ?? null,
+  )
+
+  const cancel = () => handle.cancel()
+  if (options.signal?.aborted) cancel()
+  else options.signal?.addEventListener('abort', cancel, { once: true })
+
+  const dispatchCall = async (call: NativeWorktreeHostCall): Promise<void> => {
+    try {
+      if (call.kind === 'git') {
+        if (!options.exec) {
+          handle.respond(
+            call.id,
+            JSON.stringify({
+              code: null,
+              stdout: '',
+              stderr: '',
+              failure: 'spawn',
+              message: 'Host git executor is unavailable',
+            }),
+          )
+          return
+        }
+        const res: ExecResult = await options.exec('git', call.args ?? [], {
+          ...(call.cwd !== null ? { cwd: call.cwd } : {}),
+          timeoutMs: call.timeoutMs ?? GIT_TIMEOUT_MS,
+          signal: options.signal,
+        })
+        handle.respond(
+          call.id,
+          JSON.stringify({
+            code: res.code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            failure: res.failure,
+            message: res.message,
+          }),
+        )
+        return
+      }
+      if (call.kind === 'takenByPullRequest') {
+        const taken = Boolean(options.takenByPullRequest?.(call.value ?? ''))
+        handle.respond(call.id, JSON.stringify({ taken }))
+        return
+      }
+      if (call.kind === 'realpath') {
+        if (!options.realpath) {
+          handle.respond(
+            call.id,
+            JSON.stringify({ ok: false, code: 'EINVAL', message: 'realpath unavailable' }),
+          )
+          return
+        }
+        try {
+          const resolved = await options.realpath(call.value ?? '')
+          handle.respond(call.id, JSON.stringify({ ok: true, path: resolved }))
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | null)?.code ?? 'ENOENT'
+          const message = error instanceof Error ? error.message : String(error)
+          handle.respond(call.id, JSON.stringify({ ok: false, code, message }))
+        }
+        return
+      }
+      if (call.kind === 'readDotGitPointer') {
+        const pointer = options.readDotGitPointer
+          ? await options.readDotGitPointer(call.value ?? '')
+          : null
+        handle.respond(call.id, JSON.stringify({ pointer }))
+        return
+      }
+      handle.respond(call.id, JSON.stringify({}))
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (call.kind === 'git') {
+        handle.respond(
+          call.id,
+          JSON.stringify({
+            code: null,
+            stdout: '',
+            stderr: '',
+            failure: 'spawn',
+            message,
+          }),
+        )
+      } else {
+        handle.respond(call.id, JSON.stringify({ ok: false, message }))
+      }
+    }
+  }
+
+  let finished = false
+  const dispatchError = Promise.withResolvers<never>()
+  const pump = (async () => {
+    for (;;) {
+      const call = await handle.nextCall()
+      if (call === null) break
+      // Do not await individual calls in the pump loop so concurrent nesting-layer git commands run in parallel.
+      void dispatchCall(call).catch(dispatchError.reject)
+    }
+  })()
+
+  try {
+    const [, rawOutcome] = await Promise.race([
+      Promise.all([pump, handle.finish()]),
+      dispatchError.promise,
+    ])
+    finished = true
+    const outcome = JSON.parse(rawOutcome) as WorktreeOpOutcome<T>
+    for (const warning of outcome.warnings) {
+      options.log?.('warn', warning)
+    }
+    if (!outcome.ok) {
+      throw mapError(
+        outcome.error ?? { kind: 'rawGitError', message: 'Native worktree operation failed' },
+      )
+    }
+    return outcome.result as T
+  } finally {
+    options.signal?.removeEventListener('abort', cancel)
+    if (!finished) {
+      handle.cancel()
+    }
+  }
 }
 
 export function nativeVerifyDotGit(
@@ -121,17 +321,6 @@ export function nativeVerifyDotGit(
   })
 }
 
-export async function nativeReadDotGitPointer(
-  dir: string,
-  platform: Platform,
-): Promise<string | null> {
-  const res = await nativeTask<{ pointer: string | null }>('worktrees.readDotGitPointer', {
-    dir,
-    platform,
-  })
-  return res.pointer
-}
-
 export async function nativeIsIntact(input: {
   path: string
   cwd?: string
@@ -142,66 +331,6 @@ export async function nativeIsIntact(input: {
   return res.intact
 }
 
-export async function nativeIsSafeLeftoverDir(input: {
-  canonicalRepo: string
-  canonicalRepoRoot: string
-  targetPath: string
-  homeDir: string
-  containerRoot?: string
-  platform: Platform
-}): Promise<boolean> {
-  const res = await nativeTask<{ safe: boolean }>('worktrees.isSafeLeftoverDir', input)
-  return res.safe
-}
-
-export function nativeParseWorktreeList(
-  output: string,
-  platform: Platform,
-  canonicalize: boolean,
-): Promise<NativeListedWorktree[]> {
-  return nativeTask<NativeListedWorktree[]>(
-    'worktrees.parseWorktreeList',
-    { platform, canonicalize },
-    output,
-  )
-}
-
-export async function nativeCountStatusEntries(
-  output: string,
-  managedChildPaths: string[],
-  platform: Platform,
-): Promise<number> {
-  const res = await nativeTask<{ count: number }>(
-    'worktrees.countStatusEntries',
-    { managedChildPaths, platform },
-    output,
-  )
-  return res.count
-}
-
-export async function nativeProbeExplicitRepo(input: {
-  resolved: string
-  canonicalOwnerRoot: string
-  rawTopLevel: string
-  rawGitDir: string
-  rawCommonDir: string
-  enclosingModuleRoots: string[]
-  platform: Platform
-}): Promise<boolean> {
-  const res = await nativeTask<{ valid: boolean }>('worktrees.probeExplicitRepo', input)
-  return res.valid
-}
-
-export function nativePrepareAddTarget(
-  targetPath: string,
-  platform: Platform,
-): Promise<NativePrepareAddTargetResult> {
-  return nativeTask<NativePrepareAddTargetResult>('worktrees.prepareAddTarget', {
-    targetPath,
-    platform,
-  })
-}
-
 export function nativeEnsureRoot(input: {
   root: string | null
   beside?: string
@@ -209,10 +338,6 @@ export function nativeEnsureRoot(input: {
   platform: Platform
 }): Promise<NativeEnsureRootResult> {
   return nativeTask<NativeEnsureRootResult>('worktrees.ensureRoot', input)
-}
-
-export function nativePathState(targetPath: string, platform: Platform): Promise<NativePathState> {
-  return nativeTask<NativePathState>('worktrees.pathState', { path: targetPath, platform })
 }
 
 export function nativePlanCopyLocalFiles(

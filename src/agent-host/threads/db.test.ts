@@ -4682,6 +4682,25 @@ describe('entries_by_kind query plans', () => {
         db.messagesInMatching('s-filter', 0, 10, ['needle_in_ktgz']).map((m) => m.entryId),
       ).toEqual(['a-ktgz'])
       expect(db.messagesInMatching('s-filter', 0, 10, ['markdown'])).toEqual([])
+
+      // Direct reverse-scan findIn caps to the newest matches in oldest-first order.
+      db.write('s-find', {
+        head,
+        entries: [
+          { pos: 0, entry: agent('CAFÉ first hit') },
+          { pos: 1, entry: agent('unrelated row') },
+          { pos: 2, entry: agent('Cafe\u0301 second hit and cafe') },
+          { pos: 3, entry: agent('third CAFE hit') },
+        ],
+      })
+      expect(db.findIn('s-find', ['cafe'], 2)).toEqual({
+        matches: [
+          { pos: 2, entryId: 'Cafe\u0301 second hit and cafe', role: 'agent', occurrences: 2 },
+          { pos: 3, entryId: 'third CAFE hit', role: 'agent', occurrences: 1 },
+        ],
+        capped: true,
+      })
+      expect(db.findIn('s-find', ['cafe'], 5)).toMatchObject({ capped: false })
     } finally {
       db.close()
     }

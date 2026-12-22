@@ -403,27 +403,15 @@ export class Indexer {
 
   /** The sessions whose index is behind their thread, newest first; drops gone and excluded ones. */
   private stale(): string[] {
-    const threads = this.db.threadMarks()
-    const known = this.index.marks()
-    const gone = [...known.keys()].filter((id) => !threads.has(id) || this.excluded.has(id))
-    for (const id of gone) this.deferred.delete(id)
-    this.index.remove(gone)
-    return [...threads]
-      .filter(([id, mark]) => {
-        if (this.excluded.has(id)) return false
-        const indexed = known.get(id)
-        if (indexed === mark) return false
-        const deferred = this.deferred.get(id)
-        if (
-          deferred &&
-          (deferred.baseMark === null ? indexed === undefined : indexed === deferred.baseMark)
-        ) {
-          return false
-        }
-        return true
-      })
-      .sort((a, b) => b[1] - a[1])
-      .map(([id]) => id)
+    const threadsHandle = this.db.nativeHandle()
+    if (!threadsHandle) return []
+    const deferredMarks = [...this.deferred.entries()].map(([sessionId, state]) => ({
+      sessionId,
+      baseMark: state.baseMark,
+    }))
+    const plan = this.index.reconcilePlan(threadsHandle, [...this.excluded], deferredMarks)
+    for (const id of plan.removedSessions) this.deferred.delete(id)
+    return plan.staleSessionIds
   }
 
   /** Reads a session in again, a range of positions at a time. */
@@ -446,7 +434,9 @@ export class Indexer {
         this.index.remove([sessionId])
         return
       }
-      this.index.add(sessionId, this.db.messagesIn(sessionId, from, from + WINDOW))
+      const threadsHandle = this.db.nativeHandle()
+      if (!threadsHandle) return
+      this.index.indexThreadWindow(threadsHandle, sessionId, from, from + WINDOW)
       if (from + WINDOW < state.nextPos) yield
     }
     if (this.excluded.has(sessionId)) {

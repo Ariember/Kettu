@@ -10,8 +10,8 @@ import { defaultShell } from '../shell-env'
 import type { SetupOptions, SetupRun } from './api'
 import {
   spawnNativeWorktreeSetup,
-  type NativeWorktreeKernel,
   type NativeWorktreeSetupHandle,
+  type NativeWorktreeSetupKernel,
   type NativeWorktreeSetupOutput,
 } from './native'
 
@@ -50,7 +50,7 @@ export interface SetupDeps {
   control: ProcessControl
   now: () => number
   /** Optional kernel override for unit tests. Defaults to the native host kernel. */
-  kernel?: NativeWorktreeKernel
+  kernel?: NativeWorktreeSetupKernel
 }
 
 function clampMs(value: number): number {
@@ -138,6 +138,10 @@ export async function runSetup(
           void deps.control
             .delay(SETUP_STOP_GRACE_MS)
             .then(async () => {
+              if (deps.control.signalUnixTree) {
+                await killSurvivors(deps.control, terminated)
+                return
+              }
               const after = await deps.control.list().catch(() => null)
               // Both timestamps come from kernel snapshots, not an estimated JS launch time.
               // If the second snapshot failed, only native group termination is safe.
@@ -147,7 +151,7 @@ export async function runSetup(
                 (row) => row.startedAt > 0 && starts.get(row.pid) === row.startedAt,
               )
               if (verified.length === 0) return
-              killSurvivors(deps.control, { ...terminated, members: verified })
+              await killSurvivors(deps.control, { ...terminated, members: verified })
             })
             .catch(() => undefined)
         })

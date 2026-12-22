@@ -171,10 +171,13 @@ impl StreamBuffer {
         false
     }
 
-    async fn read(&mut self, pipe: &mut (impl AsyncRead + Unpin)) -> Result<ReadOutcome> {
-        let mut buf = [0u8; READ_CHUNK_BYTES];
+    async fn read(
+        &mut self,
+        pipe: &mut (impl AsyncRead + Unpin),
+        buf: &mut [u8],
+    ) -> Result<ReadOutcome> {
         loop {
-            match pipe.read(&mut buf).await {
+            match pipe.read(buf).await {
                 Ok(0) => return Ok(ReadOutcome::Eof),
                 Ok(n) => {
                     if self.append(&buf[..n]) {
@@ -330,7 +333,7 @@ async fn is_existing_dir(path: String) -> bool {
         .unwrap_or(false)
 }
 
-async fn execute_command(
+pub(crate) async fn execute_command(
     request: ExecRequest,
     mut cancel: oneshot::Receiver<()>,
 ) -> Result<ExecOutput> {
@@ -388,6 +391,9 @@ async fn execute_command(
         return Err(Error::from_reason("Cannot attach command output"));
     };
 
+    // Reuse one allocation per pipe across reads without inflating nested futures.
+    let mut stdout_scratch = vec![0; READ_CHUNK_BYTES];
+    let mut stderr_scratch = vec![0; READ_CHUNK_BYTES];
     let mut stdout_buf = StreamBuffer::new(request.max_stdout_bytes as usize);
     let mut stderr_buf = StreamBuffer::new(request.max_stderr_bytes as usize);
     let (mut reading_stdout, mut reading_stderr) = (true, true);
@@ -413,7 +419,7 @@ async fn execute_command(
             exit = guard.wait(), if !reading_stdout && !reading_stderr => {
                 status = Some(exit.map_err(|_| Error::from_reason("Command process wait failed"))?);
             }
-            next = stdout_buf.read(&mut stdout), if reading_stdout => {
+            next = stdout_buf.read(&mut stdout, &mut stdout_scratch), if reading_stdout => {
                 match next? {
                     ReadOutcome::Continue => {}
                     ReadOutcome::Eof => reading_stdout = false,
@@ -423,7 +429,7 @@ async fn execute_command(
                     }
                 }
             }
-            next = stderr_buf.read(&mut stderr), if reading_stderr => {
+            next = stderr_buf.read(&mut stderr, &mut stderr_scratch), if reading_stderr => {
                 match next? {
                     ReadOutcome::Continue => {}
                     ReadOutcome::Eof => reading_stderr = false,
