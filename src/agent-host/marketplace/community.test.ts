@@ -13,7 +13,13 @@ import type {
 } from '@shared/market-publish'
 import { setLocale } from '../i18n'
 import { checkPreviewImage } from '../plugins/icon'
-import { MarketCommunityService, checkFileList, safeFilePath, writeFolder } from './community'
+import {
+  MarketCommunityService,
+  checkFileList,
+  matches,
+  safeFilePath,
+  writeFolder,
+} from './community'
 import { MarketIcons } from './icons'
 import { WorkflowLibrary, workflowsFile } from '../workflow/library'
 import { WorkflowTools } from '../workflow/tools'
@@ -237,6 +243,17 @@ describe('safeFilePath', () => {
     ]) {
       expect(safeFilePath(bad), bad).toBe(false)
     }
+  })
+})
+
+describe('matches', () => {
+  it('checks only the downloaded slice and still hashes it when both declared digests agree', async () => {
+    const bytes = Buffer.from([1, 0, 255, 2]).subarray(1, 3)
+    const file = { path: 'file.bin', size: bytes.length, sha256: sha(bytes).toUpperCase() }
+    expect(await matches(file, bytes, null)).toBe(true)
+    expect(await matches(file, bytes, file.sha256.toLowerCase())).toBe(true)
+    expect(await matches(file, Buffer.from([0, 254]), file.sha256)).toBe(false)
+    expect(await matches({ ...file, size: 1 }, bytes, file.sha256)).toBe(false)
   })
 })
 

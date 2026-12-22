@@ -6,7 +6,8 @@ import { mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { foldBulk, MAX_MATCH_SPANS } from '@shared/search-fold'
 import {
-  openSqlite,
+  openNativeSqlite,
+  type NativeSqliteDatabaseHandle,
   type SqliteDatabase,
   type SqliteRow,
   type SqliteStatement,
@@ -19,8 +20,7 @@ import { snippetOf } from './snippet'
 export const INDEX_FORMAT = 4
 export const INDEX_FILE = `search-${INDEX_FORMAT}.db`
 
-// A word of fewer characters has no trigram, so it is matched by `instr` instead.
-const TRIGRAM = 3
+const ASCII_SIMPLE_LOWER = 'I'.toLocaleLowerCase() === 'i'
 // 限制单连接页缓存上限为 16 MB，并将临时表落盘，防止检索操作推高工作线程内存。
 const SEARCH_DB_CACHE_PRAGMAS = 'PRAGMA cache_size = -16000; PRAGMA temp_store = FILE;'
 // SQLite PRAGMA auto_vacuum 的枚举值：2 表示 INCREMENTAL。
@@ -31,6 +31,116 @@ const INCREMENTAL_VACUUM_PAGES = 200
 const SQLITE_CORRUPT = 11
 const SQLITE_NOTADB = 26
 const SQLITE_CANTOPEN = 14
+
+export interface NativeSearchUpsertInput {
+  pos: number
+  entryId: string
+  role: 'user' | 'agent'
+  isGlobal: boolean
+  text: string
+  folded?: string
+}
+
+export interface NativeSearchSnippetRow {
+  sessionId: string
+  pos: number
+  entryId: string
+  role: string
+  snippet: string | null
+  rawText: string | null
+  rawFolded: string | null
+}
+
+export interface NativeSearchFindInResult {
+  matches: {
+    pos: number
+    entryId: string
+    role: string
+    occurrences: number
+  }[]
+  capped: boolean
+}
+
+export interface NativeSearchSqliteHandle extends NativeSqliteDatabaseHandle {
+  searchFind(words: readonly string[], hasFts: boolean): Candidate[]
+  searchFindIn(
+    sessionId: string,
+    words: readonly string[],
+    limit: number,
+    maxSpans: number,
+  ): NativeSearchFindInResult
+  searchSnippets(word: string, picks: readonly SnippetPick[]): NativeSearchSnippetRow[]
+  searchApply(
+    sessionId: string,
+    upserts: readonly NativeSearchUpsertInput[],
+    removed: readonly number[],
+    cut: number | null,
+    markMode: number,
+    markFrom: number | null,
+    markTo: number,
+  ): void
+  searchReplace(
+    sessionId: string,
+    upserts: readonly NativeSearchUpsertInput[],
+    updatedAt: number,
+  ): number
+  searchAdd(sessionId: string, upserts: readonly NativeSearchUpsertInput[]): void
+  searchRemove(sessionIds: readonly string[]): number
+}
+
+const REQUIRED_SEARCH_METHODS = [
+  'searchFind',
+  'searchFindIn',
+  'searchSnippets',
+  'searchApply',
+  'searchReplace',
+  'searchAdd',
+  'searchRemove',
+] as const
+
+export function assertNativeSearchHandle(
+  handle: unknown,
+): asserts handle is NativeSearchSqliteHandle {
+  for (const method of REQUIRED_SEARCH_METHODS) {
+    if (
+      typeof handle !== 'object' ||
+      handle === null ||
+      typeof Reflect.get(handle, method) !== 'function'
+    ) {
+      throw new Error(`The native host kernel SQLite handle does not expose ${method}`)
+    }
+  }
+}
+
+function isFastFoldable(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code < 0x80 || (code >= 0x4e00 && code <= 0x9fff)) continue
+    return false
+  }
+  return true
+}
+
+function toNativeUpserts(messages: readonly IndexedMessage[]): NativeSearchUpsertInput[] {
+  const out: NativeSearchUpsertInput[] = new Array(messages.length)
+  for (let i = 0; i < messages.length; i++) {
+    const { pos, entryId, role, text, global } = messages[i]!
+    const isGlobal = global !== false
+    if (ASCII_SIMPLE_LOWER && isFastFoldable(text)) {
+      out[i] = { pos, entryId, role, isGlobal, text }
+    } else {
+      out[i] = {
+        pos,
+        entryId,
+        role,
+        isGlobal,
+        text: isGlobal ? text : '',
+        folded: foldBulk(text),
+      }
+    }
+  }
+  return out
+}
 
 // `source` holds when each session's thread last changed as the index last saw it: the index of
 // a session is current when that matches the thread database's own mark. `global` is 1 for
@@ -135,14 +245,12 @@ function runsTrigram(db: SqliteDatabase): boolean {
   }
 }
 
-/** An FTS5 phrase that matches `word` as it stands. */
-const phrase = (word: string): string => `"${word.replace(/"/g, '""')}"`
-
 export class SearchIndex {
   private readonly statements = new Map<string, SqliteStatement>()
 
   private constructor(
     private readonly db: SqliteDatabase,
+    private readonly raw: NativeSearchSqliteHandle,
     /** Whether the trigram index exists; without it every word is matched by `instr`. */
     readonly hasFts: boolean,
     private readonly readOnly: boolean,
@@ -170,14 +278,14 @@ export class SearchIndex {
    * be making it, or it is damaged and the writer will make it again.
    */
   static openReader(file: string, log: IndexLog): SearchIndex | null {
-    let db: SqliteDatabase | null = null
+    let opened: { db: SqliteDatabase; raw: NativeSearchSqliteHandle } | null = null
     try {
-      db = openSqlite(file, { readOnly: true })
-      db.exec(`PRAGMA busy_timeout = 5000; ${SEARCH_DB_CACHE_PRAGMAS}`)
-      const { fts } = SearchIndex.readMeta(db)
-      return new SearchIndex(db, fts && runsTrigram(db), true)
+      opened = openNativeSqlite(file, { readOnly: true }, assertNativeSearchHandle)
+      opened.db.exec(`PRAGMA busy_timeout = 5000; ${SEARCH_DB_CACHE_PRAGMAS}`)
+      const { fts } = SearchIndex.readMeta(opened.db)
+      return new SearchIndex(opened.db, opened.raw, fts && runsTrigram(opened.db), true)
     } catch (error) {
-      db?.close()
+      opened?.db.close()
       if (resultCode(error) !== SQLITE_CANTOPEN) {
         log('info', `Search index is not readable yet: ${message(error)}`)
       }
@@ -215,7 +323,7 @@ export class SearchIndex {
   }
 
   private static connect(file: string, log: IndexLog, withFts: boolean): SearchIndex {
-    const db = openSqlite(file)
+    const { db, raw } = openNativeSqlite(file, undefined, assertNativeSearchHandle)
     try {
       db.exec('PRAGMA busy_timeout = 5000')
       const empty = db.prepare('SELECT count(*) AS n FROM sqlite_master').get()?.n === 0
@@ -233,7 +341,7 @@ export class SearchIndex {
         if (fts && !runsTrigram(db)) {
           throw new WrongIndexError('its trigram index needs an FTS5 this SQLite does not have')
         }
-        return new SearchIndex(db, fts, false)
+        return new SearchIndex(db, raw, fts, false)
       }
       // auto_vacuum 仅在首次建表与写入页头之前设置才生效。
       db.exec('PRAGMA auto_vacuum = INCREMENTAL')
@@ -257,7 +365,7 @@ export class SearchIndex {
       put.run('format', String(INDEX_FORMAT))
       put.run('fts', fts ? '1' : '0')
       db.exec('COMMIT')
-      return new SearchIndex(db, fts, false)
+      return new SearchIndex(db, raw, fts, false)
     } catch (error) {
       db.close()
       throw error
@@ -281,25 +389,6 @@ export class SearchIndex {
 
   // Writing.
 
-  private upsert(sessionId: string, messages: readonly IndexedMessage[]): void {
-    const insert = this.sql(`
-      INSERT INTO message (session_id, pos, entry_id, role, global, text, folded)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (session_id, pos) DO UPDATE SET
-        entry_id = excluded.entry_id, role = excluded.role, global = excluded.global,
-        text = excluded.text, folded = excluded.folded
-      WHERE entry_id IS NOT excluded.entry_id
-        OR role IS NOT excluded.role
-        OR global IS NOT excluded.global
-        OR text IS NOT excluded.text
-        OR folded IS NOT excluded.folded`)
-    for (const { pos, entryId, role, text, global } of messages) {
-      const isGlobal = global === false ? 0 : 1
-      const storedText = isGlobal === 1 ? text : ''
-      insert.run(sessionId, pos, entryId, role, isGlobal, storedText, foldBulk(text))
-    }
-  }
-
   /**
    * Applies what a write of a session changed: drops entries from `cut` on if set, puts the
    * messages at their positions, and drops the positions that hold none. When `mark` is non-null,
@@ -316,40 +405,21 @@ export class SearchIndex {
     if (changes.upserts.length === 0 && changes.removed.length === 0 && !hasCut && mark === null) {
       return
     }
-    this.transaction(() => {
-      if (hasCut) {
-        this.sql('DELETE FROM message WHERE session_id = ? AND pos >= ?').run(
-          sessionId,
-          changes.cut!,
-        )
-      }
-      this.upsert(sessionId, changes.upserts)
-      const drop = this.sql('DELETE FROM message WHERE session_id = ? AND pos = ?')
-      for (const pos of changes.removed) drop.run(sessionId, pos)
-      if (mark === null) return
-      if (mark.from === null) {
-        this.sql(
-          `INSERT INTO source (session_id, updated_at) VALUES (?, ?)
-           ON CONFLICT (session_id) DO UPDATE SET updated_at = excluded.updated_at`,
-        ).run(sessionId, mark.to)
-      } else {
-        this.sql('UPDATE source SET updated_at = ? WHERE session_id = ? AND updated_at = ?').run(
-          mark.to,
-          sessionId,
-          mark.from,
-        )
-      }
-    })
+    const markMode = mark === null ? 0 : mark.from === null ? 1 : 2
+    this.raw.searchApply(
+      sessionId,
+      toNativeUpserts(changes.upserts),
+      changes.removed,
+      changes.cut ?? null,
+      markMode,
+      mark?.from ?? null,
+      mark?.to ?? 0,
+    )
   }
 
   /** Replaces everything a session has with these messages, as after its thread was rewritten. */
   replace(sessionId: string, messages: readonly IndexedMessage[], updatedAt: number): void {
-    let deleted = 0
-    this.transaction(() => {
-      deleted = Number(this.sql('DELETE FROM message WHERE session_id = ?').run(sessionId).changes)
-      this.upsert(sessionId, messages)
-      this.setMark(sessionId, updatedAt)
-    })
+    const deleted = this.raw.searchReplace(sessionId, toNativeUpserts(messages), updatedAt)
     if (deleted > 0) this.reclaim()
   }
 
@@ -360,7 +430,8 @@ export class SearchIndex {
 
   /** Puts messages read from the thread database, idempotently. */
   add(sessionId: string, messages: readonly IndexedMessage[]): void {
-    this.transaction(() => this.upsert(sessionId, messages))
+    if (messages.length === 0) return
+    this.raw.searchAdd(sessionId, toNativeUpserts(messages))
   }
 
   setMark(sessionId: string, updatedAt: number): void {
@@ -372,15 +443,7 @@ export class SearchIndex {
 
   remove(sessionIds: readonly string[]): void {
     if (sessionIds.length === 0) return
-    let deleted = 0
-    this.transaction(() => {
-      const messages = this.sql('DELETE FROM message WHERE session_id = ?')
-      const sources = this.sql('DELETE FROM source WHERE session_id = ?')
-      for (const sessionId of sessionIds) {
-        deleted += Number(messages.run(sessionId).changes)
-        sources.run(sessionId)
-      }
-    })
+    const deleted = this.raw.searchRemove(sessionIds)
     if (deleted > 0) this.reclaim()
   }
 
@@ -466,33 +529,7 @@ export class SearchIndex {
    */
   find(words: readonly string[]): Candidate[] {
     if (words.length === 0) return []
-    const long = this.hasFts ? words.filter((word) => Array.from(word).length >= TRIGRAM) : []
-    const short = words.filter((word) => !long.includes(word))
-    const conditions: string[] = ['global = 1']
-    const params: string[] = []
-    if (long.length > 0) {
-      conditions.push('id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)')
-      params.push(long.map(phrase).join(' AND '))
-    }
-    for (const word of short) {
-      conditions.push('instr(folded, ?) > 0')
-      params.push(word)
-    }
-    const rows = this.sql(
-      `
-      SELECT found.session_id, found.pos, found.matches, source.updated_at
-      FROM (
-        SELECT session_id, max(pos) AS pos, count(*) AS matches FROM message
-        WHERE ${conditions.join(' AND ')} GROUP BY session_id
-      ) AS found JOIN source ON source.session_id = found.session_id
-      ORDER BY source.updated_at DESC`,
-    ).all(...params)
-    return rows.map((row: SqliteRow) => ({
-      sessionId: String(row.session_id),
-      pos: Number(row.pos),
-      matches: Number(row.matches),
-      updatedAt: Number(row.updated_at),
-    }))
+    return this.raw.searchFind(words, this.hasFts)
   }
 
   /**
@@ -507,44 +544,30 @@ export class SearchIndex {
     limit: number,
   ): { matches: SessionMatch[]; capped: boolean } {
     if (words.length === 0) return { matches: [], capped: false }
-    const conditions = words.map(() => 'instr(folded, ?) > 0').join(' AND ')
-    const rows = this.sql(
-      `SELECT pos, entry_id, role, kettu_match_count(folded, ?, ?) AS occurrences FROM message
-       WHERE session_id = ? AND ${conditions} ORDER BY pos DESC LIMIT ?`,
-    ).all(JSON.stringify(words), MAX_MATCH_SPANS, sessionId, ...words, limit + 1)
-    const capped = rows.length > limit
-    const matches = rows
-      .slice(0, limit)
-      .map((row: SqliteRow): SessionMatch => ({
-        pos: Number(row.pos),
-        entryId: String(row.entry_id),
-        role: row.role === 'user' ? 'user' : 'agent',
-        occurrences: Math.max(1, Number(row.occurrences)),
-      }))
-      .reverse()
-    return { matches, capped }
+    const found = this.raw.searchFindIn(sessionId, words, limit, MAX_MATCH_SPANS)
+    return {
+      matches: found.matches.map((match): SessionMatch => ({
+        pos: match.pos,
+        entryId: match.entryId,
+        role: match.role === 'user' ? 'user' : 'agent',
+        occurrences: match.occurrences,
+      })),
+      capped: found.capped,
+    }
   }
 
   /** The text around the first of `words` in each of the messages picked. */
   snippets(words: readonly string[], picks: readonly SnippetPick[]): Snippet[] {
-    const read = this.sql(
-      'SELECT entry_id, role, text, folded FROM message WHERE session_id = ? AND pos = ?',
-    )
-    const out: Snippet[] = []
-    for (const { sessionId, pos } of picks) {
-      const row = read.get(sessionId, pos)
-      if (!row) continue
-      const folded = String(row.folded)
-      const text = String(row.text) || folded
-      out.push({
-        sessionId,
-        pos,
-        entryId: String(row.entry_id),
-        role: row.role === 'user' ? 'user' : 'agent',
-        snippet: snippetOf(text, folded, words[0]!),
-      })
-    }
-    return out
+    if (words.length === 0 || picks.length === 0) return []
+    const word = words[0]!
+    const rows = this.raw.searchSnippets(word, picks)
+    return rows.map((row) => ({
+      sessionId: row.sessionId,
+      pos: row.pos,
+      entryId: row.entryId,
+      role: row.role === 'user' ? 'user' : 'agent',
+      snippet: row.snippet ?? snippetOf(row.rawText ?? '', row.rawFolded ?? '', word),
+    }))
   }
 }
 

@@ -46,8 +46,8 @@ import {
   type ShellLog,
   type ShellSpec,
 } from './shell'
-import { collectUnixBusyTerminals, type UnixProcess } from './unix-busy'
-import { hasRunningChildProcess, type WindowsProcess } from './windows-busy'
+import type { NativeUnixBusyTerminalResult } from './native-process'
+import { formatUnixBusyTerminals, type LiveUnixTerminal } from './unix-busy'
 
 /** The PTY process interface the manager uses, so tests can drive it with a fake. */
 export interface PtyProcess {
@@ -116,10 +116,13 @@ export interface TerminalManagerOptions {
   resolveShellOptions?: ResolveShellOptions
   warn?: (message: string) => void
   log?: ShellLog
-  /** Reads the Windows process table once per busy check, or null when it cannot be read. */
-  windowsProcesses?: () => Promise<readonly WindowsProcess[] | null>
-  /** 非 Windows 平台在忙碌检查时读取进程表，用于检出内置终端下的后台子进程；不可读时返回 null。 */
-  unixProcesses?: () => Promise<readonly UnixProcess[] | null>
+  /** Returns the subset of Windows shell PIDs with running non-helper children, or null when unavailable. */
+  busyWindowsShells?: (shellPids: readonly number[]) => Promise<ReadonlySet<number> | null>
+  /** Evaluates live Unix terminals in the native host kernel; returns null when unavailable. */
+  unixBusyTerminals?: (
+    terminals: readonly LiveUnixTerminal[],
+    excludePids?: readonly number[],
+  ) => Promise<readonly NativeUnixBusyTerminalResult[] | null>
   /** Windows 登录终端追踪子进程结束的轮询间隔（毫秒），测试可覆写。 */
   windowsBusyPollMs?: number
   /** Windows 登录终端在未检测到子进程时的最长等待时长（毫秒），避免无限空转。 */
@@ -291,6 +294,7 @@ export class TerminalManager {
   private proxy: ProxySettings = { mode: 'environment' }
   private windowsBusyTimer: NodeJS.Timeout | null = null
   private windowsBusyInFlight = false
+  private busyProbeUnavailable = false
   private spawnPty: Promise<PtySpawn> | null = null
   private disposed = false
   private disposePromise: Promise<void> | null = null
@@ -822,16 +826,18 @@ export class TerminalManager {
     const allAgents = this.agentTerminals()
 
     // 仅在会话已有 Agent 终端或全局达到上限时按需采样 Windows 进程表，平时零额外开销。
-    const winProcesses =
+    const winBusyShells =
       this.options.platform === 'win32' &&
-      this.options.windowsProcesses &&
+      this.options.busyWindowsShells &&
       (sessionAgents.length > 0 || allAgents.length >= maxTotal)
-        ? await Promise.resolve(this.options.windowsProcesses()).catch(() => null)
+        ? await this.queryBusyWindowsShells(
+            allAgents.length >= maxTotal ? allAgents : sessionAgents,
+          )
         : undefined
 
     // 顺手释放同会话内已经跑完命令回到提示符的旧 Agent 终端接管态，避免整排挂着运行动效。
     for (const candidate of sessionAgents) {
-      if (this.isTerminalIdle(candidate, winProcesses, { forReuse: false })) {
+      if (this.isTerminalIdle(candidate, winBusyShells, { forReuse: false })) {
         this.releaseIdleAgentControl(candidate)
       }
     }
@@ -844,7 +850,7 @@ export class TerminalManager {
         (candidate) =>
           candidate.cwd === project.cwd &&
           candidate.info.namedBy !== 'user' &&
-          this.isTerminalIdle(candidate, winProcesses, { forReuse: true }),
+          this.isTerminalIdle(candidate, winBusyShells, { forReuse: true }),
       )
       .sort((a, b) => b.lastUsedAt - a.lastUsedAt)
     const exactMatch = idleCandidates.find((candidate) =>
@@ -862,7 +868,7 @@ export class TerminalManager {
       const evicted = this.evictIdleAgentTerminals(
         sessionAgents,
         sessionAgents.length - maxSession + 1,
-        winProcesses,
+        winBusyShells,
         call.sessionId,
       )
       if (sessionAgents.length - evicted >= maxSession) {
@@ -879,7 +885,7 @@ export class TerminalManager {
       const evicted = this.evictIdleAgentTerminals(
         liveAllAgents,
         liveAllAgents.length - maxTotal + 1,
-        winProcesses,
+        winBusyShells,
         call.sessionId,
       )
       if (liveAllAgents.length - evicted >= maxTotal) {
@@ -941,9 +947,9 @@ export class TerminalManager {
           `Terminal ${terminalId} is still running "${target.info.title}". Stop it first, pass another terminalId, or omit terminalId to open a new terminal.`,
         )
       }
-    } else if (this.options.windowsProcesses) {
-      const processes = await Promise.resolve(this.options.windowsProcesses()).catch(() => null)
-      if (processes && hasRunningChildProcess(target.pty.pid, processes)) {
+    } else if (this.options.busyWindowsShells) {
+      const busyShells = await this.queryBusyWindowsShells([target])
+      if (busyShells?.has(target.pty.pid)) {
         return failure(
           'failed',
           `Terminal ${terminalId} is still running "${target.info.title}". Stop it first, pass another terminalId, or omit terminalId to open a new terminal.`,
@@ -1033,7 +1039,7 @@ export class TerminalManager {
   /** 判断终端是否处于空闲（可安全自动复用或超限回收），绝不干扰运行中、等待中或用户接管的终端。 */
   private isTerminalIdle(
     terminal: Terminal,
-    winProcesses: readonly WindowsProcess[] | null | undefined,
+    winBusyShells: ReadonlySet<number> | null | undefined,
     options: { forReuse: boolean },
   ): boolean {
     if (terminal.command !== null || terminal.info.waiting !== null || terminal.waiters > 0) {
@@ -1061,8 +1067,8 @@ export class TerminalManager {
       if (terminal.info.busy) return false
       return terminal.commandCompleted || quietLongEnough
     }
-    if (winProcesses) {
-      if (hasRunningChildProcess(terminal.pty.pid, winProcesses)) return false
+    if (winBusyShells) {
+      if (winBusyShells.has(terminal.pty.pid)) return false
       return (
         terminal.commandCompleted ||
         (terminal.commandTypedAt !== null && now - terminal.commandTypedAt >= IDLE_AFTER_MS)
@@ -1077,12 +1083,12 @@ export class TerminalManager {
   private evictIdleAgentTerminals(
     candidates: readonly Terminal[],
     needed: number,
-    winProcesses: readonly WindowsProcess[] | null | undefined,
+    winBusyShells: ReadonlySet<number> | null | undefined,
     preferKeepSessionId: string,
   ): number {
     if (needed <= 0) return 0
     const victims = candidates
-      .filter((terminal) => this.isTerminalIdle(terminal, winProcesses, { forReuse: false }))
+      .filter((terminal) => this.isTerminalIdle(terminal, winBusyShells, { forReuse: false }))
       .sort((a, b) => {
         const aOther = sessionOf(a) !== preferKeepSessionId ? 0 : 1
         const bOther = sessionOf(b) !== preferKeepSessionId ? 0 : 1
@@ -1517,32 +1523,62 @@ export class TerminalManager {
     if (live.length === 0) return []
     if (this.options.platform !== 'win32') {
       for (const terminal of live) this.refreshInfo(terminal)
-      const processes = this.options.unixProcesses
-        ? await Promise.resolve(this.options.unixProcesses()).catch(() => null)
+      const liveSnapshot = live
+        .filter((terminal) => terminal.pty && this.terminals.has(terminal.info.id))
+        .map((terminal) => ({
+          id: terminal.info.id,
+          projectPath: terminal.info.projectPath,
+          title: terminal.info.title,
+          busy: terminal.info.busy,
+          shellPid: terminal.pty!.pid,
+        }))
+      const probe = this.options.unixBusyTerminals
+      const summaries = probe
+        ? await this.queryBusy(() => probe(liveSnapshot, options?.excludePids))
         : null
-      return collectUnixBusyTerminals(
-        live
-          .filter((terminal) => terminal.pty && this.terminals.has(terminal.info.id))
-          .map((terminal) => ({
-            id: terminal.info.id,
-            projectPath: terminal.info.projectPath,
-            title: terminal.info.title,
-            busy: terminal.info.busy,
-            shellPid: terminal.pty!.pid,
-          })),
-        processes,
-        options?.excludePids,
+      const stillAlive = new Set(
+        liveSnapshot
+          .filter(({ id, shellPid }) => this.terminals.get(id)?.pty?.pid === shellPid)
+          .map(({ id }) => id),
       )
+      return formatUnixBusyTerminals(liveSnapshot, summaries, stillAlive)
     }
-    const processes = await Promise.resolve(this.options.windowsProcesses?.()).catch(() => null)
+    const busyShells = await this.queryBusyWindowsShells(live)
     return live
       .filter((terminal) => {
         if (!terminal.pty || !this.terminals.has(terminal.info.id)) return false
         // If enumeration fails, fall back to known busy state rather than falsely treating an
         // idle shell at its prompt as busy (matching macOS and Linux semantics).
-        return processes ? hasRunningChildProcess(terminal.pty.pid, processes) : terminal.info.busy
+        return busyShells ? busyShells.has(terminal.pty.pid) : terminal.info.busy
       })
       .map(({ info }) => ({ id: info.id, projectPath: info.projectPath, title: info.title }))
+  }
+
+  private async queryBusy<T>(probe: () => Promise<T | null>): Promise<T | null> {
+    let result: T | null
+    try {
+      result = await probe()
+    } catch {
+      result = null
+    }
+    // Auth terminals poll repeatedly. Warn once per outage and keep the known busy state.
+    if (result === null && !this.busyProbeUnavailable) {
+      this.options.warn?.('Terminal process snapshot unavailable. Using the last known busy state.')
+    }
+    this.busyProbeUnavailable = result === null
+    return result
+  }
+
+  private async queryBusyWindowsShells(
+    terminals: readonly Terminal[],
+  ): Promise<ReadonlySet<number> | null> {
+    const probe = this.options.busyWindowsShells
+    if (!probe) return null
+    const shellPids = terminals
+      .map((terminal) => terminal.pty?.pid)
+      .filter((pid): pid is number => typeof pid === 'number' && pid > 0)
+    if (shellPids.length === 0) return new Set()
+    return this.queryBusy(() => probe(shellPids))
   }
 
   dispose(): Promise<void> {
@@ -1975,7 +2011,7 @@ export class TerminalManager {
       terminal.commandTypedAt = this.now()
       terminal.commandCompleted = false
       typed?.(true)
-      if (isAuthRun && this.options.platform === 'win32' && this.options.windowsProcesses) {
+      if (isAuthRun && this.options.platform === 'win32' && this.options.busyWindowsShells) {
         terminal.watchWindowsBusy = true
         terminal.windowsBusyStartedAt = this.now()
         this.scheduleWindowsBusyPoll(true)
@@ -2031,7 +2067,7 @@ export class TerminalManager {
 
   /** 按需调度 Windows 登录终端子进程快照轮询（仅在存在被追踪的登录终端时触发）。 */
   private scheduleWindowsBusyPoll(immediate: boolean): void {
-    if (this.windowsBusyTimer || this.windowsBusyInFlight || !this.options.windowsProcesses) return
+    if (this.windowsBusyTimer || this.windowsBusyInFlight || !this.options.busyWindowsShells) return
     let hasWatched = false
     for (const terminal of this.terminals.values()) {
       if (terminal.watchWindowsBusy && terminal.pty && terminal.info.exitCode === null) {
@@ -2050,14 +2086,14 @@ export class TerminalManager {
 
   /** 合并检测所有被追踪的 Windows 登录终端，将前台子进程起停同步到 `info.busy`。 */
   private async pollWindowsBusy(): Promise<void> {
-    if (this.windowsBusyInFlight || !this.options.windowsProcesses) return
+    if (this.windowsBusyInFlight || !this.options.busyWindowsShells) return
     const watched = [...this.terminals.values()].filter(
       (terminal) => terminal.watchWindowsBusy && terminal.pty && terminal.info.exitCode === null,
     )
     if (watched.length === 0) return
     this.windowsBusyInFlight = true
     try {
-      const processes = await Promise.resolve(this.options.windowsProcesses()).catch(() => null)
+      const busyShells = await this.queryBusyWindowsShells(watched)
       const now = this.now()
       const startTimeoutMs = this.options.windowsBusyStartTimeoutMs ?? WINDOWS_BUSY_START_TIMEOUT_MS
       for (const terminal of watched) {
@@ -2069,13 +2105,13 @@ export class TerminalManager {
         ) {
           continue
         }
-        if (!processes) {
+        if (!busyShells) {
           if (!terminal.info.busy && now - terminal.windowsBusyStartedAt >= startTimeoutMs) {
             terminal.watchWindowsBusy = false
           }
           continue
         }
-        const running = hasRunningChildProcess(terminal.pty.pid, processes)
+        const running = busyShells.has(terminal.pty.pid)
         if (running) {
           if (!terminal.info.busy) {
             terminal.info.busy = true

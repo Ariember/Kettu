@@ -1,6 +1,19 @@
 //! Platform path rules shared by repository discovery and project file lists.
 use std::fs;
 
+/// Config and usage readers check metadata on the open handle. A FIFO in a scanned
+/// directory must not park a worker indefinitely before that check can run.
+pub(crate) fn open_nonblocking_readonly(path: &std::path::Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
 fn is_win_sep(b: u8) -> bool {
     b == b'\\' || b == b'/'
 }
@@ -76,7 +89,7 @@ fn win32_unc_prefix(path: &str) -> Option<&str> {
 }
 
 /// Matches `isAbsolutePath` in `src/agent-host/paths.ts` (drive or UNC path on Windows).
-fn is_absolute_for_platform(value: &str, is_windows: bool) -> bool {
+pub(crate) fn is_absolute_for_platform(value: &str, is_windows: bool) -> bool {
     if !is_windows {
         return value.starts_with('/');
     }

@@ -369,6 +369,11 @@ async function createManagedWslHarness(options: ManagedWslHarnessOptions) {
     holdSockets.add(socket)
     let own: ManagedRunSpawn | null = null
     let buf = ''
+    // Terminating the Windows keepalive resets its TCP connection. The close
+    // handler below still records the lifetime of the acknowledged process.
+    socket.on('error', (error: NodeJS.ErrnoException) => {
+      if (process.platform !== 'win32' || !own || error.code !== 'ECONNRESET') throw error
+    })
     socket.setEncoding('utf8')
     socket.on('data', (chunk) => {
       buf += chunk

@@ -1,7 +1,7 @@
 // Native host-kernel bridge for bounded, read-only streaming ZIP and ZIP64 parsing.
-// All agent-install `.zip` decoding goes through the Rust host kernel and fails loudly if the
-// binding is missing; output writing, permissions, and path/symlink checks stay in TypeScript.
+// Callers set per-format limits and decide which paths and entry types to accept.
 
+import { setImmediate as yieldToHost } from 'node:timers/promises'
 import { hostKernel } from './native-kernel'
 
 export type NativeZipEntryKind = 'file' | 'directory' | 'symlink' | 'other'
@@ -11,6 +11,7 @@ export interface NativeZipOpenOptions {
   maxTotalBytes?: number
   maxEntryBytes?: number
   maxCdBytes?: number
+  stripMcpbSignature?: boolean
 }
 
 export interface NativeZipEntry {
@@ -30,12 +31,14 @@ export interface NativeZipReaderHandle {
 
 export interface NativeZipKernel {
   openZipFile(path: string, options?: NativeZipOpenOptions): Promise<NativeZipReaderHandle>
+  openZipBuffer(data: Buffer, options?: NativeZipOpenOptions): Promise<NativeZipReaderHandle>
 }
 
 export type NativeZipErrorCode =
   | 'TOO_MANY_ENTRIES'
   | 'ENTRY_TOO_LARGE'
   | 'TOTAL_TOO_LARGE'
+  | 'DECLARED_SIZE_EXCEEDED'
   | 'CD_TOO_LARGE'
   | 'CRC_MISMATCH'
   | 'UNSUPPORTED'
@@ -45,7 +48,7 @@ export type NativeZipErrorCode =
   | 'IO'
 
 const ZIP_ERROR_PREFIX =
-  /^ZIP_(TOO_MANY_ENTRIES|ENTRY_TOO_LARGE|TOTAL_TOO_LARGE|CD_TOO_LARGE|CRC_MISMATCH|UNSUPPORTED|CORRUPT_STREAM|CORRUPT|CLOSED|IO):\s*(.*)$/s
+  /^ZIP_(TOO_MANY_ENTRIES|ENTRY_TOO_LARGE|TOTAL_TOO_LARGE|DECLARED_SIZE_EXCEEDED|CD_TOO_LARGE|CRC_MISMATCH|UNSUPPORTED|CORRUPT_STREAM|CORRUPT|CLOSED|IO):\s*(.*)$/s
 
 export class NativeZipError extends Error {
   readonly code: NativeZipErrorCode
@@ -54,6 +57,14 @@ export class NativeZipError extends Error {
     super(message, options)
     this.name = 'NativeZipError'
     this.code = code
+  }
+
+  get exceedsSizeLimit(): boolean {
+    return (
+      this.code === 'ENTRY_TOO_LARGE' ||
+      this.code === 'TOTAL_TOO_LARGE' ||
+      this.code === 'DECLARED_SIZE_EXCEEDED'
+    )
   }
 }
 
@@ -98,4 +109,54 @@ export function openZipFile(
   options?: NativeZipOpenOptions,
 ): Promise<NativeZipReaderHandle> {
   return wrapReader(hostKernel().openZipFile(file, options))
+}
+
+export function openZipBuffer(
+  data: Uint8Array,
+  options?: NativeZipOpenOptions,
+): Promise<NativeZipReaderHandle> {
+  const buffer = Buffer.isBuffer(data)
+    ? data
+    : Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+  return wrapReader(hostKernel().openZipBuffer(buffer, options))
+}
+
+/** Bound the time spent inspecting a large central directory in one turn of the host loop. */
+export async function* zipPages(reader: NativeZipReaderHandle): AsyncGenerator<NativeZipEntry[]> {
+  for (let offset = 0; ;) {
+    const page = reader.entries(offset)
+    if (page.length === 0) return
+    if (offset > 0) await yieldToHost()
+    yield page
+    offset += page.length
+  }
+}
+
+/**
+ * Reads a single ZIP entry to EOF, enforcing `maxBytes` and Rust-side size and CRC-32 checks.
+ * Always drains to completion so empty entries are verified and the reader returns to idle.
+ */
+export async function readZipEntry(
+  reader: NativeZipReaderHandle,
+  entry: NativeZipEntry,
+  maxBytes: number,
+): Promise<Buffer> {
+  await reader.openEntry(entry.index, maxBytes)
+  const chunks: Buffer[] = []
+  let total = 0
+  for (;;) {
+    const chunk = await reader.readChunk()
+    if (chunk === null) break
+    total += chunk.byteLength
+    if (total > maxBytes) {
+      throw new NativeZipError(
+        'ENTRY_TOO_LARGE',
+        `Archive entry "${entry.path}" exceeds maximum file size limit.`,
+      )
+    }
+    chunks.push(chunk)
+  }
+  if (chunks.length === 0) return Buffer.alloc(0)
+  if (chunks.length === 1) return chunks[0]!
+  return Buffer.concat(chunks, total)
 }

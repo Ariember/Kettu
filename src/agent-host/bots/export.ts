@@ -1,12 +1,12 @@
 // A Bot's export before it is deleted: one zip of its definition, ROLE.md, chats, memory and space,
 // so what it knew is kept outside Kettu.
 
-import JSZip from 'jszip'
 import type { AgentId } from '@shared/agents'
 import type { Bot, BotMoveFile } from '@shared/bots'
 import { safeName } from '@shared/file-name'
 import type { RenderedTurn } from '../carried-context'
 import { t } from '../i18n'
+import { writeZipBuffer, type NativeZipWriteEntryInput } from '../native-zip-write'
 
 export interface BotExportChat {
   title: string
@@ -61,19 +61,27 @@ export function botExportName(bot: Bot, now: number): string {
 }
 
 export async function botExportZip(input: BotExportInput): Promise<Uint8Array> {
-  const zip = new JSZip()
-  zip.file('bot.json', `${JSON.stringify(definitionOf(input.bot), null, 2)}\n`)
-  zip.file('ROLE.md', input.roleMarkdown)
-  if (input.avatar) zip.file(input.avatar.path, input.avatar.data, { base64: true })
+  const entries: NativeZipWriteEntryInput[] = [
+    { path: 'bot.json', data: `${JSON.stringify(definitionOf(input.bot), null, 2)}\n` },
+    { path: 'ROLE.md', data: input.roleMarkdown },
+  ]
+  if (input.avatar) {
+    entries.push({ path: input.avatar.path, data: Buffer.from(input.avatar.data, 'base64') })
+  }
   input.chats.forEach((chat, index) => {
     // The number keeps chats of the same title apart.
     const stem = safeName(chat.title.trim() || t('bot.export.chat'), 'chat')
-    zip.file(
-      `chats/${String(index + 1).padStart(2, '0')} ${stem}.md`,
-      chatMarkdown(chat, input.agentName),
-    )
+    entries.push({
+      path: `chats/${String(index + 1).padStart(2, '0')} ${stem}.md`,
+      data: chatMarkdown(chat, input.agentName),
+    })
   })
-  for (const file of input.memory) zip.file(`memory/${file.path}`, file.data, { base64: true })
-  for (const file of input.space) zip.file(`space/${file.path}`, file.data, { base64: true })
-  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+  for (const file of input.memory) {
+    entries.push({ path: `memory/${file.path}`, data: Buffer.from(file.data, 'base64') })
+  }
+  for (const file of input.space) {
+    entries.push({ path: `space/${file.path}`, data: Buffer.from(file.data, 'base64') })
+  }
+  const zip = await writeZipBuffer(entries, { compression: 'deflate' })
+  return new Uint8Array(zip.buffer, zip.byteOffset, zip.byteLength)
 }

@@ -1,13 +1,13 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
-import { crc32, deflateRawSync } from 'node:zlib'
 import JSZip from 'jszip'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LISTING_LINE_CHARS, PUBLISH_LIMITS } from '@shared/market-publish'
 import { THEME_PACKAGE_MAX_BYTES, THEME_PACKAGE_MAX_FILES } from '@shared/themes'
+import { hostKernel } from '../native-kernel'
+import { NativeZipError } from '../native-zip'
 import { png } from '../plugins/icon-fixture'
 import {
   checkFolder,
@@ -15,54 +15,9 @@ import {
   findSecrets,
   publishLimitsFor,
 } from './publish-check'
+import { mcpbSignatureBlock, rawZip, spyZipBufferReader } from '../zip-fixtures'
 
 const APP = '0.3.0'
-
-const pako = createRequire(createRequire(import.meta.url).resolve('jszip'))('pako') as {
-  Inflate: { prototype: { push(...args: unknown[]): boolean } }
-}
-
-function rawZip(entries: { name: string; data: Buffer; size?: number; crc?: number }[]): Buffer {
-  const locals: Buffer[] = []
-  const centrals: Buffer[] = []
-  let offset = 0
-  for (const entry of entries) {
-    const name = Buffer.from(entry.name)
-    const packed = deflateRawSync(entry.data)
-    const crc = entry.crc ?? crc32(entry.data)
-    const size = entry.size ?? entry.data.byteLength
-    const local = Buffer.alloc(30)
-    local.writeUInt32LE(0x04034b50, 0)
-    local.writeUInt16LE(20, 4)
-    local.writeUInt16LE(8, 8)
-    local.writeUInt32LE(crc >>> 0, 14)
-    local.writeUInt32LE(packed.byteLength, 18)
-    local.writeUInt32LE(size, 22)
-    local.writeUInt16LE(name.byteLength, 26)
-    const central = Buffer.alloc(46)
-    central.writeUInt32LE(0x02014b50, 0)
-    central.writeUInt16LE((3 << 8) | 20, 4)
-    central.writeUInt16LE(20, 6)
-    central.writeUInt16LE(8, 10)
-    central.writeUInt32LE(crc >>> 0, 16)
-    central.writeUInt32LE(packed.byteLength, 20)
-    central.writeUInt32LE(size, 24)
-    central.writeUInt16LE(name.byteLength, 28)
-    central.writeUInt32LE((0o100644 << 16) >>> 0, 38)
-    central.writeUInt32LE(offset, 42)
-    locals.push(local, name, packed)
-    centrals.push(central, name)
-    offset += local.byteLength + name.byteLength + packed.byteLength
-  }
-  const directory = Buffer.concat(centrals)
-  const end = Buffer.alloc(22)
-  end.writeUInt32LE(0x06054b50, 0)
-  end.writeUInt16LE(entries.length, 8)
-  end.writeUInt16LE(entries.length, 10)
-  end.writeUInt32LE(directory.byteLength, 12)
-  end.writeUInt32LE(offset, 16)
-  return Buffer.concat([...locals, directory, end])
-}
 
 let root: string
 
@@ -569,7 +524,7 @@ steps:
   })
 
   it('bounds manifest.json inflation inside an MCP bundle against oversized and forged-size zip bombs', async () => {
-    const declaredSpy = vi.spyOn(pako.Inflate.prototype, 'push')
+    const declaredSpy = spyZipBufferReader()
     const declaredFile = path.join(root, 'declared-bomb.mcpb')
     await writeFile(
       declaredFile,
@@ -583,15 +538,15 @@ steps:
         check: 'manifest',
       },
     ])
-    expect(declaredSpy).not.toHaveBeenCalled()
-    declaredSpy.mockRestore()
+    expect(declaredSpy.openEntryCalls).toBe(0)
+    expect(declaredSpy.readChunkCalls).toBe(0)
+    expect(declaredSpy.closeCalls).toBe(1)
+    vi.restoreAllMocks()
 
-    const streamSpy = vi.spyOn(pako.Inflate.prototype, 'push')
+    const streamSpy = spyZipBufferReader()
     const forgedBuf = rawZip([
       { name: 'manifest.json', data: randomBytes(3 * 1024 * 1024), size: 100 },
     ])
-    const chunks = Math.ceil(forgedBuf.byteLength / (16 * 1024))
-    expect(chunks).toBeGreaterThan(150)
     const forgedFile = path.join(root, 'forged-bomb.mcpb')
     await writeFile(forgedFile, forgedBuf)
     const forgedCheck = await checkFolder(forgedFile, APP)
@@ -602,8 +557,86 @@ steps:
         check: 'manifest',
       },
     ])
-    expect(streamSpy.mock.calls.length).toBeGreaterThan(0)
-    expect(streamSpy.mock.calls.length).toBeLessThan(chunks / 2)
+    expect(streamSpy.openEntryCalls).toBe(1)
+    expect(streamSpy.lastEntryReadChunkCalls).toBeGreaterThan(0)
+    expect(streamSpy.lastEntryReadChunkCalls).toBeLessThanOrEqual(4)
+    expect(streamSpy.closeCalls).toBe(1)
+  })
+
+  it('checks a signed MCP bundle, verifies SHA-256, and rejects duplicate or bad-CRC manifests', async () => {
+    const manifestJson = JSON.stringify({
+      name: 'signed-files',
+      display_name: 'Signed Files',
+      version: '1.0.0',
+      description: 'Signed MCP bundle.',
+      server: { mcp_config: { command: 'node', args: ['server/index.js'] } },
+    })
+    const signedBuf = Buffer.concat([
+      rawZip([{ name: 'manifest.json', data: Buffer.from(manifestJson) }]),
+      mcpbSignatureBlock(randomBytes(128)),
+    ])
+    const signedFile = path.join(root, 'signed-files.mcpb')
+    await writeFile(signedFile, signedBuf)
+    const signedCheck = await checkFolder(signedFile, APP)
+    expect(signedCheck.problems).toEqual([])
+    expect(signedCheck).toMatchObject({
+      kind: 'mcp-server',
+      slug: 'signed-files',
+      name: 'Signed Files',
+      version: '1.0.0',
+    })
+    expect(signedCheck.files[0]?.sha256).toBe(createHash('sha256').update(signedBuf).digest('hex'))
+
+    const dupFile = path.join(root, 'dup.mcpb')
+    await writeFile(
+      dupFile,
+      rawZip([
+        { name: 'manifest.json', data: Buffer.from(manifestJson) },
+        { name: 'manifest.json', data: Buffer.from('{}') },
+      ]),
+    )
+    const dupCheck = await checkFolder(dupFile, APP)
+    expect(dupCheck.problems).toEqual([
+      expect.objectContaining({ path: 'dup.mcpb', check: 'manifest' }),
+    ])
+
+    const badCrcFile = path.join(root, 'bad-crc.mcpb')
+    await writeFile(
+      badCrcFile,
+      rawZip([{ name: 'manifest.json', data: Buffer.from(manifestJson), crc: 0x12345678 }]),
+    )
+    const badCrcCheck = await checkFolder(badCrcFile, APP)
+    expect(badCrcCheck.problems).toEqual([
+      expect.objectContaining({ path: 'bad-crc.mcpb', check: 'manifest' }),
+    ])
+  })
+
+  it('propagates native host kernel failures instead of misreporting a bundle format error', async () => {
+    const file = path.join(root, 'valid.mcpb')
+    await writeFile(
+      file,
+      rawZip([
+        {
+          name: 'manifest.json',
+          data: Buffer.from(
+            JSON.stringify({
+              name: 'ok',
+              version: '1.0.0',
+              description: 'Valid bundle.',
+            }),
+          ),
+        },
+      ]),
+    )
+    vi.spyOn(hostKernel(), 'openZipBuffer').mockRejectedValueOnce(
+      new Error('Cannot load kettu-host.node'),
+    )
+    await expect(checkFolder(file, APP)).rejects.toThrow('Cannot load kettu-host.node')
+
+    vi.spyOn(hostKernel(), 'openZipBuffer').mockRejectedValueOnce(
+      new NativeZipError('IO', 'ZIP open task failed.'),
+    )
+    await expect(checkFolder(file, APP)).rejects.toThrow('ZIP open task failed.')
   })
 
   it('refuses links, and stops at the version’s limits', { timeout: 60_000 }, async () => {

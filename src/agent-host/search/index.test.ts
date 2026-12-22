@@ -4,7 +4,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { queryWords } from '@shared/search-fold'
-import { INDEX_FILE, INDEX_FORMAT, SearchIndex } from './index'
+import { assertNativeSearchHandle, INDEX_FILE, INDEX_FORMAT, SearchIndex } from './index'
 import type { IndexedMessage } from './messages'
 
 const dirs: string[] = []
@@ -598,5 +598,35 @@ describe('reading the search index from another connection', () => {
 
     const rebuiltBytes = statSync(file).size
     expect(rebuiltBytes).toBeLessThan(legacyBytes / 2)
+  })
+
+  it('builds well-formed Unicode snippets for surrogate pairs, decomposed accents, and Hangul NFD', () => {
+    const index = SearchIndex.open(tempFile(), log)
+    const emojiText = `a${'🦊'.repeat(15)}needle_emoji${'🦊'.repeat(90)}z`
+    const decomposedAccent = `${'prefix '.repeat(10)}Cafe\u0301 menu special`
+    const hangulText = `${'머리말 '.repeat(12)}한글 검색어 확인${' 꼬리말'.repeat(30)}`
+    fill(index, 's-uni', 1, [
+      message(0, emojiText, 'agent'),
+      message(1, decomposedAccent, 'user'),
+      message(2, hangulText, 'agent'),
+    ])
+
+    const [emojiSnip] = index.snippets(queryWords('needle_emoji'), [{ sessionId: 's-uni', pos: 0 }])
+    expect(emojiSnip?.snippet.startsWith('…')).toBe(true)
+    expect(emojiSnip?.snippet.endsWith('…')).toBe(true)
+    expect(emojiSnip?.snippet).toContain('needle_emoji')
+    expect(emojiSnip?.snippet.isWellFormed()).toBe(true)
+
+    const [accentSnip] = index.snippets(queryWords('cafe'), [{ sessionId: 's-uni', pos: 1 }])
+    expect(accentSnip?.snippet).toContain('Cafe\u0301 menu')
+
+    const [hangulSnip] = index.snippets(queryWords('검색어'), [{ sessionId: 's-uni', pos: 2 }])
+    expect(hangulSnip?.snippet).toContain('한글 검색어 확인')
+    expect(hangulSnip?.snippet.isWellFormed()).toBe(true)
+    index.close()
+  })
+
+  it('fails loudly when the native SQLite handle lacks search kernel methods instead of falling back', () => {
+    expect(() => assertNativeSearchHandle({})).toThrow(/searchFind/i)
   })
 })

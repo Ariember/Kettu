@@ -45,10 +45,8 @@ describe('zip-stream', () => {
     const src = path.join(root, 'sample-dir')
     await mkdir(path.join(src, 'nested', 'empty'), { recursive: true })
     await writeFile(path.join(src, 'hello.txt'), 'hello world\n', 'utf8')
-    await writeFile(
-      path.join(src, 'nested', '中文.bin'),
-      Buffer.from([0x00, 0xff, 0x10, 0x20, 0x30]),
-    )
+    const binary = Buffer.alloc(2 * 64 * 1024 + 3, Buffer.from([0x00, 0xff, 0x10, 0x20, 0x30]))
+    await writeFile(path.join(src, 'nested', '中文.bin'), binary)
 
     const entries = await collectZipEntries([{ fsPath: src, archiveName: 'sample-dir' }])
     expect(entries.map((e) => e.archivePath)).toEqual([
@@ -68,6 +66,9 @@ describe('zip-stream', () => {
     // Verify ZIP signature & Central Directory + EOCD markers.
     expect(zipBytes.readUInt32LE(0)).toBe(0x04034b50)
     expect(zipBytes.includes(Buffer.from([0x50, 0x4b, 0x05, 0x06]))).toBe(true)
+    const zip = await JSZip.loadAsync(zipBytes, { checkCRC32: true })
+    const decoded = await zip.file('sample-dir/nested/中文.bin')!.async('nodebuffer')
+    expect(decoded.equals(binary)).toBe(true)
 
     // If system `unzip` is available, verify full extraction & integrity test (`unzip -t`).
     const unzipCheck = await execFileAsync('unzip', ['-t', zipPath]).catch(() => null)

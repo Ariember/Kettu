@@ -1,7 +1,6 @@
 // When idle Claude Code sessions let their agent go: the host's setting, the system's memory read
 // once a minute, and the Claude Code versions whose resumes lost the prompt cache.
 
-import { readFile } from 'node:fs/promises'
 import os from 'node:os'
 import type {
   IdleReleaseRule,
@@ -11,7 +10,7 @@ import type {
 } from '@shared/idle-release'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
-import { runSystemCommand } from './native-exec'
+import { nativeTask } from './native-kernel'
 
 const MINUTE = 60_000
 export const MEMORY_READ_MS = MINUTE
@@ -19,12 +18,6 @@ export const MEMORY_READ_MS = MINUTE
 const PROCESS_BYTES = 300 * 1024 * 1024
 /** Idle processes together stay under this share of the memory while it is not critical. */
 const MEMORY_SHARE = 0.1
-/** At least this share available is plenty, and under the second one critical. */
-const PLENTY_PERCENT = 20
-const CRITICAL_PERCENT = 10
-// macOS's `kern.memorystatus_vm_pressure_level`.
-const PRESSURE_WARNING = 2
-const PRESSURE_CRITICAL = 4
 /** Under this share of the context before, a resume's first request missed the cache. */
 const MISS_SHARE = 0.5
 /** Misses in a row on one version that put it in fallback. */
@@ -38,56 +31,73 @@ export interface MemoryReading {
   pressure?: number
 }
 
-const UNKNOWN: MemoryReading = { state: 'unknown', available: null }
-
-function byShare(available: number): MemoryState {
-  if (available >= PLENTY_PERCENT) return 'plenty'
-  return available >= CRITICAL_PERCENT ? 'tight' : 'critical'
+export interface DetailedMemoryReading extends MemoryReading {
+  totalBytes: number | null
+  usedBytes: number | null
 }
 
-async function sysctl(names: string[]): Promise<string> {
-  return (await runSystemCommand('/usr/sbin/sysctl', ['-n', ...names], { timeoutMs: 5_000 })).stdout
+/** Signature compatible with `nativeTask`, injectable for unit tests. */
+export type NativeMemoryTaskRunner = <T>(method: string, input: unknown) => Promise<T>
+
+interface NativeMemoryResponse {
+  state?: unknown
+  available?: unknown
+  pressure?: unknown
+  totalBytes?: unknown
+  usedBytes?: unknown
+}
+
+const MEMORY_STATES = new Set<MemoryState>(['plenty', 'tight', 'critical', 'unknown'])
+const UNKNOWN: MemoryReading = { state: 'unknown', available: null }
+
+function finiteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function nonNegativeOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+/**
+ * Reads system memory state and byte totals through the native Rust host kernel
+ * (`sysctlbyname` on macOS, `/proc/meminfo` on Linux, `GlobalMemoryStatusEx` on Windows).
+ */
+export async function readMemoryDetailed(
+  platform: Platform,
+  runNativeTask: NativeMemoryTaskRunner = nativeTask,
+): Promise<DetailedMemoryReading> {
+  const raw = await runNativeTask<NativeMemoryResponse>('systemLoad.readMemory', { platform })
+  const state =
+    typeof raw?.state === 'string' && MEMORY_STATES.has(raw.state as MemoryState)
+      ? (raw.state as MemoryState)
+      : 'unknown'
+  const available = finiteOrNull(raw?.available)
+  const pressure = finiteOrNull(raw?.pressure)
+  const totalBytes = nonNegativeOrNull(raw?.totalBytes)
+  const usedBytes = nonNegativeOrNull(raw?.usedBytes)
+  return {
+    state,
+    available,
+    ...(pressure !== null ? { pressure } : {}),
+    totalBytes,
+    usedBytes,
+  }
 }
 
 /**
  * The system's own judgment of its memory. macOS's free page count stays near zero while most of
  * it is cache, so there the pressure level and the share available decide.
  */
-export async function readMemory(platform: Platform): Promise<MemoryReading> {
-  if (platform === 'darwin') {
-    const [pressure, available] = (
-      await sysctl(['kern.memorystatus_vm_pressure_level', 'kern.memorystatus_level'])
-    )
-      .trim()
-      .split(/\s+/)
-      .map(Number)
-    if (!Number.isFinite(pressure) || !Number.isFinite(available)) return UNKNOWN
-    const state =
-      pressure! >= PRESSURE_CRITICAL
-        ? 'critical'
-        : pressure! >= PRESSURE_WARNING || available! < PLENTY_PERCENT
-          ? 'tight'
-          : 'plenty'
-    return { state, available: available!, pressure: pressure! }
+export async function readMemory(
+  platform: Platform,
+  runNativeTask: NativeMemoryTaskRunner = nativeTask,
+): Promise<MemoryReading> {
+  const { state, available, pressure } = await readMemoryDetailed(platform, runNativeTask)
+  return {
+    state,
+    available,
+    ...(pressure !== undefined ? { pressure } : {}),
   }
-  if (platform === 'linux') {
-    const info = await readFile('/proc/meminfo', 'utf8')
-    const field = (name: string): number | null => {
-      const match = new RegExp(`^${name}:\\s+(\\d+)`, 'm').exec(info)
-      return match ? Number(match[1]) : null
-    }
-    const total = field('MemTotal')
-    const available = field('MemAvailable')
-    if (!total || available === null) return UNKNOWN
-    const share = (available / total) * 100
-    return { state: byShare(share), available: share }
-  }
-  if (platform === 'win32') {
-    // Node's free memory is the available physical memory on Windows.
-    const share = (os.freemem() / os.totalmem()) * 100
-    return { state: byShare(share), available: share }
-  }
-  return UNKNOWN
 }
 
 /** The rule a setting gives under a memory state; null under Never. */
@@ -186,6 +196,7 @@ export interface IdleReleaseDeps {
 export class IdleRelease {
   readonly guard = new CacheGuard()
   private memory: MemoryReading = UNKNOWN
+  private nativeTotalBytes: number | null = null
   private timer: ReturnType<typeof setInterval> | null = null
   private started = false
   private active = false
@@ -223,7 +234,7 @@ export class IdleRelease {
   }
 
   rule(): IdleReleaseRule | null {
-    const total = this.deps.totalBytes?.() ?? os.totalmem()
+    const total = this.deps.totalBytes?.() ?? this.nativeTotalBytes ?? os.totalmem()
     return idleRule(this.deps.settings(), this.memory.state, total)
   }
 
@@ -271,7 +282,19 @@ export class IdleRelease {
     const run = (async () => {
       let next: MemoryReading
       try {
-        next = await (this.deps.read ?? readMemory)(this.deps.platform)
+        if (this.deps.read) {
+          next = await this.deps.read(this.deps.platform)
+        } else {
+          const detailed = await readMemoryDetailed(this.deps.platform)
+          if (detailed.totalBytes !== null && detailed.totalBytes > 0) {
+            this.nativeTotalBytes = detailed.totalBytes
+          }
+          next = {
+            state: detailed.state,
+            available: detailed.available,
+            ...(detailed.pressure !== undefined ? { pressure: detailed.pressure } : {}),
+          }
+        }
         this.failed = false
       } catch (error) {
         if (!this.failed) {

@@ -145,9 +145,24 @@ export function wrapNativeDatabase(
 }
 
 /**
- * Opens a SQLite database using the Rust host kernel.
+ * Opens a SQLite database using the Rust host kernel and returns both the wrapped database and
+ * the underlying native handle. When `assertHandle` is provided, verifies the handle's extended
+ * native methods before returning and closes the handle on failure.
  */
-export function openSqlite(location: string, options?: SqliteOpenOptions): SqliteDatabase {
+export function openNativeSqlite(
+  location: string,
+  options?: SqliteOpenOptions,
+): { db: SqliteDatabase; raw: NativeSqliteDatabaseHandle }
+export function openNativeSqlite<T extends NativeSqliteDatabaseHandle>(
+  location: string,
+  options: SqliteOpenOptions | undefined,
+  assertHandle: (handle: NativeSqliteDatabaseHandle) => asserts handle is T,
+): { db: SqliteDatabase; raw: T }
+export function openNativeSqlite(
+  location: string,
+  options?: SqliteOpenOptions,
+  assertHandle?: (handle: NativeSqliteDatabaseHandle) => void,
+): { db: SqliteDatabase; raw: NativeSqliteDatabaseHandle } {
   const NativeDatabase = hostKernel().NativeSqliteDatabase
   if (typeof NativeDatabase !== 'function') {
     throw new Error('The native host kernel does not provide NativeSqliteDatabase')
@@ -156,5 +171,25 @@ export function openSqlite(location: string, options?: SqliteOpenOptions): Sqlit
   if (!Number.isInteger(timeout) || timeout < 0 || timeout > 0x7fffffff) {
     throw new RangeError('Invalid SQLite busy timeout')
   }
-  return wrapNativeDatabase(new NativeDatabase(location, options), options?.readBigInts)
+  const raw: NativeSqliteDatabaseHandle = new NativeDatabase(location, options)
+  if (assertHandle) {
+    try {
+      assertHandle(raw)
+    } catch (error) {
+      try {
+        raw.close()
+      } catch {
+        // Preserve the capability-check error.
+      }
+      throw error
+    }
+  }
+  return { db: wrapNativeDatabase(raw, options?.readBigInts), raw }
+}
+
+/**
+ * Opens a SQLite database using the Rust host kernel.
+ */
+export function openSqlite(location: string, options?: SqliteOpenOptions): SqliteDatabase {
+  return openNativeSqlite(location, options).db
 }

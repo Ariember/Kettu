@@ -15,8 +15,8 @@ import { type Canonicalize, ProjectRegistry } from './projects'
 import { PortServer } from './server'
 import type { Environment, FindOnPath } from './shell'
 import { type PtySpawn, TerminalManager } from './terminals'
-import { listUnixProcesses } from './unix-busy'
-import { listWindowsProcesses } from './windows-busy'
+import { detectUnixBusyTerminals } from './unix-busy'
+import { findBusyWindowsShells } from './windows-busy'
 import { killWindowsProcessTree } from './windows-kill'
 
 export interface StartedTerminalHost {
@@ -84,12 +84,15 @@ export function startTerminalHost(
       projects,
       loadPty: options.loadPty ?? loadNativePty,
       findOnPath: options.findOnPath,
-      windowsProcesses: message.platform === 'win32' ? () => listWindowsProcesses(env) : undefined,
-      unixProcesses:
-        message.platform !== 'win32' ? () => listUnixProcesses(message.platform) : undefined,
+      busyWindowsShells:
+        message.platform === 'win32' ? (shellPids) => findBusyWindowsShells(shellPids) : undefined,
+      unixBusyTerminals:
+        message.platform !== 'win32'
+          ? (live, excludePids) => detectUnixBusyTerminals(message.platform, live, excludePids)
+          : undefined,
       killWindowsTree:
         message.platform === 'win32'
-          ? (options.killWindowsTree ?? ((pid) => killWindowsProcessTree(pid, env)))
+          ? (options.killWindowsTree ?? ((pid) => killWindowsProcessTree(pid)))
           : undefined,
       windowsDisposeTimeoutMs: options.windowsDisposeTimeoutMs,
       warn,

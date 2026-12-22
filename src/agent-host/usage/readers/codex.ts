@@ -1,6 +1,6 @@
-// Codex's usage from its rollout logs. Codex writes running totals, so each request's own usage
-// is worked out here, and the history a forked or subagent rollout replays from its parent is
-// left out.
+// Codex's usage from its rollout logs. The native host kernel decodes rollouts, computes
+// running-total deltas, and matches replayed fork history; this module discovers rollouts,
+// resolves parent timelines and continuation baselines, tracks deferrals, and commits rows.
 // Ported from cc-switch, https://github.com/farion1231/cc-switch/blob/7da2553/src-tauri/src/services/session_usage_codex.rs
 // Copyright (c) 2025 Jason Young. MIT License.
 
@@ -10,68 +10,19 @@ import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { getEnv } from '../../find-command'
-import { eachLine, openLog, resumeOffset, tailHash, unchanged } from '../lines'
-import { normalizeModel, type LogReader, type ScanContext, type UsageRow } from '../model'
+import { unchanged } from '../lines'
+import type { LogReader, ScanContext } from '../model'
+import {
+  type NativeCodexTokens,
+  scanCodexRolloutNative,
+  scanCodexTimelineNative,
+} from '../native-records'
 
 type Json = Record<string, unknown>
 
-interface Tokens {
-  /** Codex's input, which includes the cached part and the cache writes. */
-  input: number
-  cached: number
-  cacheWrite: number
-  output: number
-}
-
-const ZERO: Tokens = { input: 0, cached: 0, cacheWrite: 0, output: 0 }
-
-type ParentResolution =
-  | { kind: 'none' }
-  | { kind: 'parent'; id: string }
-  | { kind: 'continuation' }
-  | { kind: 'deferred'; reason: string }
-
-interface PendingUsage {
-  key: string
-  usage: Tokens
-  at: number
-  model: string
-}
-
-/** A committed billable row whose model was still unknown before the first turn_context arrived. */
-interface UnmodeledRow {
-  key: string
-  delta: Tokens
-  at: number
-}
+type Tokens = NativeCodexTokens
 
 const STATE_VERSION = 2
-
-/** What reading a rollout carries from one scan to the next, kept in its cursor. */
-interface RolloutState {
-  v: typeof STATE_VERSION
-  metaSeen: boolean
-  threadId: string | null
-  project: string | null
-  /** ns since the epoch of the first session_meta, where a fork's replayed history ends. */
-  cutoff: string | null
-  parent: ParentResolution
-  historyBaseId: string | null
-  model: string
-  /** Counted events so far, replayed ones included: the n in their keys. */
-  n: number
-  highWater: Tokens | null
-  /** The latest full snapshot per `rate_limits.limit_id`, '' for none. */
-  bySource: Record<string, string>
-  previous: string | null
-  pending: PendingUsage | null
-  /** Committed rows awaiting model backfill once the rollout emits its first model name. */
-  unmodeled?: UnmodeledRow[]
-  /** A fork's progress through its parent's events, while its own still match them. */
-  replay: { open: boolean; pos: number } | null
-  /** ms of the latest time read, for an event without its own. */
-  lastAt: number | null
-}
 
 interface Rollout {
   path: string
@@ -99,24 +50,6 @@ interface Scan {
   readonly ctx: ScanContext
   readonly index: ReadonlyMap<string, readonly Rollout[]>
   timeline(file: Rollout): Promise<Timeline>
-}
-
-interface TokenEvent {
-  sig: string
-  delta: Tokens
-  n: number | null
-  model: string
-  at: number
-  replay: boolean
-}
-
-interface UsageEvent {
-  key: string
-  delta: Tokens
-  model: string
-  at: number
-  /** The token count that released it, which a fork may replay. */
-  trigger: number
 }
 
 /** A rollout that cannot be read correctly yet; it is tried again at a later scan. */
@@ -214,7 +147,7 @@ export function createCodexReader(agentId: AgentId = 'codex'): LogReader {
       const toRead = pickRollouts(files).filter((file) => {
         const rawCursor = ctx.cursor(codexCursorId(agentId, file.name))
         const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
-        if (unchanged(cursor, file.size, file.mtimeNs) && restoreState(cursor?.state ?? null)) {
+        if (unchanged(cursor, file.size, file.mtimeNs) && hasCurrentState(cursor?.state ?? null)) {
           return false
         }
         const memo = deferred.get(file.path)
@@ -466,17 +399,6 @@ function leadingId(name: string): string | null {
   return UUID.test(id) ? id.toLowerCase() : null
 }
 
-/** A UUID in its hyphenated lower-case form, from any of the forms Codex's uuid crate reads. */
-function uuid(value: string): string | null {
-  let id = value
-  if (/^urn:uuid:/i.test(id)) id = id.slice(9)
-  else if (id.startsWith('{') && id.endsWith('}')) id = id.slice(1, -1)
-  if (/^[0-9a-f]{32}$/i.test(id)) {
-    id = `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`
-  }
-  return UUID.test(id) ? id.toLowerCase() : null
-}
-
 // Reading one rollout
 
 async function readRollout(file: Rollout, scan: Scan): Promise<void> {
@@ -484,305 +406,45 @@ async function readRollout(file: Rollout, scan: Scan): Promise<void> {
   const cursorId = codexCursorId(agentId, file.name)
   const rawCursor = ctx.cursor(cursorId)
   const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
-  const log = await openLog(file.path)
-  let start = await resumeOffset(log.source, cursor)
-  let state = start > 0 ? restoreState(cursor?.state ?? null) : null
-  if (!state) {
-    start = 0
-    state = newState()
-  }
-  const records: { value: Json; end: number }[] = []
-  const end = await eachLine(
-    log.source,
-    start,
-    (text, lineEnd) => {
-      const value = wanted(text) ? parseObject(text) : null
-      if (value) records.push({ value, end: lineEnd })
+  const outcome = await scanCodexRolloutNative(
+    {
+      path: file.path,
+      agentId,
+      rolloutId: file.rolloutId,
+      ...(file.leadingId ? { leadingId: file.leadingId } : {}),
+      ...(cursor && cursor.offset > 0 && cursor.tail !== null && cursor.state !== null
+        ? { cursorOffset: cursor.offset, cursorTail: cursor.tail, cursorState: cursor.state }
+        : {}),
     },
-    { signal: ctx.signal },
+    {
+      resolveBaseline: (info) => continuationBaseline(file, info, scan),
+      resolveParentSignatures: (parentId, cutoff) => parentSignatures(parentId, cutoff, scan),
+    },
+    ctx.signal,
   )
-  const fallbackAt = Number(log.mtimeNs / 1_000_000n)
-  const { tokens, usage } = await readRecords(records, state, file, scan, fallbackAt)
 
-  const billable = usage.length > 0 || tokens.some((event) => event.n !== null)
-  if (billable && !state.metaSeen) throw new Deferral('it has usage but no session_meta', [])
-  if (billable && state.parent.kind === 'deferred') {
-    throw new Deferral(state.parent.reason, [state.threadId, state.historyBaseId])
-  }
-  if (state.parent.kind === 'parent' && state.replay?.open && tokens.length > 0) {
-    if (state.cutoff === null) throw new Deferral('the fork has no session_meta time', [])
-    const parent = await parentSignatures(state.parent.id, BigInt(state.cutoff), scan)
-    matchReplay(tokens, parent, state.replay)
+  if (outcome.status === 'defer') {
+    throw new Deferral(outcome.reason, outcome.deps)
   }
 
-  const session = { sessionId: state.threadId ?? file.rolloutId, project: state.project }
-  const rows: UsageRow[] = []
-  // Backfill rows committed in an earlier scan once the rollout reports its first model name.
-  if (state.model && state.unmodeled && state.unmodeled.length > 0) {
-    for (const item of state.unmodeled) {
-      rows.push(
-        toRow(item.key, { delta: item.delta, model: state.model, at: item.at }, session, agentId),
-      )
-    }
-    delete state.unmodeled
-  }
-  const stillUnmodeled: UnmodeledRow[] = state.unmodeled ? [...state.unmodeled] : []
-  for (const event of tokens) {
-    if (event.n !== null && !event.replay) {
-      const key = `codex:${file.rolloutId}:${event.n}`
-      rows.push(toRow(key, event, session, agentId))
-      if (!event.model) stillUnmodeled.push({ key, delta: event.delta, at: event.at })
-    }
-  }
-  // A replayed record without a response id has a key of this file's own; the parent counts it.
-  for (const event of usage) {
-    if (!tokens[event.trigger]?.replay) {
-      rows.push(toRow(event.key, event, session, agentId))
-      if (!event.model) stillUnmodeled.push({ key: event.key, delta: event.delta, at: event.at })
-    }
-  }
-  if (stillUnmodeled.length > 0) state.unmodeled = stillUnmodeled
-  else delete state.unmodeled
-  ctx.commit(rows, {
+  ctx.commit(outcome.rows, {
     id: cursorId,
     agentId,
-    size: log.size,
-    mtimeNs: log.mtimeNs,
-    offset: end,
-    tail: await tailHash(log.source, end),
-    state: JSON.stringify(state),
+    size: outcome.size,
+    mtimeNs: outcome.mtimeNs,
+    offset: outcome.offset,
+    tail: outcome.tail,
+    state: outcome.stateJson,
   })
 }
 
-function toRow(
-  key: string,
-  event: { delta: Tokens; model: string; at: number },
-  session: { sessionId: string; project: string | null },
-  agentId: AgentId,
-): UsageRow {
-  const { input, cached, cacheWrite, output } = event.delta
-  return {
-    key,
-    source: 'log',
-    agentId,
-    ...session,
-    model: event.model,
-    at: event.at,
-    input: input - cached - cacheWrite,
-    output,
-    reasoning: null,
-    cacheRead: cached,
-    cacheWrite,
-    cacheWrite1h: 0,
-    turn: 0,
-  }
-}
-
-function newState(): RolloutState {
-  return {
-    v: STATE_VERSION,
-    metaSeen: false,
-    threadId: null,
-    project: null,
-    cutoff: null,
-    parent: { kind: 'none' },
-    historyBaseId: null,
-    model: '',
-    n: 0,
-    highWater: null,
-    bySource: {},
-    previous: null,
-    pending: null,
-    replay: null,
-    lastAt: null,
-  }
-}
-
-function restoreState(text: string | null): RolloutState | null {
-  if (!text) return null
+function hasCurrentState(text: string | null): boolean {
+  if (!text) return false
   try {
-    const value: unknown = JSON.parse(text)
-    return asObject(value)?.v === STATE_VERSION ? (value as RolloutState) : null
+    return asObject(JSON.parse(text))?.v === STATE_VERSION
   } catch {
-    return null
+    return false
   }
-}
-
-async function readRecords(
-  records: readonly { value: Json; end: number }[],
-  state: RolloutState,
-  file: Rollout,
-  scan: Scan,
-  fallbackAt: number,
-): Promise<{ tokens: TokenEvent[]; usage: UsageEvent[] }> {
-  const tokens: TokenEvent[] = []
-  const usage: UsageEvent[] = []
-  const setModel = (raw: unknown): void => {
-    if (typeof raw !== 'string') return
-    const normalized = normalizeModel(raw.trim())
-    if (!normalized) return
-    const wasEmpty = !state.model
-    state.model = normalized
-    if (!wasEmpty) return
-    // Backfill earlier events in this batch that arrived before the first turn_context.
-    for (const event of tokens) {
-      if (!event.model) event.model = normalized
-    }
-    for (const event of usage) {
-      if (!event.model) event.model = normalized
-    }
-    if (state.pending && !state.pending.model) state.pending.model = normalized
-  }
-  for (const { value, end } of records) {
-    const time = parseTime(value.timestamp)
-    const at = time === null ? (state.lastAt ?? fallbackAt) : Number(time / 1_000_000n)
-    if (time !== null) state.lastAt = at
-    const payload = asObject(value.payload)
-    switch (value.type) {
-      case 'session_meta':
-        if (!state.metaSeen) readMeta(state, value, file)
-        if (payload) {
-          const info = asObject(payload.info)
-          setModel(info ? field([payload, 'model'], [info, 'model']) : payload.model)
-        }
-        break
-      case 'turn_context': {
-        if (!payload) break
-        const model = Object.hasOwn(payload, 'model')
-          ? payload.model
-          : asObject(payload.info)?.model
-        setModel(model)
-        break
-      }
-      case 'token_usage_record': {
-        state.pending = null
-        const used = payload && readTokens(payload.usage)
-        if (!used || isZero(used)) break
-        const responseId = typeof payload.response_id === 'string' ? payload.response_id : ''
-        const key = responseId
-          ? `codex:usage:${responseId}`
-          : `codex:usage:${file.rolloutId}:${end}`
-        state.pending = { key, usage: used, at, model: state.model }
-        break
-      }
-      case 'event_msg': {
-        if (payload?.type === 'thread_settings_applied') {
-          // Resumed threads may change models without another turn_context.
-          setModel(asObject(payload.thread_settings)?.model)
-          break
-        }
-        if (payload?.type !== 'token_count') break
-        const info = asObject(payload.info)
-        const sig = info && signature(info)
-        if (!info || !sig) break
-        setModel(field([info, 'model'], [info, 'model_name'], [payload, 'model']))
-
-        const source = nonEmpty(asObject(payload.rate_limits)?.limit_id) ?? ''
-        const total = readTokens(info.total_token_usage)
-        const last = readTokens(info.last_token_usage)
-        const pending = state.pending
-        state.pending = null
-        // Remote compaction writes its usage only in the record, then a token count of zero.
-        if (pending && last && isZero(last)) {
-          const delta = clampTokens(pending.usage)
-          if (counts(delta)) {
-            const trigger = tokens.length
-            usage.push({ key: pending.key, delta, model: pending.model, at: pending.at, trigger })
-          }
-        }
-        if (!total && !last) break
-
-        // A rate-limit refresh can repeat a snapshot under another limit_id: a repeat matches
-        // that source's latest full snapshot or the event just before it, never older ones.
-        const repeat = total !== null && (state.bySource[source] === sig || state.previous === sig)
-        if (total) state.bySource[source] = sig
-        state.previous = sig
-
-        let delta = ZERO
-        if (!repeat && last) delta = last
-        else if (!repeat && total) {
-          if (state.parent.kind === 'continuation' && !state.highWater) {
-            const baseline = await continuationBaseline(file, state, scan)
-            // A page whose counter restarted below the baseline counts from zero.
-            if (baseline && total.input >= baseline.input) state.highWater = { ...baseline }
-          }
-          delta = difference(state.highWater, total)
-        }
-        // The totals run across models and rate-limit lanes; exact `last` usage is preferred.
-        if (total) state.highWater = state.highWater ? highest(state.highWater, total) : total
-        const clamped = clampTokens(delta)
-        const counted = counts(clamped)
-        if (counted) state.n += 1
-        tokens.push({
-          sig,
-          delta: clamped,
-          n: counted ? state.n : null,
-          model: state.model,
-          at,
-          replay: false,
-        })
-        break
-      }
-    }
-  }
-  return { tokens, usage }
-}
-
-function readMeta(state: RolloutState, value: Json, file: Rollout): void {
-  state.metaSeen = true
-  const time = parseTime(value.timestamp)
-  state.cutoff = time === null ? null : time.toString()
-  const payload = asObject(value.payload) ?? {}
-  let parent = explicitParent(payload)
-
-  const rawId = nonEmpty(field([payload, 'id'], [payload, 'thread_id'], [payload, 'threadId']))
-  const threadId = rawId === null ? null : (uuid(rawId) ?? rawId)
-  // A page `<thread>_<rollout>` keeps its thread's id in session_meta.
-  if (threadId !== null && threadId !== file.rolloutId && threadId !== file.leadingId) {
-    parent = {
-      kind: 'deferred',
-      reason: `its name says ${file.rolloutId} but its session_meta says ${threadId}`,
-    }
-  }
-
-  const rawBase = nonEmpty(asObject(payload.history_base)?.thread_id)
-  const historyBaseId = rawBase === null ? null : (uuid(rawBase) ?? rawBase)
-  // A page that continues a thread keeps the forked_from_id of its first page, but holds only
-  // new events: it is not a fork and replays nothing.
-  const continuation =
-    file.leadingId !== null && file.leadingId === threadId
-      ? payload.history_mode === 'paginated' || historyBaseId !== null || parent.kind === 'parent'
-      : historyBaseId !== null && historyBaseId === threadId
-  if (continuation) parent = { kind: 'continuation' }
-
-  if (parent.kind === 'parent') {
-    const id = uuid(parent.id)
-    if (id === null) parent = { kind: 'deferred', reason: `its parent id ${parent.id} is no UUID` }
-    else if (id === file.rolloutId)
-      parent = { kind: 'deferred', reason: 'it names itself as parent' }
-    else parent = { kind: 'parent', id }
-  }
-
-  state.threadId = threadId
-  state.project = nonEmpty(payload.cwd)
-  state.parent = parent
-  state.historyBaseId = historyBaseId
-  state.replay = parent.kind === 'parent' ? { open: true, pos: 0 } : null
-}
-
-function explicitParent(payload: Json): ParentResolution {
-  const forked = nonEmpty(payload.forked_from_id)
-  const spawn = asObject(asObject(asObject(payload.source)?.subagent)?.thread_spawn)
-  const spawned = nonEmpty(spawn?.parent_thread_id)
-  const id = forked ?? spawned
-  if (id === null) return { kind: 'none' }
-  if (forked !== null && spawned !== null && forked !== spawned) {
-    return {
-      kind: 'deferred',
-      reason: `forked_from_id ${forked} and thread_spawn.parent_thread_id ${spawned} disagree`,
-    }
-  }
-  return { kind: 'parent', id }
 }
 
 /**
@@ -791,7 +453,7 @@ function explicitParent(payload: Json): ParentResolution {
  */
 async function continuationBaseline(
   file: Rollout,
-  state: RolloutState,
+  state: { threadId: string | null; historyBaseId: string | null },
   scan: Scan,
 ): Promise<Tokens | null> {
   const deps = [state.threadId, state.historyBaseId]
@@ -820,23 +482,6 @@ async function continuationBaseline(
 }
 
 // A fork's replayed history
-
-/** Marks the fork's events that replay its parent's, in order, up to the first that does not. */
-function matchReplay(
-  events: TokenEvent[],
-  parent: readonly string[],
-  replay: { open: boolean; pos: number },
-): void {
-  for (const event of events) {
-    const at = parent.indexOf(event.sig, replay.pos)
-    if (at < 0) {
-      replay.open = false
-      return
-    }
-    replay.pos = at + 1
-    event.replay = true
-  }
-}
 
 /**
  * The parent's token events up to the fork's cutoff, its pages joined in order. Copies of one
@@ -896,95 +541,12 @@ function before(timeline: Timeline, cutoff: bigint): string[] {
 
 /** A parent's token events and its latest time, read in full since times need not be in order. */
 async function loadTimeline(file: string, signal: AbortSignal): Promise<Timeline> {
-  const { source } = await openLog(file)
-  const timeline: Timeline = { events: [], maxAt: null, untimed: false, highWater: null }
-  const end = await eachLine(source, 0, (text) => addToTimeline(timeline, text, false), { signal })
-  // A complete last record without its newline counts here, as in cc-switch.
-  const length = source.length ?? end
-  if (end < length) {
-    addToTimeline(timeline, (await source.read(end, length - end)).toString('utf8'), true)
-  }
-  return timeline
-}
-
-function addToTimeline(timeline: Timeline, text: string, strict: boolean): void {
-  const head = strict ? null : envelope(text)
-  if (head && (head.type !== 'event_msg' || (head.event && head.event !== 'token_count'))) {
-    reach(timeline, parseTime(head.timestamp))
-    return
-  }
-  const value = parseObject(text)
-  if (!value) return
-  const at = parseTime(value.timestamp)
-  reach(timeline, at)
-  const payload = asObject(value.payload)
-  if (value.type !== 'event_msg' || payload?.type !== 'token_count') return
-  const info = asObject(payload.info)
-  const sig = info && signature(info)
-  if (!info || !sig) return
-  if (at === null) {
-    timeline.untimed = true
-    return
-  }
-  timeline.events.push({ at, sig })
-  const total = readTokens(info.total_token_usage)
-  if (total) timeline.highWater = timeline.highWater ? highest(timeline.highWater, total) : total
-}
-
-function reach(timeline: Timeline, at: bigint | null): void {
-  if (at !== null && (timeline.maxAt === null || at > timeline.maxAt)) timeline.maxAt = at
-}
-
-// Lines
-
-interface Envelope {
-  type: string
-  /** The payload's own type, when it comes first in the payload. */
-  event: string | null
-  timestamp: string | null
-}
-
-const HEAD_CHARS = 512
-const PAYLOAD_KEY = '"payload":'
-const TYPE_FIELD = /"type":"([^"\\]*)"/
-const TIMESTAMP_FIELD = /"timestamp":"([^"\\]*)"/
-const PAYLOAD_TYPE = /^\{"type":"([^"\\]*)"/
-
-/**
- * The plain fields ahead of the payload, the way Codex writes a line; null for any other layout,
- * which is then searched in full.
- */
-function envelope(text: string): Envelope | null {
-  if (text.charCodeAt(0) !== 0x7b) return null
-  const payload = text.indexOf(PAYLOAD_KEY, 1)
-  if (payload < 0 || payload > HEAD_CHARS) return null
-  const head = text.slice(1, payload)
-  if (head.includes('{') || head.includes('[')) return null
-  const type = TYPE_FIELD.exec(head)?.[1]
-  if (type === undefined) return null
-  const start = payload + PAYLOAD_KEY.length
-  const event = PAYLOAD_TYPE.exec(text.slice(start, start + 64))?.[1] ?? null
-  return { type, event, timestamp: TIMESTAMP_FIELD.exec(head)?.[1] ?? null }
-}
-
-const RECORD_TYPES = new Set(['session_meta', 'turn_context', 'token_usage_record'])
-const EVENT_TYPES = new Set(['token_count', 'thread_settings_applied'])
-const NEEDED =
-  /"(?:session_meta|turn_context|token_usage_record|token_count|thread_settings_applied)"/
-
-/** Whether a line can matter, so that tool output and messages are never parsed. */
-function wanted(text: string): boolean {
-  const head = envelope(text)
-  if (head && head.type !== 'event_msg') return RECORD_TYPES.has(head.type)
-  if (head?.event) return EVENT_TYPES.has(head.event)
-  return NEEDED.test(text)
-}
-
-function parseObject(text: string): Json | null {
-  try {
-    return asObject(JSON.parse(text))
-  } catch {
-    return null
+  const res = await scanCodexTimelineNative({ path: file }, signal)
+  return {
+    events: res.events.map((ev) => ({ at: BigInt(ev.atNs), sig: ev.sig })),
+    maxAt: res.maxAtNs !== null ? BigInt(res.maxAtNs) : null,
+    untimed: res.untimed,
+    highWater: res.highWater,
   }
 }
 
@@ -992,113 +554,6 @@ function asObject(value: unknown): Json | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Json)
     : null
-}
-
-/** The first of these fields that is present, even as null, as serde's `get().or_else()` does. */
-function field(...candidates: [Json, string][]): unknown {
-  for (const [object, key] of candidates) if (Object.hasOwn(object, key)) return object[key]
-  return undefined
-}
-
-function nonEmpty(value: unknown): string | null {
-  return typeof value === 'string' && value !== '' ? value : null
-}
-
-const RFC3339 = /^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})$/
-
-/** ns since the epoch: a fork's cutoff is compared exactly, below the millisecond. */
-function parseTime(value: unknown): bigint | null {
-  if (typeof value !== 'string') return null
-  const match = RFC3339.exec(value)
-  if (!match) return null
-  const ms = Date.parse(`${match[1]}T${match[2]}${match[4]?.toUpperCase()}`)
-  if (Number.isNaN(ms)) return null
-  return BigInt(ms) * 1_000_000n + BigInt((match[3] ?? '').slice(0, 9).padEnd(9, '0'))
-}
-
-// Tokens
-
-function count(value: unknown): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
-}
-
-function cachedField(usage: Json): unknown {
-  return field([usage, 'cached_input_tokens'], [usage, 'cache_read_input_tokens'])
-}
-
-const USAGE_FIELDS = [
-  'input_tokens',
-  'cached_input_tokens',
-  'cache_read_input_tokens',
-  'output_tokens',
-  'reasoning_output_tokens',
-  'total_tokens',
-]
-
-/** A usage object's counts; null when it has none of the usage fields, as `{}` in old logs. */
-function readTokens(value: unknown): Tokens | null {
-  const usage = asObject(value)
-  if (!usage || !USAGE_FIELDS.some((key) => Object.hasOwn(usage, key))) return null
-  return {
-    input: count(usage.input_tokens) ?? 0,
-    cached: count(cachedField(usage)) ?? 0,
-    cacheWrite: count(usage.cache_write_input_tokens) ?? 0,
-    output: count(usage.output_tokens) ?? 0,
-  }
-}
-
-function counters(value: unknown): string | null {
-  const usage = asObject(value)
-  if (!usage) return null
-  const fields = [
-    usage.input_tokens,
-    cachedField(usage),
-    usage.output_tokens,
-    usage.reasoning_output_tokens,
-    usage.total_tokens,
-  ]
-  return fields.map((value) => count(value) ?? '').join(',')
-}
-
-/** A token count's totals and last usage as one comparable string. */
-function signature(info: Json): string | null {
-  const total = counters(info.total_token_usage)
-  const last = counters(info.last_token_usage)
-  return total === null && last === null ? null : `${total ?? '-'}/${last ?? '-'}`
-}
-
-function isZero(tokens: Tokens): boolean {
-  return tokens.input === 0 && tokens.cached === 0 && tokens.cacheWrite === 0 && tokens.output === 0
-}
-
-/** Whether an event counts as a request; cc-switch leaves cache writes out of this test. */
-function counts(tokens: Tokens): boolean {
-  return tokens.input !== 0 || tokens.cached !== 0 || tokens.output !== 0
-}
-
-/** Cache reads and writes are disjoint parts of the input. */
-function clampTokens({ input, cached, cacheWrite, output }: Tokens): Tokens {
-  const read = Math.min(cached, input)
-  return { input, cached: read, cacheWrite: Math.min(cacheWrite, input - read), output }
-}
-
-function difference(previous: Tokens | null, current: Tokens): Tokens {
-  if (!previous) return { ...current }
-  return {
-    input: Math.max(0, current.input - previous.input),
-    cached: Math.max(0, current.cached - previous.cached),
-    cacheWrite: Math.max(0, current.cacheWrite - previous.cacheWrite),
-    output: Math.max(0, current.output - previous.output),
-  }
-}
-
-function highest(high: Tokens, current: Tokens): Tokens {
-  return {
-    input: Math.max(high.input, current.input),
-    cached: Math.max(high.cached, current.cached),
-    cacheWrite: Math.max(high.cacheWrite, current.cacheWrite),
-    output: Math.max(high.output, current.output),
-  }
 }
 
 function compare(a: string, b: string): number {

@@ -32,7 +32,7 @@ import {
   isSafeAgySessionId,
 } from '../../acp/agy-store'
 import { normalizeLocalPath } from '../../paths'
-import { eachLine, openLog, resumeOffset, tailHash, unchanged, type OpenedLog } from '../lines'
+import { unchanged } from '../lines'
 import {
   normalizeModel,
   type FileCursor,
@@ -41,6 +41,10 @@ import {
   type UsageRow,
   type UsageSource,
 } from '../model'
+import {
+  scanAntigravityTranscriptNative,
+  type NativeAntigravityTranscriptStep,
+} from '../native-records'
 import { keepsNewer } from '../rows'
 
 const AGENT_ID = 'antigravity'
@@ -51,8 +55,6 @@ const AGENT_ID = 'antigravity'
 export const AGY_EXTRA_HOMES_ENV = 'KETTU_ANTIGRAVITY_EXTRA_HOMES'
 const SESSION_DB_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.db$/i
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-/** 仅解析包含 token 统计字段的 JSONL 行。 */
-const TOKEN_NEEDLE = '_tokens"'
 
 interface PendingDb {
   kind: 'db'
@@ -1066,14 +1068,6 @@ function toUsageRows(
   return toUsageRowsWithStats(steps, agentId, normCid, project, null, options).rows
 }
 
-function nonNegInt(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
-}
-
-function nonNegIntOrNull(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : null
-}
-
 /** 按主键用 `keepsNewer` 合并同一步骤的重复条目，并汇总出与入库行严格一致的 TokenTotals。 */
 function dedupeRowsAndSummarize(
   rows: readonly UsageRow[],
@@ -1170,80 +1164,24 @@ function parseTranscriptCursorState(raw: string | null | undefined): TranscriptC
   }
 }
 
-async function scanTranscriptLines(
-  log: OpenedLog,
-  start: number,
-  initialLineIndex: number,
-  normCid: string,
-  signal?: AbortSignal,
-): Promise<{
-  steps: ExtractedStep[]
-  nextLineIndex: number
-  offset: number
-}> {
-  const fallbackAt = Number(log.mtimeNs / 1_000_000n)
-  const extracted: ExtractedStep[] = []
-  let lineIndex = initialLineIndex
-
-  const offset = await eachLine(
-    log.source,
-    start,
-    (text) => {
-      let record: Record<string, unknown>
-      try {
-        const parsed = JSON.parse(text) as unknown
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
-        record = parsed as Record<string, unknown>
-      } catch {
-        return
-      }
-      // 跳过明确归属于其他会话（如父会话分叉）的克隆步骤，防止重复计费。
-      const originCid =
-        typeof record.origin_cascade_id === 'string'
-          ? record.origin_cascade_id.trim().toLowerCase()
-          : ''
-      if (originCid && originCid !== normCid) return
-
-      const input = nonNegInt(record.input_tokens)
-      const output = nonNegInt(record.output_tokens)
-      const cacheRead = nonNegInt(record.cache_read_tokens)
-      const cacheWrite =
-        nonNegInt(record.cache_write_tokens) || nonNegInt(record.cache_creation_tokens)
-      if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0) return
-
-      let stepIndex: number
-      if (typeof record.step_index === 'number' && Number.isFinite(record.step_index)) {
-        stepIndex = Math.trunc(record.step_index)
-        if (stepIndex >= 0 && stepIndex < Number.MAX_SAFE_INTEGER) {
-          lineIndex = Math.max(lineIndex, stepIndex + 1)
-        }
-      } else {
-        stepIndex = lineIndex++
-      }
-      const rawModel = resolveAgyModelName({
-        responseModel: typeof record.response_model === 'string' ? record.response_model : null,
-        model: typeof record.model === 'string' ? record.model : null,
-        displayName:
-          typeof record.model_display_name === 'string' ? record.model_display_name : null,
-      })
-      const atRaw =
-        typeof record.created_at === 'string' ? Date.parse(record.created_at) : Number.NaN
-
-      extracted.push({
-        stepIndex,
-        at: Number.isFinite(atRaw) ? atRaw : fallbackAt,
-        model: rawModel ? normalizeModel(rawModel) : null,
-        input,
-        output,
-        thinking: nonNegIntOrNull(record.thinking_tokens),
-        cacheRead,
-        cacheWrite,
-      })
-    },
-    { contains: TOKEN_NEEDLE, ...(signal ? { signal } : {}) },
-  )
-
-  return { steps: extracted, nextLineIndex: lineIndex, offset }
+function toExtractedSteps(rawSteps: readonly NativeAntigravityTranscriptStep[]): ExtractedStep[] {
+  return rawSteps.map((step) => {
+    const rawModel = resolveAgyModelName({
+      responseModel: step.responseModel,
+      model: step.model,
+      displayName: step.modelDisplayName,
+    })
+    return {
+      stepIndex: step.stepIndex,
+      at: step.at,
+      model: rawModel ? normalizeModel(rawModel) : null,
+      input: step.input,
+      output: step.output,
+      thinking: step.thinking,
+      cacheRead: step.cacheRead,
+      cacheWrite: step.cacheWrite,
+    }
+  })
 }
 
 /** 读取单个 `transcript.jsonl` 文件并提取归属本会话的用量步骤。 */
@@ -1253,7 +1191,6 @@ async function readTranscriptSteps(
   cursor: FileCursor | null,
   signal?: AbortSignal,
 ): Promise<{
-  log: OpenedLog
   steps: ExtractedStep[]
   nextLineIndex: number
   seedPrevModel: string | null
@@ -1262,28 +1199,41 @@ async function readTranscriptSteps(
   logSize: number
   mtimeNs: bigint
   offset: number
+  tail: number | null
 }> {
-  const log = await openLog(file)
-  const resumedOffset = await resumeOffset(log.source, cursor)
-  const prevState = resumedOffset > 0 ? parseTranscriptCursorState(cursor?.state) : null
+  const prevState =
+    cursor && cursor.offset > 0 && cursor.tail !== null
+      ? parseTranscriptCursorState(cursor.state)
+      : null
   // 若游标无有效状态（如旧版遗留 state: null）或文件被截断/重写，则回退从头读取以保证行号与模型上下文完整。
-  const resumed = resumedOffset > 0 && prevState !== null
-  const start = resumed ? resumedOffset : 0
-  const initialLineIndex = resumed ? prevState.nextLineIndex : 0
-  const seedPrevModel = resumed ? prevState.lastResolvedModel : null
-
-  const scanned = await scanTranscriptLines(log, start, initialLineIndex, normCid, signal)
+  const resumeParams =
+    cursor !== null && cursor.offset > 0 && cursor.tail !== null && prevState !== null
+      ? {
+          cursorOffset: cursor.offset,
+          cursorTail: cursor.tail,
+          initialLineIndex: prevState.nextLineIndex,
+        }
+      : null
+  const scanned = await scanAntigravityTranscriptNative(
+    {
+      path: file,
+      sessionId: normCid,
+      ...(resumeParams ?? {}),
+    },
+    signal,
+  )
+  const resumed = resumeParams !== null && scanned.resumed && prevState !== null
 
   return {
-    log,
-    steps: scanned.steps,
+    steps: toExtractedSteps(scanned.steps),
     nextLineIndex: scanned.nextLineIndex,
-    seedPrevModel,
+    seedPrevModel: resumed ? prevState.lastResolvedModel : null,
     prevHasUnresolved: resumed ? prevState.hasUnresolved : false,
     resumed,
-    logSize: log.size,
-    mtimeNs: log.mtimeNs,
+    logSize: scanned.size,
+    mtimeNs: scanned.mtimeNs,
     offset: scanned.offset,
+    tail: scanned.tail,
   }
 }
 
@@ -1298,15 +1248,24 @@ async function readTranscriptFallback(
   let built = toUsageRowsWithStats(read.steps, item.agentId, normCid, project, read.seedPrevModel)
   let nextLineIndex = read.nextLineIndex
   let offset = read.offset
+  let tail = read.tail
+  let size = read.logSize
+  let mtimeNs = read.mtimeNs
   let lastResolvedModel = built.lastResolvedModel ?? read.seedPrevModel
   let hasUnresolved = read.prevHasUnresolved || built.hasUnresolved
 
   // 若早期增量块存在未解析模型的步骤且本次增量块解析出了真实模型，回退全量重扫以补齐早期行的模型名。
   if (read.resumed && read.prevHasUnresolved && built.lastResolvedModel !== null) {
-    const full = await scanTranscriptLines(read.log, 0, 0, normCid, signal)
-    built = toUsageRowsWithStats(full.steps, item.agentId, normCid, project, null)
+    const full = await scanAntigravityTranscriptNative(
+      { path: item.file, sessionId: normCid },
+      signal,
+    )
+    built = toUsageRowsWithStats(toExtractedSteps(full.steps), item.agentId, normCid, project, null)
     nextLineIndex = full.nextLineIndex
     offset = full.offset
+    tail = full.tail
+    size = full.size
+    mtimeNs = full.mtimeNs
     lastResolvedModel = built.lastResolvedModel
     hasUnresolved = built.hasUnresolved
   }
@@ -1323,10 +1282,10 @@ async function readTranscriptFallback(
     cursor: {
       id: item.file,
       agentId: item.agentId,
-      size: read.logSize,
-      mtimeNs: read.mtimeNs,
+      size,
+      mtimeNs,
       offset,
-      tail: await tailHash(read.log.source, offset),
+      tail,
       state: JSON.stringify(nextState),
     },
   }

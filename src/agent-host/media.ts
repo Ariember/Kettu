@@ -452,7 +452,7 @@ export class MediaService {
    */
   async grantFile(
     real: string,
-    info: Stats,
+    info: Pick<Stats, 'size' | 'mtimeMs' | 'ctimeMs'>,
     sessionId: string | null,
     documents = false,
   ): Promise<MediaGrant | null> {
@@ -600,7 +600,7 @@ export class MediaService {
    */
   async describe(
     real: string,
-    info: Stats,
+    info: Pick<Stats, 'size' | 'mtimeMs' | 'ctimeMs'>,
     documents = false,
   ): Promise<Omit<MediaFile, 'path'> | null> {
     const name = this.paths.basename(real)

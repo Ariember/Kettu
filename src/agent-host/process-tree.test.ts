@@ -1,16 +1,15 @@
-// Tests for Windows taskkill resolution, quit timeout limits, and deduplicated stop/kill teardown.
+// Tests for Windows native process-tree control, quit timeout limits, and deduplicated stop/kill teardown.
 
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { MAX_OS_PID } from '../terminal-host/native-process'
 import { spawnAgent } from './agent-process'
 import { AgentTrees } from './agent-trees'
 import {
   findCommandRoots,
   findUniqueDirectChild,
-  parseCimWithCommand,
-  parsePsWithCommand,
   processControl,
   safeSubtreeSignalTargets,
   stopCommandInTree,
@@ -23,49 +22,113 @@ import {
 } from './process-tree'
 import { agentProcessesFile } from './storage'
 
-const originalSystemRoot = process.env.SystemRoot
-
-afterEach(() => {
-  if (originalSystemRoot === undefined) delete process.env.SystemRoot
-  else process.env.SystemRoot = originalSystemRoot
-})
-
-describe('Windows taskkill control', () => {
-  it('uses a 1500 ms quit taskkill timeout on win32 and resolves SystemRoot taskkill.exe', async () => {
+describe('Windows native process-tree control', () => {
+  it('uses platform quit taskkill limits and passes verified creationTicks through terminateTrees and stopCommandInTree', async () => {
     expect(toolLimits('win32').quitTaskkillMs).toBe(1_500)
     expect(toolLimits('darwin').quitTaskkillMs).toBe(500)
 
-    process.env.SystemRoot = 'C:\\Windows'
-    const calls: { file: string; args: string[]; timeoutMs: number }[] = []
-    const control = processControl('win32', {
-      run: async (file, args, timeoutMs) => {
-        calls.push({ file, args, timeoutMs })
-        return ''
+    const now = 1_700_000_000_000
+    const listProcessTreeRows = vi.fn(async (includeCommand: boolean) => [
+      {
+        pid: 100,
+        ppid: 1,
+        pgid: 100,
+        startedAt: now - 10_000,
+        command: includeCommand ? 'agy.exe acp' : null,
+        creationTicks: '133500000000000000',
       },
+      {
+        pid: 1234,
+        ppid: 100,
+        pgid: 1234,
+        startedAt: now - 2_000,
+        command: includeCommand ? 'node server.js --port 5173' : null,
+        creationTicks: '133500000080000000',
+      },
+    ])
+    const killWindowsProcessTree = vi.fn(async () => ({
+      terminated: 2,
+      timedOut: false,
+      failedPids: [] as number[],
+    }))
+    const control = processControl('win32', {
+      kernel: { listProcessTreeRows, killWindowsProcessTree },
     })
 
-    await control.taskkill([1234], { quitting: true })
-    expect(calls).toEqual([
-      {
-        file: 'C:\\Windows\\System32\\taskkill.exe',
-        args: ['/T', '/F', '/PID', '1234'],
-        timeoutMs: 1_500,
-      },
+    await terminateTrees(control, [{ pid: 100, startedAt: now - 10_000 }], { quitting: true })
+    expect(killWindowsProcessTree).toHaveBeenCalledWith([100, 1234], 1_500, [
+      { pid: 100, creationTicks: '133500000000000000' },
+      { pid: 1234, creationTicks: '133500000080000000' },
+    ])
+
+    killWindowsProcessTree.mockClear()
+    const stopped = await stopCommandInTree(
+      control,
+      { pid: 100, startedAt: now - 10_000 },
+      'node server.js --port 5173',
+      now - 2_000,
+    )
+    expect(stopped).toEqual({ status: 'stopped', pids: [1234], failures: [] })
+    expect(killWindowsProcessTree).toHaveBeenCalledWith([1234], toolLimits('win32').taskkillMs, [
+      { pid: 1234, creationTicks: '133500000080000000' },
     ])
   })
 
-  it('falls back to taskkill on PATH when SystemRoot is unset', async () => {
-    delete process.env.SystemRoot
-    const calls: string[] = []
-    const control = processControl('win32', {
-      run: async (file) => {
-        calls.push(file)
-        return ''
+  it('uses the native host kernel for list, listWithCommand, and taskkill, rejecting >0xffff_ffff PIDs and surfacing failures', async () => {
+    const listProcessTreeRows = vi.fn(async (includeCommand: boolean) => [
+      {
+        pid: 100,
+        ppid: 1,
+        pgid: 100,
+        startedAt: 1_700_000_000_000,
+        command: includeCommand ? 'node server.js' : null,
+        creationTicks: null,
       },
+    ])
+    const killWindowsProcessTree = vi.fn(async () => ({
+      terminated: 1,
+      timedOut: false,
+      failedPids: [] as number[],
+    }))
+    const control = processControl('win32', {
+      limits: { listMs: 2_000, taskkillMs: 2_000, quitListMs: 500, quitTaskkillMs: 500 },
+      kernel: { listProcessTreeRows, killWindowsProcessTree },
     })
 
-    await control.taskkill([42], { quitting: false })
-    expect(calls).toEqual(['taskkill'])
+    expect(await control.list({ quitting: true })).toEqual([
+      { pid: 100, ppid: 1, pgid: 100, startedAt: 1_700_000_000_000 },
+    ])
+    expect(await control.listWithCommand!({ quitting: true })).toEqual([
+      { pid: 100, ppid: 1, pgid: 100, startedAt: 1_700_000_000_000, command: 'node server.js' },
+    ])
+    expect(listProcessTreeRows).toHaveBeenNthCalledWith(1, false)
+    expect(listProcessTreeRows).toHaveBeenNthCalledWith(2, true)
+
+    await expect(control.taskkill([MAX_OS_PID + 1], { quitting: true })).rejects.toThrow(RangeError)
+    await expect(control.taskkill([1.5], { quitting: true })).rejects.toThrow(RangeError)
+    expect(killWindowsProcessTree).not.toHaveBeenCalled()
+
+    await control.taskkill([100, 0, -1], { quitting: true })
+    expect(killWindowsProcessTree).toHaveBeenCalledWith([100], 500, undefined)
+
+    killWindowsProcessTree.mockResolvedValueOnce({
+      terminated: 0,
+      timedOut: true,
+      failedPids: [],
+    })
+    await expect(control.taskkill([100], { quitting: true })).rejects.toMatchObject({
+      code: 'ETIMEDOUT',
+    })
+
+    killWindowsProcessTree.mockResolvedValueOnce({
+      terminated: 0,
+      timedOut: false,
+      failedPids: [100],
+    })
+    await expect(control.taskkill([100], { quitting: true })).rejects.toThrow(/100/)
+
+    listProcessTreeRows.mockRejectedValueOnce(new Error('Snapshot enumeration failed'))
+    await expect(control.list({ quitting: true })).rejects.toThrow('Snapshot enumeration failed')
   })
 
   it('does not spawn a duplicate concurrent taskkill when quit kill() overlaps stop()', async () => {
@@ -134,17 +197,37 @@ describe('Windows taskkill control', () => {
 })
 
 describe('targeted background command termination in agent process tree', () => {
-  it('parses ps and CIM listings with full command lines', () => {
+  it('preserves full command lines returned by native listProcessTreeRows across POSIX and Windows', async () => {
     const now = 1_000_000
-    const psRows = parsePsWithCommand(
-      [
-        '  100     1   100   00:10 /usr/local/bin/agy acp',
-        '  101   100   100   00:05 /bin/zsh -c pnpm dev --port 5173',
-        '  102   101   100   00:04 node /repo/node_modules/.bin/vite --port 5173',
-      ].join('\n'),
-      now,
-    )
-    expect(psRows).toEqual([
+    const darwinControl = processControl('darwin', {
+      kernel: {
+        listProcessTreeRows: async () => [
+          {
+            pid: 100,
+            ppid: 1,
+            pgid: 100,
+            startedAt: now - 10_000,
+            command: '/usr/local/bin/agy acp',
+          },
+          {
+            pid: 101,
+            ppid: 100,
+            pgid: 100,
+            startedAt: now - 5_000,
+            command: '/bin/zsh -c pnpm dev --port 5173',
+          },
+          {
+            pid: 102,
+            ppid: 101,
+            pgid: 100,
+            startedAt: now - 4_000,
+            command: 'node /repo/node_modules/.bin/vite --port 5173',
+          },
+        ],
+        killWindowsProcessTree: async () => ({ terminated: 0, timedOut: false, failedPids: [] }),
+      },
+    })
+    expect(await darwinControl.listWithCommand!({ quitting: true })).toEqual([
       { pid: 100, ppid: 1, pgid: 100, startedAt: now - 10_000, command: '/usr/local/bin/agy acp' },
       {
         pid: 101,
@@ -162,15 +245,29 @@ describe('targeted background command termination in agent process tree', () => 
       },
     ])
 
-    const cimRows = parseCimWithCommand(
-      '200\t100\t133500000000000000\tcmd.exe /c pnpm dev --port 5173\r\n',
-    )
-    expect(cimRows).toHaveLength(1)
-    expect(cimRows[0]).toMatchObject({
+    const winControl = processControl('win32', {
+      kernel: {
+        listProcessTreeRows: async () => [
+          {
+            pid: 200,
+            ppid: 100,
+            pgid: 200,
+            startedAt: 1_705_526_400_000,
+            command: 'cmd.exe /c pnpm dev --port 5173',
+            creationTicks: '133500000000000000',
+          },
+        ],
+        killWindowsProcessTree: async () => ({ terminated: 0, timedOut: false, failedPids: [] }),
+      },
+    })
+    const winRows = await winControl.listWithCommand!({ quitting: true })
+    expect(winRows).toHaveLength(1)
+    expect(winRows[0]).toMatchObject({
       pid: 200,
       ppid: 100,
       pgid: 200,
       command: 'cmd.exe /c pnpm dev --port 5173',
+      creationTicks: '133500000000000000',
     })
   })
 

@@ -3,10 +3,8 @@
 // install adds and runs, and every problem that keeps it from being published. Nothing here
 // uploads; a folder with a problem never does.
 
-import { createHash } from 'node:crypto'
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
-import JSZip from 'jszip'
 import { displayTitle, specRuns } from '@shared/marketplace'
 import type { PublishCandidate, PublishThemeCheckSummary } from '@shared/market-inspect'
 import {
@@ -44,12 +42,21 @@ import {
   type ThemeMode,
 } from '@shared/themes'
 import type { HostKey } from '../i18n'
+import { hostKernel } from '../native-kernel'
+import {
+  NativeZipError,
+  openZipBuffer,
+  readZipEntry,
+  zipPages,
+  type NativeZipEntry,
+  type NativeZipReaderHandle,
+} from '../native-zip'
 import { HARNESS_MANIFESTS } from '../plugins/convert'
 import { checkIcon, ICON_FILES } from '../plugins/icon'
 import { MANIFEST_FILE, readPackage, type PackageFile } from '../plugins/package'
 import { parseWorkflow, problemText } from '../workflow/format'
 import { frontmatter } from './frontmatter'
-import { discoverLocalPublishCandidates, inflateZipEntry } from './inspect'
+import { discoverLocalPublishCandidates } from './inspect'
 import { problem, problemOf, problemWith } from './localized-error'
 import { catalogServer } from './registry'
 import { isIgnoredSkillEntry, SKILL_NAME } from './skills'
@@ -226,12 +233,14 @@ function isText(data: Buffer): boolean {
   return !data.subarray(0, TEXT_SNIFF).includes(0)
 }
 
-function sha256(data: Buffer): string {
-  return createHash('sha256').update(data).digest('hex')
-}
-
-function checked(relative: string, data: Buffer): CheckedFile {
-  return { path: relative, size: data.length, sha256: sha256(data), data, text: isText(data) }
+async function checked(relative: string, data: Buffer): Promise<CheckedFile> {
+  return {
+    path: relative,
+    size: data.length,
+    sha256: await hostKernel().sha256(data),
+    data,
+    text: isText(data),
+  }
 }
 
 /** Why a file's name cannot go to the service as part of a path; null when it can. */
@@ -306,7 +315,7 @@ async function walk(
         throw new Over()
       }
       bytes += size
-      files.push(checked(relative, await readFile(full)))
+      files.push(await checked(relative, await readFile(full)))
     }
   }
   try {
@@ -488,39 +497,81 @@ function readServer(check: FolderCheck, file: CheckedFile): void {
   if (description) Object.assign(check, describe(description))
 }
 
+class BundleFormatError extends Error {}
+class BundleManifestTooLarge extends Error {}
+
 /** An MCP bundle on its own: its `manifest.json` gives what a `server.json` would. */
 async function readBundle(check: FolderCheck, file: CheckedFile): Promise<void> {
   let manifest: Fields | null = null
-  let manifestTooLarge = false
+  let reader: NativeZipReaderHandle | null = null
   try {
-    const zip = await JSZip.loadAsync(file.data, { checkCRC32: false })
-    const entry = zip.file('manifest.json')
-    if (entry && !entry.dir) {
-      const declared = (entry as unknown as { _data?: { uncompressedSize?: number } })._data
-        ?.uncompressedSize
-      if (typeof declared === 'number') {
-        if (!Number.isFinite(declared) || declared < 0) throw new Error('invalid')
-        if (declared > MANIFEST_BYTES) {
-          manifestTooLarge = true
-          throw new Error('too_large')
+    try {
+      reader = await openZipBuffer(file.data, { stripMcpbSignature: true })
+    } catch (error) {
+      if (error instanceof NativeZipError && error.code !== 'IO' && error.code !== 'CLOSED') {
+        throw new BundleFormatError(error.message, { cause: error })
+      }
+      throw error
+    }
+    let manifestEntry: NativeZipEntry | null = null
+    let manifestCount = 0
+    for await (const page of zipPages(reader)) {
+      for (const entry of page) {
+        if (entry.path === 'manifest.json') {
+          manifestCount++
+          if (entry.kind === 'file') manifestEntry = entry
+          else if (entry.kind !== 'directory') {
+            throw new BundleFormatError('invalid manifest entry')
+          }
+        } else if (entry.path.toLowerCase() === 'manifest.json') {
+          throw new BundleFormatError('duplicate manifest entry')
         }
       }
-      const raw = await inflateZipEntry(entry, MANIFEST_BYTES, {
-        tooLarge: () => {
-          manifestTooLarge = true
-          return new Error('too_large')
-        },
-        invalid: () => new Error('invalid'),
-      })
-      manifest = record(JSON.parse(raw.toString('utf8')))
     }
-  } catch {
-    check.problems.push(
-      manifestTooLarge
-        ? problem(`${file.path} manifest.json`, 'marketPublish.check.manifestTooLarge')
-        : problem(file.path, 'marketPublish.check.notBundle'),
-    )
-    return
+    if (manifestCount > 1) throw new BundleFormatError('duplicate manifest entry')
+    if (manifestEntry) {
+      if (!Number.isFinite(manifestEntry.uncompressedSize) || manifestEntry.uncompressedSize < 0) {
+        throw new BundleFormatError('invalid manifest size')
+      }
+      if (manifestEntry.uncompressedSize > MANIFEST_BYTES) {
+        throw new BundleManifestTooLarge('manifest exceeds size limit')
+      }
+      let raw: Buffer
+      try {
+        raw = await readZipEntry(reader, manifestEntry, MANIFEST_BYTES)
+      } catch (error) {
+        if (error instanceof NativeZipError) {
+          if (error.exceedsSizeLimit) {
+            throw new BundleManifestTooLarge(error.message, { cause: error })
+          }
+          if (error.code !== 'IO' && error.code !== 'CLOSED') {
+            throw new BundleFormatError(error.message, { cause: error })
+          }
+        }
+        throw error
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(raw.toString('utf8'))
+      } catch (error) {
+        throw new BundleFormatError('invalid manifest JSON', { cause: error })
+      }
+      manifest = record(parsed)
+    }
+  } catch (error) {
+    if (error instanceof BundleManifestTooLarge) {
+      check.problems.push(
+        problem(`${file.path} manifest.json`, 'marketPublish.check.manifestTooLarge'),
+      )
+      return
+    }
+    if (error instanceof BundleFormatError) {
+      check.problems.push(problem(file.path, 'marketPublish.check.notBundle'))
+      return
+    }
+    throw error
+  } finally {
+    await reader?.close()
   }
   if (!manifest) {
     check.problems.push(problem(file.path, 'marketPublish.check.bundleNoManifest'))
@@ -820,7 +871,7 @@ export async function checkFolder(target: string, appVersion: string): Promise<F
         )
         return check
       }
-      const file = checked(THEME_FILE, await readFile(target))
+      const file = await checked(THEME_FILE, await readFile(target))
       Object.assign(check, { kind: 'theme', manifest: THEME_FILE, files: [file], bytes: file.size })
       readTheme(check)
       return finish(check)
@@ -837,7 +888,7 @@ export async function checkFolder(target: string, appVersion: string): Promise<F
       )
       return check
     }
-    const file = checked(path.basename(target), await readFile(target))
+    const file = await checked(path.basename(target), await readFile(target))
     Object.assign(check, { kind: 'mcp-server', manifest: file.path, files: [file] })
     await readBundle(check, file)
     check.bytes = file.size
@@ -898,7 +949,7 @@ export async function checkFolder(target: string, appVersion: string): Promise<F
           }),
         )
       } else {
-        check.files = [checked(bundles[0].name, await readFile(at(bundles[0].name)))]
+        check.files = [await checked(bundles[0].name, await readFile(at(bundles[0].name)))]
         check.bytes = check.files[0]!.size
       }
     }

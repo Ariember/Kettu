@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { KnownHost } from '@shared/remote/hosts'
+import type { NativeExecKernel, NativeExecRequest } from '../agent-host/native-exec'
+import { execNativeWslProbe } from '../remote-host/native-wsl'
 import {
   isInternalWslDistro,
   listWslDistros,
@@ -163,5 +165,126 @@ describe('wsl-distros discovery', () => {
     )
     expect(resolveWslExecutable({ WINDIR: 'E:\\Win' })).toBe('E:\\Win\\System32\\wsl.exe')
     expect(resolveWslExecutable({ PATH: '.' })).toBe('C:\\Windows\\System32\\wsl.exe')
+  })
+
+  it('surfaces timeout, cancellation, and max-buffer failures observably', async () => {
+    const timedOutExec: WslExecFn = async () => ({
+      code: null,
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      timedOut: true,
+    })
+    expect(await listWslDistros({ platform: 'win32', exec: timedOutExec })).toEqual({
+      state: 'failed',
+      reason: 'failed',
+      detail: 'Timed out waiting for wsl.exe',
+    })
+
+    const overflowExec: WslExecFn = async () => ({
+      code: 1,
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      maxBufferExceeded: true,
+    })
+    expect(await listWslDistros({ platform: 'win32', exec: overflowExec })).toEqual({
+      state: 'failed',
+      reason: 'failed',
+      detail: 'wsl.exe output exceeded limit',
+    })
+
+    const controller = new AbortController()
+    controller.abort()
+    expect(await listWslDistros({ platform: 'win32', signal: controller.signal })).toEqual({
+      state: 'failed',
+      reason: 'failed',
+      detail: 'WSL discovery cancelled',
+    })
+  })
+
+  it('execNativeWslProbe reuses createExecCancel with WSL_UTF8=1 and propagates ENOENT, timeout, and cancel', async () => {
+    const requests: NativeExecRequest[] = []
+    const cancelSpy = vi.fn()
+    const disposeSpy = vi.fn()
+    const makeKernel = (
+      result: Partial<Awaited<ReturnType<ReturnType<NativeExecKernel['createExecCancel']>['run']>>>,
+    ): NativeExecKernel => ({
+      createExecCancel: () => ({
+        run: async (req) => {
+          requests.push(req)
+          return {
+            code: 0,
+            signal: null,
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.alloc(0),
+            maxBufferExceeded: false,
+            timedOut: false,
+            spawned: true,
+            cancelled: false,
+            cwdMissing: false,
+            spawnErrorCode: null,
+            spawnErrorMessage: null,
+            ...result,
+          }
+        },
+        cancel: cancelSpy,
+        dispose: disposeSpy,
+      }),
+    })
+
+    const missing = await execNativeWslProbe({
+      program: 'C:\\Windows\\System32\\wsl.exe',
+      args: ['--list', '--verbose'],
+      timeoutMs: 5_000,
+      env: { SystemRoot: 'C:\\Windows' },
+      platform: 'win32',
+      kernel: makeKernel({ spawned: false, spawnErrorCode: 'ENOENT' }),
+    })
+    expect(missing.missing).toBe(true)
+    expect(requests[0]?.env?.WSL_UTF8).toBe('1')
+    expect(disposeSpy).toHaveBeenCalledTimes(1)
+
+    const timedOut = await execNativeWslProbe({
+      program: 'C:\\Windows\\System32\\wsl.exe',
+      args: ['--list', '--verbose'],
+      timeoutMs: 500,
+      env: { SystemRoot: 'C:\\Windows' },
+      platform: 'win32',
+      kernel: makeKernel({ code: null, timedOut: true }),
+    })
+    expect(timedOut.timedOut).toBe(true)
+    expect(timedOut.code).toBeNull()
+
+    const abort = new AbortController()
+    const cancelKernel: NativeExecKernel = {
+      createExecCancel: () => ({
+        run: async () => {
+          abort.abort()
+          return {
+            code: null,
+            signal: null,
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.alloc(0),
+            maxBufferExceeded: false,
+            timedOut: false,
+            spawned: true,
+            cancelled: true,
+            cwdMissing: false,
+            spawnErrorCode: null,
+            spawnErrorMessage: null,
+          }
+        },
+        cancel: cancelSpy,
+        dispose: disposeSpy,
+      }),
+    }
+    const cancelled = await execNativeWslProbe({
+      program: 'C:\\Windows\\System32\\wsl.exe',
+      args: ['--list', '--verbose'],
+      timeoutMs: 5_000,
+      signal: abort.signal,
+      kernel: cancelKernel,
+    })
+    expect(cancelled.cancelled).toBe(true)
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
   })
 })

@@ -104,7 +104,7 @@ export class PluginConverter {
         const file = listed.files[at]!
         const answer = await this.deps.call({ kind: 'file', id, version, path: file.path })
         const data = Buffer.from(answer.data, 'base64')
-        if (!matches(file, data, answer.sha256)) {
+        if (!(await matches(file, data, answer.sha256))) {
           throw new HostError('invalid_params', t('marketCommunity.mismatch', { path: file.path }))
         }
         files[at] = { path: file.path, data, mode: modeOf(data) }

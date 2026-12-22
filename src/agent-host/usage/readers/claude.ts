@@ -10,46 +10,11 @@ import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { configLocations } from '../../agent-details'
 import { getEnv } from '../../find-command'
-import { eachLine, openLog, resumeOffset, tailHash, unchanged } from '../lines'
-import {
-  normalizeModel,
-  type FileCursor,
-  type LogReader,
-  type ScanContext,
-  type UsageRow,
-} from '../model'
+import { unchanged } from '../lines'
+import type { FileCursor, LogReader, ScanContext, UsageRow } from '../model'
+import { scanClaudeLogNative } from '../native-records'
 
 const AGENT_ID = 'claude-code'
-/** Lines without it cannot carry a message's usage, so they are never parsed. */
-const NEEDLE = '"usage"'
-
-/** The fields read from a log line; any of them may be missing or of another type. */
-interface Line {
-  type?: unknown
-  timestamp?: unknown
-  sessionId?: unknown
-  cwd?: unknown
-  message?: {
-    id?: unknown
-    model?: unknown
-    stop_reason?: unknown
-    usage?: {
-      input_tokens?: unknown
-      output_tokens?: unknown
-      cache_read_input_tokens?: unknown
-      cache_creation_input_tokens?: unknown
-      cache_creation?: {
-        ephemeral_1h_input_tokens?: unknown
-      } | null
-    } | null
-  } | null
-}
-
-/** A message's best line so far in one read. */
-interface Message {
-  row: UsageRow
-  stopped: boolean
-}
 
 interface Pending {
   file: string
@@ -167,105 +132,31 @@ async function changedLogs(
   return pending.filter((item) => item !== null)
 }
 
-/** Anything but a non-negative integer counts as 0, as in cc-switch. */
-function count(value: unknown): number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0
-}
-
-function text(value: unknown): string | null {
-  return typeof value === 'string' && value !== '' ? value : null
-}
-
-/** cc-switch's choice among a message's lines: one with a stop_reason, then the most output. */
-function replaces(
-  known: Message | undefined,
-  stopped: boolean,
-  output: number,
-  cacheWrite1h: number,
-): boolean {
-  if (!known) return true
-  if (stopped !== known.stopped) return stopped
-  if (output !== known.row.output) return output > known.row.output
-  return cacheWrite1h > known.row.cacheWrite1h
-}
-
-function readLine(
-  json: string,
-  messages: Map<string, Message>,
-  fallbackAt: number,
-  agentId: AgentId,
-): void {
-  let line: Line | null
-  try {
-    line = JSON.parse(json) as Line | null
-  } catch {
-    return
-  }
-  const message = line?.message
-  const usage = message?.usage
-  if (line?.type !== 'assistant' || typeof message?.id !== 'string' || usage == null) return
-  const id = message.id
-  const stopped = typeof message.stop_reason === 'string'
-  const output = count(usage.output_tokens)
-  const cacheWrite1h = count(usage.cache_creation?.ephemeral_1h_input_tokens)
-  if (!replaces(messages.get(id), stopped, output, cacheWrite1h)) return
-  const at = typeof line.timestamp === 'string' ? Date.parse(line.timestamp) : NaN
-  messages.set(id, {
-    stopped,
-    row: {
-      key: `claude:${id}`,
-      source: 'log',
-      agentId,
-      sessionId: text(line.sessionId),
-      project: text(line.cwd),
-      model: normalizeModel(text(message.model)),
-      at: Number.isFinite(at) ? at : fallbackAt,
-      input: count(usage.input_tokens),
-      output,
-      reasoning: null,
-      cacheRead: count(usage.cache_read_input_tokens),
-      cacheWrite: count(usage.cache_creation_input_tokens),
-      // Read apart only here; the total still includes it.
-      cacheWrite1h,
-      turn: 0,
-    },
-  })
-}
-
 async function readLog(
   file: string,
   cursor: FileCursor | null,
   signal: AbortSignal,
   agentId: AgentId,
 ): Promise<{ rows: UsageRow[]; cursor: FileCursor }> {
-  const log = await openLog(file)
-  const start = await resumeOffset(log.source, cursor)
-  const messages = new Map<string, Message>()
-  // For a line without a usable timestamp, which no Claude Code log seen so far has.
-  const fallbackAt = Number(log.mtimeNs / 1_000_000n)
-  const offset = await eachLine(
-    log.source,
-    start,
-    (json) => readLine(json, messages, fallbackAt, agentId),
+  const result = await scanClaudeLogNative(
     {
-      contains: NEEDLE,
-      signal,
+      path: file,
+      agentId,
+      ...(cursor && cursor.offset > 0 && cursor.tail !== null
+        ? { cursorOffset: cursor.offset, cursorTail: cursor.tail }
+        : {}),
     },
+    signal,
   )
-  const rows: UsageRow[] = []
-  for (const { row } of messages.values()) {
-    // Requests that end without a stop_reason still count when they used anything.
-    if (row.input > 0 || row.output > 0 || row.cacheRead > 0 || row.cacheWrite > 0) rows.push(row)
-  }
   return {
-    rows,
+    rows: result.rows,
     cursor: {
       id: file,
       agentId,
-      size: log.size,
-      mtimeNs: log.mtimeNs,
-      offset,
-      tail: await tailHash(log.source, offset),
+      size: result.size,
+      mtimeNs: result.mtimeNs,
+      offset: result.offset,
+      tail: result.tail,
       state: null,
     },
   }

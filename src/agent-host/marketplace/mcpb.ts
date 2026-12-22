@@ -4,14 +4,19 @@
 // is worked out without running anything.
 
 import path from 'node:path'
-import type { Readable } from 'node:stream'
-import { crc32 } from 'node:zlib'
-import JSZip from 'jszip'
 import type { BundleInput, BundleType } from '@shared/market-community'
 import type { McpValue } from '@shared/marketplace'
 import type { Platform } from '@shared/platform'
 import { HostError } from '../errors'
 import { t } from '../i18n'
+import {
+  NativeZipError,
+  openZipBuffer,
+  readZipEntry,
+  zipPages,
+  type NativeZipEntry,
+  type NativeZipReaderHandle,
+} from '../native-zip'
 import { safeFilePath } from './community'
 
 export const BUNDLE_LIMITS = {
@@ -44,13 +49,6 @@ const USER = /^user_config\.(.+)$/
 const TYPE_BITS = 0o170000
 const REGULAR = 0o100000
 const DIRECTORY = 0o040000
-// A signed bundle carries a block after the zip: this mark, the signature's length as a
-// little-endian uint32, the signature and the end mark.
-const SIGNATURE = Buffer.from('MCPB_SIG_V1')
-const SIGNATURE_END = Buffer.from('MCPB_SIG_END')
-// The zip's end of central directory record: its mark, then 22 bytes and a comment.
-const ZIP_END = Buffer.from([0x50, 0x4b, 0x05, 0x06])
-const ZIP_END_SIZE = 22
 
 /** A file of an unpacked bundle, with the mode it is written with. */
 export interface BundleFile {
@@ -67,74 +65,6 @@ function bad(reason: string): HostError {
   return refuse(t('marketBundle.invalid', { reason }))
 }
 
-/** The zip of a bundle: without its signature block when a whole one follows the zip's end. */
-function zipPart(data: Buffer): Buffer {
-  if (!data.subarray(-SIGNATURE_END.byteLength).equals(SIGNATURE_END)) return data
-  let at = data.lastIndexOf(SIGNATURE)
-  while (at >= 0) {
-    const head = at + SIGNATURE.byteLength
-    if (
-      head + 4 <= data.byteLength &&
-      head + 4 + data.readUInt32LE(head) + SIGNATURE_END.byteLength === data.byteLength &&
-      endsZip(data, at)
-    ) {
-      return data.subarray(0, at)
-    }
-    at = at > 0 ? data.lastIndexOf(SIGNATURE, at - 1) : -1
-  }
-  return data
-}
-
-/** Whether a zip's end of central directory record, with its comment, ends right at `end`. */
-function endsZip(data: Buffer, end: number): boolean {
-  const from = Math.max(0, end - ZIP_END_SIZE - 0xffff)
-  for (let at = end - ZIP_END_SIZE; at >= from; at--) {
-    if (data[at] === ZIP_END[0] && data.subarray(at, at + 4).equals(ZIP_END)) {
-      if (at + ZIP_END_SIZE + data.readUInt16LE(at + 20) === end) return true
-    }
-  }
-  return false
-}
-
-// What JSZip read from the central directory for an entry; its typings leave it out. JSZip's
-// readInt gives a CRC with the top bit set as a negative number. For a 0-byte entry, JSZip
-// replaces its CompressedObject with an empty-content promise, leaving both fields undefined.
-interface Declared {
-  _data?: { uncompressedSize?: number; crc32?: number }
-}
-
-/** Inflates one entry, stopping as soon as `budget` bytes are out, and checks its CRC. */
-function inflate(entry: JSZip.JSZipObject, budget: number): Promise<Buffer> {
-  const expected = (entry as unknown as Declared)._data?.crc32
-  const chunks: Buffer[] = []
-  let size = 0
-  let crc = 0
-  const stream = entry.nodeStream('nodebuffer') as unknown as Readable
-  return new Promise<Buffer>((resolve, reject) => {
-    stream.on('data', (chunk: Buffer) => {
-      size += chunk.byteLength
-      if (size > budget) {
-        // JSZip stops feeding its inflater once the stream it pushes to is gone.
-        stream.destroy()
-        reject(bad(t('marketBundle.tooLarge')))
-        return
-      }
-      crc = crc32(chunk, crc)
-      chunks.push(chunk)
-    })
-    stream.on('error', () => reject(bad(t('marketBundle.notZip'))))
-    stream.on('end', () => {
-      const validCrc =
-        typeof expected === 'number'
-          ? expected >>> 0 === crc >>> 0
-          : expected === undefined && size === 0
-      if (!validCrc) {
-        reject(bad(t('marketBundle.notZip')))
-      } else resolve(Buffer.concat(chunks))
-    })
-  })
-}
-
 /**
  * The bundle's files and manifest. Every entry is checked before any is inflated: a path that
  * could leave its folder, two names that differ only in case, a link or any other entry that is
@@ -145,63 +75,90 @@ export async function unpackBundle(
   data: Buffer,
   limits: { entries: number; unpacked: number } = BUNDLE_LIMITS,
 ): Promise<{ files: BundleFile[]; manifest: Record<string, unknown> }> {
-  let zip: JSZip
+  let reader: NativeZipReaderHandle | null = null
   try {
-    // Without a CRC check JSZip only reads the entries; a check would inflate every one first.
-    zip = await JSZip.loadAsync(zipPart(data), { checkCRC32: false })
-  } catch {
-    throw bad(t('marketBundle.notZip'))
-  }
-  const entries = Object.values(zip.files)
-  if (entries.length > limits.entries) throw bad(t('marketBundle.tooMany'))
-  const seen = new Set<string>()
-  const wanted: JSZip.JSZipObject[] = []
-  let declared = 0
-  for (const entry of entries) {
-    // JSZip renames an entry with `..` in it; the name it came with is what is checked.
-    const name = (entry.unsafeOriginalName ?? entry.name).replace(/\/$/, '')
-    if (!safeFilePath(name) || name !== entry.name.replace(/\/$/, '')) {
-      throw bad(t('marketBundle.unsafePath', { path: name.slice(0, 200) }))
+    try {
+      reader = await openZipBuffer(data, {
+        maxEntries: limits.entries,
+        maxTotalBytes: limits.unpacked,
+        maxEntryBytes: limits.unpacked,
+        stripMcpbSignature: true,
+      })
+    } catch (error) {
+      if (error instanceof NativeZipError) {
+        if (error.code === 'TOO_MANY_ENTRIES') throw bad(t('marketBundle.tooMany'))
+        if (error.exceedsSizeLimit) throw bad(t('marketBundle.tooLarge'))
+        if (error.code !== 'IO' && error.code !== 'CLOSED') throw bad(t('marketBundle.notZip'))
+      }
+      throw error
     }
-    const mode = typeof entry.unixPermissions === 'number' ? entry.unixPermissions : null
-    const type = mode === null ? 0 : mode & TYPE_BITS
-    if (type !== 0 && type !== (entry.dir ? DIRECTORY : REGULAR)) {
-      throw bad(t('marketBundle.notFile', { path: name }))
+
+    const seen = new Set<string>()
+    const wanted: { path: string; entry: NativeZipEntry }[] = []
+    let totalEntries = 0
+    let declared = 0
+
+    for await (const page of zipPages(reader)) {
+      totalEntries += page.length
+      if (totalEntries > limits.entries) throw bad(t('marketBundle.tooMany'))
+
+      for (const entry of page) {
+        const isDir = entry.kind === 'directory'
+        const name = entry.path.replace(/\/$/, '')
+        if (!safeFilePath(name)) {
+          throw bad(t('marketBundle.unsafePath', { path: name.slice(0, 200) }))
+        }
+        const type = entry.mode & TYPE_BITS
+        if (
+          entry.kind === 'symlink' ||
+          entry.kind === 'other' ||
+          (type !== 0 && type !== (isDir ? DIRECTORY : REGULAR))
+        ) {
+          throw bad(t('marketBundle.notFile', { path: name }))
+        }
+        const key = name.toLowerCase()
+        if (seen.has(key)) throw bad(t('marketBundle.unsafePath', { path: name }))
+        seen.add(key)
+        if (isDir) continue
+        if (!Number.isFinite(entry.uncompressedSize) || entry.uncompressedSize < 0) {
+          throw bad(t('marketBundle.notZip'))
+        }
+        declared += entry.uncompressedSize
+        if (declared > limits.unpacked) throw bad(t('marketBundle.tooLarge'))
+        wanted.push({ path: entry.path, entry })
+      }
     }
-    const key = name.toLowerCase()
-    if (seen.has(key)) throw bad(t('marketBundle.unsafePath', { path: name }))
-    seen.add(key)
-    if (entry.dir) continue
-    const rawSize = (entry as unknown as Declared)._data?.uncompressedSize
-    if (
-      rawSize !== undefined &&
-      (typeof rawSize !== 'number' || !Number.isFinite(rawSize) || rawSize < 0)
-    ) {
-      throw bad(t('marketBundle.notZip'))
+
+    const files: BundleFile[] = []
+    let total = 0
+    for (const { path: filePath, entry } of wanted) {
+      let content: Buffer
+      try {
+        content = await readZipEntry(reader, entry, limits.unpacked - total)
+      } catch (error) {
+        if (error instanceof NativeZipError) {
+          if (error.exceedsSizeLimit) throw bad(t('marketBundle.tooLarge'))
+          if (error.code !== 'IO' && error.code !== 'CLOSED') throw bad(t('marketBundle.notZip'))
+        }
+        throw error
+      }
+      total += content.byteLength
+      files.push({ path: filePath, data: content, mode: entry.mode & 0o111 ? 0o755 : 0o644 })
     }
-    const size = rawSize ?? 0
-    declared += size
-    if (declared > limits.unpacked) throw bad(t('marketBundle.tooLarge'))
-    wanted.push(entry)
+
+    const manifestFile = files.find((file) => file.path === MANIFEST)
+    if (!manifestFile) throw bad(t('marketBundle.noManifest'))
+    let manifest: unknown
+    try {
+      manifest = JSON.parse(manifestFile.data.toString('utf8'))
+    } catch {
+      throw bad(t('marketBundle.noManifest'))
+    }
+    if (!isRecord(manifest)) throw bad(t('marketBundle.noManifest'))
+    return { files, manifest }
+  } finally {
+    await reader?.close()
   }
-  const files: BundleFile[] = []
-  let total = 0
-  for (const entry of wanted) {
-    const data = await inflate(entry, limits.unpacked - total)
-    total += data.byteLength
-    const mode = typeof entry.unixPermissions === 'number' ? entry.unixPermissions : 0o644
-    files.push({ path: entry.name, data, mode: mode & 0o111 ? 0o755 : 0o644 })
-  }
-  const manifestFile = files.find((file) => file.path === MANIFEST)
-  if (!manifestFile) throw bad(t('marketBundle.noManifest'))
-  let manifest: unknown
-  try {
-    manifest = JSON.parse(manifestFile.data.toString('utf8'))
-  } catch {
-    throw bad(t('marketBundle.noManifest'))
-  }
-  if (!isRecord(manifest)) throw bad(t('marketBundle.noManifest'))
-  return { files, manifest }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -390,6 +347,7 @@ export interface PlanContext {
 /** How a checked bundle runs, with `${user_config.KEY}` left in the arguments to fill at commit. */
 export interface BundleSetup {
   type: BundleType
+  platform: Platform
   command: string
   runtime: 'node' | null
   args: string[]
@@ -408,10 +366,29 @@ export interface BundleSetup {
   blocked: string | null
 }
 
-function within(dir: string, file: string): boolean {
-  const root = path.resolve(dir)
-  const target = path.resolve(file)
-  return target === root || target.startsWith(root + path.sep)
+const WIN_ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/
+
+function platformPath(platform: Platform): typeof path.posix {
+  return platform === 'win32' ? path.win32 : path.posix
+}
+
+function isPlatformAbsolute(filePath: string, platform: Platform): boolean {
+  return platform === 'win32' ? WIN_ABSOLUTE.test(filePath) : path.posix.isAbsolute(filePath)
+}
+
+function within(dir: string, file: string, platform: Platform): boolean {
+  if (!isPlatformAbsolute(dir, platform) || !isPlatformAbsolute(file, platform)) return false
+  const p = platformPath(platform)
+  const root = p.resolve(dir)
+  const target = p.resolve(file)
+  if (platform === 'win32') {
+    const normRoot = root.toLowerCase()
+    const normTarget = target.toLowerCase()
+    const prefix = normRoot.endsWith(p.sep) ? normRoot : normRoot + p.sep
+    return normTarget === normRoot || normTarget.startsWith(prefix)
+  }
+  const prefix = root.endsWith(p.sep) ? root : root + p.sep
+  return target === root || target.startsWith(prefix)
 }
 
 /**
@@ -419,8 +396,8 @@ function within(dir: string, file: string): boolean {
  * before it, and the path after that text stays in the folder. The path is never looked for in
  * the value itself: a value may hold `=` or anything else.
  */
-function insideArg(dir: string, value: string, prefix: string): boolean {
-  return value.startsWith(prefix) && within(dir, value.slice(prefix.length))
+function insideArg(dir: string, value: string, prefix: string, platform: Platform): boolean {
+  return value.startsWith(prefix) && within(dir, value.slice(prefix.length), platform)
 }
 
 /** `>=x.y.z` against a version; any other range is not checked. */
@@ -441,13 +418,14 @@ function meetsNode(range: string, version: string): boolean {
  */
 export async function planBundle(manifest: BundleManifest, ctx: PlanContext): Promise<BundleSetup> {
   const { dir, platform } = ctx
-  const sep = platform === 'win32' ? '\\' : '/'
+  const p = platformPath(platform)
+  const sep = p.sep
   const fixed: Record<string, string> = {
     __dirname: dir,
     HOME: ctx.home,
-    DESKTOP: path.join(ctx.home, 'Desktop'),
-    DOCUMENTS: path.join(ctx.home, 'Documents'),
-    DOWNLOADS: path.join(ctx.home, 'Downloads'),
+    DESKTOP: p.join(ctx.home, 'Desktop'),
+    DOCUMENTS: p.join(ctx.home, 'Documents'),
+    DOWNLOADS: p.join(ctx.home, 'Downloads'),
     '/': sep,
     pathSeparator: sep,
   }
@@ -475,7 +453,7 @@ export async function planBundle(manifest: BundleManifest, ctx: PlanContext): Pr
     })
   // A bare path of a file in the bundle, such as `server/index.js`, is read from its folder.
   const own = (value: string): string =>
-    !value.includes('${') && ctx.files.has(value) ? path.join(dir, ...value.split('/')) : value
+    !value.includes('${') && ctx.files.has(value) ? p.join(dir, ...value.split('/')) : value
 
   const config = manifest.config
   let command: string
@@ -531,9 +509,9 @@ export async function planBundle(manifest: BundleManifest, ctx: PlanContext): Pr
     resolved !== filledCommand ||
     manifest.type === 'binary'
   ) {
-    if (platform === 'win32' && !path.extname(resolved)) resolved += '.exe'
-    if (!within(dir, resolved)) throw bad(t('marketBundle.unsafePath', { path: command }))
-    const relative = path.relative(dir, resolved).split(path.sep).join('/')
+    if (platform === 'win32' && !p.extname(resolved)) resolved += '.exe'
+    if (!within(dir, resolved, platform)) throw bad(t('marketBundle.unsafePath', { path: command }))
+    const relative = p.relative(dir, resolved).split(p.sep).join('/')
     if (!ctx.files.has(relative)) throw bad(t('marketBundle.noEntry', { path: relative }))
     program = relative
   } else if (manifest.type === 'node' && filledCommand === 'node') {
@@ -565,13 +543,16 @@ export async function planBundle(manifest: BundleManifest, ctx: PlanContext): Pr
   const bound: BundleSetup['bound'] = []
   for (const [i, raw] of args.entries()) {
     const where = `server.mcp_config.args[${i}]`
-    const value = own(fill(raw, where))
+    let value = own(fill(raw, where))
     // An argument that names the bundle's folder stays inside it; only fixed text may come first.
     const at = raw.indexOf('${__dirname}')
     if (at >= 0) {
       const prefix = raw.slice(0, at)
-      if (prefix.includes('${') || !insideArg(dir, value, prefix)) {
+      if (prefix.includes('${') || !insideArg(dir, value, prefix, platform)) {
         throw bad(t('marketBundle.unsafePath', { path: raw.slice(0, 200) }))
+      }
+      if (!value.includes('${')) {
+        value = prefix + p.resolve(value.slice(prefix.length))
       }
       bound.push({ index: i, prefix })
     }
@@ -621,15 +602,22 @@ export async function planBundle(manifest: BundleManifest, ctx: PlanContext): Pr
   }
 
   const runCommand = runtime === 'node' ? 'node' : program ? program : resolved
-  const shown = outArgs.map((arg) =>
-    arg
-      .split(dir + path.sep)
-      .join('')
-      .replace(VARIABLE, (_, name: string) => `<${inputs.get(USER.exec(name)![1]!)!.title}>`),
-  )
+  const dirPrefix = dir.endsWith(p.sep) ? dir : dir + p.sep
+  const slashPrefix = dir.endsWith('/') || dir.endsWith('\\') ? dir : `${dir}/`
+  const shown = outArgs.map((arg) => {
+    const stripped =
+      platform === 'win32'
+        ? arg.split(dirPrefix).join('').split(slashPrefix).join('')
+        : arg.split(dirPrefix).join('')
+    return stripped.replace(
+      VARIABLE,
+      (_, name: string) => `<${inputs.get(USER.exec(name)![1]!)!.title}>`,
+    )
+  })
   return {
     type: manifest.type,
-    command: program ? path.join(dir, ...program.split('/')) : resolved,
+    platform,
+    command: program ? p.join(dir, ...program.split('/')) : resolved,
     runtime,
     args: outArgs,
     env,
@@ -712,9 +700,12 @@ export function fillArgs(setup: BundleSetup, values: Readonly<Record<string, str
         filled,
         ...[...lists].flatMap(([name, list]) => list.map((v) => fillWith([name, v]))),
       ]
-      if (!tries.every((value) => insideArg(setup.dir, value, bound.prefix))) {
+      if (!tries.every((value) => insideArg(setup.dir, value, bound.prefix, setup.platform))) {
         throw refuse(t('marketBundle.outside', { path: filled.slice(0, 200) }))
       }
+      const p = platformPath(setup.platform)
+      out.push(bound.prefix + p.resolve(filled.slice(bound.prefix.length)))
+      continue
     }
     out.push(filled)
   }

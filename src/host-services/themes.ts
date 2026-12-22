@@ -6,9 +6,6 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants, type BigIntStats } from 'node:fs'
 import { lstat, mkdir, open, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, posix, sep } from 'node:path'
-import type { Readable } from 'node:stream'
-import { crc32 } from 'node:zlib'
-import JSZip from 'jszip'
 import {
   HANDLE,
   LISTING_ID,
@@ -90,6 +87,14 @@ import {
   type ThemeSafeModeState,
   type ThemesState,
 } from '@shared/themes'
+import { hostKernel } from '../agent-host/native-kernel'
+import {
+  NativeZipError,
+  openZipBuffer,
+  readZipEntry,
+  type NativeZipEntry,
+} from '../agent-host/native-zip'
+import { writeZipBuffer } from '../agent-host/native-zip-write'
 import { readJsonFile, writeFileAtomic } from './json-file'
 import { createLogger, describeError } from './log'
 
@@ -106,11 +111,10 @@ const DIRECTORY = 0o040000
 const MAX_FOLDER_DEPTH = 16
 const STAGING_PREFIX = '.staging-'
 const OS_JUNK_FILES = new Set(['.ds_store', 'thumbs.db'])
-
-interface DeclaredZipEntry {
-  unsafeOriginalName?: string
-  _data?: { uncompressedSize?: number; crc32?: number }
-}
+// Safety ceilings passed to the native ZIP reader before OS junk and directory filtering.
+const THEME_ZIP_MAX_RAW_ENTRIES = Math.max(THEME_PACKAGE_MAX_FILES * 4, 2000)
+const THEME_ZIP_MAX_TOTAL_BYTES = THEME_PACKAGE_MAX_BYTES * 2
+const THEME_ZIP_OUTPUT_HEADROOM_BYTES = 2 * 1024 * 1024
 
 /** The id a theme's name gives, or `theme-` and a hash of the name when no ASCII is left. */
 export function themeId(name: string): string {
@@ -183,11 +187,15 @@ export type ThemeTweaksFolder = Map<string, LoadedThemeTweak>
 
 /** Bundles validated theme package files into a portable `.zip` archive buffer. */
 export async function zipThemePackageFiles(files: readonly ThemePackageFile[]): Promise<Buffer> {
-  const zip = new JSZip()
-  for (const file of files) {
-    zip.file(file.path, file.data)
-  }
-  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' })
+  return writeZipBuffer(
+    files.map((file) => ({ path: file.path, data: file.data })),
+    {
+      compression: 'deflate',
+      maxEntries: THEME_PACKAGE_MAX_FILES,
+      maxTotalBytes: THEME_PACKAGE_MAX_BYTES,
+      maxOutputBytes: THEME_PACKAGE_MAX_BYTES + THEME_ZIP_OUTPUT_HEADROOM_BYTES,
+    },
+  )
 }
 
 const READ_CAPPED_CHUNK_BYTES = 64 * 1024
@@ -384,37 +392,12 @@ function isZipBytes(data: Buffer): boolean {
   )
 }
 
-function inflateEntry(entry: JSZip.JSZipObject, budget: number): Promise<Buffer> {
-  const expected = (entry as unknown as DeclaredZipEntry)._data?.crc32
-  const chunks: Buffer[] = []
-  let size = 0
-  let crc = 0
-  const stream = entry.nodeStream('nodebuffer') as unknown as Readable
-  return new Promise<Buffer>((resolve, reject) => {
-    stream.on('data', (chunk: Buffer) => {
-      size += chunk.byteLength
-      if (size > budget) {
-        stream.destroy()
-        reject(new Error('too-large'))
-        return
-      }
-      crc = crc32(chunk, crc)
-      chunks.push(chunk)
-    })
-    stream.on('error', () => reject(new Error('not-package')))
-    stream.on('end', () => {
-      // JSZip omits `_data.crc32` for 0-byte entries because it replaces their CompressedObject.
-      const validCrc =
-        typeof expected === 'number'
-          ? expected >>> 0 === crc >>> 0
-          : expected === undefined && size === 0
-      if (!validCrc) {
-        reject(new Error('not-package'))
-      } else {
-        resolve(Buffer.concat(chunks, size))
-      }
-    })
-  })
+function themeZipErrorCode(error: NativeZipError): 'too-large' | 'not-package' {
+  return error.exceedsSizeLimit ||
+    error.code === 'TOO_MANY_ENTRIES' ||
+    error.code === 'CD_TOO_LARGE'
+    ? 'too-large'
+    : 'not-package'
 }
 
 /** Checks a single JSON theme file's bytes, from disk, a device, or the catalog. */
@@ -453,100 +436,122 @@ export async function checkThemeZipBytes(
   if (data.byteLength > THEME_PACKAGE_MAX_BYTES) {
     return { ok: false, error: { code: 'too-large', file: 'theme.json', line: 1 } }
   }
-  let zip: JSZip
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data)
+  let reader
   try {
-    zip = await JSZip.loadAsync(data, { checkCRC32: false })
-  } catch {
-    return { ok: false, error: { code: 'not-package', file: 'theme.json', line: 1 } }
+    reader = await openZipBuffer(buf, {
+      maxEntries: THEME_ZIP_MAX_RAW_ENTRIES,
+      maxTotalBytes: THEME_ZIP_MAX_TOTAL_BYTES,
+      maxEntryBytes: THEME_PACKAGE_MAX_BYTES,
+    })
+  } catch (error) {
+    if (!(error instanceof NativeZipError)) throw error
+    return { ok: false, error: { code: themeZipErrorCode(error), file: 'theme.json', line: 1 } }
   }
 
-  const rawEntries: { entry: JSZip.JSZipObject; path: string }[] = []
-  let declaredBytes = 0
-  const seenRaw = new Set<string>()
+  try {
+    const rawEntries: { entry: NativeZipEntry; path: string }[] = []
+    let declaredBytes = 0
+    const seenRaw = new Set<string>()
 
-  for (const entry of Object.values(zip.files)) {
-    const original = (entry as unknown as DeclaredZipEntry).unsafeOriginalName ?? entry.name
-    const mode = typeof entry.unixPermissions === 'number' ? entry.unixPermissions & TYPE_BITS : 0
-    if (mode !== 0 && mode !== REGULAR && mode !== DIRECTORY) {
-      return {
-        ok: false,
-        error: { code: 'unsafe-path', file: original.slice(0, 200), line: 1 },
+    for (let offset = 0; ;) {
+      let page: NativeZipEntry[]
+      try {
+        page = reader.entries(offset)
+      } catch (error) {
+        if (!(error instanceof NativeZipError)) throw error
+        return { ok: false, error: { code: themeZipErrorCode(error), file: 'theme.json', line: 1 } }
+      }
+      if (page.length === 0) break
+      offset += page.length
+
+      for (const entry of page) {
+        const original = entry.path
+        const mode = entry.mode & TYPE_BITS
+        if (
+          entry.kind === 'symlink' ||
+          entry.kind === 'other' ||
+          (mode !== 0 && mode !== REGULAR && mode !== DIRECTORY)
+        ) {
+          return {
+            ok: false,
+            error: { code: 'unsafe-path', file: original.slice(0, 200), line: 1 },
+          }
+        }
+        const isDir = entry.kind === 'directory'
+        const clean = isDir ? original.replace(/\/+$/, '') : original
+        if (clean.length === 0) continue
+        if (isOsJunk(clean)) continue
+        if (!safeThemePackagePath(clean)) {
+          return { ok: false, error: { code: 'unsafe-path', file: clean.slice(0, 200), line: 1 } }
+        }
+        if (isDir) continue
+
+        const key = clean.normalize('NFC').toLowerCase()
+        if (seenRaw.has(key)) {
+          return { ok: false, error: { code: 'unsafe-path', file: clean, line: 1 } }
+        }
+        seenRaw.add(key)
+
+        if (rawEntries.length >= THEME_PACKAGE_MAX_FILES) {
+          return { ok: false, error: { code: 'too-large', file: clean, line: 1 } }
+        }
+        if (!Number.isSafeInteger(entry.uncompressedSize) || entry.uncompressedSize < 0) {
+          return { ok: false, error: { code: 'not-package', file: clean, line: 1 } }
+        }
+        if (declaredBytes + entry.uncompressedSize > THEME_PACKAGE_MAX_BYTES) {
+          return { ok: false, error: { code: 'too-large', file: clean, line: 1 } }
+        }
+        declaredBytes += entry.uncompressedSize
+        rawEntries.push({ entry, path: clean })
       }
     }
-    const clean = entry.dir ? original.replace(/\/+$/, '') : original
-    if (clean.length === 0) continue
-    if (isOsJunk(clean)) continue
-    if (!safeThemePackagePath(clean)) {
-      return { ok: false, error: { code: 'unsafe-path', file: clean.slice(0, 200), line: 1 } }
-    }
-    if (entry.dir) continue
 
-    const key = clean.normalize('NFC').toLowerCase()
-    if (seenRaw.has(key)) {
-      return { ok: false, error: { code: 'unsafe-path', file: clean, line: 1 } }
+    if (rawEntries.length === 0) {
+      return { ok: false, error: { code: 'not-package', file: 'theme.json', line: 1 } }
     }
-    seenRaw.add(key)
 
-    if (rawEntries.length >= THEME_PACKAGE_MAX_FILES) {
-      return { ok: false, error: { code: 'too-large', file: clean, line: 1 } }
+    // Unwrap a single top-level folder when the archive wraps the theme directory (e.g. my-theme/theme.json).
+    let stripPrefix = ''
+    if (!rawEntries.some((item) => item.path === 'theme.json')) {
+      const firstTop = rawEntries[0]!.path.split('/')[0]!
+      const candidate = `${firstTop}/`
+      if (
+        rawEntries.every((item) => item.path.startsWith(candidate)) &&
+        rawEntries.some((item) => item.path === `${candidate}theme.json`)
+      ) {
+        stripPrefix = candidate
+      }
     }
-    const rawDeclared = (entry as unknown as DeclaredZipEntry)._data?.uncompressedSize
-    if (
-      rawDeclared !== undefined &&
-      (typeof rawDeclared !== 'number' || !Number.isFinite(rawDeclared) || rawDeclared < 0)
-    ) {
-      return { ok: false, error: { code: 'not-package', file: clean, line: 1 } }
-    }
-    const declared = rawDeclared ?? 0
-    if (declaredBytes + declared > THEME_PACKAGE_MAX_BYTES) {
-      return { ok: false, error: { code: 'too-large', file: clean, line: 1 } }
-    }
-    declaredBytes += declared
-    rawEntries.push({ entry, path: clean })
-  }
 
-  if (rawEntries.length === 0) {
-    return { ok: false, error: { code: 'not-package', file: 'theme.json', line: 1 } }
-  }
-
-  // Unwrap a single top-level folder when the archive wraps the theme directory (e.g. my-theme/theme.json).
-  let stripPrefix = ''
-  if (!rawEntries.some((item) => item.path === 'theme.json')) {
-    const firstTop = rawEntries[0]!.path.split('/')[0]!
-    const candidate = `${firstTop}/`
-    if (
-      rawEntries.every((item) => item.path.startsWith(candidate)) &&
-      rawEntries.some((item) => item.path === `${candidate}theme.json`)
-    ) {
-      stripPrefix = candidate
+    const files: ThemePackageFile[] = []
+    let inflated = 0
+    for (const item of rawEntries) {
+      const relPath = stripPrefix ? item.path.slice(stripPrefix.length) : item.path
+      const budget = THEME_PACKAGE_MAX_BYTES - inflated
+      let bytes: Buffer
+      try {
+        bytes = await readZipEntry(reader, item.entry, budget)
+      } catch (error) {
+        if (!(error instanceof NativeZipError)) throw error
+        return { ok: false, error: { code: themeZipErrorCode(error), file: relPath, line: 1 } }
+      }
+      inflated += bytes.byteLength
+      files.push({ path: relPath, data: bytes })
     }
-  }
 
-  const files: ThemePackageFile[] = []
-  let inflated = 0
-  for (const item of rawEntries) {
-    const relPath = stripPrefix ? item.path.slice(stripPrefix.length) : item.path
-    const budget = THEME_PACKAGE_MAX_BYTES - inflated
-    let bytes: Buffer
-    try {
-      bytes = await inflateEntry(item.entry, budget)
-    } catch (error) {
-      const code = (error as Error).message === 'too-large' ? 'too-large' : 'not-package'
-      return { ok: false, error: { code, file: relPath, line: 1 } }
+    const checked = validateThemePackage(files)
+    if (!checked.ok) return checked
+    return {
+      ok: true,
+      theme: checked.pkg.theme,
+      ignored: checked.pkg.ignored,
+      hasCss: checked.pkg.cssText !== null,
+      assets: [...checked.pkg.assets.keys()].sort(),
+      payload: { kind: 'package', files: checked.pkg.files },
     }
-    inflated += bytes.byteLength
-    files.push({ path: relPath, data: bytes })
-  }
-
-  const checked = validateThemePackage(files)
-  if (!checked.ok) return checked
-  return {
-    ok: true,
-    theme: checked.pkg.theme,
-    ignored: checked.pkg.ignored,
-    hasCss: checked.pkg.cssText !== null,
-    assets: [...checked.pkg.assets.keys()].sort(),
-    payload: { kind: 'package', files: checked.pkg.files },
+  } finally {
+    await reader.close()
   }
 }
 
@@ -2523,7 +2528,7 @@ export class ThemeStore {
           return
         }
         const data = Buffer.from(res.value.data, 'base64')
-        const actual = createHash('sha256').update(data).digest('hex')
+        const actual = await hostKernel().sha256(data)
         const sent = res.value.sha256?.toLowerCase() ?? null
         if (
           data.byteLength !== file.size ||

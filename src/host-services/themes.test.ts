@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { crc32, deflateRawSync } from 'node:zlib'
+import { rawZip as makeRawZip } from '../agent-host/zip-fixtures'
 import JSZip from 'jszip'
 import { afterEach, describe, expect, it } from 'vitest'
 import { PLUGIN_THEMES_VERSION } from '@shared/plugin-themes'
@@ -89,49 +89,6 @@ async function makeZip(
     })
   }
   return zip.generateAsync({ type: 'nodebuffer', platform: 'UNIX' })
-}
-
-/** A deflated zip written by hand so declared entry CRCs can be corrupted in tests. */
-function makeRawZip(entries: { name: string; data: Buffer; crc?: number }[]): Buffer {
-  const locals: Buffer[] = []
-  const centrals: Buffer[] = []
-  let offset = 0
-  for (const entry of entries) {
-    const name = Buffer.from(entry.name)
-    const packed = deflateRawSync(entry.data)
-    const crc = entry.crc ?? crc32(entry.data)
-    const size = entry.data.byteLength
-    const local = Buffer.alloc(30)
-    local.writeUInt32LE(0x04034b50, 0)
-    local.writeUInt16LE(20, 4)
-    local.writeUInt16LE(8, 8)
-    local.writeUInt32LE(crc >>> 0, 14)
-    local.writeUInt32LE(packed.byteLength, 18)
-    local.writeUInt32LE(size, 22)
-    local.writeUInt16LE(name.byteLength, 26)
-    const central = Buffer.alloc(46)
-    central.writeUInt32LE(0x02014b50, 0)
-    central.writeUInt16LE((3 << 8) | 20, 4)
-    central.writeUInt16LE(20, 6)
-    central.writeUInt16LE(8, 10)
-    central.writeUInt32LE(crc >>> 0, 16)
-    central.writeUInt32LE(packed.byteLength, 20)
-    central.writeUInt32LE(size, 24)
-    central.writeUInt16LE(name.byteLength, 28)
-    central.writeUInt32LE((0o100644 << 16) >>> 0, 38)
-    central.writeUInt32LE(offset, 42)
-    locals.push(local, name, packed)
-    centrals.push(central, name)
-    offset += local.byteLength + name.byteLength + packed.byteLength
-  }
-  const directory = Buffer.concat(centrals)
-  const end = Buffer.alloc(22)
-  end.writeUInt32LE(0x06054b50, 0)
-  end.writeUInt16LE(entries.length, 8)
-  end.writeUInt16LE(entries.length, 10)
-  end.writeUInt32LE(directory.byteLength, 12)
-  end.writeUInt32LE(offset, 16)
-  return Buffer.concat([...locals, directory, end])
 }
 
 describe('ThemeStore and theme package installation', () => {
@@ -1619,5 +1576,41 @@ describe('ThemeStore export validation and round-trip import (#8069)', () => {
     expect(codeOnlyReread.assets).toEqual(['assets/code-custom.json'])
     const codeOnlyReinstall = await env.store.add('code-only-export.zip', codeOnlyReread)
     expect(codeOnlyReinstall.status).toBe('installed')
+  })
+
+  it('rejects duplicate raw zip entries and oversized declared entries without inflating', async () => {
+    // Raw zip with two entries sharing the exact same path must be rejected as unsafe-path.
+    const dupZip = makeRawZip([
+      { name: 'theme.json', data: Buffer.from(V2_MANIFEST('Dup Pack'), 'utf8') },
+      { name: 'theme.json', data: Buffer.from(V2_MANIFEST('Dup Pack Shadow'), 'utf8') },
+      { name: 'assets/bg.png', data: PNG_BYTES },
+      { name: 'assets/font.woff2', data: WOFF2_BYTES },
+    ])
+    expect(await checkThemeZipBytes(dupZip)).toEqual({
+      ok: false,
+      error: { code: 'unsafe-path', file: 'theme.json', line: 1 },
+    })
+
+    // Raw zip declaring an entry larger than THEME_PACKAGE_MAX_BYTES fails as too-large immediately.
+    const bombZip = makeRawZip([
+      { name: 'assets/bg.png', data: PNG_BYTES, size: THEME_PACKAGE_MAX_BYTES + 1 },
+    ])
+
+    expect(await checkThemeZipBytes(bombZip)).toEqual({
+      ok: false,
+      error: { code: 'too-large', file: 'theme.json', line: 1 },
+    })
+
+    // Native writer output stays compatible with independent JSZip CRC checks as well as checkThemeZipBytes.
+    const bundled = await zipThemePackageFiles([
+      { path: 'theme.json', data: Buffer.from(V2_MANIFEST('Portable Pack'), 'utf8') },
+      { path: 'theme.css', data: Buffer.alloc(0) },
+      { path: 'assets/bg.png', data: PNG_BYTES },
+      { path: 'assets/font.woff2', data: WOFF2_BYTES },
+    ])
+    const independent = await JSZip.loadAsync(bundled, { checkCRC32: true })
+    expect(await independent.file('assets/bg.png')!.async('nodebuffer')).toEqual(PNG_BYTES)
+    const checked = await checkThemeZipBytes(bundled)
+    expect(checked.ok).toBe(true)
   })
 })

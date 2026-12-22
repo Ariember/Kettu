@@ -3,22 +3,13 @@
 // own line editor turn both off; this is how iTerm2 tells a password prompt too. Windows has no
 // such modes, so there the prompt's own words are all there is to go by.
 
-import { execFile } from 'node:child_process'
 import type { Platform } from '@shared/platform'
+import { hostKernel } from '../agent-host/native-kernel'
+import type { NativeTerminalProcessKernel } from './native-process'
 
 export interface TtyModes {
   echo: boolean
   icanon: boolean
-}
-
-/** The echo and canonical input flags in `stty -a` output, or null when it names neither. */
-export function parseTtyModes(output: string): TtyModes | null {
-  const flags = new Set(output.split(/\s+/))
-  const flag = (name: string): boolean | null =>
-    flags.has(name) ? true : flags.has(`-${name}`) ? false : null
-  const echo = flag('echo')
-  const icanon = flag('icanon')
-  return echo === null || icanon === null ? null : { echo, icanon }
 }
 
 export function readsPassword(modes: TtyModes): boolean {
@@ -32,22 +23,12 @@ export function looksLikePasswordPrompt(line: string): boolean {
   return PROMPT.test(line)
 }
 
-const STTY_TIMEOUT_MS = 1000
-
-/** Reads a pty's modes from its device with `stty`; null when it cannot be read. */
-export function readTtyModes(platform: Platform, device: string): Promise<TtyModes | null> {
-  if (platform === 'win32' || !device.startsWith('/dev/')) return Promise.resolve(null)
-  const deviceFlag = platform === 'darwin' ? '-f' : '-F'
-  return new Promise((resolve) => {
-    execFile(
-      'stty',
-      ['-a', deviceFlag, device],
-      // A Dock-started app may lack these on its PATH.
-      {
-        timeout: STTY_TIMEOUT_MS,
-        env: { ...process.env, PATH: `${process.env.PATH ?? ''}:/bin:/usr/bin` },
-      },
-      (error, stdout) => resolve(error ? null : parseTtyModes(String(stdout))),
-    )
-  })
+/** Reads a pty's modes from its device through the native host kernel; null when unavailable. */
+export async function readTtyModes(
+  platform: Platform,
+  device: string,
+  kernel?: Pick<NativeTerminalProcessKernel, 'readTtyModes'>,
+): Promise<TtyModes | null> {
+  if (platform === 'win32' || !device.startsWith('/dev/')) return null
+  return await (kernel ?? hostKernel()).readTtyModes(device)
 }

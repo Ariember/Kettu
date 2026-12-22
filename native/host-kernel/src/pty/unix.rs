@@ -519,7 +519,7 @@ impl SessionOwner {
         let Some(fg_pgrp) = foreground_pgrp(master.as_raw_fd()) else {
             return;
         };
-        if fg_pgrp == self.child_pid || fg_pgrp == own_pgrp() {
+        if fg_pgrp <= 1 || fg_pgrp == self.child_pid || fg_pgrp == own_pgrp() {
             return;
         }
         // After the session leader is reaped, only signal a foreground group that
@@ -682,7 +682,9 @@ fn reap_child_blocking(pid: libc::pid_t) {
 }
 
 fn kill_process_group(pid: libc::pid_t, signal: libc::c_int) {
-    if pid <= 0 {
+    // Guard against pid <= 1: POSIX `kill(-1, sig)` broadcasts to every process
+    // the user is allowed to signal.
+    if pid <= 1 || pid == own_pgrp() {
         return;
     }
     unsafe {
@@ -693,7 +695,7 @@ fn kill_process_group(pid: libc::pid_t, signal: libc::c_int) {
 
 fn foreground_pgrp(master_fd: RawFd) -> Option<libc::pid_t> {
     let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
-    (pgrp > 0).then_some(pgrp)
+    (pgrp > 1).then_some(pgrp)
 }
 
 fn own_pgrp() -> libc::pid_t {
@@ -701,7 +703,7 @@ fn own_pgrp() -> libc::pid_t {
 }
 
 fn belongs_to_session(pid: libc::pid_t, session_id: libc::pid_t) -> bool {
-    pid > 0 && session_id > 0 && unsafe { libc::getsid(pid) } == session_id
+    pid > 1 && session_id > 1 && unsafe { libc::getsid(pid) } == session_id
 }
 
 #[cfg(target_os = "linux")]

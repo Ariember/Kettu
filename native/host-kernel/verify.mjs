@@ -53,6 +53,8 @@ async function bundle(outDir) {
             'thread-worker': join(host, 'threads/worker.ts'),
             search: join(host, 'search/index.ts'),
             usage: join(host, 'usage/db.ts'),
+            files: join(host, 'files.ts'),
+            channel: join(root, 'src/remote-host/node-channel.ts'),
             directory: join(host, 'native-watch.ts'),
             watches: join(host, 'files-watch.ts'),
             settings: join(host, 'prepared.ts'),

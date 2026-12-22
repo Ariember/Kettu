@@ -4,7 +4,6 @@
 // image. An icon is kept by its SHA-256, in memory and in a folder of the host's data, since the
 // bytes of one hash never change.
 
-import { createHash } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
@@ -13,8 +12,9 @@ import {
   type MarketAvatarPackAsset,
 } from '@shared/avatar-packs'
 import type { MarketCall, MarketIcon, MarketResults } from '@shared/market-publish'
-import type { LogFn } from '../storage'
+import { hostKernel } from '../native-kernel'
 import { checkIcon, checkPreviewImage, iconDataUrl } from '../plugins/icon'
+import type { LogFn } from '../storage'
 
 const SHA256 = /^[0-9a-f]{64}$/
 /** The most data URLs held in memory; the folder keeps the rest. */
@@ -33,8 +33,6 @@ export interface MarketIconsDeps {
   call(call: Extract<MarketCall, { kind: 'icon' }>): Promise<MarketResults['icon']>
   now?: () => number
 }
-
-const sha256 = (data: Uint8Array): string => createHash('sha256').update(data).digest('hex')
 
 export class MarketIcons {
   private readonly kept = new Map<string, string>()
@@ -128,7 +126,11 @@ export class MarketIcons {
   ): Promise<string | null> {
     const file = path.join(this.deps.dir, hash)
     const stored = await readFile(file).catch(() => null)
-    if (stored && sha256(stored) === hash && validateAvatarAssetBytes(stored, asset.type).ok) {
+    if (
+      stored &&
+      (await hostKernel().sha256(stored)) === hash &&
+      validateAvatarAssetBytes(stored, asset.type).ok
+    ) {
       return this.keep(key, `data:${asset.type};base64,${stored.toString('base64')}`)
     }
     let answer: MarketResults['icon']
@@ -144,7 +146,7 @@ export class MarketIcons {
       return null
     }
     const data = Buffer.from(answer.data, 'base64')
-    const actual = sha256(data)
+    const actual = await hostKernel().sha256(data)
     const sent = answer.sha256?.toLowerCase() ?? null
     const checked = validateAvatarAssetBytes(data, asset.type)
     const problem =
@@ -171,7 +173,7 @@ export class MarketIcons {
     const check = mode === 'preview' ? checkPreviewImage : checkIcon
     const file = path.join(this.deps.dir, hash)
     const stored = await readFile(file).catch(() => null)
-    if (stored && sha256(stored) === hash && check(stored, icon.type).ok) {
+    if (stored && (await hostKernel().sha256(stored)) === hash && check(stored, icon.type).ok) {
       return this.keep(key, iconDataUrl(stored, icon.type))
     }
     let answer: MarketResults['icon']
@@ -187,7 +189,7 @@ export class MarketIcons {
       return null
     }
     const data = Buffer.from(answer.data, 'base64')
-    const actual = sha256(data)
+    const actual = await hostKernel().sha256(data)
     const sent = answer.sha256?.toLowerCase() ?? null
     const checked = check(data, icon.type)
     const problem =

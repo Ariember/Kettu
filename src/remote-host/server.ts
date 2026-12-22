@@ -10,7 +10,6 @@ import { addLogSecret, logLevel, writeLog } from '@shared/log/process-log'
 import { randomBytes } from 'node:crypto'
 import { open, realpath, stat, type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
-import { deflateRawSync } from 'node:zlib'
 import type { HostMethod, HostResult } from '@shared/agent-host'
 import type { AdminAnswer } from '@shared/host-control'
 import { loggedPortError, t } from '@shared/hosts-text'
@@ -159,10 +158,12 @@ import {
   type ArchiveTargetSource,
 } from './zip-stream'
 import { HostForwards } from './forwards'
+import { deflateRaw } from './native-codec'
 import type { DeviceNotifications } from './notifications'
 import { isReadMethod, logDeviceDelivery, logDeviceLiveUpdate } from '@shared/log/requests'
 import {
   IN_FLIGHT_BYTES,
+  OUTBOX_LIMITS,
   Outbox,
   type OutboxLimits,
   type OutboxTrace,
@@ -1406,6 +1407,9 @@ class DeviceSession {
   private readsRegions = false
   /** 设备当前连接是否支持 `response-stream` 大响应流式分块传输。 */
   private responseStream = false
+  /** Serializes `toDevice` messages while a large streamed response compresses off-thread. */
+  private deviceSendQueue: Promise<void> | null = null
+  private preparingMessages = 0
   /** What the device last heard of the regions, and when; and the send held back meanwhile. */
   private regionsSent: { shape: string; rtts: string; at: number } | null = null
   private regionsTimer: ReturnType<typeof setTimeout> | null = null
@@ -1794,8 +1798,9 @@ class DeviceSession {
   }
 
   /** Settles once the device has the move and everything before it, or cannot get them now. */
-  relayMoved(relay: HostRelay | null): Promise<void> {
-    if (!this.live) return Promise.resolve()
+  async relayMoved(relay: HostRelay | null): Promise<void> {
+    if (this.deviceSendQueue) await this.deviceSendQueue
+    if (!this.live) return
     this.send({ type: 'relay', relay } satisfies RelayMoved)
     return this.outbox.flush()
   }
@@ -1822,8 +1827,9 @@ class DeviceSession {
   }
 
   /** Settles once everything queued in the outbox so far has reached the device, or the session closed. */
-  flush(): Promise<void> {
-    return this.live ? this.outbox.flush() : Promise.resolve()
+  async flush(): Promise<void> {
+    if (this.deviceSendQueue) await this.deviceSendQueue
+    if (this.live) await this.outbox.flush()
   }
 
   hostRenamed(name: string): void {
@@ -2559,6 +2565,43 @@ class DeviceSession {
 
   /** A message from the agent host on its way to the device, a result's binary values as streams. */
   private toDevice(data: unknown): void {
+    if (!this.live) return
+    // Messages awaiting compression have not entered the outbox's own queue yet.
+    if (this.preparingMessages >= (this.server.options.outboxLimits?.kept ?? OUTBOX_LIMITS.kept)) {
+      this.server.options.log('warn', 'Device fell behind while preparing streamed responses')
+      this.end()
+      return
+    }
+    const pending = this.deviceSendQueue
+      ? this.deviceSendQueue.then(() => this.prepareToDevice(data))
+      : this.prepareToDevice(data)
+    if (!pending) return
+    this.preparingMessages++
+    const tail = pending
+      .catch(() => {
+        if (!this.live) return
+        this.server.options.log(
+          'warn',
+          `A message for device ${this.device.id} could not be prepared`,
+        )
+        const response = data as { type?: unknown; id?: unknown } | null
+        if (response?.type === 'response' && typeof response.id === 'number') {
+          this.send({
+            type: 'error',
+            id: response.id,
+            error: { code: 'internal', message: 'Failed to prepare streamed response' },
+          })
+        }
+      })
+      .finally(() => {
+        this.preparingMessages--
+        if (this.deviceSendQueue === tail) this.deviceSendQueue = null
+      })
+    this.deviceSendQueue = tail
+  }
+
+  private prepareToDevice(data: unknown): Promise<void> | void {
+    if (!this.live) return
     const response = data as { type?: unknown; id?: unknown; result?: unknown }
     const binary =
       typeof data === 'object' && data !== null && response.type === 'response'
@@ -2579,30 +2622,19 @@ class DeviceSession {
           const raw = Buffer.from(json, 'utf8')
           if (raw.length > STREAMED_RESPONSE_BYTES) {
             if (raw.length > MAX_MESSAGE) {
-              return this.send({
+              this.send({
                 type: 'error',
                 id: response.id,
                 error: { code: 'internal', message: t('remote.answerTooLong') },
               })
+              return
             }
-            const deflated = deflateRawSync(raw)
-            const useDeflate = deflated.length < raw.length
-            const payload = useDeflate ? deflated : raw
-            const { stream } = this.downloads.open(bytesSource(payload))
-            const header: ResponseStream = {
-              type: 'response.stream',
-              id: response.id,
-              stream,
-              size: payload.length,
-              ...(useDeflate ? { encoding: 'deflate' } : {}),
-            }
-            this.send(header)
-            this.downloads.start(stream)
-            return
+            return this.sendStreamedResponse(response.id, raw)
           }
         }
       }
-      return this.send(data)
+      this.send(data)
+      return
     }
     const streams = binary.map(({ holder, key }) => {
       const bytes = bytesOf(holder[key] as ArrayBuffer | ArrayBufferView)
@@ -2612,6 +2644,23 @@ class DeviceSession {
     })
     this.send(data)
     for (const stream of streams) this.downloads.start(stream)
+  }
+
+  private async sendStreamedResponse(id: number, raw: Buffer): Promise<void> {
+    const deflated = await deflateRaw(raw)
+    if (!this.live) return
+    const useDeflate = deflated.length < raw.length
+    const payload = useDeflate ? deflated : raw
+    const { stream } = this.downloads.open(bytesSource(payload))
+    const header: ResponseStream = {
+      type: 'response.stream',
+      id,
+      stream,
+      size: payload.length,
+      ...(useDeflate ? { encoding: 'deflate' } : {}),
+    }
+    this.send(header)
+    this.downloads.start(stream)
   }
 
   /**

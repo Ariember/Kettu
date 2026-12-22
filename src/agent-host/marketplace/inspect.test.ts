@@ -1,9 +1,8 @@
 import { randomBytes } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
-import { crc32, deflateRawSync, gzipSync } from 'node:zlib'
+import { gzipSync } from 'node:zlib'
 import JSZip from 'jszip'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { THEME_PACKAGE_MAX_BYTES } from '@shared/themes'
@@ -15,6 +14,7 @@ import {
   parseGithubInput,
   readSafeZipFiles,
 } from './inspect'
+import { mcpbSignatureBlock, rawZip, spyZipBufferReader } from '../zip-fixtures'
 
 const APP = '0.3.0'
 
@@ -85,52 +85,6 @@ function fakeGithubFetch(gz: Buffer): typeof fetch {
       status: 200,
       headers: { 'content-type': 'application/gzip' },
     })) as unknown as typeof fetch
-}
-
-const pako = createRequire(createRequire(import.meta.url).resolve('jszip'))('pako') as {
-  Inflate: { prototype: { push(...args: unknown[]): boolean } }
-}
-
-function rawZip(entries: { name: string; data: Buffer; size?: number; crc?: number }[]): Buffer {
-  const locals: Buffer[] = []
-  const centrals: Buffer[] = []
-  let offset = 0
-  for (const entry of entries) {
-    const name = Buffer.from(entry.name)
-    const packed = deflateRawSync(entry.data)
-    const crc = entry.crc ?? crc32(entry.data)
-    const size = entry.size ?? entry.data.byteLength
-    const local = Buffer.alloc(30)
-    local.writeUInt32LE(0x04034b50, 0)
-    local.writeUInt16LE(20, 4)
-    local.writeUInt16LE(8, 8)
-    local.writeUInt32LE(crc >>> 0, 14)
-    local.writeUInt32LE(packed.byteLength, 18)
-    local.writeUInt32LE(size, 22)
-    local.writeUInt16LE(name.byteLength, 26)
-    const central = Buffer.alloc(46)
-    central.writeUInt32LE(0x02014b50, 0)
-    central.writeUInt16LE((3 << 8) | 20, 4)
-    central.writeUInt16LE(20, 6)
-    central.writeUInt16LE(8, 10)
-    central.writeUInt32LE(crc >>> 0, 16)
-    central.writeUInt32LE(packed.byteLength, 20)
-    central.writeUInt32LE(size, 24)
-    central.writeUInt16LE(name.byteLength, 28)
-    central.writeUInt32LE((0o100644 << 16) >>> 0, 38)
-    central.writeUInt32LE(offset, 42)
-    locals.push(local, name, packed)
-    centrals.push(central, name)
-    offset += local.byteLength + name.byteLength + packed.byteLength
-  }
-  const directory = Buffer.concat(centrals)
-  const end = Buffer.alloc(22)
-  end.writeUInt32LE(0x06054b50, 0)
-  end.writeUInt16LE(entries.length, 8)
-  end.writeUInt16LE(entries.length, 10)
-  end.writeUInt32LE(directory.byteLength, 12)
-  end.writeUInt32LE(offset, 16)
-  return Buffer.concat([...locals, directory, end])
 }
 
 let root: string
@@ -362,7 +316,7 @@ describe('inspectLocalPath & readSafeZipFiles', () => {
 
   it('rejects oversized declared entries without inflating and aborts mid-stream on forged sizes', async () => {
     // Declared uncompressed size over maxBytes fails before any decompression runs.
-    const declaredSpy = vi.spyOn(pako.Inflate.prototype, 'push')
+    const declaredSpy = spyZipBufferReader()
     const declaredBomb = rawZip([
       { name: 'theme.json', data: Buffer.from(VALID_THEME_JSON) },
       { name: 'big.bin', data: Buffer.alloc(2 * 1024 * 1024) },
@@ -370,8 +324,9 @@ describe('inspectLocalPath & readSafeZipFiles', () => {
     await expect(
       readSafeZipFiles(declaredBomb, { maxBytes: 1024 * 1024, maxFiles: 10 }),
     ).rejects.toThrow(/Unpacked archive exceeds/)
-    expect(declaredSpy).not.toHaveBeenCalled()
-    declaredSpy.mockRestore()
+    expect(declaredSpy.openEntryCalls).toBe(0)
+    expect(declaredSpy.readChunkCalls).toBe(0)
+    vi.restoreAllMocks()
 
     // Forged small uncompressedSize is caught while streaming before the full entry is inflated.
     // Interleave 16 KiB random slices with 112 KiB zero runs so compressed bytes stay under 1 MB
@@ -383,36 +338,36 @@ describe('inspectLocalPath & readSafeZipFiles', () => {
         ),
       )
 
-    const streamSpy = vi.spyOn(pako.Inflate.prototype, 'push')
+    const streamSpy = spyZipBufferReader()
     const forgedBomb = rawZip([
       { name: 'theme.json', data: Buffer.from(VALID_THEME_JSON) },
       { name: 'bomb.bin', data: compressibleBomb(32), size: 100 },
     ])
     expect(forgedBomb.byteLength).toBeLessThan(1024 * 1024)
-    const chunks = Math.ceil(forgedBomb.byteLength / (16 * 1024))
-    expect(chunks).toBeGreaterThan(20)
     await expect(
       readSafeZipFiles(forgedBomb, { maxBytes: 1024 * 1024, maxFiles: 10 }),
     ).rejects.toThrow(/Unpacked archive exceeds/)
-    expect(streamSpy.mock.calls.length).toBeGreaterThan(0)
-    expect(streamSpy.mock.calls.length).toBeLessThan(chunks / 2)
-    streamSpy.mockRestore()
+    expect(streamSpy.openEntryCalls).toBe(2)
+    expect(streamSpy.lastEntryReadChunkCalls).toBeGreaterThan(0)
+    expect(streamSpy.lastEntryReadChunkCalls).toBeLessThanOrEqual(4)
+    expect(streamSpy.closeCalls).toBe(1)
+    vi.restoreAllMocks()
 
     // Running total is enforced across multiple entries as soon as the second entry overflows it.
-    const runningSpy = vi.spyOn(pako.Inflate.prototype, 'push')
+    const runningSpy = spyZipBufferReader()
     const multiEntryBomb = rawZip([
       { name: 'first.bin', data: Buffer.alloc(600 * 1024) },
       { name: 'second.bin', data: compressibleBomb(24), size: 100 },
     ])
     expect(multiEntryBomb.byteLength).toBeLessThan(1024 * 1024)
-    const totalChunks = Math.ceil(multiEntryBomb.byteLength / (16 * 1024))
-    expect(totalChunks).toBeGreaterThan(15)
     await expect(
       readSafeZipFiles(multiEntryBomb, { maxBytes: 1024 * 1024, maxFiles: 10 }),
     ).rejects.toThrow(/Unpacked archive exceeds/)
-    expect(runningSpy.mock.calls.length).toBeGreaterThan(0)
-    expect(runningSpy.mock.calls.length).toBeLessThan(totalChunks / 2)
-    runningSpy.mockRestore()
+    expect(runningSpy.openEntryCalls).toBe(2)
+    expect(runningSpy.lastEntryReadChunkCalls).toBeGreaterThan(0)
+    expect(runningSpy.lastEntryReadChunkCalls).toBeLessThanOrEqual(4)
+    expect(runningSpy.closeCalls).toBe(1)
+    vi.restoreAllMocks()
 
     // Corrupted CRC32 is rejected, while legitimate 0-byte files still unpack cleanly.
     const badCrc = rawZip([{ name: 'theme.json', data: Buffer.from(VALID_THEME_JSON), crc: 1234 }])
@@ -424,6 +379,40 @@ describe('inspectLocalPath & readSafeZipFiles', () => {
     const emptyBuf = await emptyEntryZip.generateAsync({ type: 'nodebuffer' })
     const unpacked = await readSafeZipFiles(emptyBuf)
     expect(unpacked.find((file) => file.path === 'assets/.gitkeep')?.data.byteLength).toBe(0)
+  })
+
+  it('rejects duplicate zip entries and inspects signed local .mcpb bundles', async () => {
+    const dupZip = rawZip([
+      { name: 'theme.json', data: Buffer.from(VALID_THEME_JSON) },
+      { name: 'theme.json', data: Buffer.from('{}') },
+    ])
+    await expect(readSafeZipFiles(dupZip)).rejects.toThrow(/duplicate path/i)
+
+    const bundleZip = rawZip([
+      {
+        name: 'manifest.json',
+        data: Buffer.from(
+          JSON.stringify({
+            name: 'signed-server',
+            display_name: 'Signed Server',
+            version: '1.2.3',
+            description: 'Signed MCP bundle.',
+          }),
+        ),
+      },
+    ])
+    const signedPath = path.join(root, 'signed.mcpb')
+    await writeFile(signedPath, Buffer.concat([bundleZip, mcpbSignatureBlock(randomBytes(96))]))
+    const inspected = await inspectLocalPath(signedPath, APP)
+    expect(inspected.isFile).toBe(true)
+    expect(inspected.items).toHaveLength(1)
+    expect(inspected.items[0]).toMatchObject({
+      kind: 'mcp-server',
+      name: 'Signed Server',
+      slug: 'signed-server',
+      version: '1.2.3',
+      valid: true,
+    })
   })
 
   it('rejects oversized local .zip files before reading them into memory', async () => {

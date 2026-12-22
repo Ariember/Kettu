@@ -5,13 +5,13 @@
 // uploads are sent, so the ids the host reads rise in the order they arrive and its count of what
 // it read stays true; one whose upload a dropped connection cut short goes again, upload and all.
 
-import { inflateRawSync } from 'node:zlib'
 import type { LogFn } from '../agent-host/storage'
 import { BYTES_PER_FRAME, MAX_MESSAGE } from '@shared/remote/channel'
 import { bytesOf, findPlaces, isBinary, type Place } from '@shared/remote/places'
 import { MAX_UPLOAD_BYTES } from '@shared/remote/streams'
 import { portError } from '@shared/hosts-text'
 import type { PortError } from '@shared/port-rpc'
+import { inflateRaw, RemoteCodecError } from './native-codec'
 
 /** Bytes the transport may hold before an upload waits for them to leave. */
 const HIGH_WATER = 256 * 1024
@@ -89,6 +89,10 @@ export class LinkRequests {
   private wire: RequestWire | null = null
   private nextWire = 1
   private lastWaiting = false
+  /** Incremented by `lose()` so in-flight async response inflations drop stale results. */
+  private generation = 0
+  /** Preserves wire delivery order to main while compressed responses inflate asynchronously. */
+  private decodeQueue: Promise<void> | null = null
   /** The link's own requests, under negative ids main never uses, by id. */
   private readonly own = new Map<number, (answer: Record<string, unknown>) => void>()
   private nextOwn = -1
@@ -96,7 +100,9 @@ export class LinkRequests {
   constructor(private readonly options: LinkRequestsOptions) {}
 
   private syncWaiting(): void {
-    const waiting = this.wire !== null && (this.outgoing.size > 0 || this.downloads.size > 0)
+    const waiting =
+      this.wire !== null &&
+      (this.outgoing.size > 0 || this.downloads.size > 0 || this.decodeQueue !== null)
     if (waiting === this.lastWaiting) return
     this.lastWaiting = waiting
     this.options.waitingChanged?.(waiting)
@@ -105,9 +111,39 @@ export class LinkRequests {
   private toMain(message: unknown): void {
     const id = (message as { id?: unknown } | null)?.id
     const own = typeof id === 'number' ? this.own.get(id) : undefined
-    if (!own) return this.options.toMain(message)
+    if (!own) {
+      this.options.toMain(message)
+      return
+    }
     this.own.delete(id as number)
     own(message as Record<string, unknown>)
+  }
+
+  /**
+   * Keep the synchronous path for ordinary replies. While decoding a compressed stream,
+   * keep subsequent deliveries in wire order and inflate only one response at a time.
+   */
+  private deliver(action: () => void | Promise<void>): void {
+    const generation = this.generation
+    const pending = this.decodeQueue
+      ? this.decodeQueue.then(() => {
+          if (this.generation === generation) return action()
+        })
+      : action()
+    if (!pending) return
+    const tail = pending
+      .catch(() => {
+        if (this.generation === generation) {
+          this.options.log('warn', 'Could not deliver a queued host message')
+        }
+      })
+      .then(() => {
+        if (this.decodeQueue !== tail) return
+        this.decodeQueue = null
+        this.syncWaiting()
+      })
+    this.decodeQueue = tail
+    this.syncWaiting()
   }
 
   /** A request of the link's own, as main's go: its `response` or `error` message. */
@@ -154,6 +190,8 @@ export class LinkRequests {
 
   /** The host's session is gone: nothing more is answered here. */
   lose(): void {
+    this.generation++
+    this.decodeQueue = null
     this.wire = null
     for (const [id, own] of [...this.own]) {
       this.own.delete(id)
@@ -179,7 +217,7 @@ export class LinkRequests {
       case 'stream.cancel':
         return this.cancelled(value.stream, value.error)
     }
-    this.toMain(value)
+    this.deliver(() => this.toMain(value))
   }
 
   /** A part of one of the host's streams. */
@@ -271,7 +309,8 @@ export class LinkRequests {
     const places = value.type === 'response' ? findPlaces(message, 'result', isStreamRef) : []
     if (places.length === 0) {
       this.syncWaiting()
-      return this.toMain(message)
+      this.deliver(() => this.toMain(message))
+      return
     }
     // Registered now, before the bytes that follow the answer on the channel.
     const awaited: Awaited = { message, streams: [], left: places.length }
@@ -305,11 +344,14 @@ export class LinkRequests {
         this.wire?.send({ type: 'stream.cancel', stream })
       }
       this.syncWaiting()
-      return this.toMain({
-        type: 'error',
-        id: outgoing.id,
-        error: internal('The host sent an invalid streamed response header'),
-      })
+      this.deliver(() =>
+        this.toMain({
+          type: 'error',
+          id: outgoing.id,
+          error: internal('The host sent an invalid streamed response header'),
+        }),
+      )
+      return
     }
     const message: Record<string, unknown> = { type: 'response', id: outgoing.id }
     const awaited: Awaited = { message, streams: [stream], left: 1 }
@@ -332,24 +374,59 @@ export class LinkRequests {
       return this.fail(awaited, portError('internal', 'remote.streamShort'))
     }
     this.downloads.delete(stream as number)
-    this.syncWaiting()
     if (download.kind === 'response') {
-      try {
-        const joinedBytes = new Uint8Array(joined(download.chunks, download.size))
-        const plain =
-          download.encoding === 'deflate'
-            ? inflateRawSync(joinedBytes, { maxOutputLength: MAX_MESSAGE })
-            : joinedBytes
-        const json = new TextDecoder('utf-8', { fatal: true }).decode(plain)
-        awaited.message.result = JSON.parse(json)
-        this.toMain(awaited.message)
-      } catch {
-        this.fail(awaited, internal('The streamed response could not be decoded'))
+      const joinedBytes = new Uint8Array(joined(download.chunks, download.size))
+      if (download.encoding === 'deflate') {
+        this.deliver(() => this.inflateStreamedResponse(awaited, joinedBytes))
+        return
       }
+      this.syncWaiting()
+      this.deliver(() => this.deliverDecodedResponse(awaited, joinedBytes))
       return
     }
+    this.syncWaiting()
     download.place.holder[download.place.key] = joined(download.chunks, download.size)
-    if (--awaited.left === 0) this.toMain(awaited.message)
+    if (--awaited.left === 0) this.deliver(() => this.toMain(awaited.message))
+  }
+
+  private decodeError(awaited: Awaited, reason: string): void {
+    this.options.log('warn', reason)
+    this.toMain({
+      type: 'error',
+      id: awaited.message.id,
+      error: internal('The streamed response could not be decoded'),
+    })
+  }
+
+  private deliverDecodedResponse(awaited: Awaited, plain: Uint8Array): void {
+    try {
+      const json = new TextDecoder('utf-8', { fatal: true }).decode(plain)
+      awaited.message.result = JSON.parse(json)
+    } catch {
+      return this.decodeError(awaited, 'Streamed response contained invalid UTF-8 or JSON')
+    }
+    this.toMain(awaited.message)
+  }
+
+  private async inflateStreamedResponse(awaited: Awaited, compressed: Uint8Array): Promise<void> {
+    const generation = this.generation
+    let bytes: Uint8Array | null
+    try {
+      bytes = await inflateRaw(compressed, MAX_MESSAGE)
+    } catch (error) {
+      if (generation !== this.generation) return
+      return this.decodeError(
+        awaited,
+        error instanceof RemoteCodecError
+          ? 'Failed to inflate streamed response'
+          : 'Native inflate error while decoding streamed response',
+      )
+    }
+    if (generation !== this.generation) return
+    if (bytes === null) {
+      return this.decodeError(awaited, 'Streamed response exceeded maximum decoded size')
+    }
+    this.deliverDecodedResponse(awaited, bytes)
   }
 
   private cancelled(stream: unknown, error: unknown): void {
@@ -375,7 +452,7 @@ export class LinkRequests {
       this.wire?.send({ type: 'stream.cancel', stream })
     }
     this.syncWaiting()
-    this.toMain({ type: 'error', id: awaited.message.id, error })
+    this.deliver(() => this.toMain({ type: 'error', id: awaited.message.id, error }))
   }
 }
 

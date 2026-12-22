@@ -2,15 +2,18 @@
 // Handles both UTF-16LE (default wsl.exe output) and UTF-8, localized headers/states,
 // distribution names with spaces, and filters internal container runtime distros.
 
-import { execFile } from 'node:child_process'
 import {
-  parseWslDistroName,
   sameWslDistro,
   type KnownHost,
   type WslDistro,
-  type WslDistroState,
   type WslDistros,
 } from '@shared/remote/hosts'
+import {
+  execNativeWslProbe,
+  parseNativeWslQuietList,
+  parseNativeWslVerboseOutput,
+  WSL_PROBE_MAX_BUFFER,
+} from '../remote-host/native-wsl'
 import { decodeWslOutput, resolveWslExecutable } from '../remote-host/wsl-program'
 
 /** How long a single `wsl.exe` discovery query may run before timing out. */
@@ -28,56 +31,9 @@ export function isInternalWslDistro(name: string): boolean {
   return INTERNAL_DISTROS.has(name.trim().toLowerCase())
 }
 
-function classifyWslState(
-  raw: string,
-  runningNames?: ReadonlySet<string>,
-  name?: string,
-): WslDistroState {
-  if (runningNames && name) {
-    if (runningNames.has(name.toLowerCase())) return 'running'
-  }
-  const normalized = raw.trim().toLowerCase()
-  if (
-    normalized === 'running' ||
-    normalized === '正在运行' ||
-    normalized === '実行中' ||
-    normalized === '실행 중' ||
-    normalized === 'wird ausgeführt' ||
-    normalized === 'en cours'
-  ) {
-    return 'running'
-  }
-  if (
-    normalized === 'stopped' ||
-    normalized === '已停止' ||
-    normalized === '停止' ||
-    normalized === '중지됨' ||
-    normalized === 'beendet' ||
-    normalized === 'arrêté'
-  ) {
-    return 'stopped'
-  }
-  if (
-    normalized === 'installing' ||
-    normalized === '正在安装' ||
-    normalized === 'インストール中' ||
-    normalized === '설치 중'
-  ) {
-    return 'installing'
-  }
-  return runningNames ? 'stopped' : 'other'
-}
-
 /** Parses `wsl.exe --list --quiet` output into trimmed non-empty distro names. */
 export function parseWslQuietList(text: string): string[] {
-  const names: string[] = []
-  for (const rawLine of text.split('\n')) {
-    const trimmed = rawLine.trim()
-    if (!trimmed) continue
-    const parsed = parseWslDistroName(trimmed)
-    if (parsed) names.push(parsed)
-  }
-  return names
+  return parseNativeWslQuietList(text)
 }
 
 /**
@@ -89,37 +45,7 @@ export function parseWslVerboseOutput(
   text: string,
   runningNames?: ReadonlySet<string>,
 ): WslDistro[] {
-  const lines = text
-    .split('\n')
-    .map((line) => line.replace(/\s+$/, ''))
-    .filter((line) => line.trim().length > 0)
-  if (lines.length === 0) return []
-
-  const distros: WslDistro[] = []
-  const seen = new Set<string>()
-  // Skip header lines: only lines ending with `<state> <version 1|2>` are distribution rows.
-  for (const line of lines) {
-    const match =
-      /^\s*(\*?)\s+(.+?)\s{2,}(.+?)\s+([12])\s*$/.exec(line) ??
-      /^\s*(\*?)\s*(\S+)\s+(\S+)\s+([12])\s*$/.exec(line)
-    if (!match) continue
-    const isDefault = match[1] === '*'
-    const rawName = match[2]!.trim()
-    const rawState = match[3]!.trim()
-    const version = Number(match[4]) as 1 | 2
-    const name = parseWslDistroName(rawName)
-    if (!name || isInternalWslDistro(name)) continue
-    const key = name.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    distros.push({
-      name,
-      state: classifyWslState(rawState, runningNames, name),
-      version,
-      isDefault,
-    })
-  }
-  return distros
+  return parseNativeWslVerboseOutput(text, runningNames)
 }
 
 export interface WslExecResult {
@@ -127,42 +53,22 @@ export interface WslExecResult {
   stdout: Buffer
   stderr: Buffer
   missing?: boolean
+  timedOut?: boolean
+  cancelled?: boolean
+  maxBufferExceeded?: boolean
+  spawnErrorMessage?: string
 }
 
 export type WslExecFn = (args: string[], timeoutMs: number) => Promise<WslExecResult>
 
-function defaultExec(program: string): WslExecFn {
+function defaultExec(program: string, signal?: AbortSignal): WslExecFn {
   return (args, timeoutMs) =>
-    new Promise((resolve) => {
-      execFile(
-        program,
-        args,
-        {
-          encoding: 'buffer',
-          timeout: timeoutMs,
-          maxBuffer: 1024 * 1024,
-          windowsHide: true,
-          env: { ...process.env, WSL_UTF8: '1' },
-        },
-        (error, stdout, stderr) => {
-          const out = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout ?? '')
-          const err = Buffer.isBuffer(stderr) ? stderr : Buffer.from(stderr ?? '')
-          if (!error) {
-            resolve({ code: 0, stdout: out, stderr: err })
-            return
-          }
-          const errno = error as NodeJS.ErrnoException & { code?: number | string }
-          if (errno.code === 'ENOENT') {
-            resolve({ code: null, stdout: out, stderr: err, missing: true })
-            return
-          }
-          resolve({
-            code: typeof errno.code === 'number' ? errno.code : 1,
-            stdout: out,
-            stderr: err,
-          })
-        },
-      )
+    execNativeWslProbe({
+      program,
+      args,
+      timeoutMs,
+      maxBuffer: WSL_PROBE_MAX_BUFFER,
+      signal,
     })
 }
 
@@ -187,6 +93,7 @@ export interface ListWslDistrosOptions {
   known?: readonly KnownHost[]
   exec?: WslExecFn
   program?: string
+  signal?: AbortSignal
 }
 
 /**
@@ -198,16 +105,38 @@ export async function listWslDistros(options: ListWslDistrosOptions = {}): Promi
   if (platform !== 'win32') {
     return { state: 'failed', reason: 'unsupported_platform' }
   }
+  if (options.signal?.aborted) {
+    return { state: 'failed', reason: 'failed', detail: 'WSL discovery cancelled' }
+  }
 
-  const exec = options.exec ?? defaultExec(options.program ?? resolveWslExecutable())
+  const exec =
+    options.exec ?? defaultExec(options.program ?? resolveWslExecutable(), options.signal)
   const verbose = await exec(['--list', '--verbose'], WSL_LIST_TIMEOUT_MS)
   if (verbose.missing) {
     return { state: 'failed', reason: 'wsl_missing' }
+  }
+  if (verbose.cancelled || options.signal?.aborted) {
+    return { state: 'failed', reason: 'failed', detail: 'WSL discovery cancelled' }
   }
 
   const stdoutText = decodeWslOutput(verbose.stdout)
   const stderrText = decodeWslOutput(verbose.stderr)
   const combined = `${stdoutText}\n${stderrText}`.trim()
+
+  if (verbose.timedOut) {
+    return {
+      state: 'failed',
+      reason: 'failed',
+      detail: (combined || 'Timed out waiting for wsl.exe').slice(0, 512),
+    }
+  }
+  if (verbose.maxBufferExceeded) {
+    return {
+      state: 'failed',
+      reason: 'failed',
+      detail: (combined || 'wsl.exe output exceeded limit').slice(0, 512),
+    }
+  }
 
   if (verbose.code !== 0) {
     if (NO_DISTRO_PATTERNS.some((re) => re.test(combined))) {
@@ -216,10 +145,11 @@ export async function listWslDistros(options: ListWslDistrosOptions = {}): Promi
     if (WSL_NOT_INSTALLED_PATTERNS.some((re) => re.test(combined))) {
       return { state: 'failed', reason: 'wsl_missing', detail: combined.slice(0, 512) }
     }
+    const detail = (combined || verbose.spawnErrorMessage || '').slice(0, 512)
     return {
       state: 'failed',
       reason: 'failed',
-      ...(combined ? { detail: combined.slice(0, 512) } : {}),
+      ...(detail ? { detail } : {}),
     }
   }
 
@@ -230,7 +160,10 @@ export async function listWslDistros(options: ListWslDistrosOptions = {}): Promi
   let distros = parseWslVerboseOutput(stdoutText)
   if (distros.some((d) => d.state === 'other')) {
     const running = await exec(['--list', '--running', '--quiet'], WSL_LIST_TIMEOUT_MS)
-    if (running.code === 0) {
+    if (running.cancelled || options.signal?.aborted) {
+      return { state: 'failed', reason: 'failed', detail: 'WSL discovery cancelled' }
+    }
+    if (!running.timedOut && !running.maxBufferExceeded && running.code === 0) {
       const runningNames = new Set(
         parseWslQuietList(decodeWslOutput(running.stdout)).map((n) => n.toLowerCase()),
       )

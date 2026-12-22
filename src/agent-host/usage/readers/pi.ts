@@ -8,33 +8,13 @@ import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { piSessionsDir, piSessionsLocation } from '../../pi/session-files'
-import {
-  parsePiSessionHeader,
-  parsePiTimes,
-  parsePiUsage,
-  piModelName,
-  sessionIdFromPiFile,
-} from '../../pi/usage'
-import { eachLine, openLog, resumeOffset, tailHash, unchanged } from '../lines'
-import {
-  normalizeModel,
-  type FileCursor,
-  type LogReader,
-  type ScanContext,
-  type UsageRow,
-} from '../model'
+import { unchanged } from '../lines'
+import type { FileCursor, LogReader, ScanContext, UsageRow } from '../model'
+import { scanPiLogNative } from '../native-records'
 
 const AGENT_ID = 'pi'
-const STATE_VERSION = 1
 /** Maximum folder depth under the sessions root (sessions/<cwd-folder>/*.jsonl plus one extra). */
 const MAX_DEPTH = 3
-
-interface PiCursorState {
-  v: typeof STATE_VERSION
-  sessionId: string | null
-  project: string | null
-  model: string | null
-}
 
 interface Pending {
   file: string
@@ -42,37 +22,9 @@ interface Pending {
   bytes: number
 }
 
-type Rec = Record<string, unknown>
-
 function isMissing(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException).code
   return code === 'ENOENT' || code === 'ENOTDIR'
-}
-
-function asObject(value: unknown): Rec | null {
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Rec) : null
-}
-
-function nonEmpty(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const trimmed = value.trim()
-  return trimmed !== '' ? trimmed : null
-}
-
-function restoreState(raw: string | null): PiCursorState | null {
-  if (!raw) return null
-  try {
-    const parsed = asObject(JSON.parse(raw))
-    if (!parsed || parsed.v !== STATE_VERSION) return null
-    return {
-      v: STATE_VERSION,
-      sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : null,
-      project: typeof parsed.project === 'string' ? parsed.project : null,
-      model: typeof parsed.model === 'string' ? parsed.model : null,
-    }
-  } catch {
-    return null
-  }
 }
 
 /** Collects every `.jsonl` session log under `root`, or null when `root` does not exist. */
@@ -158,148 +110,32 @@ async function changedLogs(
   return pending.filter((item): item is Pending => item !== null)
 }
 
-/** Fast substring filter so huge toolResult and system lines are skipped without JSON.parse. */
-function mayCarryUsageOrMeta(line: string): boolean {
-  return line.includes('"usage"') || line.includes('"model_change"') || line.includes('"session"')
-}
-
-function readRecord(
-  record: Rec,
-  state: PiCursorState,
-  file: string,
-  lineEnd: number,
-  fallbackAt: number,
-  agentId: AgentId,
-): UsageRow | null {
-  const header = parsePiSessionHeader(record)
-  if (header) {
-    if (header.id) state.sessionId = header.id
-    state.project = header.cwd
-    return null
-  }
-
-  if (record.type === 'model_change') {
-    const nextModel = piModelName(record.modelId) ?? piModelName(record.model)
-    if (nextModel) state.model = nextModel
-    return null
-  }
-
-  if (record.type === 'message') {
-    const message = asObject(record.message)
-    if (!message || message.role !== 'assistant') return null
-    const parsed = parsePiUsage(message.usage)
-    if (!parsed || !parsed.hasTokens) return null
-
-    const rawModel = piModelName(message.model) ?? state.model
-    const times = parsePiTimes(record.timestamp, message.timestamp, message.durationMs)
-    const at = times.at ?? fallbackAt
-    const entryId = nonEmpty(record.id)
-    // Keying by entry id + timestamp deduplicates entries copied into forked Pi session files.
-    const key = entryId ? `pi:${entryId}:${at}` : `pi:line:${state.sessionId ?? file}:${lineEnd}`
-
-    return {
-      key,
-      source: 'log',
-      agentId,
-      sessionId: state.sessionId,
-      project: state.project,
-      model: rawModel ? normalizeModel(rawModel) : '',
-      at,
-      input: parsed.input ?? 0,
-      // Pi's output already includes reasoning tokens, so reasoning stays null to avoid double counting.
-      output: parsed.output ?? 0,
-      reasoning: null,
-      cacheRead: parsed.cacheRead ?? 0,
-      cacheWrite: parsed.cacheWrite ?? 0,
-      cacheWrite1h: 0,
-      turn: 0,
-      cost: parsed.cost,
-    }
-  }
-
-  if (record.type === 'usage') {
-    const parsed = parsePiUsage(record.usage ?? record)
-    if (!parsed || !parsed.hasTokens) return null
-    const rawModel = piModelName(record.model) ?? piModelName(record.modelId) ?? state.model
-    const times = parsePiTimes(record.timestamp, null, record.durationMs)
-    const at = times.at ?? fallbackAt
-    const entryId = nonEmpty(record.id)
-    const key = entryId
-      ? `pi:u:${entryId}:${at}`
-      : `pi:u:line:${state.sessionId ?? file}:${lineEnd}`
-
-    return {
-      key,
-      source: 'log',
-      agentId,
-      sessionId: state.sessionId,
-      project: state.project,
-      model: rawModel ? normalizeModel(rawModel) : '',
-      at,
-      input: parsed.input ?? 0,
-      output: parsed.output ?? 0,
-      reasoning: null,
-      cacheRead: parsed.cacheRead ?? 0,
-      cacheWrite: parsed.cacheWrite ?? 0,
-      cacheWrite1h: 0,
-      turn: 0,
-      cost: parsed.cost,
-    }
-  }
-
-  return null
-}
-
 async function readLog(
   file: string,
   cursor: FileCursor | null,
   signal: AbortSignal,
   agentId: AgentId,
 ): Promise<{ rows: UsageRow[]; cursor: FileCursor }> {
-  const log = await openLog(file)
-  let start = await resumeOffset(log.source, cursor)
-  let state = start > 0 ? restoreState(cursor?.state ?? null) : null
-  if (!state) {
-    start = 0
-    state = {
-      v: STATE_VERSION,
-      sessionId: sessionIdFromPiFile(file),
-      project: null,
-      model: null,
-    }
-  }
-
-  const fallbackAt = Number(log.mtimeNs / 1_000_000n)
-  const rows: UsageRow[] = []
-
-  const offset = await eachLine(
-    log.source,
-    start,
-    (text, lineEnd) => {
-      if (!mayCarryUsageOrMeta(text)) return
-      let record: Rec | null
-      try {
-        record = asObject(JSON.parse(text))
-      } catch {
-        return
-      }
-      if (!record) return
-      const row = readRecord(record, state, file, lineEnd, fallbackAt, agentId)
-      if (row) rows.push(row)
+  const result = await scanPiLogNative(
+    {
+      path: file,
+      agentId,
+      ...(cursor && cursor.offset > 0 && cursor.tail !== null && cursor.state !== null
+        ? { cursorOffset: cursor.offset, cursorTail: cursor.tail, cursorState: cursor.state }
+        : {}),
     },
-    { signal },
+    signal,
   )
-
   return {
-    rows,
+    rows: result.rows,
     cursor: {
       id: file,
       agentId,
-      size: log.size,
-      mtimeNs: log.mtimeNs,
-      offset,
-      tail: await tailHash(log.source, offset),
-      state: JSON.stringify(state),
+      size: result.size,
+      mtimeNs: result.mtimeNs,
+      offset: result.offset,
+      tail: result.tail,
+      state: result.stateJson,
     },
   }
 }

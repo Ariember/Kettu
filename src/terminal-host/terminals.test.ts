@@ -4,7 +4,6 @@ import { TERMINAL_FLOW, type TerminalInfo } from '@shared/terminal-host'
 import { ProjectRegistry } from './projects'
 import type { TtyModes } from './password'
 import { type PtyProcess, TerminalManager, WINDOWS_DISPOSE_TIMEOUT_MS } from './terminals'
-import type { WindowsProcess } from './windows-busy'
 
 class FakePty implements PtyProcess {
   readonly pid: number
@@ -1354,8 +1353,11 @@ describe('a terminal waiting for a password', () => {
 })
 
 describe('Windows busy terminal detection', () => {
-  function windowsHost(windowsProcesses: () => Promise<readonly WindowsProcess[] | null>) {
+  function windowsHost(
+    busyWindowsShells: (shellPids: readonly number[]) => Promise<ReadonlySet<number> | null>,
+  ) {
     const ptys: FakePty[] = []
+    const warn = vi.fn()
     let nextPid = 1000
     const projects = new ProjectRegistry('win32', async (path) => path)
     projects.set(['C:\\work\\app'])
@@ -1378,13 +1380,14 @@ describe('Windows busy terminal detection', () => {
         info: () => undefined,
         removed: () => undefined,
       },
-      windowsProcesses,
+      busyWindowsShells,
+      warn,
     })
-    return { manager, ptys }
+    return { manager, ptys, warn }
   }
 
-  it('treats idle shells (even with conhost/OpenConsole helpers) as not busy and detects child commands', async () => {
-    const snapshot = vi.fn<() => Promise<readonly WindowsProcess[] | null>>()
+  it('treats idle shells as not busy and detects busy shell PIDs reported by the native probe', async () => {
+    const snapshot = vi.fn<(shellPids: readonly number[]) => Promise<ReadonlySet<number> | null>>()
     const { manager, ptys } = windowsHost(snapshot)
     // No live terminals yet: should not even enumerate Windows processes.
     expect(await manager.busy()).toEqual([])
@@ -1405,24 +1408,18 @@ describe('Windows busy terminal detection', () => {
     const idlePid = ptys[0]!.pid
     const activePid = ptys[1]!.pid
 
-    snapshot.mockResolvedValue([
-      { pid: idlePid, parentPid: 500, name: 'pwsh.exe' },
-      { pid: 2001, parentPid: idlePid, name: 'conhost.exe' },
-      { pid: 2002, parentPid: idlePid, name: 'OpenConsole.exe' },
-      { pid: activePid, parentPid: 500, name: 'pwsh.exe' },
-      { pid: 3001, parentPid: activePid, name: 'conhost.exe' },
-      { pid: 3002, parentPid: activePid, name: 'node.exe' },
-    ])
+    snapshot.mockResolvedValue(new Set([activePid]))
 
     const busy = await manager.busy()
     expect(snapshot).toHaveBeenCalledTimes(1)
+    expect(snapshot).toHaveBeenCalledWith([idlePid, activePid])
     expect(busy.map((item) => item.id)).toEqual([active.id])
     expect(busy.map((item) => item.id)).not.toContain(idle.id)
   })
 
   it('does not falsely report idle shells as busy when process enumeration fails or rejects', async () => {
-    const snapshot = vi.fn<() => Promise<readonly WindowsProcess[] | null>>()
-    const { manager } = windowsHost(snapshot)
+    const snapshot = vi.fn<(shellPids: readonly number[]) => Promise<ReadonlySet<number> | null>>()
+    const { manager, warn } = windowsHost(snapshot)
     await manager.create('window', {
       projectPath: 'C:\\work\\app',
       sessionId: 's1',
@@ -1433,12 +1430,17 @@ describe('Windows busy terminal detection', () => {
     snapshot.mockResolvedValueOnce(null)
     expect(await manager.busy()).toEqual([])
 
-    snapshot.mockRejectedValueOnce(new Error('WMI unavailable'))
+    snapshot.mockRejectedValueOnce(new Error('ToolHelp snapshot failed'))
     expect(await manager.busy()).toEqual([])
+    expect(warn).toHaveBeenCalledTimes(1)
+    snapshot.mockResolvedValueOnce(new Set()).mockResolvedValueOnce(null)
+    expect(await manager.busy()).toEqual([])
+    expect(await manager.busy()).toEqual([])
+    expect(warn).toHaveBeenCalledTimes(2)
   })
 
   it('skips terminals killed while the process snapshot is in flight', async () => {
-    let resolveSnapshot!: (value: readonly WindowsProcess[] | null) => void
+    let resolveSnapshot!: (value: ReadonlySet<number> | null) => void
     const { manager, ptys } = windowsHost(
       () => new Promise((resolve) => (resolveSnapshot = resolve)),
     )
@@ -1452,14 +1454,11 @@ describe('Windows busy terminal detection', () => {
 
     const checking = manager.busy()
     manager.kill(created.id)
-    resolveSnapshot([
-      { pid: shellPid, parentPid: 500, name: 'pwsh.exe' },
-      { pid: 9001, parentPid: shellPid, name: 'node.exe' },
-    ])
+    resolveSnapshot(new Set([shellPid]))
     expect(await checking).toEqual([])
   })
 
-  it('在 Linux 上通过 unixProcesses 检出已回到提示符但仍有后台子进程的内置终端，并排除调用方自身', async () => {
+  it('reports background jobs at the Linux shell prompt and excludes the caller', async () => {
     const projects = new ProjectRegistry('linux', async (p) => p)
     projects.set(['/work/app'])
     const ptys: FakePty[] = []
@@ -1481,26 +1480,16 @@ describe('Windows busy terminal detection', () => {
         info: () => undefined,
         removed: () => undefined,
       },
-      unixProcesses: async () => [
-        {
-          pid: ptys[0]!.pid,
-          ppid: 500,
-          pgrp: ptys[0]!.pid,
-          tpgid: ptys[0]!.pid,
-          state: 'S',
-          comm: 'bash',
-          argv: ['/bin/bash'],
-        },
-        {
-          pid: 7777,
-          ppid: ptys[0]!.pid,
-          pgrp: 7777,
-          tpgid: ptys[0]!.pid,
-          state: 'S',
-          comm: 'sleep',
-          argv: ['sleep', '7777'],
-        },
-      ],
+      unixBusyTerminals: async (live, excludePids) => {
+        const excluded = new Set(excludePids ?? [])
+        return live.map((terminal) => ({
+          shellPid: terminal.shellPid,
+          reportForeground: terminal.busy,
+          backgroundRoots: excluded.has(7777)
+            ? []
+            : [{ pid: 7777, comm: 'sleep', argv: ['sleep', '7777'] }],
+        }))
+      },
     })
 
     const created = await manager.create('window', {
@@ -1867,19 +1856,12 @@ describe('Windows auth terminal completion tracking and custom proxy passthrough
       const infos: TerminalInfo[] = []
       let nextPid = 5000
       let childRunning = true
-      const snapshot = vi.fn(async (): Promise<readonly WindowsProcess[] | null> => {
-        const shellPid = ptys[0]!.pid
-        return childRunning
-          ? [
-              { pid: shellPid, parentPid: 500, name: 'pwsh.exe' },
-              { pid: 6001, parentPid: shellPid, name: 'conhost.exe' },
-              { pid: 6002, parentPid: shellPid, name: 'codex.exe' },
-            ]
-          : [
-              { pid: shellPid, parentPid: 500, name: 'pwsh.exe' },
-              { pid: 6001, parentPid: shellPid, name: 'conhost.exe' },
-            ]
-      })
+      const snapshot = vi.fn(
+        async (shellPids: readonly number[]): Promise<ReadonlySet<number> | null> => {
+          const shellPid = ptys[0]!.pid
+          return childRunning && shellPids.includes(shellPid) ? new Set([shellPid]) : new Set()
+        },
+      )
 
       const projects = new ProjectRegistry('win32', async (p) => p)
       projects.set(['C:\\work\\app'])
@@ -1902,7 +1884,7 @@ describe('Windows auth terminal completion tracking and custom proxy passthrough
           info: (info) => infos.push(info),
           removed: () => undefined,
         },
-        windowsProcesses: snapshot,
+        busyWindowsShells: snapshot,
         windowsBusyPollMs: 50,
         now: () => Date.now(),
       })
@@ -2019,7 +2001,7 @@ describe('agent terminal reuse, caps, idle control release, shell caching and de
       platform?: 'darwin' | 'win32'
       maxSessionAgentTerminals?: number
       maxTotalAgentTerminals?: number
-      windowsProcesses?: () => Promise<readonly WindowsProcess[] | null>
+      busyWindowsShells?: (shellPids: readonly number[]) => Promise<ReadonlySet<number> | null>
       findOnPath?: (program: string) => Promise<string | null>
     } = {},
   ) {
@@ -2057,7 +2039,7 @@ describe('agent terminal reuse, caps, idle control release, shell caching and de
         info: (info) => infos.push(info),
         removed: (id) => removed.push(id),
       },
-      windowsProcesses: options.windowsProcesses,
+      busyWindowsShells: options.busyWindowsShells,
       maxSessionAgentTerminals: options.maxSessionAgentTerminals,
       maxTotalAgentTerminals: options.maxTotalAgentTerminals,
     })
@@ -2473,20 +2455,14 @@ describe('agent terminal reuse, caps, idle control release, shell caching and de
 
   it('caches resolved Windows shell lookup until setShellPath changes and uses process snapshots for idle detection', async () => {
     const runningPids = new Set<number>()
-    const snapshot = vi.fn(async (): Promise<readonly WindowsProcess[] | null> => {
-      const list: WindowsProcess[] = []
-      for (const pty of ptys) {
-        list.push({ pid: pty.pid, parentPid: 500, name: 'pwsh.exe' })
-        if (runningPids.has(pty.pid)) {
-          list.push({ pid: pty.pid + 10000, parentPid: pty.pid, name: 'node.exe' })
-        }
-      }
-      return list
-    })
+    const snapshot = vi.fn(
+      async (shellPids: readonly number[]): Promise<ReadonlySet<number> | null> =>
+        new Set(shellPids.filter((pid) => runningPids.has(pid))),
+    )
     const { manager, ptys, removed, projectPath, findOnPath } = limitedHost({
       platform: 'win32',
       maxSessionAgentTerminals: 2,
-      windowsProcesses: snapshot,
+      busyWindowsShells: snapshot,
     })
 
     const t1 = terminalOf(

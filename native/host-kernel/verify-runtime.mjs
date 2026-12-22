@@ -1,11 +1,94 @@
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import process from 'node:process'
 import { PassThrough } from 'node:stream'
 import { clearTimeout, setTimeout } from 'node:timers'
 import { Worker } from 'node:worker_threads'
+import { deflateRawSync, inflateRawSync } from 'node:zlib'
+
+// A private process tree gives the native snapshot, busy probe and teardown
+// the same pair of live PIDs. Both children expire on their own if interrupted.
+async function verifyProcessTree(kernel) {
+  const parent = spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+    const child = require('node:child_process').spawn(
+      process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { windowsHide: true }
+    )
+    child.on('spawn', () => process.send(child.pid))
+    child.on('exit', () => { if (process.connected) process.disconnect() })
+    process.on('disconnect', () => child.kill())
+  `,
+    ],
+    { windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] },
+  )
+  try {
+    const [leaf] = await once(parent, 'message')
+    const pid = parent.pid
+    const rows = await kernel.listProcessTreeRows(false)
+    assert.equal(rows.find((row) => row.pid === leaf)?.ppid, pid)
+    if (process.platform === 'win32') {
+      assert.deepEqual(await kernel.findBusyWindowsShells([pid]), [pid])
+      const { creationTicks } = rows.find((row) => row.pid === pid)
+      assert.ok(creationTicks)
+      const stale = await kernel.killWindowsProcessTree([pid], 5000, [{ pid, creationTicks: '1' }])
+      assert.equal(stale.terminated, 0)
+      const result = await kernel.killWindowsProcessTree([pid], 5000, [{ pid, creationTicks }])
+      // Windows can also attach conhost.exe to either child.
+      assert.equal(result.timedOut, false)
+      assert.deepEqual(result.failedPids, [])
+      assert.ok(result.terminated >= 2)
+      const live = await kernel.listProcessTreeRows(false)
+      for (const original of rows.filter((row) => row.pid === pid || row.pid === leaf)) {
+        assert.ok(
+          !live.some(
+            (row) => row.pid === original.pid && row.creationTicks === original.creationTicks,
+          ),
+        )
+      }
+    } else {
+      const input = [{ shellPid: pid, busy: false }]
+      const [busy] = await kernel.collectUnixBusyTerminals(input)
+      assert.ok(busy.backgroundRoots.some((row) => row.pid === leaf))
+      const [excluded] = await kernel.collectUnixBusyTerminals(input, [leaf])
+      assert.deepEqual(excluded.backgroundRoots, [])
+    }
+  } finally {
+    if (parent.connected) parent.disconnect()
+  }
+}
+
+// The packaged adapters resolve the addon from a shared chunk. Check that a
+// remote file retains its version across compression and a conflicting save.
+async function verifyFileTransfer(dir, load) {
+  const { FilesService } = load('files')
+  const { nodeCompression } = load('channel')
+  const files = new FilesService({ platform: process.platform })
+  const root = join(dir, 'transfer')
+  await mkdir(root)
+  const name = 'note.txt'
+  const bytes = Buffer.from('worktree 中文 🦊\n'.repeat(4000))
+  const raw = await nodeCompression.inflate(deflateRawSync(bytes), bytes.length)
+  assert.ok(raw)
+  await files.save(root, name, raw, false)
+  const original = await files.read(root, name, true)
+  assert.equal(original.kind, 'text')
+  assert.equal(original.version, await load('kernel').hostKernel().sha256(bytes))
+  const compressed = await nodeCompression.deflate(Buffer.from(original.text))
+  assert.deepEqual(inflateRawSync(compressed), bytes)
+  assert.equal(await nodeCompression.inflate(compressed, bytes.length - 1), null)
+  const saved = await files.write(root, name, 'updated', original.version)
+  await assert.rejects(files.write(root, name, 'stale', original.version), { code: 'conflict' })
+  const current = await files.read(root, name, true)
+  assert.equal(current.version, saved.version)
+  assert.equal(current.text, 'updated')
+}
 
 // Exercise the same worker boundary as the desktop, including large transferable
 // blobs and the reader's separate connection to the writer's WAL.
@@ -325,6 +408,8 @@ export async function verifyRuntime(dir, load) {
     throw new Error('Native runtime check timed out')
   }, 30000)
   try {
+    await verifyProcessTree(load('kernel').hostKernel())
+    await verifyFileTransfer(dir, load)
     await verifyStorage(dir, load)
     await verifyTransports(dir, load)
     await verifyWatch(dir, load)

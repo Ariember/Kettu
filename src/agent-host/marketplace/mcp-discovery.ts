@@ -1,9 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
-import { lstat, open, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { MARKET_NAME, type MarketServer } from '@shared/marketplace'
 import { mcpFingerprint } from '@shared/mcp-fingerprint'
+import { hostKernel } from '../native-kernel'
 import { endpointOf, type OwnServer } from './servers'
 import { watchDirectory, type DirectoryWatch } from '../native-watch'
 import { JsonFile, type LogFn } from '../storage'
@@ -15,67 +14,78 @@ import type {
   McpImportChoice,
 } from '@shared/mcp-discovery'
 import {
+  finalizeNativeParse,
   importedServer,
   parseConfiguredMcpNames,
   parseMcpConfig,
+  toDiscoveryFileError,
+  toNativeMcpConfigFile,
   type ConfiguredMcp,
   type McpConfigFile,
+  type NativeMcpScannedFile,
 } from './mcp-config'
 
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024
 
-type ConfigTextRead =
-  | { kind: 'missing' }
-  | { kind: 'ok'; text: string }
-  | { kind: 'error'; reason: 'not-file' | 'too-large' | 'permission' | 'unreadable' }
-
-async function readConfigText(filePath: string): Promise<ConfigTextRead> {
-  try {
-    const handle = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK)
-    try {
-      const info = await handle.stat()
-      if (!info.isFile()) return { kind: 'error', reason: 'not-file' }
-      if (info.size > MAX_CONFIG_BYTES) return { kind: 'error', reason: 'too-large' }
-      const buffer = Buffer.alloc(info.size + 1)
-      const { bytesRead } = await handle.read(buffer)
-      if (bytesRead > info.size) return { kind: 'error', reason: 'unreadable' }
-      return { kind: 'ok', text: buffer.subarray(0, bytesRead).toString('utf8') }
-    } finally {
-      await handle.close()
-    }
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (code === 'ENOENT') {
-      const entry = await lstat(filePath).catch(() => null)
-      if (!entry) return { kind: 'missing' }
-    }
+function materializeScannedEntry(
+  entry: NativeMcpScannedFile,
+  file: McpConfigFile,
+  options: { includeSecrets: boolean; excludeBridge: boolean },
+): ReturnType<typeof parseMcpConfig> {
+  const { path: filePath, app, agentId, project } = file
+  const source = { path: filePath, app, agentId, project }
+  if (entry.kind === 'error') {
     return {
-      kind: 'error',
-      reason: code === 'EACCES' || code === 'EPERM' ? 'permission' : 'unreadable',
+      servers: [],
+      error: toDiscoveryFileError(source, entry.error ?? { reason: 'unreadable' }),
     }
   }
+  if (entry.kind === 'raw') {
+    const parsed = parseMcpConfig(entry.rawText ?? '', file)
+    let servers = options.excludeBridge
+      ? parsed.servers.filter(({ spec }) => !isBridgeSpec(spec))
+      : parsed.servers
+    if (!options.includeSecrets) {
+      servers = servers.map((server) => ({
+        ...server,
+        secrets: Object.create(null) as Record<string, string>,
+      }))
+    }
+    return parsed.error ? { servers, error: parsed.error } : { servers }
+  }
+  return finalizeNativeParse(entry.servers ?? [], entry.error, source)
 }
 
 export async function readMcpConfig(
   file: McpConfigFile,
 ): Promise<ReturnType<typeof parseMcpConfig> | null> {
-  const { path, app, agentId, project } = file
-  const source = { path, app, agentId, project }
-  const read = await readConfigText(path)
-  if (read.kind === 'missing') return null
-  if (read.kind === 'error') return { servers: [], error: { source, reason: read.reason } }
-  return parseMcpConfig(read.text, file)
+  const scanned = await hostKernel().scanMcpConfigs([toNativeMcpConfigFile(file)], {
+    maxBytes: MAX_CONFIG_BYTES,
+    includeSecrets: true,
+    excludeBridge: false,
+  })
+  const entry = scanned[0]
+  if (!entry) return null
+  return materializeScannedEntry(entry, file, { includeSecrets: true, excludeBridge: false })
 }
 
-async function readMcpConfigs(files: readonly McpConfigFile[]) {
+async function readMcpConfigs(
+  files: readonly McpConfigFile[],
+  options: { includeSecrets: boolean; excludeBridge: boolean },
+) {
+  if (files.length === 0)
+    return { configured: [] as ConfiguredMcp[], errors: [] as McpDiscovery['errors'] }
+  const scanned = await hostKernel().scanMcpConfigs(files.map(toNativeMcpConfigFile), {
+    maxBytes: MAX_CONFIG_BYTES,
+    includeSecrets: options.includeSecrets,
+    excludeBridge: options.excludeBridge,
+  })
   const configured: ConfiguredMcp[] = []
   const errors: McpDiscovery['errors'] = []
-  const firstFound = new Set<string>()
-  for (const file of files) {
-    if (file.firstOf && firstFound.has(file.firstOf)) continue
-    const result = await readMcpConfig(file)
-    if (!result) continue
-    if (file.firstOf) firstFound.add(file.firstOf)
+  for (const entry of scanned) {
+    const file = files[entry.index]
+    if (!file) continue
+    const result = materializeScannedEntry(entry, file, options)
     configured.push(...result.servers)
     if (result.error) errors.push(result.error)
   }
@@ -86,6 +96,7 @@ async function readMcpConfigs(files: readonly McpConfigFile[]) {
 export async function readOwnMcpServers(files: readonly McpConfigFile[]): Promise<OwnServer[]> {
   const { configured } = await readMcpConfigs(
     files.map((file) => ({ ...file, respectProjectDisabled: true })),
+    { includeSecrets: false, excludeBridge: false },
   )
   const entries = new Map<string, OwnServer>()
   for (const { name, spec } of configured) entries.set(name, { name, endpoint: endpointOf(spec) })
@@ -97,15 +108,20 @@ export async function readOwnMcpServers(files: readonly McpConfigFile[]): Promis
  * skipped by `readOwnMcpServers`.
  */
 export async function readConfiguredMcpNames(files: readonly McpConfigFile[]): Promise<string[]> {
+  if (files.length === 0) return []
+  const inputs = files.map((file) =>
+    toNativeMcpConfigFile({ ...file, respectProjectDisabled: true }),
+  )
+  const scanned = await hostKernel().readMcpConfigNames(inputs, MAX_CONFIG_BYTES)
   const names = new Set<string>()
-  const firstFound = new Set<string>()
-  for (const file of files) {
-    if (file.firstOf && firstFound.has(file.firstOf)) continue
-    const read = await readConfigText(file.path)
-    if (read.kind === 'missing') continue
-    if (file.firstOf) firstFound.add(file.firstOf)
-    if (read.kind !== 'ok') continue
-    for (const name of parseConfiguredMcpNames(read.text, {
+  for (const entry of scanned) {
+    if (entry.kind === 'names') {
+      for (const name of entry.names ?? []) names.add(name)
+      continue
+    }
+    const file = files[entry.index]
+    if (!file) continue
+    for (const name of parseConfiguredMcpNames(entry.rawText ?? '', {
       ...file,
       respectProjectDisabled: true,
     })) {
@@ -347,10 +363,11 @@ export class McpDiscoveryService {
         }
       }
     }
-    const read = await readMcpConfigs(files)
     // Kettu's own entries, written for an agent's terminal, are the library's already.
-    const configured = read.configured.filter(({ spec }) => !isBridgeSpec(spec))
-    const errors = read.errors
+    const { configured, errors } = await readMcpConfigs(files, {
+      includeSecrets: true,
+      excludeBridge: true,
+    })
 
     const library = this.deps.library()
     const fingerprints = new Map<string, string[]>()
@@ -398,27 +415,11 @@ export class McpDiscoveryService {
   private async resolveWantedWatches(
     files: readonly McpConfigFile[],
   ): Promise<Map<string, Set<string>>> {
+    if (files.length === 0) return new Map()
+    const targets = await hostKernel().resolveMcpWatchTargets(files.map((file) => file.path))
     const wanted = new Map<string, Set<string>>()
-    const found = new Map<string, boolean>()
-    for (const file of files) {
-      let entry = file.path
-      let folder = path.dirname(entry)
-      for (;;) {
-        let exists = found.get(folder)
-        if (exists === undefined) {
-          exists = await stat(folder).then(
-            (info) => info.isDirectory(),
-            () => false,
-          )
-          found.set(folder, exists)
-        }
-        if (exists || folder === entry) break
-        entry = folder
-        folder = path.dirname(folder)
-      }
-      const names = wanted.get(folder) ?? new Set()
-      names.add(path.basename(entry))
-      wanted.set(folder, names)
+    for (const target of targets) {
+      wanted.set(target.folder, new Set(target.names))
     }
     return wanted
   }

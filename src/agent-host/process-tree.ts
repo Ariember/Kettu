@@ -5,18 +5,27 @@
 
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
+import {
+  clampNativeTimeoutMs,
+  isValidOsPid,
+  type NativeTerminalProcessKernel,
+  type NativeWindowsProcessExpectation,
+} from '../terminal-host/native-process'
 import { t } from './i18n'
 import { runNativeExec } from './native-exec'
+import { hostKernel } from './native-kernel'
 
 export interface ProcessRow {
   pid: number
   ppid: number
   /** The process group; on Windows, which has none, the pid. */
   pgid: number
-  /** Milliseconds since the epoch; from `ps`, to within a second. */
+  /** Milliseconds since the epoch. */
   startedAt: number
   /** 完整命令行文本（仅在带命令行列表查询时填充，用于定位单个后台任务子进程）。 */
   command?: string
+  /** Exact 100ns Win32 FILETIME creation ticks from native snapshot when available. */
+  creationTicks?: string
 }
 
 /** A process named by its start time as well, so a reused pid is never taken for it. */
@@ -55,108 +64,15 @@ export function isProcess(row: ProcessRow, id: ProcessId): boolean {
   return row.pid === id.pid && Math.abs(row.startedAt - id.startedAt) <= START_SLACK_MS
 }
 
-/** `ps -A -o pid=,ppid=,pgid=,etime=`, where etime is `[[dd-]hh:]mm:ss`. */
-export function parsePs(text: string, now: number): ProcessRow[] {
-  const rows: ProcessRow[] = []
-  for (const line of text.split('\n')) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s*$/.exec(line)
-    if (!match) continue
-    const [, pid, ppid, pgid, days, hours, minutes, seconds] = match
-    const elapsed =
-      ((Number(days ?? 0) * 24 + Number(hours ?? 0)) * 60 + Number(minutes)) * 60 + Number(seconds)
-    rows.push({
-      pid: Number(pid),
-      ppid: Number(ppid),
-      pgid: Number(pgid),
-      startedAt: now - elapsed * 1000,
-    })
-  }
-  return rows
-}
-
-/** 解析 `ps -Aww -o pid=,ppid=,pgid=,etime=,args=` 的完整命令行输出。 */
-export function parsePsWithCommand(text: string, now: number): ProcessRow[] {
-  const rows: ProcessRow[] = []
-  for (const line of text.split('\n')) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+(.*?)\s*$/.exec(
-      line,
-    )
-    if (!match) continue
-    const [, pid, ppid, pgid, days, hours, minutes, seconds, command] = match
-    const elapsed =
-      ((Number(days ?? 0) * 24 + Number(hours ?? 0)) * 60 + Number(minutes)) * 60 + Number(seconds)
-    rows.push({
-      pid: Number(pid),
-      ppid: Number(ppid),
-      pgid: Number(pgid),
-      startedAt: now - elapsed * 1000,
-      command: command ?? '',
-    })
-  }
-  return rows
-}
-
-// Windows file times count 100 ns intervals from 1601.
-const FILETIME_EPOCH_MS = 11_644_473_600_000
-
-/** The PowerShell listing below: pid, parent pid and creation time as a file time. */
-export function parseCim(text: string): ProcessRow[] {
-  const rows: ProcessRow[] = []
-  for (const line of text.split(/\r?\n/)) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line)
-    if (!match) continue
-    const pid = Number(match[1])
-    const fileTime = Number(match[3])
-    rows.push({
-      pid,
-      ppid: Number(match[2]),
-      pgid: pid,
-      startedAt: fileTime > 0 ? Math.round(fileTime / 10_000) - FILETIME_EPOCH_MS : 0,
-    })
-  }
-  return rows
-}
-
-/** 解析带 CommandLine 的 Windows CIM 制表符输出：`pid\tppid\tfileTime\tcommandLine`。 */
-export function parseCimWithCommand(text: string): ProcessRow[] {
-  const rows: ProcessRow[] = []
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue
-    const parts = line.split('\t')
-    if (parts.length < 3) continue
-    const pid = Number(parts[0]?.trim())
-    const ppid = Number(parts[1]?.trim())
-    const fileTime = Number(parts[2]?.trim())
-    if (!Number.isFinite(pid) || !Number.isFinite(ppid) || !Number.isFinite(fileTime)) continue
-    const command = parts.slice(3).join('\t').trim()
-    rows.push({
-      pid,
-      ppid,
-      pgid: pid,
-      startedAt: fileTime > 0 ? Math.round(fileTime / 10_000) - FILETIME_EPOCH_MS : 0,
-      command,
-    })
-  }
-  return rows
-}
-
-// Windows has no `ps`; the processes' parents and creation times come from CIM.
-const CIM_SCRIPT =
-  'Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | ' +
-  "ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, " +
-  '$(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { 0 }) }'
-
-// 带完整命令行的 Windows CIM 查询脚本（将命令行中的换行与制表符归一化为空格）。
-const CIM_COMMAND_SCRIPT =
-  'Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,CommandLine | ' +
-  'ForEach-Object { ' +
-  "$cmd = if ($_.CommandLine) { ($_.CommandLine -replace '[\\r\\n\\t]+', ' ') } else { '' }; " +
-  '$ft = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { 0 }; ' +
-  '"{0}`t{1}`t{2}`t{3}" -f $_.ProcessId, $_.ParentProcessId, $ft, $cmd }'
-
 export interface ToolOptions {
   /** A quit waits for it, which main cuts short: it gets the quit's shorter limit. */
   quitting?: boolean
+}
+
+export interface ExpectedWindowsProcess {
+  pid: number
+  startedAt?: number
+  creationTicks?: string
 }
 
 /** What a quit aborts a tool's run with, so that the run's stop gets the quit's limits too. */
@@ -170,10 +86,18 @@ export interface ProcessControl {
   /** `process.kill`: a negative target addresses a process group; throws `ESRCH` once it is gone. */
   kill(target: number, signal: NodeJS.Signals | 0): void
   /**
-   * `taskkill /T /F` for each pid; one that is already gone is not an error, but a run that
-   * timed out is, since what it was ending may still run.
+   * Terminates each Windows PID and its verified descendants through the native host kernel; one
+   * that is already gone is not an error, but a timeout or unverified failure is.
    */
   taskkill(pids: number[], options?: ToolOptions): Promise<void>
+  /**
+   * Terminates Windows processes while re-verifying their previously observed creation timestamps
+   * against the live snapshot to guard against PID reuse between listing and termination.
+   */
+  taskkillVerified?(
+    targets: readonly ExpectedWindowsProcess[],
+    options?: ToolOptions,
+  ): Promise<void>
   delay(ms: number): Promise<void>
 }
 
@@ -202,12 +126,6 @@ export function toolLimits(platform: Platform): ToolLimits {
     // KILL_WAIT_MS (0.5 s) still bound the overall quit window within main's 6 s shutdown budget.
     quitTaskkillMs: platform === 'win32' ? 1_500 : 500,
   }
-}
-
-/** Full path to Windows `taskkill.exe` under `SystemRoot`, falling back to PATH lookup. */
-function windowsTaskkill(): string {
-  const root = process.env.SystemRoot
-  return root ? path.win32.join(root, 'System32', 'taskkill.exe') : 'taskkill'
 }
 
 /** Runs a tool to its end. Past `timeoutMs` it is killed, and the run fails with `ETIMEDOUT`. */
@@ -243,8 +161,8 @@ function toolTimedOut(file: string, timeoutMs: number): NodeJS.ErrnoException {
 
 export interface ProcessControlOptions {
   limits?: ToolLimits
-  /** Runs the tools; `runTool` by default. */
-  run?: typeof runTool
+  /** Optional native kernel override for unit tests. Defaults to the native host kernel. */
+  kernel?: Pick<NativeTerminalProcessKernel, 'listProcessTreeRows' | 'killWindowsProcessTree'>
 }
 
 /** How long a listing waits for others to share its run with; a quit's does not wait. */
@@ -311,97 +229,131 @@ function sharedListing(
   return listing
 }
 
+function validateKillPids(pids: readonly number[]): number[] {
+  const validPids: number[] = []
+  for (const pid of pids) {
+    if (pid === 0 || (Number.isSafeInteger(pid) && pid < 0)) continue
+    if (!isValidOsPid(pid)) {
+      throw new RangeError(`Invalid Windows process ID: ${pid}`)
+    }
+    validPids.push(pid)
+  }
+  return validPids
+}
+
 export function processControl(
   platform: Platform,
-  { limits = toolLimits(platform), run = runTool }: ProcessControlOptions = {},
+  { limits = toolLimits(platform), kernel }: ProcessControlOptions = {},
 ): ProcessControl {
-  const listings =
-    run === runTool ? toolListings : { next: new Map(), inFlight: new Map(), timedOutAt: new Map() }
-  const commandListings =
-    run === runTool
-      ? toolCommandListings
-      : { next: new Map(), inFlight: new Map(), timedOutAt: new Map() }
+  const sharedCache = kernel === undefined
+  const listings = sharedCache
+    ? toolListings
+    : { next: new Map(), inFlight: new Map(), timedOutAt: new Map() }
+  const commandListings = sharedCache
+    ? toolCommandListings
+    : { next: new Map(), inFlight: new Map(), timedOutAt: new Map() }
+
+  async function killNativeWindows(
+    pids: readonly number[],
+    options: ToolOptions = {},
+    expected?: NativeWindowsProcessExpectation[],
+  ): Promise<void> {
+    const limitMs = options.quitting ? limits.quitTaskkillMs : limits.taskkillMs
+    const validPids = validateKillPids(pids)
+    if (validPids.length === 0) return
+    const result = await (kernel ?? hostKernel()).killWindowsProcessTree(
+      validPids,
+      clampNativeTimeoutMs(limitMs),
+      expected && expected.length > 0 ? expected : undefined,
+    )
+    if (result.timedOut) throw toolTimedOut('taskkill.exe', limitMs)
+    if (result.failedPids.length > 0) {
+      throw new Error(
+        `Failed to verify or terminate Windows process(es): ${result.failedPids.join(', ')}`,
+      )
+    }
+  }
+
   return {
     platform,
     list({ quitting = false } = {}) {
       const limitMs = quitting ? limits.quitListMs : limits.listMs
       const batchMs = quitting ? 0 : LIST_BATCH_MS
-      return sharedListing(listings, limitMs, batchMs, () => listWith(platform, run, limitMs))
+      return sharedListing(listings, limitMs, batchMs, () =>
+        listNativeProcesses(kernel ?? hostKernel(), platform, false, limitMs),
+      )
     },
     listWithCommand({ quitting = false } = {}) {
       const limitMs = quitting ? limits.quitListMs : limits.listMs
       const batchMs = quitting ? 0 : LIST_BATCH_MS
       return sharedListing(commandListings, limitMs, batchMs, () =>
-        listWithCommandWith(platform, run, limitMs),
+        listNativeProcesses(kernel ?? hostKernel(), platform, true, limitMs),
       )
     },
     kill: (target, signal) => process.kill(target, signal),
-    async taskkill(pids, { quitting = false } = {}) {
-      const limitMs = quitting ? limits.quitTaskkillMs : limits.taskkillMs
-      const file = platform === 'win32' ? windowsTaskkill() : 'taskkill'
-      // taskkill takes many /PID arguments; a long list is split to stay well under the command line limit.
-      for (let i = 0; i < pids.length; i += 64) {
-        const args = ['/T', '/F', ...pids.slice(i, i + 64).flatMap((pid) => ['/PID', String(pid)])]
-        // It exits with an error for a pid that is already gone.
-        await run(file, args, limitMs).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === 'ETIMEDOUT') throw error
-        })
+    taskkill(pids, options) {
+      return killNativeWindows(pids, options)
+    },
+    taskkillVerified(targets, options) {
+      const pids: number[] = []
+      const expected: NativeWindowsProcessExpectation[] = []
+      for (const target of targets) {
+        pids.push(target.pid)
+        if (!isValidOsPid(target.pid)) continue
+        if (target.creationTicks) {
+          expected.push({ pid: target.pid, creationTicks: target.creationTicks })
+        } else if (
+          target.startedAt !== undefined &&
+          Number.isFinite(target.startedAt) &&
+          target.startedAt > 0
+        ) {
+          expected.push({ pid: target.pid, startedAtMs: target.startedAt })
+        }
       }
+      return killNativeWindows(pids, options, expected)
     },
     delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   }
 }
 
-/** One listing: `ps`, or on Windows the CIM query through PowerShell. */
-async function listWith(
+/** Reads the OS process table directly through the native host kernel without spawning tools. */
+async function listNativeProcesses(
+  kernel: Pick<NativeTerminalProcessKernel, 'listProcessTreeRows'>,
   platform: Platform,
-  run: typeof runTool,
+  includeCommand: boolean,
   limitMs: number,
 ): Promise<ProcessRow[]> {
-  if (platform !== 'win32') {
-    const text = await run('ps', ['-A', '-o', 'pid=,ppid=,pgid=,etime='], limitMs, {
-      ...process.env,
-      LC_ALL: 'C',
+  const pending = kernel.listProcessTreeRows(includeCommand)
+  const timeoutLimit = clampNativeTimeoutMs(limitMs)
+  let rows
+  if (timeoutLimit === 0) {
+    rows = await pending
+  } else {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const timedOut = Symbol('timeout')
+    const timeout = new Promise<typeof timedOut>((resolve) => {
+      timer = setTimeout(() => resolve(timedOut), timeoutLimit)
+      timer.unref?.()
     })
-    return parsePs(text, Date.now())
+    try {
+      const settled = await Promise.race([pending, timeout])
+      if (settled === timedOut) {
+        void pending.catch(() => undefined)
+        throw toolTimedOut(platform === 'win32' ? 'process-snapshot' : 'ps', limitMs)
+      }
+      rows = settled
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
-  const root = process.env.SystemRoot
-  const powershell = root
-    ? path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    : 'powershell.exe'
-  const encoded = Buffer.from(CIM_SCRIPT, 'utf16le').toString('base64')
-  const text = await run(
-    powershell,
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-    limitMs,
-  )
-  return parseCim(text)
-}
-
-/** 查询带完整命令行的进程快照：macOS/Linux 使用 `ps -Aww`，Windows 使用 CIM。 */
-async function listWithCommandWith(
-  platform: Platform,
-  run: typeof runTool,
-  limitMs: number,
-): Promise<ProcessRow[]> {
-  if (platform !== 'win32') {
-    const text = await run('ps', ['-Aww', '-o', 'pid=,ppid=,pgid=,etime=,args='], limitMs, {
-      ...process.env,
-      LC_ALL: 'C',
-    })
-    return parsePsWithCommand(text, Date.now())
-  }
-  const root = process.env.SystemRoot
-  const powershell = root
-    ? path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    : 'powershell.exe'
-  const encoded = Buffer.from(CIM_COMMAND_SCRIPT, 'utf16le').toString('base64')
-  const text = await run(
-    powershell,
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-    limitMs,
-  )
-  return parseCimWithCommand(text)
+  return rows.map((row) => ({
+    pid: row.pid,
+    ppid: row.ppid,
+    pgid: row.pgid,
+    startedAt: row.startedAt,
+    ...(includeCommand ? { command: row.command ?? '' } : {}),
+    ...(row.creationTicks ? { creationTicks: row.creationTicks } : {}),
+  }))
 }
 
 // On POSIX, every process group belongs to exactly one session, so leaving the root's session
@@ -574,9 +526,12 @@ export async function terminateTrees(
   for (const pid of members.keys()) leaders.add(pid)
   const terminated: Terminated = { members: [...members.values()], leaders, failures: [] }
   if (members.size === 0) return terminated
-  if (control.platform === 'win32') await control.taskkill([...members.keys()], tools)
-  else
+  if (control.platform === 'win32') {
+    if (control.taskkillVerified) await control.taskkillVerified(terminated.members, tools)
+    else await control.taskkill([...members.keys()], tools)
+  } else {
     signalAll(control, signalTargets(terminated.members, leaders), 'SIGTERM', terminated.failures)
+  }
   return terminated
 }
 
@@ -1835,7 +1790,8 @@ export async function stopCommandInTree(
   if (pids.length === 0) return { status: 'missing' }
 
   if (control.platform === 'win32') {
-    await control.taskkill(pids)
+    if (control.taskkillVerified) await control.taskkillVerified(subtree)
+    else await control.taskkill(pids)
     return { status: 'stopped', pids, failures: [] }
   }
 

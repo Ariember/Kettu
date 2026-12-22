@@ -1,5 +1,5 @@
 // Cross-compatibility tests for Node-native channel primitives (`node:crypto` sync AES-256-GCM)
-// and compression (`node:zlib` raw deflate) against WebCrypto `crypto.subtle` and Web Streams.
+// and compression (Rust raw deflate) against WebCrypto `crypto.subtle` and Web Streams.
 
 import { afterEach, describe, expect, it } from 'vitest'
 import { Channel, MAX_MESSAGE, setCompression, type ChannelMessage } from '@shared/remote/channel'
@@ -172,10 +172,17 @@ describe('nodeCompression <-> Web CompressionStream interop', () => {
     expect(bomb.length).toBeLessThan(2048)
     expect(await nodeCompression.inflate(bomb, 4096)).toBeNull()
 
-    // Corrupt deflate bytes must reject so the channel fails closed.
+    // Corrupt, truncated, and trailing-garbage deflate bytes must reject so the channel fails closed.
     await expect(
       nodeCompression.inflate(Uint8Array.of(0xff, 0xff, 0xff, 0xff), 1024),
     ).rejects.toThrow()
+    await expect(nodeCompression.inflate(new Uint8Array(0), 1024)).rejects.toThrow()
+    await expect(nodeCompression.inflate(compressed.subarray(0, 2), 1024)).rejects.toThrow()
+    const withTrailing = new Uint8Array(compressed.length + 2)
+    withTrailing.set(compressed, 0)
+    withTrailing.set([0xde, 0xad], compressed.length)
+    await expect(nodeCompression.inflate(withTrailing, 1024)).rejects.toThrow()
+    expect(await nodeCompression.inflate(compressed, -1)).toBeNull()
   })
 
   it('exchanges compressed JSON and binary streams across Node and WebCrypto Channel endpoints', async () => {

@@ -4,7 +4,7 @@
 // written into the workflow library to wait for the user's approval. Plugin listings are left out:
 // Kettu no longer installs the harnesses' plugins.
 
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
@@ -48,6 +48,7 @@ import {
 } from '@shared/workflow'
 import { HostError } from '../errors'
 import { t } from '../i18n'
+import { hostKernel } from '../native-kernel'
 import { renameWithRetry, type LogFn } from '../storage'
 import { parseWorkflow, problemText } from '../workflow/format'
 import type { CommunityOrigin } from '../workflow/library'
@@ -142,11 +143,15 @@ export function checkFileList(
 }
 
 /** Whether downloaded bytes are the file the version lists, by size and SHA-256. */
-export function matches(file: VersionFile, data: Buffer, sent: string | null): boolean {
+export async function matches(
+  file: VersionFile,
+  data: Buffer,
+  sent: string | null,
+): Promise<boolean> {
   if (data.byteLength !== file.size) return false
-  const actual = createHash('sha256').update(data).digest('hex')
-  if (actual !== file.sha256.toLowerCase()) return false
-  return sent === null || sent.toLowerCase() === actual
+  const expected = file.sha256.toLowerCase()
+  if (sent !== null && sent.toLowerCase() !== expected) return false
+  return (await hostKernel().sha256(data)) === expected
 }
 
 /** The service keeps no modes, so a script, which starts with `#!`, gets its run bit back. */
@@ -815,7 +820,7 @@ export class MarketCommunityService {
       apiOptions,
     )
     const data = Buffer.from(answer.data, 'base64')
-    if (!matches(file, data, answer.sha256)) {
+    if (!(await matches(file, data, answer.sha256))) {
       throw refuse(t('marketCommunity.mismatch', { path: file.path }))
     }
     return utf8(data)
@@ -892,7 +897,7 @@ export class MarketCommunityService {
           { anonymousNotFoundAsAuth: true },
         )
         const data = Buffer.from(answer.data, 'base64')
-        if (!matches(file, data, answer.sha256)) {
+        if (!(await matches(file, data, answer.sha256))) {
           throw refuse(t('marketCommunity.mismatch', { path: file.path }))
         }
         files[at] = { path: file.path, data }

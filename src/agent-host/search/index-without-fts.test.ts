@@ -3,38 +3,67 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { queryWords } from '@shared/search-fold'
-import { INDEX_FILE, SearchIndex } from './index'
+import { INDEX_FILE, SearchIndex, type NativeSearchSqliteHandle } from './index'
 import type { IndexedMessage } from './messages'
 
 // Stands in for a SQLite built without FTS5: anything that names the trigram table or the module
 // fails the way SQLite does when FTS5 is absent.
 const sqlite = vi.hoisted(() => ({ fts5: true }))
 
-vi.mock('../native-sqlite', async () => {
-  const actual = await vi.importActual<typeof import('../native-sqlite')>('../native-sqlite')
+vi.mock('../native-kernel', async () => {
+  const actual = await vi.importActual<typeof import('../native-kernel')>('../native-kernel')
   const check = (sql: string): void => {
     if (!sqlite.fts5 && /fts5|message_fts/i.test(sql)) {
       throw Object.assign(new Error('no such module: fts5'), { errcode: 1 })
     }
   }
+  const realKernel = actual.hostKernel()
+  const RealDatabase = realKernel.NativeSqliteDatabase
+  class MockNativeSqliteDatabase {
+    constructor(...args: ConstructorParameters<typeof RealDatabase>) {
+      const inner = new RealDatabase(...args)
+      return new Proxy(inner, {
+        get(target, prop) {
+          if (prop === 'exec') {
+            return (sql: string) => {
+              check(sql)
+              return target.exec(sql)
+            }
+          }
+          if (prop === 'prepareSql') {
+            return (sql: string) => {
+              check(sql)
+              return target.prepareSql(sql)
+            }
+          }
+          if (prop === 'searchFind') {
+            return (words: readonly string[], hasFts: boolean) => {
+              if (!sqlite.fts5 && hasFts) {
+                throw Object.assign(new Error('no such module: fts5'), { errcode: 1 })
+              }
+              const searchTarget: Partial<NativeSearchSqliteHandle> = target
+              if (typeof searchTarget.searchFind !== 'function') {
+                throw new Error('The native host kernel SQLite handle does not expose searchFind')
+              }
+              return searchTarget.searchFind(words, hasFts)
+            }
+          }
+          const value = Reflect.get(target, prop, target) as unknown
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      }) as unknown as MockNativeSqliteDatabase
+    }
+  }
+  const wrappedKernel = new Proxy(realKernel, {
+    get(target, prop) {
+      if (prop === 'NativeSqliteDatabase') return MockNativeSqliteDatabase
+      const value = Reflect.get(target, prop, target) as unknown
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
   return {
     ...actual,
-    openSqlite: (...args: Parameters<typeof actual.openSqlite>) => {
-      const db = actual.openSqlite(...args)
-      return {
-        exec(sql: string): void {
-          check(sql)
-          db.exec(sql)
-        },
-        prepare(sql: string) {
-          check(sql)
-          return db.prepare(sql)
-        },
-        close(): void {
-          db.close()
-        },
-      }
-    },
+    hostKernel: () => wrappedKernel,
   }
 })
 

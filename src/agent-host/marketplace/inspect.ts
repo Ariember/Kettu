@@ -4,9 +4,6 @@
 
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
-import type { Readable } from 'node:stream'
-import { crc32 } from 'node:zlib'
-import JSZip from 'jszip'
 import type { HostThemeInstallFile } from '@shared/host-control'
 import type {
   MarketInspectGithubResult,
@@ -26,6 +23,14 @@ import {
 } from '@shared/themes'
 import { WORKFLOW_FILE_BYTES } from '@shared/workflow'
 import { HostError } from '../errors'
+import {
+  NativeZipError,
+  openZipBuffer,
+  readZipEntry,
+  zipPages,
+  type NativeZipEntry,
+  type NativeZipReaderHandle,
+} from '../native-zip'
 import { MANIFEST_FILE, readPackage, safePackagePath, type PackageFile } from '../plugins/package'
 import { parseWorkflow, problemText } from '../workflow/format'
 import { frontmatter } from './frontmatter'
@@ -881,73 +886,14 @@ export async function extractGithubThemeFiles(
   }
 }
 
-interface RawZipEntry {
-  unsafeOriginalName?: string
-  _data?: { uncompressedSize?: number; crc32?: number }
-}
-
 const ZIP_TYPE_BITS = 0o170000
 const ZIP_REGULAR = 0o100000
 const ZIP_DIRECTORY = 0o040000
 
-/** Inflates one JSZip entry while streaming, aborting as soon as output exceeds `budget` bytes. */
-export function inflateZipEntry(
-  entry: JSZip.JSZipObject,
-  budget: number,
-  errors: { tooLarge: () => Error; invalid: () => Error },
-): Promise<Buffer> {
-  if (budget < 0) return Promise.reject(errors.tooLarge())
-  const expectedCrc = (entry as unknown as RawZipEntry)._data?.crc32
-  const chunks: Buffer[] = []
-  let size = 0
-  let crc = 0
-  return new Promise<Buffer>((resolve, reject) => {
-    let stream: Readable
-    try {
-      stream = entry.nodeStream('nodebuffer') as unknown as Readable
-    } catch {
-      reject(errors.invalid())
-      return
-    }
-    let settled = false
-    const fail = (error: Error): void => {
-      if (settled) return
-      settled = true
-      chunks.length = 0
-      stream.pause()
-      stream.destroy()
-      reject(error)
-    }
-    stream.on('data', (raw: Buffer | Uint8Array) => {
-      if (settled) return
-      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
-      size += chunk.byteLength
-      if (size > budget) {
-        // JSZip stops feeding its inflater once the output stream is paused and destroyed.
-        fail(errors.tooLarge())
-        return
-      }
-      crc = crc32(chunk, crc)
-      chunks.push(chunk)
-    })
-    stream.on('error', () => fail(errors.invalid()))
-    stream.on('end', () => {
-      if (settled) return
-      settled = true
-      if (typeof expectedCrc === 'number' && expectedCrc >>> 0 !== crc >>> 0) {
-        chunks.length = 0
-        reject(errors.invalid())
-        return
-      }
-      resolve(Buffer.concat(chunks, size))
-    })
-  })
-}
-
 /** Safely unpacks a `.zip` buffer in memory, rejecting symlinks, path traversal, and zip bombs. */
 export async function readSafeZipFiles(
   data: Buffer,
-  limits: { maxBytes: number; maxFiles: number } = {
+  limits: { maxBytes: number; maxFiles: number; stripMcpbSignature?: boolean } = {
     maxBytes: THEME_PACKAGE_MAX_BYTES,
     maxFiles: THEME_PACKAGE_MAX_FILES,
   },
@@ -958,66 +904,6 @@ export async function readSafeZipFiles(
       `Archive exceeds the ${Math.round(limits.maxBytes / (1024 * 1024))} MB limit.`,
     )
   }
-  let zip: JSZip
-  try {
-    // Skip eager CRC verification so JSZip does not inflate entries before limits are checked.
-    zip = await JSZip.loadAsync(data, { checkCRC32: false })
-  } catch {
-    throw new HostError('invalid_params', 'Not a valid .zip archive.')
-  }
-
-  const rawEntries: { path: string; entry: JSZip.JSZipObject }[] = []
-  let declaredBytes = 0
-  for (const entry of Object.values(zip.files)) {
-    const rawMeta = entry as unknown as RawZipEntry
-    const rawName = rawMeta.unsafeOriginalName ?? entry.name
-    const posixName = entry.dir ? rawName.replace(/\/+$/, '') : rawName
-    if (!posixName) continue
-    if (posixName.startsWith('__MACOSX/') || posixName === '__MACOSX') continue
-    if (path.posix.basename(posixName) === '.DS_Store') continue
-
-    // Reject symlinks and any special Unix mode bits (`S_IFLNK`, sockets, devices, FIFOs).
-    const unixMode =
-      typeof entry.unixPermissions === 'number' ? entry.unixPermissions & ZIP_TYPE_BITS : 0
-    if (unixMode !== 0 && unixMode !== ZIP_REGULAR && unixMode !== ZIP_DIRECTORY) {
-      throw new HostError(
-        'invalid_params',
-        `Archive contains a symlink or special entry (${rawName}).`,
-      )
-    }
-    if (!safePackagePath(posixName)) {
-      throw new HostError('invalid_params', `Archive contains an unsafe path (${rawName}).`)
-    }
-    if (entry.dir) continue
-
-    const declared = rawMeta._data?.uncompressedSize
-    if (typeof declared === 'number') {
-      if (!Number.isFinite(declared) || declared < 0) {
-        throw new HostError('invalid_params', 'Not a valid .zip archive.')
-      }
-      declaredBytes += declared
-      if (declaredBytes > limits.maxBytes) {
-        throw new HostError(
-          'invalid_params',
-          `Unpacked archive exceeds the ${Math.round(limits.maxBytes / (1024 * 1024))} MB limit.`,
-        )
-      }
-    }
-    rawEntries.push({ path: posixName, entry })
-    if (rawEntries.length > limits.maxFiles) {
-      throw new HostError('invalid_params', `Archive contains more than ${limits.maxFiles} files.`)
-    }
-  }
-
-  // Strip a single common top-level wrapper folder when every file lives under it.
-  let stripPrefix = ''
-  if (rawEntries.length > 0) {
-    const firstSegments = rawEntries.map((item) => item.path.split('/'))
-    const common = firstSegments[0]![0]!
-    if (firstSegments.every((parts) => parts.length >= 2 && parts[0] === common)) {
-      stripPrefix = `${common}/`
-    }
-  }
 
   const tooLargeError = (): HostError =>
     new HostError(
@@ -1027,21 +913,115 @@ export async function readSafeZipFiles(
   const invalidZipError = (): HostError =>
     new HostError('invalid_params', 'Not a valid .zip archive.')
 
-  let totalBytes = 0
-  const files: { path: string; data: Buffer }[] = []
-  for (const item of rawEntries) {
-    const rel = stripPrefix ? item.path.slice(stripPrefix.length) : item.path
-    if (!safePackagePath(rel)) {
-      throw new HostError('invalid_params', `Archive contains an unsafe path (${item.path}).`)
+  const cdEntryCap = Math.max(limits.maxFiles * 4, limits.maxFiles + 1024)
+  let reader: NativeZipReaderHandle | null = null
+  try {
+    try {
+      reader = await openZipBuffer(data, {
+        maxEntries: cdEntryCap,
+        maxTotalBytes: limits.maxBytes,
+        maxEntryBytes: limits.maxBytes,
+        ...(limits.stripMcpbSignature ? { stripMcpbSignature: true } : {}),
+      })
+    } catch (error) {
+      if (error instanceof NativeZipError) {
+        if (error.exceedsSizeLimit) throw tooLargeError()
+        if (error.code === 'TOO_MANY_ENTRIES') {
+          throw new HostError(
+            'invalid_params',
+            `Archive contains more than ${limits.maxFiles} files.`,
+          )
+        }
+        if (error.code !== 'IO' && error.code !== 'CLOSED') throw invalidZipError()
+      }
+      throw error
     }
-    const content = await inflateZipEntry(item.entry, limits.maxBytes - totalBytes, {
-      tooLarge: tooLargeError,
-      invalid: invalidZipError,
-    })
-    totalBytes += content.byteLength
-    files.push({ path: rel, data: content })
+
+    const rawEntries: { path: string; entry: NativeZipEntry }[] = []
+    let declaredBytes = 0
+    for await (const page of zipPages(reader)) {
+      for (const entry of page) {
+        const rawName = entry.path
+        const isDir = entry.kind === 'directory'
+        const posixName = isDir ? rawName.replace(/\/+$/, '') : rawName
+        if (!posixName) continue
+        if (posixName.startsWith('__MACOSX/') || posixName === '__MACOSX') continue
+        if (path.posix.basename(posixName) === '.DS_Store') continue
+
+        // Reject symlinks and any special Unix mode bits (`S_IFLNK`, sockets, devices, FIFOs).
+        const unixType = entry.mode & ZIP_TYPE_BITS
+        if (
+          entry.kind === 'symlink' ||
+          entry.kind === 'other' ||
+          (unixType !== 0 && unixType !== ZIP_REGULAR && unixType !== ZIP_DIRECTORY)
+        ) {
+          throw new HostError(
+            'invalid_params',
+            `Archive contains a symlink or special entry (${rawName}).`,
+          )
+        }
+        if (!safePackagePath(posixName)) {
+          throw new HostError('invalid_params', `Archive contains an unsafe path (${rawName}).`)
+        }
+        if (isDir) continue
+
+        if (!Number.isFinite(entry.uncompressedSize) || entry.uncompressedSize < 0) {
+          throw invalidZipError()
+        }
+        declaredBytes += entry.uncompressedSize
+        if (declaredBytes > limits.maxBytes) {
+          throw tooLargeError()
+        }
+        rawEntries.push({ path: posixName, entry })
+        if (rawEntries.length > limits.maxFiles) {
+          throw new HostError(
+            'invalid_params',
+            `Archive contains more than ${limits.maxFiles} files.`,
+          )
+        }
+      }
+    }
+
+    // Strip a single common top-level wrapper folder when every file lives under it.
+    let stripPrefix = ''
+    if (rawEntries.length > 0) {
+      const firstSegments = rawEntries.map((item) => item.path.split('/'))
+      const common = firstSegments[0]![0]!
+      if (firstSegments.every((parts) => parts.length >= 2 && parts[0] === common)) {
+        stripPrefix = `${common}/`
+      }
+    }
+
+    const seenPaths = new Set<string>()
+    let totalBytes = 0
+    const files: { path: string; data: Buffer }[] = []
+    for (const item of rawEntries) {
+      const rel = stripPrefix ? item.path.slice(stripPrefix.length) : item.path
+      if (!safePackagePath(rel)) {
+        throw new HostError('invalid_params', `Archive contains an unsafe path (${item.path}).`)
+      }
+      const key = rel.toLowerCase()
+      if (seenPaths.has(key)) {
+        throw new HostError('invalid_params', `Archive contains a duplicate path (${item.path}).`)
+      }
+      seenPaths.add(key)
+      let content: Buffer
+      try {
+        content = await readZipEntry(reader, item.entry, limits.maxBytes - totalBytes)
+      } catch (error) {
+        if (error instanceof NativeZipError) {
+          if (error.exceedsSizeLimit) throw tooLargeError()
+          if (error.code !== 'IO' && error.code !== 'CLOSED') throw invalidZipError()
+        }
+        throw error
+      }
+      totalBytes += content.byteLength
+      files.push({ path: rel, data: content })
+    }
+    return files
+  } finally {
+    await reader?.close()
   }
-  return files
 }
 
 async function readLocalDirFiles(
@@ -1174,6 +1154,7 @@ async function inspectLocalFile(
       const files = await readSafeZipFiles(data, {
         maxBytes: PUBLISH_LIMITS.bytes,
         maxFiles: PUBLISH_LIMITS.files,
+        stripMcpbSignature: true,
       })
       const manifestEntry = files.find((file) => file.path === 'manifest.json')
       if (!manifestEntry) throw new Error('Missing manifest.json inside .mcpb archive.')

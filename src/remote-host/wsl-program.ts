@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { decodeNativeWslOutput } from './native-wsl'
 
 // Let process creation report ENOENT rather than looking up a project-local wsl.exe.
 export function resolveWslExecutable(env: NodeJS.ProcessEnv = process.env): string {
@@ -18,11 +19,5 @@ export function decodeWslOutput(data: Buffer | string): string {
       .replace(/\r\n?/g, '\n')
   }
   if (data.length === 0) return ''
-  const hasUtf16LeBom = data.length >= 2 && data[0] === 0xff && data[1] === 0xfe
-  const hasNulByte = data.includes(0)
-  const decoded = hasUtf16LeBom || hasNulByte ? data.toString('utf16le') : data.toString('utf8')
-  return decoded
-    .replace(/^\uFEFF/, '')
-    .replaceAll('\0', '')
-    .replace(/\r\n?/g, '\n')
+  return decodeNativeWslOutput(data)
 }

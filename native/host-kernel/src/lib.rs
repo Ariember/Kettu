@@ -2,9 +2,11 @@
 mod archive;
 mod detect;
 mod diff;
+mod digest;
 mod edits;
 mod entry_codec;
 mod exec;
+mod file_io;
 mod file_list;
 mod files;
 mod git;
@@ -12,12 +14,14 @@ mod git_metadata;
 mod history;
 mod host_paths;
 mod js_text;
+mod mcp_config;
 mod message_diff;
 mod network;
 mod process_status;
 mod profile;
 mod pty;
 mod remote;
+mod remote_codec;
 mod repositories;
 mod screen;
 mod search;
@@ -25,29 +29,59 @@ mod sqlite;
 mod ssh;
 mod ssh_command;
 mod state_file;
+mod system_load;
 mod terminal;
+mod terminal_process;
+mod thread_query;
 mod undo;
 mod usage_lines;
+mod usage_records;
 mod viewport;
 mod watch;
+mod worktrees;
+mod wsl;
 mod zip_archive;
+mod zip_write;
 
 pub use archive::{NativeTarReader, open_tar_buffer, open_tar_file};
+pub use digest::{crc32_update, sha256};
 pub use edits::{compact_edit, compact_edit_sync, diff_counts};
 pub use entry_codec::{decode_entry_json, encode_entry_json};
 pub use exec::{create_exec_cancel, windows_code_pages};
+pub use file_io::{
+    file_io_commit_rename, file_io_create, file_io_delete, file_io_execute_copy,
+    file_io_execute_move, file_io_file_stamp, file_io_inspect_file, file_io_locate,
+    file_io_plan_move_locks, file_io_prepare_rename, file_io_read_bytes, file_io_read_content,
+    file_io_read_project_file, file_io_resolve_folder, file_io_resolve_inside, file_io_save_bytes,
+    file_io_stat, file_io_upload_bytes, file_io_upload_path, file_io_write_text,
+};
 pub use git::parse_status;
+pub use mcp_config::{
+    parse_mcp_config_jsonc, parse_mcp_config_names_jsonc, parse_mcp_paste_native,
+    read_mcp_config_names, resolve_mcp_watch_targets, scan_mcp_configs,
+};
 pub use message_diff::{extract_message_diff_lines, extract_structured_message_diff_lines};
 pub use profile::lock_profile;
 pub use remote::{NativeStreamFramer, encode_stream_frame};
+pub use remote_codec::{deflate_raw, inflate_raw};
 pub use sqlite::NativeSqliteDatabase;
 pub use ssh::spawn_ssh;
 pub use ssh_command::create_ssh_command_cancel;
 pub use state_file::{quarantine_state_file, read_state_file, write_state_file_atomic};
 pub use terminal::spawn_pty;
+pub use terminal_process::{
+    collect_unix_busy_terminals, find_busy_windows_shells, kill_windows_process_tree,
+    list_process_tree_rows, read_foreground_command_line, read_tty_modes,
+};
 pub use usage_lines::NativeLineScanner;
+pub use usage_records::*;
 pub use watch::open_watch;
-pub use zip_archive::{NativeZipReader, open_zip_file};
+pub use worktrees::{
+    NativeWorktreeSetup, WorktreeSetupOutput, WorktreeSetupRequest, spawn_worktree_setup,
+};
+pub use wsl::{decode_wsl_output, parse_wsl_quiet_list, parse_wsl_verbose_output};
+pub use zip_archive::{NativeZipReader, open_zip_buffer, open_zip_file};
+pub use zip_write::write_zip_buffer;
 
 use napi::bindgen_prelude::{AsyncTask, Env, Error, Result, Task};
 use napi_derive::napi;
@@ -101,8 +135,10 @@ impl Task for HostTask {
             Some("fileList") => file_list::run(method, input),
             Some("repositories") => repositories::run(method, input),
             Some("network") => network::run(method, input),
+            Some("systemLoad") => system_load::run(method, input),
             Some("diff") => diff::run(method, input),
             Some("undo") => undo::run(method, input),
+            Some("worktrees") => worktrees::run(method, input),
             _ => Err("Unsupported host operation".to_string()),
         }
         // Serde diagnostics can quote the input. Keep file contents, paths and

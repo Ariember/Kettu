@@ -1,9 +1,10 @@
 //! Read-only, bounded, streaming ZIP and ZIP64 archive parsing and decompression.
 //!
-//! Opens the archive file once and keeps the same OS file handle for central directory parsing,
-//! local header verification, and chunked store/deflate decompression with CRC-32 verification.
-//! All I/O and decompression run on Tokio's blocking pool so the JS event loop never blocks,
-//! while path validation, symlink policy, and disk writes remain in TypeScript.
+//! Opens a ZIP archive from a file handle or an in-memory buffer without creating temporary files,
+//! and keeps the same source for central directory parsing, local header verification, and chunked
+//! store/deflate decompression with CRC-32 verification. All I/O and decompression run on Tokio's
+//! blocking pool so the JS event loop never blocks, while path validation, symlink policy, and
+//! disk writes remain in TypeScript.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -58,6 +59,11 @@ const ZIP_FLAG_STRONG_ENCRYPTED: u16 = 0x0040;
 const ZIP_METHOD_STORE: u16 = 0;
 const ZIP_METHOD_DEFLATE: u16 = 8;
 
+// Signed MCP bundles append a trailer after the ZIP EOCD: `MCPB_SIG_V1`, a little-endian
+// u32 signature length, the signature bytes, and `MCPB_SIG_END`.
+const MCPB_SIGNATURE: &[u8] = b"MCPB_SIG_V1";
+const MCPB_SIGNATURE_END: &[u8] = b"MCPB_SIG_END";
+
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
 pub struct NativeZipOpenOptions {
@@ -69,6 +75,8 @@ pub struct NativeZipOpenOptions {
     pub max_entry_bytes: Option<f64>,
     /// Maximum central directory size in bytes.
     pub max_cd_bytes: Option<f64>,
+    /// Strip a valid trailing `MCPB_SIG_V1 ... MCPB_SIG_END` block from an in-memory buffer.
+    pub strip_mcpb_signature: Option<bool>,
 }
 
 #[napi(object, object_from_js = false)]
@@ -111,6 +119,7 @@ struct ResolvedLimits {
     max_total_bytes: u64,
     max_entry_bytes: u64,
     max_cd_bytes: u64,
+    strip_mcpb_signature: bool,
 }
 
 #[derive(Debug)]
@@ -119,6 +128,7 @@ enum ZipError {
     TooManyEntries(u32),
     EntryTooLarge(String),
     TotalTooLarge,
+    DeclaredSizeExceeded,
     CdTooLarge,
     CrcMismatch(String),
     Unsupported(String),
@@ -141,6 +151,9 @@ impl ZipError {
             Self::TotalTooLarge => Error::from_reason(
                 "ZIP_TOTAL_TOO_LARGE: Archive exceeds maximum total decompressed size limit.",
             ),
+            Self::DeclaredSizeExceeded => {
+                Error::from_reason("ZIP_DECLARED_SIZE_EXCEEDED: ZIP entry exceeds declared size.")
+            }
             Self::CdTooLarge => Error::from_reason(
                 "ZIP_CD_TOO_LARGE: Archive central directory exceeds safety limit.",
             ),
@@ -209,6 +222,7 @@ impl ResolvedLimits {
             max_total_bytes,
             max_entry_bytes,
             max_cd_bytes,
+            strip_mcpb_signature: opts.strip_mcpb_signature.unwrap_or(false),
         })
     }
 }
@@ -275,16 +289,88 @@ fn read_exact_retry<R: Read>(
     Ok(())
 }
 
+enum ZipSource {
+    File(File),
+    Memory(io::Cursor<Vec<u8>>),
+}
+
+impl Read for ZipSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(buf),
+            Self::Memory(cursor) => cursor.read(buf),
+        }
+    }
+}
+
+impl Seek for ZipSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::File(file) => file.seek(pos),
+            Self::Memory(cursor) => cursor.seek(pos),
+        }
+    }
+}
+
 fn read_exact_at(
-    file: &mut File,
+    source: &mut ZipSource,
     offset: u64,
     buf: &mut [u8],
     cancelled: &AtomicBool,
     eof_message: &str,
 ) -> std::result::Result<(), ZipError> {
-    file.seek(SeekFrom::Start(offset))
+    source
+        .seek(SeekFrom::Start(offset))
         .map_err(|err| ZipError::Io(err.to_string()))?;
-    read_exact_retry(file, buf, cancelled, eof_message)
+    read_exact_retry(source, buf, cancelled, eof_message)
+}
+
+fn ends_with_zip_eocd(prefix: &[u8]) -> bool {
+    let min_len = ZIP_EOCD_MIN_BYTES as usize;
+    if prefix.len() < min_len {
+        return false;
+    }
+    let from = prefix
+        .len()
+        .saturating_sub(min_len + ZIP_MAX_COMMENT_BYTES as usize);
+    for pos in (from..=prefix.len() - min_len).rev() {
+        if read_u32_le(&prefix[pos..pos + 4]) == ZIP_EOCD_SIG {
+            let comment_len = usize::from(read_u16_le(&prefix[pos + 20..pos + 22]));
+            if pos + min_len + comment_len == prefix.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns the ZIP byte length of an MCPB buffer, excluding a complete trailing
+/// `MCPB_SIG_V1` + u32le length + signature + `MCPB_SIG_END` block when it immediately follows
+/// a valid ZIP EOCD record.
+fn mcpb_zip_end(bytes: &[u8]) -> usize {
+    if !bytes.ends_with(MCPB_SIGNATURE_END) {
+        return bytes.len();
+    }
+    let mut search_end = bytes.len() - MCPB_SIGNATURE_END.len();
+    while let Some(at) = memchr::memmem::rfind(&bytes[..search_end], MCPB_SIGNATURE) {
+        let head = at + MCPB_SIGNATURE.len();
+        if head + 4 <= bytes.len() {
+            let sig_len = usize::try_from(read_u32_le(&bytes[head..head + 4])).ok();
+            let expected_end = sig_len.and_then(|len| {
+                head.checked_add(4)?
+                    .checked_add(len)?
+                    .checked_add(MCPB_SIGNATURE_END.len())
+            });
+            if expected_end == Some(bytes.len()) && ends_with_zip_eocd(&bytes[..at]) {
+                return at;
+            }
+        }
+        if at == 0 {
+            break;
+        }
+        search_end = at + MCPB_SIGNATURE.len() - 1;
+    }
+    bytes.len()
 }
 
 fn skip_exact<R: Read>(
@@ -321,7 +407,7 @@ struct CentralDirectoryLocation {
 }
 
 fn parse_zip64_eocd(
-    file: &mut File,
+    source: &mut ZipSource,
     locator_offset: u64,
     locator: &[u8; 20],
     eocd: EocdFields,
@@ -351,7 +437,7 @@ fn parse_zip64_eocd(
 
     let mut record = [0u8; ZIP64_EOCD_MIN_BYTES as usize];
     read_exact_at(
-        file,
+        source,
         zip64_eocd_offset,
         &mut record,
         cancelled,
@@ -418,7 +504,7 @@ fn parse_zip64_eocd(
 }
 
 fn read_zip64_locator(
-    file: &mut File,
+    source: &mut ZipSource,
     tail: &[u8],
     eocd_rel: usize,
     eocd_offset: u64,
@@ -431,7 +517,7 @@ fn read_zip64_locator(
     }
     let locator_offset = eocd_offset - ZIP64_LOCATOR_BYTES;
     read_exact_at(
-        file,
+        source,
         locator_offset,
         &mut locator,
         cancelled,
@@ -441,7 +527,7 @@ fn read_zip64_locator(
 }
 
 fn locate_central_directory(
-    file: &mut File,
+    source: &mut ZipSource,
     file_size: u64,
     cancelled: &AtomicBool,
 ) -> std::result::Result<CentralDirectoryLocation, ZipError> {
@@ -455,7 +541,7 @@ fn locate_central_directory(
     let tail_start = file_size - tail_len as u64;
     let mut tail = vec![0u8; tail_len];
     read_exact_at(
-        file,
+        source,
         tail_start,
         &mut tail,
         cancelled,
@@ -504,9 +590,9 @@ fn locate_central_directory(
                 "Malformed ZIP64 end of central directory locator.".to_string(),
             ));
         }
-        let locator = read_zip64_locator(file, &tail, eocd_rel, eocd_offset, cancelled)?;
+        let locator = read_zip64_locator(source, &tail, eocd_rel, eocd_offset, cancelled)?;
         return parse_zip64_eocd(
-            file,
+            source,
             eocd_offset - ZIP64_LOCATOR_BYTES,
             &locator,
             eocd,
@@ -533,10 +619,10 @@ fn locate_central_directory(
             .checked_add(cd_size)
             .is_some_and(|end| end <= eocd_offset - ZIP64_LOCATOR_BYTES)
     {
-        let locator = read_zip64_locator(file, &tail, eocd_rel, eocd_offset, cancelled)?;
+        let locator = read_zip64_locator(source, &tail, eocd_rel, eocd_offset, cancelled)?;
         if read_u32_le(&locator[0..4]) == ZIP64_LOCATOR_SIG {
             return parse_zip64_eocd(
-                file,
+                source,
                 eocd_offset - ZIP64_LOCATOR_BYTES,
                 &locator,
                 eocd,
@@ -663,6 +749,8 @@ fn classify_zip_entry(raw_name: &str, external_attrs: u32, uncompressed_size: u6
 
     if type_bits == ZIP_SYMLINK {
         EntryKind::Symlink
+    } else if type_bits != 0 && type_bits != ZIP_REGULAR && type_bits != ZIP_DIRECTORY {
+        EntryKind::Other
     } else if raw_name.ends_with('/')
         || (uncompressed_size == 0 && (type_bits == ZIP_DIRECTORY || dos_dir))
     {
@@ -700,7 +788,7 @@ impl ZipEntryRecord {
 }
 
 fn parse_central_directory(
-    file: &mut File,
+    source: &mut ZipSource,
     loc: CentralDirectoryLocation,
     limits: ResolvedLimits,
     cancelled: &AtomicBool,
@@ -721,9 +809,10 @@ fn parse_central_directory(
         return Err(ZipError::CdTooLarge);
     }
 
-    file.seek(SeekFrom::Start(loc.cd_offset))
+    source
+        .seek(SeekFrom::Start(loc.cd_offset))
         .map_err(|err| ZipError::Io(err.to_string()))?;
-    let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES, file.by_ref().take(loc.cd_size));
+    let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES, source.by_ref().take(loc.cd_size));
 
     let cap = (loc.total_entries as usize).min(1024);
     let mut entries = Vec::with_capacity(cap);
@@ -878,8 +967,8 @@ fn parse_central_directory(
 }
 
 enum EntryInput {
-    Stored(io::Take<File>),
-    Deflated(Box<DeflateDecoder<BufReader<io::Take<File>>>>),
+    Stored(io::Take<ZipSource>),
+    Deflated(Box<DeflateDecoder<BufReader<io::Take<ZipSource>>>>),
 }
 
 impl EntryInput {
@@ -894,7 +983,7 @@ impl EntryInput {
         }
     }
 
-    fn finish(self, entry: &ZipEntryRecord) -> std::result::Result<File, ZipError> {
+    fn finish(self, entry: &ZipEntryRecord) -> std::result::Result<ZipSource, ZipError> {
         match self {
             Self::Stored(reader) => Ok(reader.into_inner()),
             Self::Deflated(decoder) => {
@@ -910,7 +999,7 @@ impl EntryInput {
 }
 
 enum FileSlot {
-    Idle(File),
+    Idle(ZipSource),
     Reading {
         input: EntryInput,
         index: usize,
@@ -931,21 +1020,21 @@ struct ZipFileState {
 }
 
 impl ZipFileState {
-    fn open(
-        path: &str,
+    fn open_source(
+        mut source: ZipSource,
+        file_size: u64,
         limits: ResolvedLimits,
         cancelled: Arc<AtomicBool>,
     ) -> std::result::Result<(Self, Arc<Vec<ZipEntryRecord>>), ZipError> {
-        let mut file = File::open(Path::new(path)).map_err(|err| ZipError::Io(err.to_string()))?;
-        let file_size = file
-            .metadata()
-            .map_err(|err| ZipError::Io(err.to_string()))?
-            .len();
-
-        let loc = locate_central_directory(&mut file, file_size, &cancelled)?;
-        let entries = Arc::new(parse_central_directory(&mut file, loc, limits, &cancelled)?);
+        let loc = locate_central_directory(&mut source, file_size, &cancelled)?;
+        let entries = Arc::new(parse_central_directory(
+            &mut source,
+            loc,
+            limits,
+            &cancelled,
+        )?);
         let state = Self {
-            slot: FileSlot::Idle(file),
+            slot: FileSlot::Idle(source),
             file_size,
             cd_offset: loc.cd_offset,
             entries: Arc::clone(&entries),
@@ -954,6 +1043,42 @@ impl ZipFileState {
             cancelled,
         };
         Ok((state, entries))
+    }
+
+    fn open(
+        path: &str,
+        limits: ResolvedLimits,
+        cancelled: Arc<AtomicBool>,
+    ) -> std::result::Result<(Self, Arc<Vec<ZipEntryRecord>>), ZipError> {
+        if limits.strip_mcpb_signature {
+            return Err(ZipError::Unsupported(
+                "stripMcpbSignature is only supported when opening a ZIP buffer.".to_string(),
+            ));
+        }
+        let file = File::open(Path::new(path)).map_err(|err| ZipError::Io(err.to_string()))?;
+        let file_size = file
+            .metadata()
+            .map_err(|err| ZipError::Io(err.to_string()))?
+            .len();
+        Self::open_source(ZipSource::File(file), file_size, limits, cancelled)
+    }
+
+    fn open_buffer(
+        mut bytes: Vec<u8>,
+        limits: ResolvedLimits,
+        cancelled: Arc<AtomicBool>,
+    ) -> std::result::Result<(Self, Arc<Vec<ZipEntryRecord>>), ZipError> {
+        if limits.strip_mcpb_signature {
+            let zip_end = mcpb_zip_end(&bytes);
+            bytes.truncate(zip_end);
+        }
+        let file_size = bytes.len() as u64;
+        Self::open_source(
+            ZipSource::Memory(io::Cursor::new(bytes)),
+            file_size,
+            limits,
+            cancelled,
+        )
     }
 
     fn open_entry(
@@ -1145,7 +1270,7 @@ impl ZipFileState {
         if written == entry.uncompressed_size {
             // Validate empty entries too, and check CRC before returning the final chunk.
             if input.read(&mut [0; 1], &self.cancelled)? != 0 {
-                return Err(ZipError::Corrupt("ZIP entry exceeds declared size.".into()));
+                return Err(ZipError::DeclaredSizeExceeded);
             }
             if hasher.finalize() != entry.crc32 {
                 return Err(ZipError::CrcMismatch(entry.path.clone()));
@@ -1319,6 +1444,30 @@ pub fn open_zip_file<'env>(
                 .await
                 .map_err(|_| Error::from_reason("ZIP_IO: ZIP open task failed."))?
                 .map_err(ZipError::into_napi)?;
+        Ok(NativeZipReader {
+            inner: Arc::new(ZipReaderShared::new(state, entries, cancelled)),
+        })
+    })
+}
+
+#[napi]
+pub fn open_zip_buffer<'env>(
+    env: &'env Env,
+    data: Buffer,
+    options: Option<NativeZipOpenOptions>,
+) -> Result<PromiseRaw<'env, NativeZipReader>> {
+    env.spawn_future(async move {
+        let limits = ResolvedLimits::from_options(options).map_err(ZipError::into_napi)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_clone = Arc::clone(&cancelled);
+        let (state, entries) = tokio::task::spawn_blocking(move || {
+            let bytes = data.as_ref().to_vec();
+            drop(data);
+            ZipFileState::open_buffer(bytes, limits, cancel_clone)
+        })
+        .await
+        .map_err(|_| Error::from_reason("ZIP_IO: ZIP open task failed."))?
+        .map_err(ZipError::into_napi)?;
         Ok(NativeZipReader {
             inner: Arc::new(ZipReaderShared::new(state, entries, cancelled)),
         })
@@ -1642,10 +1791,7 @@ mod tests {
         let (mut state, _) =
             ZipFileState::open(tmp.path_str(), limits, Arc::new(AtomicBool::new(false))).unwrap();
         let err = read_entry_all(&mut state, 0, None, 128).unwrap_err();
-        assert!(matches!(
-            err,
-            ZipError::Corrupt(_) | ZipError::TotalTooLarge
-        ));
+        assert!(matches!(err, ZipError::DeclaredSizeExceeded));
         drop(state);
 
         // Encrypted entry rejected at open.
@@ -1685,5 +1831,109 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, ZipError::TooManyEntries(1)));
+    }
+
+    #[test]
+    fn reads_zip_and_zip64_from_memory_preserving_raw_paths_types_and_duplicates() {
+        let mut symlink_entry = SpecEntry::stored("links/escape", b"../secret");
+        symlink_entry.unix_mode = 0o120_777;
+        let mut fifo_slash = SpecEntry::stored("special/fifo/", b"");
+        fifo_slash.unix_mode = 0o010_644;
+
+        for zip64 in [false, true] {
+            let bytes = build_zip(
+                &[
+                    SpecEntry::deflated("../raw/escape.txt", b"first"),
+                    SpecEntry::stored("dup.txt", b"one"),
+                    SpecEntry::deflated("dup.txt", b"two"),
+                    symlink_entry.clone(),
+                    fifo_slash.clone(),
+                ],
+                zip64,
+            );
+            let limits = ResolvedLimits::from_options(None).unwrap();
+            let (mut state, entries) =
+                ZipFileState::open_buffer(bytes, limits, Arc::new(AtomicBool::new(false))).unwrap();
+
+            assert_eq!(entries.len(), 5);
+            assert_eq!(entries[0].path, "../raw/escape.txt");
+            assert_eq!(entries[0].kind, EntryKind::File);
+            assert_eq!(entries[1].path, "dup.txt");
+            assert_eq!(entries[2].path, "dup.txt");
+            assert_eq!(entries[3].kind, EntryKind::Symlink);
+            assert_eq!(entries[4].kind, EntryKind::Other);
+
+            assert_eq!(read_entry_all(&mut state, 0, None, 16).unwrap(), b"first");
+            assert_eq!(read_entry_all(&mut state, 1, None, 16).unwrap(), b"one");
+            assert_eq!(read_entry_all(&mut state, 2, None, 16).unwrap(), b"two");
+            assert_eq!(
+                read_entry_all(&mut state, 3, None, 16).unwrap(),
+                b"../secret"
+            );
+        }
+    }
+
+    #[test]
+    fn handles_mcpb_signed_container_boundaries_without_false_positives() {
+        let mut sig_block = Vec::new();
+        let sig_payload = vec![0xab_u8; 64];
+        sig_block.extend_from_slice(MCPB_SIGNATURE);
+        sig_block.extend_from_slice(&(sig_payload.len() as u32).to_le_bytes());
+        sig_block.extend_from_slice(&sig_payload);
+        sig_block.extend_from_slice(MCPB_SIGNATURE_END);
+
+        let zip_bytes = build_zip(
+            &[SpecEntry::deflated("manifest.json", b"{\"ok\":true}")],
+            false,
+        );
+        let mut signed = zip_bytes.clone();
+        signed.extend_from_slice(&sig_block);
+
+        // Strict ZIP open rejects trailing signature bytes by default.
+        let strict = ResolvedLimits::from_options(None).unwrap();
+        assert!(matches!(
+            ZipFileState::open_buffer(signed.clone(), strict, Arc::new(AtomicBool::new(false))),
+            Err(ZipError::Corrupt(_))
+        ));
+
+        // Opting in strips only a complete trailing MCPB signature block after EOCD.
+        let mcpb_limits = ResolvedLimits::from_options(Some(NativeZipOpenOptions {
+            strip_mcpb_signature: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+        let (mut state, entries) =
+            ZipFileState::open_buffer(signed, mcpb_limits, Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            read_entry_all(&mut state, 0, Some(1024), 32).unwrap(),
+            b"{\"ok\":true}"
+        );
+
+        // Unsigned bundle whose stored file contains the signature markers still opens cleanly.
+        let marker_payload = b"const a = \"MCPB_SIG_V1\"; const b = \"MCPB_SIG_END\";";
+        let unsigned = build_zip(
+            &[SpecEntry::stored("server/index.js", marker_payload)],
+            false,
+        );
+        let (mut state, _) =
+            ZipFileState::open_buffer(unsigned, mcpb_limits, Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        assert_eq!(
+            read_entry_all(&mut state, 0, Some(1024), 32).unwrap(),
+            marker_payload
+        );
+
+        // Corrupted signature length after MCPB_SIG_V1 is rejected.
+        let mut bad_sig = zip_bytes;
+        bad_sig.extend_from_slice(MCPB_SIGNATURE);
+        bad_sig.extend_from_slice(&999u32.to_le_bytes());
+        bad_sig.extend_from_slice(&sig_payload);
+        bad_sig.extend_from_slice(MCPB_SIGNATURE_END);
+        assert!(matches!(
+            ZipFileState::open_buffer(bad_sig, mcpb_limits, Arc::new(AtomicBool::new(false))),
+            Err(ZipError::Corrupt(_))
+        ));
     }
 }

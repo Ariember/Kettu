@@ -1,10 +1,10 @@
 import { parse as parseToml } from '@decimalturn/toml-patch'
-import { parse as parseJsonc, type ParseError } from 'jsonc-parser'
 import { parseDocument } from 'yaml'
 import { createRedactor } from '@shared/log/redact'
 import type { MarketServer, McpSpec, McpValue } from '@shared/marketplace'
 import type { McpConfigSource, McpDiscoveryFileError } from '@shared/mcp-discovery'
 import { redactMcpPreviewUrlsInText } from '@shared/mcp-terminal'
+import { hostKernel } from '../native-kernel'
 
 type Dictionary = Record<string, unknown>
 export type ConfigLayout = 'standard' | 'claude' | 'codex' | 'opencode' | 'vscode' | 'zed' | 'yaml'
@@ -14,6 +14,221 @@ export interface McpConfigFile extends McpConfigSource {
   /** Skip servers named in a listed project's `disabledMcpServers` (for a single session). */
   respectProjectDisabled?: boolean
   firstOf?: string
+}
+
+export interface NativeMcpConfigFileInput {
+  path: string
+  layout: string
+  projects?: string[]
+  respectProjectDisabled?: boolean
+  firstOf?: string
+}
+
+export interface NativeMcpScanOptions {
+  maxBytes?: number
+  includeSecrets?: boolean
+  excludeBridge?: boolean
+}
+
+export interface NativeMcpValue {
+  name: string
+  value?: string
+}
+
+export interface NativeMcpSecretPair {
+  name: string
+  value: string
+}
+
+export interface NativeMcpParsedServer {
+  name: string
+  specType: string
+  url?: string
+  transport?: string
+  headers?: NativeMcpValue[]
+  command?: string
+  args?: string[]
+  env?: NativeMcpValue[]
+  secrets?: NativeMcpSecretPair[]
+  project?: string
+  disabledByProject?: boolean
+}
+
+export interface NativeMcpConfigErrorInfo {
+  reason: string
+  line?: number
+  column?: number
+}
+
+export interface NativeMcpScannedFile {
+  index: number
+  kind: string
+  servers?: NativeMcpParsedServer[]
+  error?: NativeMcpConfigErrorInfo
+  rawText?: string
+}
+
+export interface NativeMcpNamesFile {
+  index: number
+  kind: string
+  names?: string[]
+  rawText?: string
+}
+
+export interface NativeMcpWatchTarget {
+  folder: string
+  names: string[]
+}
+
+export interface NativeMcpJsoncParseResult {
+  servers: NativeMcpParsedServer[]
+  error?: NativeMcpConfigErrorInfo
+}
+
+export interface NativeMcpPasteResult {
+  kind: string
+  servers?: NativeMcpParsedServer[]
+  url?: string
+}
+
+export interface NativeMcpConfigKernel {
+  scanMcpConfigs(
+    files: readonly NativeMcpConfigFileInput[],
+    options?: NativeMcpScanOptions,
+  ): Promise<NativeMcpScannedFile[]>
+  readMcpConfigNames(
+    files: readonly NativeMcpConfigFileInput[],
+    maxBytes?: number,
+  ): Promise<NativeMcpNamesFile[]>
+  resolveMcpWatchTargets(paths: readonly string[]): Promise<NativeMcpWatchTarget[]>
+  parseMcpConfigJsonc(
+    text: string,
+    layout: string,
+    projects?: string[],
+    respectProjectDisabled?: boolean,
+  ): NativeMcpJsoncParseResult
+  parseMcpConfigNamesJsonc(
+    text: string,
+    layout: string,
+    projects?: string[],
+    respectProjectDisabled?: boolean,
+  ): string[]
+  parseMcpPasteNative(input: string): NativeMcpPasteResult
+}
+
+function isNonJsoncLayout(layout: ConfigLayout): layout is 'codex' | 'yaml' {
+  return layout === 'codex' || layout === 'yaml'
+}
+
+export function toNativeMcpConfigFile(file: McpConfigFile): NativeMcpConfigFileInput {
+  return {
+    path: file.path,
+    layout: file.layout,
+    ...(file.projects ? { projects: [...file.projects] } : {}),
+    ...(file.respectProjectDisabled !== undefined
+      ? { respectProjectDisabled: file.respectProjectDisabled }
+      : {}),
+    ...(file.firstOf ? { firstOf: file.firstOf } : {}),
+  }
+}
+
+function isValidHttpMcpUrl(url: string): boolean {
+  try {
+    const endpoint = new URL(url)
+    return (
+      (endpoint.protocol === 'http:' || endpoint.protocol === 'https:') &&
+      !endpoint.username &&
+      !endpoint.password
+    )
+  } catch {
+    return false
+  }
+}
+
+function materializeNativeValue(item: NativeMcpValue): McpValue {
+  return item.value !== undefined
+    ? { name: item.name, value: item.value }
+    : { name: item.name, input: true, secret: true, required: true }
+}
+
+const DISCOVERY_ERROR_REASONS = new Set<McpDiscoveryFileError['reason']>([
+  'permission',
+  'not-file',
+  'too-large',
+  'invalid-json',
+  'invalid-toml',
+  'invalid-yaml',
+  'invalid-server',
+  'unreadable',
+])
+
+export function toDiscoveryFileError(
+  source: McpConfigSource,
+  info: NativeMcpConfigErrorInfo,
+): McpDiscoveryFileError {
+  const reason: McpDiscoveryFileError['reason'] = DISCOVERY_ERROR_REASONS.has(
+    info.reason as McpDiscoveryFileError['reason'],
+  )
+    ? (info.reason as McpDiscoveryFileError['reason'])
+    : 'unreadable'
+  return info.line !== undefined ? { source, reason, line: info.line } : { source, reason }
+}
+
+export function materializeNativeServers(
+  items: readonly NativeMcpParsedServer[],
+  source: McpConfigSource,
+  options?: { strict?: boolean },
+): { servers: ConfiguredMcp[]; malformed: boolean } {
+  const strict = options?.strict ?? false
+  const servers: ConfiguredMcp[] = []
+  let malformed = false
+
+  for (const item of items) {
+    const isHttp = item.specType === 'http'
+    const url = isHttp ? (item.url ?? '') : ''
+    if (isHttp && !isValidHttpMcpUrl(url)) {
+      if (strict) throw new McpConfigError('invalid-server')
+      malformed = true
+      continue
+    }
+    if (item.disabledByProject) continue
+
+    const secrets = Object.create(null) as Record<string, string>
+    if (item.secrets) {
+      for (const pair of item.secrets) secrets[pair.name] = pair.value
+    }
+    const entrySource: McpConfigSource =
+      item.project !== undefined
+        ? { ...source, project: item.project, entryName: item.name }
+        : { ...source, entryName: item.name }
+    const spec: McpSpec = isHttp
+      ? {
+          type: 'http',
+          url,
+          transport: item.transport === 'sse' ? 'sse' : 'streamable-http',
+          headers: (item.headers ?? []).map(materializeNativeValue),
+        }
+      : {
+          type: 'stdio',
+          command: item.command ?? '',
+          args: item.args ?? [],
+          env: (item.env ?? []).map(materializeNativeValue),
+        }
+    servers.push({ name: item.name, source: entrySource, secrets, spec })
+  }
+
+  return { servers, malformed }
+}
+
+export function finalizeNativeParse(
+  items: readonly NativeMcpParsedServer[],
+  error: NativeMcpConfigErrorInfo | undefined,
+  source: McpConfigSource,
+): { servers: ConfiguredMcp[]; error?: McpDiscoveryFileError } {
+  const { servers, malformed } = materializeNativeServers(items, source)
+  if (error) return { servers, error: toDiscoveryFileError(source, error) }
+  if (malformed) return { servers, error: { source, reason: 'invalid-server' } }
+  return { servers }
 }
 
 export interface ConfiguredMcp {
@@ -244,19 +459,7 @@ export function configuredMcp(
   const secrets = Object.create(null) as Record<string, string>
   const url = server.url ?? server.httpUrl ?? server.serverUrl
   if (typeof url === 'string') {
-    let endpoint: URL
-    try {
-      endpoint = new URL(url)
-    } catch {
-      return invalid()
-    }
-    if (
-      !['http:', 'https:'].includes(endpoint.protocol) ||
-      endpoint.username ||
-      endpoint.password
-    ) {
-      return invalid()
-    }
+    if (!isValidHttpMcpUrl(url)) return invalid()
     const references = stringMap(server.env_http_headers).map(
       ([header, variable]): [string, string] => {
         if (!/^[a-zA-Z_][a-zA-Z_0-9]*$/.test(variable)) return invalid()
@@ -312,7 +515,7 @@ export function configuredMcp(
   return { name, source, secrets, spec: { type: 'stdio', command, args, env } }
 }
 
-function readDocument(text: string, layout: ConfigLayout): Dictionary {
+function readNonJsoncDocument(text: string, layout: 'codex' | 'yaml'): Dictionary {
   const content = text.startsWith('\uFEFF') ? text.slice(1) : text
   if (content.trim() === '') return {}
   if (layout === 'codex') {
@@ -324,57 +527,36 @@ function readDocument(text: string, layout: ConfigLayout): Dictionary {
     }
     return object(result) ?? invalid()
   }
-  if (layout === 'yaml') {
-    let result: unknown
-    try {
-      const document = parseDocument(content, {
-        customTags: [
-          {
-            tag: 'tag:yaml.org,2002:js',
-            resolve: (value: string) => {
-              const name = /^process\.env\.([a-zA-Z_][a-zA-Z_0-9]*)$/.exec(value)?.[1]
-              return name ? '${' + name + '}' : null
-            },
+  let result: unknown
+  try {
+    const document = parseDocument(content, {
+      customTags: [
+        {
+          tag: 'tag:yaml.org,2002:js',
+          resolve: (value: string) => {
+            const name = /^process\.env\.([a-zA-Z_][a-zA-Z_0-9]*)$/.exec(value)?.[1]
+            return name ? '${' + name + '}' : null
           },
-        ],
-      })
-      const firstError = document.errors[0]
-      if (firstError) {
-        const pos = firstError.linePos?.[0]
-        throw new McpConfigError('invalid-yaml', pos?.line, pos?.col)
-      }
-      if (document.contents === null) return {}
-      result = document.toJS({ maxAliasCount: 0 })
-      if (Array.isArray(result)) return { patches: result }
-    } catch (error) {
-      if (error instanceof McpConfigError) throw error
-      throw new McpConfigError('invalid-yaml')
+        },
+      ],
+    })
+    const firstError = document.errors[0]
+    if (firstError) {
+      const pos = firstError.linePos?.[0]
+      throw new McpConfigError('invalid-yaml', pos?.line, pos?.col)
     }
-    return object(result) ?? invalid()
+    if (document.contents === null) return {}
+    result = document.toJS({ maxAliasCount: 0 })
+    if (Array.isArray(result)) return { patches: result }
+  } catch (error) {
+    if (error instanceof McpConfigError) throw error
+    throw new McpConfigError('invalid-yaml')
   }
-  const errors: ParseError[] = []
-  const parsed: unknown = parseJsonc(content, errors, {
-    allowTrailingComma: true,
-    allowEmptyContent: true,
-  })
-  const error = errors[0]
-  if (error) {
-    const { line, column } = jsonLineColumn(content, error.offset)
-    throw new McpConfigError('invalid-json', line, column)
-  }
-  if (parsed === undefined) return {}
-  return object(parsed) ?? invalid()
+  return object(result) ?? invalid()
 }
 
 function entries(value: unknown): [string, unknown][] {
   return value === undefined ? [] : Object.entries(object(value) ?? invalid())
-}
-
-function zedEntry(raw: unknown): unknown {
-  const server = object(raw)
-  if (server?.source === 'extension' && !server.command && !server.url) return { enabled: false }
-  const settings = object(server?.settings)
-  return server && settings ? { ...settings, ...server } : raw
 }
 
 export function parseMcpConfig(
@@ -383,86 +565,53 @@ export function parseMcpConfig(
 ): { servers: ConfiguredMcp[]; error?: McpDiscoveryFileError } {
   const { path, agentId, app, project } = file
   const source = { path, agentId, app, project }
+  if (!isNonJsoncLayout(file.layout)) {
+    const parsed = hostKernel().parseMcpConfigJsonc(
+      text,
+      file.layout,
+      file.projects ? [...file.projects] : undefined,
+      file.respectProjectDisabled,
+    )
+    return finalizeNativeParse(parsed.servers, parsed.error, source)
+  }
   try {
-    const config = readDocument(text, file.layout)
+    const config = readNonJsoncDocument(text, file.layout)
     const servers: ConfiguredMcp[] = []
     let malformed = false
-    const add = (
-      values: unknown,
-      origin: McpConfigSource,
-      map = (value: unknown) => value,
-    ): void => {
+    const add = (values: unknown, origin: McpConfigSource): void => {
       for (const [name, raw] of entries(values)) {
         try {
-          const server = configuredMcp(name, map(raw), origin)
+          const server = configuredMcp(name, raw, origin)
           if (server) servers.push(server)
         } catch {
           malformed = true
         }
       }
     }
-    switch (file.layout) {
-      case 'claude': {
-        const projects = object(config.projects)
-        const disabled = new Set<string>()
-        if (file.respectProjectDisabled) {
-          for (const projectPath of file.projects ?? []) {
-            const list = object(projects?.[projectPath])?.disabledMcpServers
-            if (Array.isArray(list)) {
-              for (const item of list) if (typeof item === 'string') disabled.add(item)
-            }
-          }
+    if (file.layout === 'codex') {
+      if (Array.isArray(config.mcp_servers)) {
+        for (const raw of config.mcp_servers) {
+          const item = object(raw)
+          if (!item || typeof item.name !== 'string') malformed = true
+          else add({ [item.name]: item }, source)
         }
-        add(config.mcpServers, source)
-        for (const projectPath of file.projects ?? []) {
-          add(object(projects?.[projectPath])?.mcpServers, { ...source, project: projectPath })
+      } else add(config.mcp_servers, source)
+    } else {
+      add(
+        config.mcpServers ?? config.mcp_servers ?? object(config.mcp)?.servers ?? config.mcp,
+        source,
+      )
+      for (const patch of Array.isArray(config.patches) ? config.patches : []) {
+        const inserted = object(patch)?.insert
+        for (const raw of Array.isArray(inserted) ? inserted : []) {
+          const item = object(raw)
+          if (item?.name !== '@deepseek-ai/dsh-mcp-client') continue
+          const settings = object(item.config)
+          if (typeof settings?.serverName === 'string')
+            add({ [settings.serverName]: settings }, source)
+          else malformed = true
         }
-        if (disabled.size > 0) {
-          const active = servers.filter((server) => !disabled.has(server.name))
-          return malformed
-            ? { servers: active, error: { source, reason: 'invalid-server' } }
-            : { servers: active }
-        }
-        break
       }
-      case 'codex':
-        if (Array.isArray(config.mcp_servers)) {
-          for (const raw of config.mcp_servers) {
-            const item = object(raw)
-            if (!item || typeof item.name !== 'string') malformed = true
-            else add({ [item.name]: item }, source)
-          }
-        } else add(config.mcp_servers, source)
-        break
-      case 'opencode':
-        add(object(config.mcp)?.servers ?? config.mcp, source)
-        break
-      case 'vscode':
-        add(config.servers ?? config.mcpServers, source)
-        break
-      case 'zed':
-        add(config.context_servers, source, zedEntry)
-        break
-      case 'yaml':
-        add(
-          config.mcpServers ?? config.mcp_servers ?? object(config.mcp)?.servers ?? config.mcp,
-          source,
-        )
-        for (const patch of Array.isArray(config.patches) ? config.patches : []) {
-          const inserted = object(patch)?.insert
-          for (const raw of Array.isArray(inserted) ? inserted : []) {
-            const item = object(raw)
-            if (item?.name !== '@deepseek-ai/dsh-mcp-client') continue
-            const settings = object(item.config)
-            if (typeof settings?.serverName === 'string')
-              add({ [settings.serverName]: settings }, source)
-            else malformed = true
-          }
-        }
-        break
-      case 'standard':
-        add(config.mcpServers ?? config.servers, source)
-        break
     }
     return malformed ? { servers, error: { source, reason: 'invalid-server' } } : { servers }
   } catch (error) {
@@ -482,9 +631,17 @@ export function parseMcpConfig(
  * still reject or merge into these keys when Kettu injects a server under the same name.
  */
 export function parseConfiguredMcpNames(text: string, file: McpConfigFile): string[] {
+  if (!isNonJsoncLayout(file.layout)) {
+    return hostKernel().parseMcpConfigNamesJsonc(
+      text,
+      file.layout,
+      file.projects ? [...file.projects] : undefined,
+      file.respectProjectDisabled,
+    )
+  }
   let config: Dictionary
   try {
-    config = readDocument(text, file.layout)
+    config = readNonJsoncDocument(text, file.layout)
   } catch {
     return []
   }
@@ -494,59 +651,26 @@ export function parseConfiguredMcpNames(text: string, file: McpConfigFile): stri
     if (!table) return
     for (const name of Object.keys(table)) names.add(name)
   }
-  switch (file.layout) {
-    case 'claude': {
-      const projects = object(config.projects)
-      const disabled = new Set<string>()
-      if (file.respectProjectDisabled) {
-        for (const projectPath of file.projects ?? []) {
-          const list = object(projects?.[projectPath])?.disabledMcpServers
-          if (Array.isArray(list)) {
-            for (const item of list) if (typeof item === 'string') disabled.add(item)
-          }
-        }
+  if (file.layout === 'codex') {
+    if (Array.isArray(config.mcp_servers)) {
+      for (const raw of config.mcp_servers) {
+        const item = object(raw)
+        if (typeof item?.name === 'string') names.add(item.name)
       }
-      addKeys(config.mcpServers)
-      for (const projectPath of file.projects ?? []) {
-        addKeys(object(projects?.[projectPath])?.mcpServers)
-      }
-      for (const name of disabled) names.delete(name)
-      break
+    } else {
+      addKeys(config.mcp_servers)
     }
-    case 'codex':
-      if (Array.isArray(config.mcp_servers)) {
-        for (const raw of config.mcp_servers) {
-          const item = object(raw)
-          if (typeof item?.name === 'string') names.add(item.name)
-        }
-      } else {
-        addKeys(config.mcp_servers)
+  } else {
+    addKeys(config.mcpServers ?? config.mcp_servers ?? object(config.mcp)?.servers ?? config.mcp)
+    for (const patch of Array.isArray(config.patches) ? config.patches : []) {
+      const inserted = object(patch)?.insert
+      for (const raw of Array.isArray(inserted) ? inserted : []) {
+        const item = object(raw)
+        if (item?.name !== '@deepseek-ai/dsh-mcp-client') continue
+        const settings = object(item.config)
+        if (typeof settings?.serverName === 'string') names.add(settings.serverName)
       }
-      break
-    case 'opencode':
-      addKeys(object(config.mcp)?.servers ?? config.mcp)
-      break
-    case 'vscode':
-      addKeys(config.servers ?? config.mcpServers)
-      break
-    case 'zed':
-      addKeys(config.context_servers)
-      break
-    case 'yaml':
-      addKeys(config.mcpServers ?? config.mcp_servers ?? object(config.mcp)?.servers ?? config.mcp)
-      for (const patch of Array.isArray(config.patches) ? config.patches : []) {
-        const inserted = object(patch)?.insert
-        for (const raw of Array.isArray(inserted) ? inserted : []) {
-          const item = object(raw)
-          if (item?.name !== '@deepseek-ai/dsh-mcp-client') continue
-          const settings = object(item.config)
-          if (typeof settings?.serverName === 'string') names.add(settings.serverName)
-        }
-      }
-      break
-    case 'standard':
-      addKeys(config.mcpServers ?? config.servers)
-      break
+    }
   }
   return [...names]
 }

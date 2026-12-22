@@ -5,10 +5,9 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { open, stat } from 'node:fs/promises'
-import { pipeline } from 'node:stream'
-import { createZstdDecompress } from 'node:zlib'
 import type { FileCursor } from './model'
 import { createLineScanner, type NativeUsageKernel } from './native-lines'
+import { openNativeZstdStream } from './native-records'
 
 /** The bytes before a cursor's offset that must still match for the file to count as appended. */
 export const TAIL_BYTES = 4096
@@ -71,21 +70,31 @@ export function zstdSource(path: string, limit = MAX_INFLATED): ByteSource {
   let kept: { at: number; chunk: Buffer }[] = []
 
   async function* inflate(signal?: AbortSignal): AsyncGenerator<{ at: number; chunk: Buffer }> {
-    const input = createReadStream(path, signal ? { signal } : {})
-    // Errors reach the loop below through the output stream.
-    const output = pipeline(input, createZstdDecompress({ chunkSize: ZSTD_CHUNK }), () => {})
+    signal?.throwIfAborted()
+    const stream = await openNativeZstdStream(path, limit)
+    const onAbort = (): void => stream.cancel()
+    signal?.addEventListener('abort', onAbort, { once: true })
     let at = 0
     kept = []
     try {
-      for await (const chunk of output as AsyncIterable<Buffer>) {
+      for (;;) {
+        signal?.throwIfAborted()
+        const chunk = await stream.readChunk(ZSTD_CHUNK)
+        if (chunk === null) break
+        if (chunk.length === 0) continue
         if (at + chunk.length > limit) throw new Error(`it inflates to more than ${limit} bytes`)
         kept = [...kept.slice(-1), { at, chunk }]
         yield { at, chunk }
         at += chunk.length
       }
+      signal?.throwIfAborted()
       length = at
+    } catch (error) {
+      if (signal?.aborted) signal.throwIfAborted()
+      throw error
     } finally {
-      output.destroy()
+      signal?.removeEventListener('abort', onAbort)
+      await stream.close()
     }
   }
 

@@ -1,10 +1,11 @@
-// Zero-dependency streaming ZIP archive generator (STORE + Data Descriptor + UTF-8 flag).
+// Streaming ZIP archive generator (STORE + Data Descriptor + UTF-8 flag).
 // Streams files and directories straight from disk with constant memory overhead and supports
 // immediate cancellation when the remote consumer aborts a download.
 
 import type { Dirent, Stats } from 'node:fs'
 import { lstat, open, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
+import { hostKernel } from '../agent-host/native-kernel'
 
 const CHUNK_BYTES = 64 * 1024
 const MAX_ARCHIVE_ENTRIES = 100_000
@@ -21,27 +22,6 @@ const ZIP_EOCD_SIGNATURE = 0x06054b50
 const UTF8_AND_DATA_DESCRIPTOR_FLAGS = 0x0800 | 0x0008
 const UTF8_ONLY_FLAGS = 0x0800
 const encoder = new TextEncoder()
-
-/** Precomputed IEEE 802.3 CRC-32 lookup table. */
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256)
-  for (let i = 0; i < 256; i++) {
-    let c = i
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
-    }
-    table[i] = c >>> 0
-  }
-  return table
-})()
-
-export function crc32Update(crc: number, chunk: Uint8Array): number {
-  let c = crc ^ 0xffffffff
-  for (let i = 0; i < chunk.length; i++) {
-    c = CRC32_TABLE[(c ^ chunk[i]!) & 0xff]! ^ (c >>> 8)
-  }
-  return (c ^ 0xffffffff) >>> 0
-}
 
 export interface ZipInputTarget {
   /** Absolute path on host disk. */
@@ -649,7 +629,7 @@ export async function* streamZipEntries(
           if (bytesRead === 0) break
           const slice = new Uint8Array(bytesRead)
           slice.set(buffer.subarray(0, bytesRead))
-          crc = crc32Update(crc, slice)
+          crc = hostKernel().crc32Update(crc, slice)
           size += bytesRead
           offset += bytesRead
           yield slice

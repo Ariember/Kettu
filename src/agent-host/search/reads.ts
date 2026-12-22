@@ -3,7 +3,6 @@
 // read-only when it first needs it and opens it again if the writer made it anew.
 
 import { statSync } from 'node:fs'
-import { countMatchSpans, foldBulk } from '@shared/search-fold'
 import type { ThreadDb } from '../threads/db'
 import type { Indexer } from './indexer'
 import {
@@ -84,28 +83,13 @@ export class IndexReads {
     let capped = false
     for (let to = state.nextPos; to > 0; to -= WINDOW) {
       const from = Math.max(0, to - WINDOW)
-      const batch = this.db.messagesIn(sessionId, from, to)
+      const batch = this.db.messagesInMatching(sessionId, from, to, words)
       for (let i = batch.length - 1; i >= 0; i--) {
-        const item = batch[i]!
-        const folded = foldBulk(item.text)
-        let allMatched = true
-        for (const word of words) {
-          if (!folded.includes(word)) {
-            allMatched = false
-            break
-          }
-        }
-        if (!allMatched) continue
         if (collected.length >= limit) {
           capped = true
           break
         }
-        collected.push({
-          pos: item.pos,
-          entryId: item.entryId,
-          role: item.role === 'user' ? 'user' : 'agent',
-          occurrences: Math.max(1, countMatchSpans(folded, words)),
-        })
+        collected.push(batch[i]!)
       }
       if (capped) break
     }

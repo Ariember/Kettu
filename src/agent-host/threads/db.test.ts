@@ -21,7 +21,14 @@ import type { ContentRef, SessionView, ThreadEntry } from '@shared/thread'
 import { WORKFLOW_SOURCES } from '@shared/workflow'
 import { contentHash, contentPath } from '../artifacts/content'
 import { hostKernel } from '../native-kernel'
-import { COMPRESS_ENTRY_MIN_CHARS, schemaAt, SCHEMA_VERSION, ThreadDb, ThreadDbError } from './db'
+import {
+  assertNativeThreadSqliteHandle,
+  COMPRESS_ENTRY_MIN_CHARS,
+  schemaAt,
+  SCHEMA_VERSION,
+  ThreadDb,
+  ThreadDbError,
+} from './db'
 import {
   changesStored,
   EMPTY_SESSION,
@@ -4020,6 +4027,11 @@ describe("the thread database's token counts", () => {
     const encodeSpy = vi.spyOn(kernel, 'encodeEntryJson')
     const decodeSpy = vi.spyOn(kernel, 'decodeEntryJson')
     const blobHash = 'c'.repeat(64)
+    // Surrogate pairs count as 2 UTF-16 code units each: 2100 emojis exceed 4096 UTF-16 units.
+    const emojiOverUtf16: ThreadEntry = {
+      ...(tool('tool-emoji-utf16') as Extract<ThreadEntry, { kind: 'tool' }>),
+      content: [{ type: 'markdown', markdown: '😀'.repeat(2_100) }],
+    }
 
     try {
       // 3000 CJK chars exceed 9 KB in UTF-8 bytes but stay below 4096 UTF-16 code units.
@@ -4069,11 +4081,6 @@ describe("the thread database's token counts", () => {
       expect(db.messagesIn('s-plain-fastpath', 0, 10).length).toBeGreaterThan(0)
       expect(decodeSpy).not.toHaveBeenCalled()
 
-      // Surrogate pairs count as 2 UTF-16 code units each: 2100 emojis exceed 4096 UTF-16 units.
-      const emojiOverUtf16: ThreadEntry = {
-        ...(tool('tool-emoji-utf16') as Extract<ThreadEntry, { kind: 'tool' }>),
-        content: [{ type: 'markdown', markdown: '😀'.repeat(2_100) }],
-      }
       // Pseudo-random CJK where base64(gzip(utf8)) is < 85% of UTF-8 bytes
       // yet >= 85% of UTF-16 code units.
       let seed = 0x9e3779b9
@@ -4100,7 +4107,9 @@ describe("the thread database's token counts", () => {
 
       expect(db.entry('s-utf16', 'tool-emoji-utf16')?.entry).toEqual(emojiOverUtf16)
       expect(db.entry('s-utf16', 'tool-cjk-ratio')?.entry).toEqual(cjkIncompressible)
-      expect(decodeSpy).toHaveBeenCalledTimes(1)
+      // `db.entry()` decodes KTGZ rows directly in Rust on the SQLite connection without a second
+      // JS->Rust `decodeEntryJson` bridge call.
+      expect(decodeSpy).not.toHaveBeenCalled()
     } finally {
       encodeSpy.mockRestore()
       decodeSpy.mockRestore()
@@ -4108,12 +4117,17 @@ describe("the thread database's token counts", () => {
     }
 
     const raw = new DatabaseSync(file)
-    const rawOf = (id: string): string =>
-      String(raw.prepare('SELECT json FROM entries WHERE entry_id = ?').get(id)!.json)
-    expect(rawOf('tool-cjk-3k').startsWith('{')).toBe(true)
-    expect(rawOf('tool-emoji-utf16').startsWith('KTGZ:')).toBe(true)
-    expect(rawOf('tool-cjk-ratio').startsWith('{')).toBe(true)
-    raw.close()
+    try {
+      const rawOf = (id: string): string =>
+        String(raw.prepare('SELECT json FROM entries WHERE entry_id = ?').get(id)!.json)
+      expect(rawOf('tool-cjk-3k').startsWith('{')).toBe(true)
+      const emojiRaw = rawOf('tool-emoji-utf16')
+      expect(emojiRaw.startsWith('KTGZ:')).toBe(true)
+      expect(JSON.parse(kernel.decodeEntryJson(emojiRaw)!)).toEqual(emojiOverUtf16)
+      expect(rawOf('tool-cjk-ratio').startsWith('{')).toBe(true)
+    } finally {
+      raw.close()
+    }
   })
 
   it('流式分块 loadEncoded 支持多分片切分、单条超大独立成片及混合 KTGZ/明文无损还原', () => {
@@ -4535,103 +4549,145 @@ describe('entries_by_kind query plans', () => {
   it('uses entries_by_kind without PRIMARY KEY scans or temp B-trees across all kind-filtered statements', () => {
     const file = tempFile()
     const db = open(file)
-    const entries: PositionedEntry[] = [
-      { pos: 0, entry: user('u0') },
-      ...Array.from({ length: 40 }, (_, i) => ({ pos: i + 1, entry: tool(`t${i}`) })),
-      {
-        pos: 41,
-        entry: {
-          kind: 'artifact',
-          id: 'art-entry-1',
-          artifactId: 'art_1',
-          title: 'Report',
-          version: 1,
-          action: 'create',
-          writes: 1,
-          after: null,
+    let reader: ThreadDb | null = null
+    try {
+      const entries: PositionedEntry[] = [
+        { pos: 0, entry: user('u0') },
+        ...Array.from({ length: 40 }, (_, i) => ({ pos: i + 1, entry: tool(`t${i}`) })),
+        {
+          pos: 41,
+          entry: {
+            kind: 'artifact',
+            id: 'art-entry-1',
+            artifactId: 'art_1',
+            title: 'Report',
+            version: 1,
+            action: 'create',
+            writes: 1,
+            after: null,
+          },
         },
-      },
-      {
-        pos: 42,
-        entry: {
-          kind: 'plan',
-          id: 'plan-1',
-          items: [{ content: 'ship it', status: 'in_progress', priority: 'high' }],
+        {
+          pos: 42,
+          entry: {
+            kind: 'plan',
+            id: 'plan-1',
+            items: [{ content: 'ship it', status: 'in_progress', priority: 'high' }],
+          },
         },
-      },
-      { pos: 43, entry: agent('see https://github.com/KettuAI/Kettu/pull/1') },
-      { pos: 44, entry: turnEnd('end0') },
-      {
-        pos: 45,
-        entry: {
-          kind: 'takeover',
-          id: 'tk-1',
-          agentId: 'codex',
-          turns: 1,
-          omitted: 0,
-          carried: '',
-          after: null,
+        { pos: 43, entry: agent('see https://github.com/KettuAI/Kettu/pull/1') },
+        { pos: 44, entry: turnEnd('end0') },
+        {
+          pos: 45,
+          entry: {
+            kind: 'takeover',
+            id: 'tk-1',
+            agentId: 'codex',
+            turns: 1,
+            omitted: 0,
+            carried: '',
+            after: null,
+          },
         },
-      },
-      { pos: 46, entry: user('u1') },
-      { pos: 47, entry: agent('second reply') },
-      { pos: 48, entry: turnEnd('end1') },
-    ]
-    db.write('s1', { head, entries })
-    db.write('s2', { head, entries: turns(3, 5) })
+        { pos: 46, entry: user('u1') },
+        { pos: 47, entry: agent('second reply') },
+        { pos: 48, entry: turnEnd('end1') },
+      ]
+      db.write('s1', { head, entries })
+      db.write('s2', { head, entries: turns(3, 5) })
 
-    const indexedStatements = [
-      'ofKind',
-      'latestPlan',
-      'userMessages',
-      'artifactWrites',
-      'lastTurnMs',
-      'turnStarts',
-      'linkingReplies',
-      'lastReply',
-      'turnUsageCosts',
-      'largeToolEntries',
-      'uncompressedEntries',
-    ] as const
+      const indexedStatements = [
+        'ofKind',
+        'latestPlan',
+        'userMessages',
+        'artifactWrites',
+        'lastTurnMs',
+        'turnStarts',
+        'linkingReplies',
+        'lastReply',
+        'turnUsageCosts',
+        'largeToolEntries',
+        'uncompressedEntries',
+      ] as const
 
-    const assertPlans = (conn: ThreadDb, label: string) => {
-      for (const name of indexedStatements) {
-        const plan = conn.explainQueryPlan(name)
-        expect(plan.length, `${label}:${name} plan`).toBeGreaterThan(0)
-        expect(
-          plan.some((line) =>
-            /USING INDEX entries_by_kind \(session_id=\? AND kind=\?(?: AND pos>\?)?\)/.test(line),
-          ),
-          `${label}:${name} should use entries_by_kind, got: ${plan.join(' | ')}`,
-        ).toBe(true)
-        expect(
-          plan.some((line) => /\b(?:entries|e)\s+USING PRIMARY KEY/.test(line)),
-          `${label}:${name} must not scan entries via PRIMARY KEY, got: ${plan.join(' | ')}`,
-        ).toBe(false)
-        expect(
-          plan.some((line) => /USE TEMP B-TREE FOR ORDER BY/.test(line)),
-          `${label}:${name} must not sort via temp B-tree, got: ${plan.join(' | ')}`,
-        ).toBe(false)
+      const assertPlans = (conn: ThreadDb, label: string) => {
+        for (const name of indexedStatements) {
+          const plan = conn.explainQueryPlan(name)
+          expect(plan.length, `${label}:${name} plan`).toBeGreaterThan(0)
+          expect(
+            plan.some((line) =>
+              /USING INDEX entries_by_kind \(session_id=\? AND kind=\?(?: AND pos>\?)?\)/.test(
+                line,
+              ),
+            ),
+            `${label}:${name} should use entries_by_kind, got: ${plan.join(' | ')}`,
+          ).toBe(true)
+          expect(
+            plan.some((line) => /\b(?:entries|e)\s+USING PRIMARY KEY/.test(line)),
+            `${label}:${name} must not scan entries via PRIMARY KEY, got: ${plan.join(' | ')}`,
+          ).toBe(false)
+          expect(
+            plan.some((line) => /USE TEMP B-TREE FOR ORDER BY/.test(line)),
+            `${label}:${name} must not sort via temp B-tree, got: ${plan.join(' | ')}`,
+          ).toBe(false)
+        }
       }
+
+      assertPlans(db, 'writer')
+
+      // Functional sanity check on reader and writer for the updated queries.
+      reader = ThreadDb.openReader(file, () => {})
+      assertPlans(reader, 'reader')
+
+      expect(reader.outline('s1')?.entries.map((item) => item.entryId)).toEqual(['u0', 'u1'])
+      const storedOutputs = reader.outputs('s1')
+      expect(storedOutputs?.outputs.artifacts).toEqual([{ id: 'art_1', title: 'Report' }])
+      expect(storedOutputs?.outputs.turnMs).toBe(1)
+      expect(storedOutputs?.outputs.plan?.[0]?.content).toBe('ship it')
+      expect(reader.byKind('s1', 'artifact')?.entries.map((e) => e.pos)).toEqual([41])
+      const history = reader.history('s1', null, 1)
+      expect(history).toMatchObject({ total: 2, first: 2, agentId: 'codex' })
+      expect(history?.entries.map((e) => e.pos)).toEqual([46, 47, 48])
+    } finally {
+      reader?.close()
+      db.close()
     }
+  })
 
-    assertPlans(db, 'writer')
+  it('messagesInMatching prefilters ASCII/CJK misses in Rust while preserving accented, Unicode, and KTGZ hits', () => {
+    const db = open()
+    try {
+      const bigKtgzReply: ThreadEntry = {
+        kind: 'agent',
+        id: 'a-ktgz',
+        markdown: `${'Repeated KTGZ context line.\n'.repeat(300)}NEEDLE_IN_KTGZ`,
+        attachments: [],
+        streaming: false,
+      }
+      const entries: PositionedEntry[] = [
+        { pos: 0, entry: agent('unrelated plain ascii reply') },
+        { pos: 1, entry: agent('CAFÉ menu with accents') },
+        { pos: 2, entry: agent('中文失效排查记录') },
+        { pos: 3, entry: bigKtgzReply },
+      ]
+      db.write('s-filter', { head, entries })
 
-    // Functional sanity check on reader and writer for the updated queries.
-    const reader = ThreadDb.openReader(file, () => {})
-    assertPlans(reader, 'reader')
+      expect(db.messagesInMatching('s-filter', 0, 10, ['cafe']).map((m) => m.entryId)).toEqual([
+        'CAFÉ menu with accents',
+      ])
+      expect(db.messagesInMatching('s-filter', 0, 10, ['失效']).map((m) => m.entryId)).toEqual([
+        '中文失效排查记录',
+      ])
+      expect(
+        db.messagesInMatching('s-filter', 0, 10, ['needle_in_ktgz']).map((m) => m.entryId),
+      ).toEqual(['a-ktgz'])
+      expect(db.messagesInMatching('s-filter', 0, 10, ['markdown'])).toEqual([])
+    } finally {
+      db.close()
+    }
+  })
 
-    expect(reader.outline('s1')?.entries.map((item) => item.entryId)).toEqual(['u0', 'u1'])
-    const storedOutputs = reader.outputs('s1')
-    expect(storedOutputs?.outputs.artifacts).toEqual([{ id: 'art_1', title: 'Report' }])
-    expect(storedOutputs?.outputs.turnMs).toBe(1)
-    expect(storedOutputs?.outputs.plan?.[0]?.content).toBe('ship it')
-    expect(reader.byKind('s1', 'artifact')?.entries.map((e) => e.pos)).toEqual([41])
-    const history = reader.history('s1', null, 1)
-    expect(history).toMatchObject({ total: 2, first: 2, agentId: 'codex' })
-    expect(history?.entries.map((e) => e.pos)).toEqual([46, 47, 48])
-
-    reader.close()
-    db.close()
+  it('fails loudly when the native SQLite handle lacks thread query kernel methods', () => {
+    expect(() => assertNativeThreadSqliteHandle({})).toThrow(/threadMentions/i)
   })
 })

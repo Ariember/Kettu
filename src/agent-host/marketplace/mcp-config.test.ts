@@ -1,8 +1,9 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  McpConfigError,
   parseConfiguredMcpNames,
   parseMcpConfig,
   type ConfigLayout,
@@ -14,6 +15,7 @@ import {
   readMcpConfig,
   readOwnMcpServers,
 } from './mcp-discovery'
+import { parseMcpPaste } from './mcp-paste'
 
 const tempDirs: string[] = []
 
@@ -237,5 +239,243 @@ describe('MCP discovery and firstOf handling for empty config files', () => {
     ]
     expect((await readOwnMcpServers(missingFirst)).map((s) => s.name)).toEqual(['fallback'])
     expect(await readConfiguredMcpNames(missingFirst)).toEqual(['fallback'])
+  })
+
+  it('enforces 2 MiB size limit, rejects directories as not-file, filters bridge specs, and keeps secrets out of errors', async () => {
+    const dir = await makeTempDir()
+    const asDir = path.join(dir, 'not-a-file.json')
+    const tooLarge = path.join(dir, 'huge.json')
+    const mixed = path.join(dir, 'mixed.json')
+    const brokenSecret = path.join(dir, 'broken-secret.json')
+
+    await mkdir(asDir)
+    await writeFile(tooLarge, Buffer.alloc(2 * 1024 * 1024 + 1, 0x20))
+    await writeFile(
+      mixed,
+      JSON.stringify({
+        mcpServers: {
+          bridge: {
+            command: '/usr/local/bin/kettu-mcp-bridge',
+            args: ['mcp', 'connect', 'docs', '--agent', 'codex'],
+          },
+          real: {
+            command: 'node',
+            args: ['server.js'],
+            env: { API_KEY: 'TOP_SECRET_VALUE_123', ['__proto__']: 'proto-secret' },
+          },
+        },
+      }),
+      'utf8',
+    )
+    await writeFile(
+      brokenSecret,
+      '{\n  "mcpServers": {\n    "a": { "env": { "TOKEN": "LEAK_GUARD_999" }\n  }\n}',
+      'utf8',
+    )
+
+    expect(
+      await readMcpConfig({ path: asDir, layout: 'standard', agentId: 'antigravity' }),
+    ).toEqual({
+      servers: [],
+      error: {
+        source: { path: asDir, agentId: 'antigravity', app: undefined, project: undefined },
+        reason: 'not-file',
+      },
+    })
+
+    expect(
+      await readMcpConfig({ path: tooLarge, layout: 'standard', agentId: 'antigravity' }),
+    ).toEqual({
+      servers: [],
+      error: {
+        source: { path: tooLarge, agentId: 'antigravity', app: undefined, project: undefined },
+        reason: 'too-large',
+      },
+    })
+
+    const parsedMixed = await readMcpConfig({
+      path: mixed,
+      layout: 'standard',
+      agentId: 'antigravity',
+    })
+    expect(parsedMixed?.servers).toHaveLength(2)
+    const real = parsedMixed?.servers.find((s) => s.name === 'real')
+    expect(Object.getPrototypeOf(real?.secrets)).toBeNull()
+    expect(real?.secrets.API_KEY).toBe('TOP_SECRET_VALUE_123')
+    expect(real?.secrets['__proto__']).toBe('proto-secret')
+
+    const service = new McpDiscoveryService({
+      files: () => [
+        { path: mixed, layout: 'standard', agentId: 'antigravity' },
+        { path: brokenSecret, layout: 'standard', agentId: 'antigravity' },
+      ],
+      library: () => [],
+      changed: () => {},
+    })
+    try {
+      const summary = await service.scan()
+      expect(summary.servers.map((s) => s.name)).toEqual(['real'])
+      expect(summary.errors).toHaveLength(1)
+      expect(summary.errors[0]?.reason).toBe('invalid-json')
+      expect(JSON.stringify(summary)).not.toContain('TOP_SECRET_VALUE_123')
+      expect(JSON.stringify(summary)).not.toContain('LEAK_GUARD_999')
+    } finally {
+      service.stop()
+    }
+  })
+})
+
+describe('JSONC layouts and parseMcpPaste semantics', () => {
+  it('handles claude projects, disabledMcpServers, zed settings merge, and case-insensitive header overrides', () => {
+    const claudeJson = `// claude config
+    {
+      "tipsHistory": [1, 2, 3],
+      "mcpServers": {
+        "global": { "command": "node", "args": ["g.js"], },
+        "muted": { "url": "https://user:pass@bad.example.com/mcp" }
+      },
+      "projects": {
+        "/proj/a": {
+          "history": ["ignored"],
+          "mcpServers": {
+            "remote": {
+              "url": "https://mcp.example.com/v1",
+              "headers": { "authorization": "Bearer old-secret", "X-Key": "secret-val" },
+              "bearer_token_env_var": "API_TOKEN"
+            }
+          },
+          "disabledMcpServers": ["muted"]
+        }
+      }
+    }`
+    const claudeFile: McpConfigFile = {
+      path: '/tmp/.claude.json',
+      layout: 'claude',
+      agentId: 'claude-code',
+      projects: ['/proj/a'],
+      respectProjectDisabled: true,
+    }
+    const parsed = parseMcpConfig(claudeJson, claudeFile)
+    expect(parsed.servers.map((s) => s.name)).toEqual(['global', 'remote'])
+    expect(parsed.servers[1]?.source.project).toBe('/proj/a')
+    expect(parsed.servers[1]?.spec).toEqual({
+      type: 'http',
+      transport: 'streamable-http',
+      url: 'https://mcp.example.com/v1',
+      headers: [
+        { name: 'Authorization', value: 'Bearer ${API_TOKEN}' },
+        { name: 'X-Key', input: true, secret: true, required: true },
+      ],
+    })
+    expect(parsed.servers[1]?.secrets).toEqual({ 'X-Key': 'secret-val' })
+    // Disabled server still carried an invalid credential URL, so invalid-server is reported.
+    expect(parsed.error).toMatchObject({ reason: 'invalid-server' })
+    expect(parseConfiguredMcpNames(claudeJson, claudeFile)).toEqual(['global', 'remote'])
+
+    const zedJson = JSON.stringify({
+      context_servers: {
+        ext: { source: 'extension' },
+        custom: { settings: { command: 'node', args: ['a.js'] }, args: ['b.js'] },
+      },
+    })
+    const zedParsed = parseMcpConfig(zedJson, fileFor('zed', '/tmp/settings.json'))
+    expect(zedParsed.error).toBeUndefined()
+    expect(zedParsed.servers).toHaveLength(1)
+    expect(zedParsed.servers[0]?.spec).toEqual({
+      type: 'stdio',
+      command: 'node',
+      args: ['b.js'],
+      env: [],
+    })
+  })
+
+  it('parses JSON snippets, URLs, CLI commands, and rejects invalid pastes cleanly', () => {
+    const pastedJson = parseMcpPaste(
+      JSON.stringify({
+        mcpServers: {
+          docs: {
+            command: 'npx',
+            args: ['-y', 'docs-mcp'],
+            env: { TOKEN: '', HOME: '${HOME}', KEY: 'val' },
+          },
+        },
+      }),
+    )
+    expect(pastedJson).toHaveLength(1)
+    expect(pastedJson[0]?.spec).toEqual({
+      type: 'stdio',
+      command: 'npx',
+      args: ['-y', 'docs-mcp'],
+      env: [
+        { name: 'TOKEN', input: true, secret: true, required: true },
+        { name: 'HOME', value: '${HOME}' },
+        { name: 'KEY', input: true, secret: true, required: true },
+      ],
+    })
+    expect(pastedJson[0]?.secrets).toEqual({ KEY: 'val' })
+
+    const pastedUrl = parseMcpPaste('https://api.example.com/mcp')
+    expect(pastedUrl[0]?.name).toBe('api')
+    expect(pastedUrl[0]?.spec).toMatchObject({ type: 'http', url: 'https://api.example.com/mcp' })
+
+    const pastedCli = parseMcpPaste(
+      'codex mcp add -e TOKEN=abc local -- npx -y @modelcontextprotocol/server-memory',
+    )
+    expect(pastedCli[0]?.name).toBe('local')
+    expect(pastedCli[0]?.spec).toMatchObject({
+      type: 'stdio',
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-memory'],
+    })
+    expect(pastedCli[0]?.secrets).toEqual({ TOKEN: 'abc' })
+
+    const pastedGeneric = parseMcpPaste('npx -y @example/notes@2.0.0 --port 8080')
+    expect(pastedGeneric[0]?.name).toBe('notes')
+
+    expect(() =>
+      parseMcpPaste('{\n  // comment\n  "mcpServers": { "docs": { "command": "node" } }\n}'),
+    ).toThrow('Enter a URL, a command, or an MCP configuration.')
+    expect(() => parseMcpPaste('{"mcpServers": { "docs": { "command": "node", } }}')).toThrow(
+      'Enter a URL, a command, or an MCP configuration.',
+    )
+    expect(() => parseMcpPaste('{"mcpServers":{}}')).toThrow(
+      'Enter a URL, a command, or an MCP configuration.',
+    )
+    expect(() =>
+      parseMcpPaste(JSON.stringify({ mcpServers: { off: { command: 'node', disabled: true } } })),
+    ).toThrow('Enter a URL, a command, or an MCP configuration.')
+    expect(() => parseMcpPaste('npx "unclosed')).toThrow(
+      'Enter a URL, a command, or an MCP configuration.',
+    )
+    expect(() =>
+      parseMcpPaste(
+        JSON.stringify({ mcpServers: { bad: { url: 'https://user:pass@example.com/mcp' } } }),
+      ),
+    ).toThrow(McpConfigError)
+    expect(() => parseMcpPaste('https://user:pass@example.com/mcp')).toThrow(McpConfigError)
+  })
+
+  it('preserves JS key order for non-digit 1-char keys, numeric indices, and duplicate keys in JSONC', () => {
+    const jsonc = `{
+      "mcpServers": {
+        "!": { "command": "node", "args": ["bang.js"] },
+        "2": { "command": "node", "args": ["two.js"] },
+        "a": { "command": "node", "args": ["first.js"] },
+        "-": { "command": "node", "args": ["dash.js"] },
+        "0": { "command": "node", "args": ["zero.js"] },
+        "a": { "command": "node", "args": ["second.js"] }
+      }
+    }`
+    const parsed = parseMcpConfig(jsonc, fileFor('standard'))
+    expect(parsed.error).toBeUndefined()
+    expect(parsed.servers.map((s) => s.name)).toEqual(['0', '2', '!', 'a', '-'])
+    const aServer = parsed.servers.find((s) => s.name === 'a')
+    expect(aServer?.spec).toEqual({
+      type: 'stdio',
+      command: 'node',
+      args: ['second.js'],
+      env: [],
+    })
+    expect(parseConfiguredMcpNames(jsonc, fileFor('standard'))).toEqual(['0', '2', '!', 'a', '-'])
   })
 })

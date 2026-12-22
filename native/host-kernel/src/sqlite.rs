@@ -15,6 +15,16 @@ use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Batch, CachedStatement, Connection, OpenFlags, Row, Rows, Statement};
 
+use crate::search::{
+    SearchCandidate, SearchFindInResult, SearchSnippetPick, SearchSnippetRow, SearchUpsertInput,
+};
+use crate::thread_query::{
+    BackfillError, EncodedThreadResult, NativeKtgzBackfillBatch, NativeLatestTurnReply,
+    NativeRawEntryRow, NativeThreadEntriesRead, NativeThreadEntryRead, NativeThreadHistory,
+    NativeThreadLoadRead, NativeThreadOutline, NativeThreadOutputs, NativeThreadPageRead,
+    NativeThreadPageWindowRead, NativeThreadUsageRow,
+};
+
 const STATEMENT_CACHE_CAPACITY: usize = 256;
 const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
 const MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
@@ -294,6 +304,66 @@ impl NativeSqliteDatabase {
     }
 }
 
+fn encode_thread_result_to_js<'env>(
+    env: &'env Env,
+    result: EncodedThreadResult,
+) -> Result<Object<'env>> {
+    let mut out = Object::new(env)?;
+    out.set("agentId", result.agent_id)?;
+    out.set("acpSessionId", result.acp_session_id)?;
+    out.set("sessionJson", result.session_json)?;
+
+    // Copy chunks into V8-managed Uint8Arrays so worker_threads / structuredClone can transfer
+    // them with zero copy (external ArrayBuffers backed by Rust allocators are not detachable).
+    let mut chunks = env.create_array(0)?;
+    for chunk in &result.entry_chunks {
+        let view = Uint8ArraySlice::copy_from(env, chunk)?;
+        chunks.insert(view)?;
+    }
+    out.set("entryChunks", chunks)?;
+    out.set("entryCount", check_safe_i64(result.entry_count)?)?;
+    out.set("totalBytes", check_safe_i64(result.total_bytes)?)?;
+
+    let mut set_aside = env.create_array(0)?;
+    for item in result.set_aside {
+        let mut row = Object::new(env)?;
+        row.set("pos", check_safe_i64(item.pos)?)?;
+        row.set("json", item.json)?;
+        set_aside.insert(row)?;
+    }
+    out.set("setAside", set_aside)?;
+
+    match result.window_from {
+        Some(from) => out.set("windowFrom", check_safe_i64(from)?)?,
+        None => out.set("windowFrom", Null)?,
+    }
+
+    let mut window_left = env.create_array(0)?;
+    for (entry_id, pos) in result.window_left {
+        let mut pair = env.create_array(0)?;
+        pair.insert(entry_id)?;
+        pair.insert(check_safe_i64(pos)?)?;
+        window_left.insert(pair)?;
+    }
+    out.set("windowLeft", window_left)?;
+
+    match result.failed_pos {
+        Some(pos) => out.set("failedPos", check_safe_i64(pos)?)?,
+        None => out.set("failedPos", Null)?,
+    }
+    let mut failed_set_aside = env.create_array(0)?;
+    for pos in result.failed_set_aside_positions {
+        failed_set_aside.insert(check_safe_i64(pos)?)?;
+    }
+    out.set("failedSetAsidePositions", failed_set_aside)?;
+    let mut warnings = env.create_array(0)?;
+    for warning in result.warnings {
+        warnings.insert(warning)?;
+    }
+    out.set("warnings", warnings)?;
+    Ok(out)
+}
+
 #[napi]
 impl NativeSqliteDatabase {
     #[napi(constructor)]
@@ -404,6 +474,384 @@ impl NativeSqliteDatabase {
     #[napi]
     pub fn close(&mut self, env: &Env) -> Result<()> {
         self.shutdown().map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_find(
+        &self,
+        env: &Env,
+        words: Vec<String>,
+        has_fts: bool,
+    ) -> Result<Vec<SearchCandidate>> {
+        crate::search::find(self.connection()?, &words, has_fts)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_find_in(
+        &self,
+        env: &Env,
+        session_id: String,
+        words: Vec<String>,
+        limit: i32,
+        max_spans: u32,
+    ) -> Result<SearchFindInResult> {
+        crate::search::find_in(self.connection()?, &session_id, &words, limit, max_spans)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_snippets(
+        &self,
+        env: &Env,
+        word: String,
+        picks: Vec<SearchSnippetPick>,
+    ) -> Result<Vec<SearchSnippetRow>> {
+        crate::search::snippets(self.connection()?, &word, &picks)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_apply(
+        &self,
+        env: &Env,
+        session_id: String,
+        upserts: Vec<SearchUpsertInput>,
+        removed: Vec<i64>,
+        cut: Option<i64>,
+        mark_mode: u32,
+        mark_from: Option<i64>,
+        mark_to: i64,
+    ) -> Result<()> {
+        crate::search::apply(
+            self.connection()?,
+            &session_id,
+            &upserts,
+            &removed,
+            cut,
+            mark_mode,
+            mark_from,
+            mark_to,
+        )
+        .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_replace(
+        &self,
+        env: &Env,
+        session_id: String,
+        upserts: Vec<SearchUpsertInput>,
+        updated_at: i64,
+    ) -> Result<i64> {
+        crate::search::replace(self.connection()?, &session_id, &upserts, updated_at)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_add(
+        &self,
+        env: &Env,
+        session_id: String,
+        upserts: Vec<SearchUpsertInput>,
+    ) -> Result<()> {
+        crate::search::add(self.connection()?, &session_id, &upserts)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn search_remove(&self, env: &Env, session_ids: Vec<String>) -> Result<i64> {
+        crate::search::remove(self.connection()?, &session_ids)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_mentions(&self, env: &Env, session_id: String, text: String) -> Result<bool> {
+        crate::thread_query::thread_mentions(self.connection()?, &session_id, &text)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_outputs(
+        &self,
+        env: &Env,
+        session_id: String,
+        account_id: Option<String>,
+        cached_updated_at: Option<i64>,
+    ) -> Result<Option<NativeThreadOutputs>> {
+        crate::thread_query::thread_outputs(
+            self.connection()?,
+            &session_id,
+            account_id.as_deref(),
+            cached_updated_at,
+        )
+        .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_usages(
+        &self,
+        env: &Env,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<NativeThreadUsageRow>> {
+        crate::thread_query::thread_usages(self.connection()?, &session_ids)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_outline(
+        &self,
+        env: &Env,
+        session_id: String,
+        max_chars: u32,
+    ) -> Result<Option<NativeThreadOutline>> {
+        crate::thread_query::thread_outline(self.connection()?, &session_id, max_chars)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_latest_turn_reply(
+        &self,
+        env: &Env,
+        session_id: String,
+    ) -> Result<Option<NativeLatestTurnReply>> {
+        crate::thread_query::thread_latest_turn_reply(self.connection()?, &session_id)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_title_entries(
+        &self,
+        env: &Env,
+        session_id: String,
+        max_recent_turns: u32,
+    ) -> Result<Option<NativeThreadEntriesRead>> {
+        crate::thread_query::thread_title_entries(self.connection()?, &session_id, max_recent_turns)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_read_by_kind(
+        &self,
+        env: &Env,
+        session_id: String,
+        kind: String,
+    ) -> Result<Option<NativeThreadEntriesRead>> {
+        crate::thread_query::thread_read_by_kind(self.connection()?, &session_id, &kind)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_history(
+        &self,
+        env: &Env,
+        session_id: String,
+        before: Option<i64>,
+        limit: i64,
+        cut_at: Option<String>,
+    ) -> Result<Option<NativeThreadHistory>> {
+        crate::thread_query::thread_history(
+            self.connection()?,
+            &session_id,
+            before,
+            limit,
+            cut_at.as_deref(),
+        )
+        .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub fn thread_read_page(
+        &self,
+        env: &Env,
+        session_id: String,
+        before: Option<i64>,
+        reach: Option<i64>,
+        page_entries: u32,
+        page_limit: u32,
+        inline_images: bool,
+    ) -> Result<Option<NativeThreadPageRead>> {
+        crate::thread_query::thread_read_page(
+            self.connection()?,
+            &session_id,
+            before,
+            reach,
+            page_entries,
+            page_limit,
+            inline_images,
+        )
+        .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub fn thread_read_page_window(
+        &self,
+        env: &Env,
+        session_id: String,
+        before: i64,
+        from: Option<i64>,
+        entry_id: Option<String>,
+        align_turn: bool,
+        page_entries: u32,
+        page_limit: u32,
+        inline_images: bool,
+    ) -> Result<Option<NativeThreadPageWindowRead>> {
+        crate::thread_query::thread_read_page_window(
+            self.connection()?,
+            &session_id,
+            before,
+            from,
+            entry_id.as_deref(),
+            align_turn,
+            page_entries,
+            page_limit,
+            inline_images,
+        )
+        .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_read_tail(
+        &self,
+        env: &Env,
+        session_id: String,
+        from: i64,
+        inline_images: bool,
+    ) -> Result<Option<NativeThreadPageRead>> {
+        crate::thread_query::thread_read_tail(self.connection()?, &session_id, from, inline_images)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_read_load(
+        &self,
+        env: &Env,
+        session_id: String,
+    ) -> Result<Option<NativeThreadLoadRead>> {
+        crate::thread_query::thread_read_load(self.connection()?, &session_id)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_explain_query_plan(
+        &self,
+        env: &Env,
+        name: String,
+    ) -> Result<Option<Vec<String>>> {
+        crate::thread_query::thread_explain_query_plan(self.connection()?, &name)
+            .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_read_entry(
+        &self,
+        env: &Env,
+        session_id: String,
+        entry_id: String,
+        inline_images: bool,
+    ) -> Result<Option<NativeThreadEntryRead>> {
+        crate::thread_query::thread_read_entry(
+            self.connection()?,
+            &session_id,
+            &entry_id,
+            inline_images,
+        )
+        .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_encode_load<'env>(
+        &self,
+        env: &'env Env,
+        session_id: String,
+        chunk_target_bytes: u32,
+    ) -> Result<Either<Object<'env>, Null>> {
+        let Some(encoded) = crate::thread_query::thread_encode_load(
+            self.connection()?,
+            &session_id,
+            chunk_target_bytes,
+        )
+        .map_err(|err| sqlite_error(env, err))?
+        else {
+            return Ok(Either::B(Null));
+        };
+        Ok(Either::A(encode_thread_result_to_js(env, encoded)?))
+    }
+
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub fn thread_encode_window<'env>(
+        &self,
+        env: &'env Env,
+        session_id: String,
+        linkless: bool,
+        links_before: i64,
+        page_limit: u32,
+        window_turns: u32,
+        chunk_target_bytes: u32,
+    ) -> Result<Either<Object<'env>, Null>> {
+        let Some(encoded) = crate::thread_query::thread_encode_window(
+            self.connection()?,
+            &session_id,
+            linkless,
+            links_before,
+            page_limit,
+            window_turns,
+            chunk_target_bytes,
+        )
+        .map_err(|err| sqlite_error(env, err))?
+        else {
+            return Ok(Either::B(Null));
+        };
+        Ok(Either::A(encode_thread_result_to_js(env, encoded)?))
+    }
+
+    #[napi]
+    pub fn thread_messages_in_raw(
+        &self,
+        env: &Env,
+        session_id: String,
+        from: i64,
+        to: i64,
+        filter_words: Option<Vec<String>>,
+        ascii_simple_lower: bool,
+    ) -> Result<Vec<NativeRawEntryRow>> {
+        crate::thread_query::thread_messages_in_raw(
+            self.connection()?,
+            &session_id,
+            from,
+            to,
+            filter_words.as_deref(),
+            ascii_simple_lower,
+        )
+        .map_err(|err| sqlite_error(env, err))
+    }
+
+    #[napi]
+    pub fn thread_backfill_ktgz_batch(
+        &self,
+        env: &Env,
+        session_id: String,
+        kind: String,
+        after_pos: i64,
+        limit: u32,
+        min_chars: u32,
+    ) -> Result<NativeKtgzBackfillBatch> {
+        crate::thread_query::thread_backfill_ktgz_batch(
+            self.connection()?,
+            &session_id,
+            &kind,
+            after_pos,
+            limit,
+            min_chars,
+        )
+        .map_err(|err| match err {
+            BackfillError::Sqlite(sql_err) => sqlite_error(env, sql_err),
+            BackfillError::Encode(napi_err) => napi_err,
+        })
     }
 }
 

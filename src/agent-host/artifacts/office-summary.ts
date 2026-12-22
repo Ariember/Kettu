@@ -3,10 +3,13 @@
 // out. The parts the conversion skips are counted from the file's own archive.
 
 import path from 'node:path'
-import type JSZip from 'jszip'
 import type { OfficeSummary } from '@shared/artifact-office-file'
 import { csvWorkbook, type Workbook } from '@shared/artifact-sheet'
 import type { PptxImport } from '@shared/pptx-deck'
+import { readZipEntry } from '../native-zip'
+import { withOfficeZip } from './office-zip'
+
+const OFFICE_SUMMARY_MAX_READ_BYTES = 64 * 1024 * 1024
 
 /** Headings and tables in a document's Markdown, outside code blocks. */
 export function markdownCounts(markdown: string): { headings: number; tables: number } {
@@ -68,46 +71,53 @@ export function deckSummary(read: PptxImport): Extract<OfficeSummary, { format: 
   }
 }
 
-/** How many times `pattern` matches in the text of the entries `names` picks. */
-async function countIn(zip: JSZip, names: (name: string) => boolean, pattern: RegExp) {
-  let count = 0
-  for (const entry of Object.values(zip.files)) {
-    if (entry.dir || !names(entry.name)) continue
-    count += (await entry.async('string')).match(pattern)?.length ?? 0
-  }
-  return count
-}
-
-async function loadZip(bytes: Uint8Array): Promise<JSZip> {
-  const { default: Zip } = await import('jszip')
-  return Zip.loadAsync(bytes)
-}
-
-const has = (zip: JSZip, pattern: RegExp) => Object.keys(zip.files).some((n) => pattern.test(n))
-
 /** What of a Word file a document has no place for. */
 export async function docxLeftOut(
   bytes: Uint8Array,
 ): Promise<{ headers: boolean; comments: number; changes: boolean }> {
-  const zip = await loadZip(bytes)
-  const body = (await zip.file('word/document.xml')?.async('string')) ?? ''
-  return {
-    headers: has(zip, /^word\/(header|footer)\d*\.xml$/),
-    comments: await countIn(zip, (n) => n === 'word/comments.xml', /<w:comment\b/g),
-    changes: /<w:(ins|del)\b/.test(body),
-  }
+  return withOfficeZip(bytes, async (reader, parts) => {
+    const headers = Array.from(parts.values()).some(
+      (entry) => entry.kind === 'file' && /^word\/(header|footer)\d*\.xml$/.test(entry.path),
+    )
+    const documentEntry = parts.get('word/document.xml')
+    const commentsEntry = parts.get('word/comments.xml')
+    let remaining = OFFICE_SUMMARY_MAX_READ_BYTES
+    let changes = false
+    if (documentEntry?.kind === 'file') {
+      const body = await readZipEntry(reader, documentEntry, remaining)
+      remaining -= body.byteLength
+      changes = /<w:(ins|del)\b/.test(body.toString('utf8'))
+    }
+
+    let comments = 0
+    if (commentsEntry?.kind === 'file') {
+      const xml = await readZipEntry(reader, commentsEntry, remaining)
+      comments = xml.toString('utf8').match(/<w:comment\b/g)?.length ?? 0
+    }
+
+    return { headers, comments, changes }
+  })
 }
 
 /** Charts and pictures an Excel file draws over its sheets. */
 export async function xlsxDrawings(
   bytes: Uint8Array,
 ): Promise<{ charts: number; pictures: number }> {
-  const zip = await loadZip(bytes)
-  const drawings = (n: string) => /^xl\/drawings\/drawing\d+\.xml$/.test(n)
-  return {
-    charts: await countIn(zip, drawings, /<c:chart\b/g),
-    pictures: await countIn(zip, drawings, /<xdr:pic\b/g),
-  }
+  return withOfficeZip(bytes, async (reader, parts) => {
+    let remaining = OFFICE_SUMMARY_MAX_READ_BYTES
+    let charts = 0
+    let pictures = 0
+    for (const entry of parts.values()) {
+      if (entry.kind !== 'file' || !/^xl\/drawings\/drawing\d+\.xml$/.test(entry.path)) continue
+      const buf = await readZipEntry(reader, entry, remaining)
+      remaining -= buf.byteLength
+      const xml = buf.toString('utf8')
+      charts += xml.match(/<c:chart\b/g)?.length ?? 0
+      pictures += xml.match(/<xdr:pic\b/g)?.length ?? 0
+    }
+
+    return { charts, pictures }
+  })
 }
 
 /** The summary of the file `file` names, from its bytes; throws when it does not read. */

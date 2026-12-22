@@ -1,7 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { createRequire } from 'node:module'
 import path from 'node:path'
-import { crc32, deflateRawSync } from 'node:zlib'
 import JSZip from 'jszip'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -12,6 +10,7 @@ import {
   unpackBundle,
   type PlanContext,
 } from './mcpb'
+import { mcpbSignatureBlock, rawZip, spyZipBufferReader } from '../zip-fixtures'
 
 const MANIFEST = {
   manifest_version: '0.3',
@@ -53,74 +52,11 @@ async function rawName(name: string): Promise<Buffer> {
   return Buffer.from(data.toString('latin1').split(placeholder).join(name), 'latin1')
 }
 
-interface RawEntry {
-  name: string
-  data: Buffer
-  /** The sizes and CRC the zip claims, when they should not be the real ones. */
-  size?: number
-  crc?: number
-}
-
-/** A deflated zip written by hand, so its declared sizes and CRCs can lie. */
-function rawZip(entries: RawEntry[]): Buffer {
-  const locals: Buffer[] = []
-  const centrals: Buffer[] = []
-  let offset = 0
-  for (const entry of entries) {
-    const name = Buffer.from(entry.name)
-    const packed = deflateRawSync(entry.data)
-    const crc = entry.crc ?? crc32(entry.data)
-    const size = entry.size ?? entry.data.byteLength
-    const local = Buffer.alloc(30)
-    local.writeUInt32LE(0x04034b50, 0)
-    local.writeUInt16LE(20, 4)
-    local.writeUInt16LE(8, 8)
-    local.writeUInt32LE(crc >>> 0, 14)
-    local.writeUInt32LE(packed.byteLength, 18)
-    local.writeUInt32LE(size, 22)
-    local.writeUInt16LE(name.byteLength, 26)
-    const central = Buffer.alloc(46)
-    central.writeUInt32LE(0x02014b50, 0)
-    central.writeUInt16LE((3 << 8) | 20, 4)
-    central.writeUInt16LE(20, 6)
-    central.writeUInt16LE(8, 10)
-    central.writeUInt32LE(crc >>> 0, 16)
-    central.writeUInt32LE(packed.byteLength, 20)
-    central.writeUInt32LE(size, 24)
-    central.writeUInt16LE(name.byteLength, 28)
-    central.writeUInt32LE((0o100644 << 16) >>> 0, 38)
-    central.writeUInt32LE(offset, 42)
-    locals.push(local, name, packed)
-    centrals.push(central, name)
-    offset += local.byteLength + name.byteLength + packed.byteLength
-  }
-  const directory = Buffer.concat(centrals)
-  const end = Buffer.alloc(22)
-  end.writeUInt32LE(0x06054b50, 0)
-  end.writeUInt16LE(entries.length, 8)
-  end.writeUInt16LE(entries.length, 10)
-  end.writeUInt32LE(directory.byteLength, 12)
-  end.writeUInt32LE(offset, 16)
-  return Buffer.concat([...locals, directory, end])
-}
-
-/** A signature block as the mcpb tool appends it: marks around a length and the signature. */
-function signatureBlock(signature: Buffer): Buffer {
-  const length = Buffer.alloc(4)
-  length.writeUInt32LE(signature.byteLength)
-  return Buffer.concat([Buffer.from('MCPB_SIG_V1'), length, signature, Buffer.from('MCPB_SIG_END')])
-}
-
-// The inflater JSZip itself loads, to count how much of an entry it was asked to inflate.
-const pako = createRequire(createRequire(import.meta.url).resolve('jszip'))('pako') as {
-  Inflate: { prototype: { push(...args: unknown[]): boolean } }
-}
-
 afterEach(() => {
   vi.restoreAllMocks()
 })
 
-const DIR = path.resolve('/kettu/marketplace/mcpb/abcdefgh23/1.0.0')
+const DIR = path.posix.resolve('/kettu/marketplace/mcpb/abcdefgh23/1.0.0')
 
 function context(over: Partial<PlanContext> = {}): PlanContext {
   return {
@@ -200,7 +136,7 @@ describe('unpackBundle', () => {
 
   it('reads a signed bundle, its signature block after the zip cut off', async () => {
     const data = await zip({ 'manifest.json': JSON.stringify(MANIFEST) })
-    const signed = Buffer.concat([data, signatureBlock(randomBytes(300))])
+    const signed = Buffer.concat([data, mcpbSignatureBlock(randomBytes(300))])
     expect((await unpackBundle(signed)).manifest.name).toBe('echo')
   })
 
@@ -216,7 +152,7 @@ describe('unpackBundle', () => {
   })
 
   it('refuses a bigger bundle than its limit by its declared sizes, inflating nothing', async () => {
-    const push = vi.spyOn(pako.Inflate.prototype, 'push')
+    const spy = spyZipBufferReader()
     const data = rawZip([
       { name: 'manifest.json', data: Buffer.from('{}') },
       { name: 'big.bin', data: Buffer.alloc(2 * 1024 * 1024) },
@@ -224,23 +160,44 @@ describe('unpackBundle', () => {
     await expect(unpackBundle(data, { entries: 10, unpacked: 1024 * 1024 })).rejects.toThrow(
       /larger/,
     )
-    expect(push).not.toHaveBeenCalled()
+    expect(spy.openEntryCalls).toBe(0)
+    expect(spy.readChunkCalls).toBe(0)
   })
 
   it('stops inflating part-way through an entry that lies about its size', async () => {
-    const push = vi.spyOn(pako.Inflate.prototype, 'push')
+    const spy = spyZipBufferReader()
     // Random bytes barely deflate, so each piece fed to the inflater gives about as much out.
     const data = rawZip([
       { name: 'manifest.json', data: Buffer.from('{}') },
       { name: 'big.bin', data: randomBytes(4 * 1024 * 1024), size: 100 },
     ])
-    // JSZip feeds its inflater 16 KiB of the deflated entry at a time.
-    const chunks = Math.ceil(data.byteLength / (16 * 1024))
-    expect(chunks).toBeGreaterThan(200)
     await expect(unpackBundle(data, { entries: 10, unpacked: 1024 * 1024 })).rejects.toThrow(
       /larger/,
     )
-    expect(push.mock.calls.length).toBeLessThan(chunks / 2)
+    expect(spy.openEntryCalls).toBe(2)
+    expect(spy.lastEntryReadChunkCalls).toBeGreaterThan(0)
+    expect(spy.lastEntryReadChunkCalls).toBeLessThanOrEqual(4)
+    expect(spy.closeCalls).toBe(1)
+  })
+
+  it('refuses duplicate raw entries and malformed signature containers', async () => {
+    const duplicate = rawZip([
+      { name: 'manifest.json', data: Buffer.from(JSON.stringify(MANIFEST)) },
+      { name: 'manifest.json', data: Buffer.from('{}') },
+    ])
+    await expect(unpackBundle(duplicate)).rejects.toThrow(/path/)
+
+    const base = await zip({ 'manifest.json': JSON.stringify(MANIFEST) })
+    const badLength = Buffer.alloc(4)
+    badLength.writeUInt32LE(9999)
+    const corruptSig = Buffer.concat([
+      base,
+      Buffer.from('MCPB_SIG_V1'),
+      badLength,
+      randomBytes(32),
+      Buffer.from('MCPB_SIG_END'),
+    ])
+    await expect(unpackBundle(corruptSig)).rejects.toThrow(/zip/)
   })
 
   it('refuses an entry whose CRC is wrong', async () => {
@@ -329,7 +286,7 @@ describe('planBundle', () => {
     expect(setup).toMatchObject({
       command: 'node',
       runtime: 'node',
-      args: [path.join(DIR, 'server/index.js'), '${user_config.dir}'],
+      args: [path.posix.join(DIR, 'server/index.js'), '${user_config.dir}'],
       env: [
         {
           name: 'API_KEY',
@@ -390,9 +347,71 @@ describe('planBundle', () => {
     )
     const files = new Set(['manifest.json', 'server/tool', 'server/index.js'])
     const setup = await planBundle(binary, context({ files }))
-    expect(setup).toMatchObject({ command: path.join(DIR, 'server/tool'), program: 'server/tool' })
+    expect(setup).toMatchObject({
+      command: path.posix.join(DIR, 'server/tool'),
+      program: 'server/tool',
+    })
     const bare = manifest({}, { mcp_config: { command: 'node', args: ['server/index.js'] } })
-    expect((await planBundle(bare, context())).args).toEqual([path.join(DIR, 'server/index.js')])
+    expect((await planBundle(bare, context())).args).toEqual([
+      path.posix.join(DIR, 'server/index.js'),
+    ])
+  })
+
+  it('uses win32 path conventions and containment checks when ctx.platform is win32', async () => {
+    const winDir = 'C:\\kettu\\marketplace\\mcpb\\abcdefgh23\\1.0.0'
+    const winCtx = context({
+      dir: winDir,
+      platform: 'win32',
+      home: 'C:\\Users\\bea',
+      files: new Set(['manifest.json', 'server/index.js', 'server/tool.exe']),
+    })
+    const nodeSetup = await planBundle(
+      readManifest(
+        {
+          ...MANIFEST,
+          user_config: {
+            ...MANIFEST.user_config,
+            dir: { type: 'directory', title: 'Folder', required: true, default: '${DESKTOP}' },
+          },
+        },
+        'win32',
+      ),
+      winCtx,
+    )
+    expect(nodeSetup).toMatchObject({
+      command: 'node',
+      args: [path.win32.join(winDir, 'server/index.js'), '${user_config.dir}'],
+      runs: 'node server\\index.js <Folder>',
+    })
+    expect(nodeSetup.inputs.find((i) => i.key === 'dir')?.default).toBe('C:\\Users\\bea\\Desktop')
+
+    const binManifest = readManifest(
+      {
+        ...MANIFEST,
+        server: {
+          type: 'binary',
+          entry_point: 'server/tool.exe',
+          mcp_config: { command: '${__dirname}/server/tool' },
+        },
+      },
+      'win32',
+    )
+    expect(await planBundle(binManifest, winCtx)).toMatchObject({
+      command: path.win32.join(winDir, 'server/tool.exe'),
+      program: 'server/tool.exe',
+    })
+
+    const escapeManifest = readManifest(
+      {
+        ...MANIFEST,
+        server: {
+          ...MANIFEST.server,
+          mcp_config: { command: 'node', args: ['${__dirname}\\..\\outside.js'] },
+        },
+      },
+      'win32',
+    )
+    await expect(planBundle(escapeManifest, winCtx)).rejects.toThrow(/path/)
   })
 })
 
@@ -400,10 +419,13 @@ describe('fillArgs', () => {
   it('fills the arguments, taking defaults and checking each value', async () => {
     const setup = await planBundle(manifest(), context())
     expect(fillArgs(setup, { dir: '/tmp/work' })).toEqual([
-      path.join(DIR, 'server/index.js'),
+      path.posix.join(DIR, 'server/index.js'),
       '/tmp/work',
     ])
-    expect(fillArgs(setup, {})).toEqual([path.join(DIR, 'server/index.js'), '/Users/bea/work'])
+    expect(fillArgs(setup, {})).toEqual([
+      path.posix.join(DIR, 'server/index.js'),
+      '/Users/bea/work',
+    ])
     expect(() => fillArgs(setup, { dir: 'a\nb' })).toThrow()
     // A secret never goes on the command line, whatever is sent.
     expect(() => fillArgs({ ...setup, args: ['${user_config.key}'] }, { key: 'x' })).toThrow()
@@ -424,8 +446,8 @@ describe('fillArgs', () => {
     expect(() => fillArgs(setup, { file: '../../../etc/x.js' })).toThrow(/path/)
     expect(() => fillArgs(setup, { file: 'server/../../x.js' })).toThrow(/path/)
     expect(fillArgs(setup, { file: 'server/index.js' })).toEqual([
-      path.join(DIR, 'server/index.js'),
-      `--at=${path.join(DIR, 'server/index.js')}`,
+      path.posix.join(DIR, 'server/index.js'),
+      `--at=${path.posix.join(DIR, 'server/index.js')}`,
     ])
     const list = manifest(
       { user_config: { files: { type: 'string', multiple: true, required: true } } },
@@ -452,9 +474,30 @@ describe('fillArgs', () => {
       expect(() => fillArgs(setup, { file: '../../x.js' }), template).toThrow(/path/)
       const prefix = template.startsWith('--config=') ? '--config=' : ''
       expect(fillArgs(setup, { file: 'server/a=b.js' })).toEqual([
-        prefix + path.join(DIR, 'server/a=b.js'),
+        prefix + path.posix.join(DIR, 'server/a=b.js'),
       ])
     }
+  })
+
+  it('normalizes and enforces bound paths for win32 setups', async () => {
+    const winDir = 'C:\\kettu\\marketplace\\mcpb\\abcdefgh23\\1.0.0'
+    const read = readManifest(
+      {
+        ...MANIFEST,
+        user_config: { file: { type: 'string', required: true } },
+        server: {
+          ...MANIFEST.server,
+          mcp_config: { command: 'node', args: ['--config=${__dirname}/${user_config.file}'] },
+        },
+      },
+      'win32',
+    )
+    const setup = await planBundle(read, context({ dir: winDir, platform: 'win32' }))
+    expect(fillArgs(setup, { file: 'server/a=b.js' })).toEqual([
+      `--config=${path.win32.join(winDir, 'server/a=b.js')}`,
+    ])
+    expect(() => fillArgs(setup, { file: '..\\..\\outside.js' })).toThrow(/path/)
+    expect(() => fillArgs(setup, { file: `../../outside=${winDir}\\safe.js` })).toThrow(/path/)
   })
 
   it('refuses a bundle whose text before its folder holds a variable', async () => {

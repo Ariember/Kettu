@@ -843,6 +843,28 @@ describe('multi-repository task-folder worktrees', () => {
     expect(isWorktreeFolderAllowed(taskRecord, '/etc', 'darwin')).toBe(false)
   })
 
+  it('unlinks a replaced container root without walking shared links in its target', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'kettu-replaced-container-'))
+    const source = path.join(root, 'source')
+    const nested = path.join(source, 'shared')
+    const container = path.join(root, 'container')
+    const outside = path.join(root, 'outside')
+    const linkKind = PLATFORM === 'win32' ? 'junction' : 'dir'
+    try {
+      await mkdir(source)
+      await mkdir(outside)
+      await writeFile(path.join(outside, 'keep.txt'), 'retained')
+      await symlink(outside, nested, linkKind)
+      await symlink(source, container, linkKind)
+      await removeContainerSafely(container + path.sep, PLATFORM)
+      await expect(lstat(container)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect((await lstat(nested)).isSymbolicLink()).toBe(true)
+      expect(await readFile(path.join(nested, 'keep.txt'), 'utf8')).toBe('retained')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('removeContainerSafely 遇到短暂 EBUSY 时按退避重试并在保留外部符号链接目标前提下删除容器 (#4066)', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'kettu-container-retry-'))
     const outside = path.join(root, 'outside-secret.txt')

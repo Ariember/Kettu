@@ -1,18 +1,26 @@
 import { createRequire } from 'node:module'
 import { basename, dirname, resolve } from 'node:path'
 import type { NativeStateFileKernel } from '../host-services/json-file'
+import type { NativeRemoteCodecKernel } from '../remote-host/native-codec'
 import type { NativeSshKernel } from '../remote-host/native-ssh'
 import type { NativeStreamKernel } from '../remote-host/native-stream'
+import type { NativeWslKernel } from '../remote-host/native-wsl'
+import type { NativeTerminalProcessKernel } from '../terminal-host/native-process'
 import type { PorcelainStatusSnapshot } from './git/parse'
+import type { NativeMcpConfigKernel } from './marketplace/mcp-config'
 import type { NativeArchiveKernel } from './native-archive'
 import type { NativeExecKernel } from './native-exec'
+import type { NativeFileIoKernel } from './native-file-io'
 import type { NativeSqliteKernel } from './native-sqlite'
 import type { NativeWatchKernel } from './native-watch'
 import type { NativeZipKernel } from './native-zip'
+import type { NativeZipWriteKernel } from './native-zip-write'
 import type { NativeMessageDiffKernel } from './search/native-diff'
 import type { NativeCommandKernel } from './ssh/native-command'
 import type { CompactDiffOptions } from './threads/native-diff'
 import type { NativeUsageKernel } from './usage/native-lines'
+import type { NativeUsageRecordsKernel } from './usage/native-records'
+import type { NativeWorktreeKernel } from './worktrees/native'
 
 // Test bundles and Windows development hosts load an immutable build outside
 // their disposable directories. Shipped hosts always load the adjacent addon.
@@ -41,18 +49,28 @@ export interface HostKernel
   extends
     NativeArchiveKernel,
     NativeZipKernel,
+    NativeZipWriteKernel,
     NativeExecKernel,
+    NativeFileIoKernel,
+    NativeWorktreeKernel,
     NativeStateFileKernel,
     NativeSqliteKernel,
     NativeWatchKernel,
     NativeMessageDiffKernel,
+    NativeMcpConfigKernel,
     NativeUsageKernel,
+    NativeUsageRecordsKernel,
     NativeSshKernel,
     NativeStreamKernel,
+    NativeRemoteCodecKernel,
+    NativeWslKernel,
+    NativeTerminalProcessKernel,
     NativeCommandKernel {
   lockProfile(file: string): Promise<{ close(): Promise<void> } | null>
   runTask(method: string, input: string, stdout?: string, numstat?: string | null): Promise<string>
   parseStatus(output: string, fingerprintLimit?: number): Promise<PorcelainStatusSnapshot>
+  sha256(data: Buffer): Promise<string>
+  crc32Update(crc: number, chunk: Uint8Array): number
   windowsCodePages(): number[]
   encodeEntryJson(json: string): string | null
   decodeEntryJson(raw: string): string | null

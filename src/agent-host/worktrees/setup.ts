@@ -1,19 +1,26 @@
-// Runs a project's setup command in a new worktree, through the user's shell, and stops its
-// whole process tree when it runs out of time or is cancelled.
+// Runs a project's setup command in a new worktree, through the user's shell, on the Rust host
+// kernel's Tokio runtime and stops its whole process tree when it runs out of time or is cancelled.
 
-import { spawn, type ChildProcess } from 'node:child_process'
 import path from 'node:path'
-import { StringDecoder } from 'node:string_decoder'
 import type { Platform } from '@shared/platform'
 import { LOG_LIMIT } from '../git/operations'
-import { stopTrees, type ProcessControl } from '../process-tree'
+import { mergeExecEnv } from '../native-exec'
+import { killSurvivors, terminateTrees, type ProcessControl } from '../process-tree'
 import { defaultShell } from '../shell-env'
 import type { SetupOptions, SetupRun } from './api'
+import {
+  spawnNativeWorktreeSetup,
+  type NativeWorktreeKernel,
+  type NativeWorktreeSetupHandle,
+  type NativeWorktreeSetupOutput,
+} from './native'
 
 /** How long a stopped command gets after `SIGTERM` before `SIGKILL`. */
 export const SETUP_STOP_GRACE_MS = 3_000
 /** How long output may still arrive after the command exits, from what it left running. */
 const DRAIN_MS = 1_000
+/** Upper bound before calling `handle.cancel()` if POSIX `ps` listing is slow. */
+const TREE_LIST_CANCEL_DELAY_MS = 250
 
 export interface ShellCommand {
   file: string
@@ -42,16 +49,23 @@ export interface SetupDeps {
   platform: Platform
   control: ProcessControl
   now: () => number
+  /** Optional kernel override for unit tests. Defaults to the native host kernel. */
+  kernel?: NativeWorktreeKernel
+}
+
+function clampMs(value: number): number {
+  if (!Number.isFinite(value) || value < 0) return 0
+  return Math.min(Math.trunc(value), 0xffff_ffff)
 }
 
 /** Never rejects: a command that fails, cannot start or is stopped is in the result. */
-export function runSetup(
+export async function runSetup(
   command: string,
   options: SetupOptions,
   deps: SetupDeps,
 ): Promise<SetupRun> {
-  if (options.signal?.aborted) return Promise.resolve({ exitCode: null, timedOut: false, tail: '' })
-  const env: NodeJS.ProcessEnv = {
+  if (options.signal?.aborted) return { exitCode: null, timedOut: false, tail: '' }
+  const rawEnv: NodeJS.ProcessEnv = {
     ...options.env,
     KETTU_PROJECT_PATH: options.projectPath,
     KETTU_WORKTREE_PATH: options.cwd,
@@ -61,86 +75,161 @@ export function runSetup(
       ? { KETTU_WORKTREE_REPOSITORIES: options.repositories.join('\n') }
       : {}),
   }
-  const shell = shellCommand(command, deps.platform, env)
+  const shell = shellCommand(command, deps.platform, rawEnv)
+  const env = mergeExecEnv([rawEnv], deps.platform)
+  const timeoutMs = clampMs(options.timeoutMs)
 
-  return new Promise<SetupRun>((resolve) => {
-    let tail = ''
-    let timedOut = false
-    let stopped = false
-    let exitCode: number | null = null
-    let settled = false
-    let drain: ReturnType<typeof setTimeout> | undefined
-
-    const append = (chunk: string): void => {
-      if (chunk === '') return
-      tail += chunk
-      if (tail.length > LOG_LIMIT) tail = tail.slice(tail.length - LOG_LIMIT)
-      options.onOutput?.(chunk)
-    }
-
-    let child: ChildProcess
-    try {
-      child = spawn(shell.file, shell.args, {
+  let handle: NativeWorktreeSetupHandle
+  try {
+    handle = await spawnNativeWorktreeSetup(
+      {
+        command: shell.file,
+        args: shell.args,
         cwd: options.cwd,
         env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
         windowsVerbatimArguments: shell.verbatim,
-        // Its own process group, which the stop follows to what the command started.
-        detached: deps.platform !== 'win32',
-      })
-    } catch (error) {
-      resolve({ exitCode: null, timedOut: false, tail: (error as Error).message })
-      return
+        timeoutMs,
+        stopGraceMs: SETUP_STOP_GRACE_MS,
+        drainMs: DRAIN_MS,
+        tailLimitBytes: LOG_LIMIT,
+        streamOutput: options.onOutput !== undefined,
+      },
+      deps.kernel,
+    )
+  } catch (error) {
+    return {
+      exitCode: null,
+      timedOut: false,
+      tail: error instanceof Error ? error.message : String(error),
     }
-    const startedAt = deps.now()
+  }
 
-    const finish = (): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      clearTimeout(drain)
-      options.signal?.removeEventListener('abort', onAbort)
-      child.stdout?.destroy()
-      child.stderr?.destroy()
-      for (const decoder of decoders) append(decoder.end())
-      resolve({ exitCode: stopped ? null : exitCode, timedOut, tail })
+  const startedAt = deps.now()
+  const state = {
+    stopped: false,
+    timedOutByTimer: false,
+    waitSettled: false,
+    stopPromise: Promise.resolve(),
+  }
+
+  const stop = (sweepTree = true): void => {
+    if (state.stopped) return
+    state.stopped = true
+    const seenAt = deps.now()
+    if (sweepTree && deps.platform !== 'win32' && handle.pid > 0) {
+      let cancelledNative = false
+      const cancelNative = (): void => {
+        if (cancelledNative) return
+        cancelledNative = true
+        handle.cancel()
+      }
+      // Snapshot the POSIX process tree before cancelling so descendants that moved into another
+      // process group are discovered before reparenting; bound the wait so slow `ps` never stalls
+      // cancellation.
+      const cancelTimer = setTimeout(cancelNative, TREE_LIST_CANCEL_DELAY_MS)
+      cancelTimer.unref?.()
+      state.stopPromise = terminateTrees(deps.control, [{ pid: handle.pid, startedAt, seenAt }])
+        .then((terminated) => {
+          clearTimeout(cancelTimer)
+          cancelNative()
+          if (terminated.members.length === 0) return
+          // Re-verify process start times after grace before SIGKILLing survivors so a recycled
+          // PID is never signalled.
+          void deps.control
+            .delay(SETUP_STOP_GRACE_MS)
+            .then(async () => {
+              const after = await deps.control.list().catch(() => null)
+              // Both timestamps come from kernel snapshots, not an estimated JS launch time.
+              // If the second snapshot failed, only native group termination is safe.
+              if (after === null) return
+              const starts = new Map(terminated.members.map((row) => [row.pid, row.startedAt]))
+              const verified = after.filter(
+                (row) => row.startedAt > 0 && starts.get(row.pid) === row.startedAt,
+              )
+              if (verified.length === 0) return
+              killSurvivors(deps.control, { ...terminated, members: verified })
+            })
+            .catch(() => undefined)
+        })
+        .catch(() => {
+          clearTimeout(cancelTimer)
+          cancelNative()
+        })
+    } else {
+      handle.cancel()
     }
+  }
 
-    const stop = (): void => {
-      if (stopped || settled) return
-      stopped = true
-      const pid = child.pid
-      if (pid === undefined) return
-      void stopTrees(deps.control, [{ pid, startedAt }], SETUP_STOP_GRACE_MS).catch(() => {
-        // Listing failed: the root alone is still stopped.
-        try {
-          child.kill('SIGKILL')
-        } catch {
-          // Already gone.
+  const onAbort = (): void => stop(!state.waitSettled)
+  options.signal?.addEventListener('abort', onAbort, { once: true })
+  const timer = setTimeout(() => {
+    state.timedOutByTimer = true
+    stop(!state.waitSettled)
+  }, timeoutMs)
+  timer.unref?.()
+  if (options.signal?.aborted) stop(true)
+
+  const drainOutput: Promise<{ error: unknown | null }> = options.onOutput
+    ? (async () => {
+        const emit = options.onOutput!
+        for (;;) {
+          const chunk = await handle.nextChunk()
+          if (chunk === null) break
+          if (chunk !== '') emit(chunk)
         }
+        return { error: null }
+      })().catch((error: unknown) => {
+        stop(!state.waitSettled)
+        return { error }
       })
+    : Promise.resolve({ error: null })
+
+  const waitRun: Promise<
+    { ok: true; output: NativeWorktreeSetupOutput } | { ok: false; error: unknown }
+  > = handle.wait().then(
+    (output) => {
+      state.waitSettled = true
+      return { ok: true as const, output }
+    },
+    (error: unknown) => {
+      state.waitSettled = true
+      stop(true)
+      return { ok: false as const, error }
+    },
+  )
+
+  try {
+    const [waited, drained] = await Promise.all([waitRun, drainOutput])
+    // If the native timeout fired slightly ahead of the JS timer on POSIX, still sweep any
+    // descendants that escaped the root process group (bounded by `startedAt` and `seenAt`).
+    if (waited.ok && waited.output.timedOut && !state.stopped) {
+      stop(true)
     }
-    const onAbort = (): void => stop()
-
-    const decoders = [new StringDecoder('utf8'), new StringDecoder('utf8')]
-    child.stdout?.on('data', (data: Buffer) => append(decoders[0]!.write(data)))
-    child.stderr?.on('data', (data: Buffer) => append(decoders[1]!.write(data)))
-    child.on('error', (error) => {
-      append(`${error.message}\n`)
-      finish()
-    })
-    child.on('exit', (code) => {
-      exitCode = code
-      // A background process the command left may hold the pipes open.
-      drain = setTimeout(finish, DRAIN_MS)
-    })
-    child.on('close', finish)
-
-    const timer = setTimeout(() => {
-      timedOut = true
-      stop()
-    }, options.timeoutMs)
-    options.signal?.addEventListener('abort', onAbort, { once: true })
-  })
+    await state.stopPromise
+    const callbackError = drained.error
+    if (waited.ok) {
+      const timedOut = waited.output.timedOut || state.timedOutByTimer
+      const failed = state.stopped || waited.output.cancelled || timedOut || callbackError !== null
+      const fallbackMessage =
+        callbackError instanceof Error
+          ? callbackError.message
+          : callbackError !== null
+            ? String(callbackError)
+            : ''
+      return {
+        exitCode: failed ? null : waited.output.exitCode,
+        timedOut,
+        tail: waited.output.tail || fallbackMessage,
+      }
+    }
+    const err = waited.error ?? callbackError
+    return {
+      exitCode: null,
+      timedOut: state.timedOutByTimer,
+      tail: err instanceof Error ? err.message : String(err),
+    }
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onAbort)
+  }
 }

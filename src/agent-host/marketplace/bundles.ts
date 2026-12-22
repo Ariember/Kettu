@@ -23,6 +23,7 @@ import type { CatalogServer, MarketServer } from '@shared/marketplace'
 import type { Platform } from '@shared/platform'
 import { HostError } from '../errors'
 import { t } from '../i18n'
+import { hostKernel } from '../native-kernel'
 import { JsonFile, type LogFn } from '../storage'
 import { safeFilePath, type DownloadedFile } from './community'
 import {
@@ -182,7 +183,7 @@ export async function fetchBundle(
     chunks.push(value)
   }
   const data = Buffer.concat(chunks)
-  if (createHash('sha256').update(data).digest('hex') !== sha256.toLowerCase()) {
+  if ((await hostKernel().sha256(data)) !== sha256.toLowerCase()) {
     throw refuse(t('marketBundle.mismatch'))
   }
   return data
@@ -550,8 +551,10 @@ export class MarketBundlesService {
     if (downloaded.listing.version !== listing.version) throw refuse(t('marketBundle.changed'))
     const file = downloaded.files.length === 1 ? downloaded.files[0] : undefined
     if (!file || file.path !== bundle.path) throw refuse(t('marketBundle.noBundle'))
-    const sha256 = createHash('sha256').update(file.data).digest('hex')
-    if (file.data.byteLength !== bundle.size || sha256 !== bundle.sha256.toLowerCase()) {
+    if (
+      file.data.byteLength !== bundle.size ||
+      (await hostKernel().sha256(file.data)) !== bundle.sha256.toLowerCase()
+    ) {
       throw refuse(t('marketBundle.mismatch'))
     }
     return file.data

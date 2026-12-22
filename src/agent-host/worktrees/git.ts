@@ -3,17 +3,7 @@
 // changes the user was not shown, or changes the repository's config.
 
 import { createHash, randomBytes } from 'node:crypto'
-import {
-  access,
-  constants,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  realpath,
-  stat,
-  unlink,
-} from 'node:fs/promises'
+import { mkdir, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   WorktreeKeptRepository,
@@ -56,6 +46,20 @@ import {
   slugOf,
 } from './names'
 import { runSetup } from './setup'
+import {
+  nativeCountStatusEntries,
+  nativeEnsureRoot,
+  nativeErrnoError,
+  nativeIsIntact,
+  nativeIsSafeLeftoverDir,
+  nativeParseWorktreeList,
+  nativePathState,
+  nativePrepareAddTarget,
+  nativeProbeExplicitRepo,
+  nativeReadDotGitPointer,
+  nativeVerifyDotGit,
+  type NativeListedWorktree,
+} from './native'
 import {
   computeTaskFolderLayout,
   countContainerExtraFiles,
@@ -133,50 +137,11 @@ export function resolveGitPath(baseDir: string, rawPath: string, platform: Platf
 }
 
 /** Verifies that `worktreePath` holds a valid linked-worktree `.git` file pointing to an existing directory. */
-export async function verifyWorktreeDotGit(
+export function verifyWorktreeDotGit(
   worktreePath: string,
   platform: Platform,
 ): Promise<{ ok: true; gitDir: string } | { ok: false; reason: string }> {
-  const p = platform === 'win32' ? path.win32 : path.posix
-  const dotGit = p.join(worktreePath, '.git')
-  let info
-  try {
-    info = await lstat(dotGit)
-  } catch {
-    return { ok: false, reason: `Worktree at ${worktreePath} is missing .git metadata.` }
-  }
-  if (!info.isFile()) {
-    return {
-      ok: false,
-      reason: `Worktree at ${worktreePath} does not contain a linked .git pointer file.`,
-    }
-  }
-  let content: string
-  try {
-    content = await readFile(dotGit, 'utf8')
-  } catch {
-    return { ok: false, reason: `Could not read .git metadata at ${worktreePath}.` }
-  }
-  const pointer = parseDotGitPointer(content)
-  if (pointer === null) {
-    return { ok: false, reason: `Worktree .git file at ${worktreePath} has no gitdir pointer.` }
-  }
-  const gitDir = resolveGitPath(worktreePath, pointer, platform)
-  try {
-    const dirInfo = await stat(gitDir)
-    if (!dirInfo.isDirectory()) {
-      return {
-        ok: false,
-        reason: `Worktree gitdir ${gitDir} referenced by ${worktreePath} is not a directory.`,
-      }
-    }
-  } catch {
-    return {
-      ok: false,
-      reason: `Worktree gitdir ${gitDir} referenced by ${worktreePath} does not exist.`,
-    }
-  }
-  return { ok: true, gitDir }
+  return nativeVerifyDotGit(worktreePath, platform)
 }
 
 /** Normalizes a project-relative repository path with `/` separators; null if absolute or escaping. */
@@ -255,51 +220,15 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     targetPath: string,
     containerRoot?: string,
   ): Promise<boolean> {
-    let info
-    try {
-      info = await lstat(targetPath)
-    } catch {
-      return false
-    }
-    if (!info.isDirectory() || info.isSymbolicLink()) return false
     const { canonicalPath: canonicalRepo, canonicalRepoRoot } = await resolveRepoRoot(repoPath)
-    const canonicalTarget = await canonical(targetPath).catch(() => p.resolve(targetPath))
-    if (
-      samePath(canonicalTarget, canonicalRepo, platform) ||
-      isInside(canonicalRepo, canonicalTarget, platform) ||
-      samePath(canonicalTarget, canonicalRepoRoot, platform) ||
-      isInside(canonicalRepoRoot, canonicalTarget, platform)
-    ) {
-      return false
-    }
-    // 1. Inside the task-folder container.
-    if (containerRoot) {
-      const canonicalContainer = await canonical(containerRoot).catch(() => containerRoot)
-      if (isInside(canonicalTarget, canonicalContainer, platform)) return true
-    }
-    // 2. Inside Kettu's default managed worktree roots (beside the repo root or ~/.kettu/worktrees).
-    const repoName = folderName(canonicalRepoRoot, platform)
-    const besideRoot = p.join(p.dirname(canonicalRepoRoot), `${repoName}-worktrees`)
-    const canonicalHome = await canonical(homeDir).catch(() => homeDir)
-    const homeRoot = p.join(canonicalHome, '.kettu', 'worktrees')
-    if (
-      isInside(canonicalTarget, besideRoot, platform) ||
-      isInside(canonicalTarget, homeRoot, platform)
-    ) {
-      return true
-    }
-    // 3. Custom worktree root: verify the directory holds a linked worktree `.git` pointer file.
-    try {
-      const dotGit = p.join(canonicalTarget, '.git')
-      const dotGitInfo = await lstat(dotGit)
-      if (dotGitInfo.isFile()) {
-        const content = await readFile(dotGit, 'utf8')
-        if (content.trimStart().startsWith('gitdir:')) return true
-      }
-    } catch {
-      // ignore
-    }
-    return false
+    return nativeIsSafeLeftoverDir({
+      canonicalRepo,
+      canonicalRepoRoot,
+      targetPath,
+      homeDir,
+      ...(containerRoot === undefined ? {} : { containerRoot }),
+      platform,
+    })
   }
 
   async function removeRegisteredWorktreeWithRetry(
@@ -350,15 +279,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
 
   async function readDotGitPointer(dir: string): Promise<string | null> {
     if (deps.readDotGitPointer) return deps.readDotGitPointer(dir)
-    try {
-      const dotGit = p.join(dir, '.git')
-      const info = await lstat(dotGit)
-      if (!info.isFile()) return null
-      const content = await readFile(dotGit, 'utf8')
-      return parseDotGitPointer(content)
-    } catch {
-      return null
-    }
+    return nativeReadDotGitPointer(dir, platform)
   }
 
   async function resolveCommit(cwd: string, rev: string): Promise<string | null> {
@@ -427,33 +348,15 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
   }
 
   async function exists(target: string): Promise<boolean> {
-    try {
-      await lstat(target)
-      return true
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ENOENT' || code === 'ENOTDIR') return false
-      throw error
+    const state = await nativePathState(target, platform)
+    if (state.errorCode) {
+      throw nativeErrnoError(state.errorCode, state.errorMessage)
     }
+    return state.exists
   }
 
   async function isDirectory(target: string): Promise<boolean> {
-    try {
-      return (await stat(target)).isDirectory()
-    } catch {
-      return false
-    }
-  }
-
-  async function dotGitKind(folder: string): Promise<'directory' | 'file' | null> {
-    try {
-      const info = await stat(p.join(folder, '.git'))
-      if (info.isDirectory()) return 'directory'
-      if (info.isFile()) return 'file'
-      return null
-    } catch {
-      return null
-    }
+    return (await nativePathState(target, platform)).isDirectory
   }
 
   async function enclosingModuleRootsFor(folder: string): Promise<string[]> {
@@ -490,8 +393,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     getEnclosingModuleRoots: () => Promise<string[]>,
   ): Promise<boolean> {
     if (!(await isDirectory(resolved))) return false
-    const entryKind = await dotGitKind(resolved)
-    if (entryKind === null) return false
+    if (!(await exists(p.join(resolved, '.git')))) return false
 
     const rev = await git(resolved, [
       'rev-parse',
@@ -508,64 +410,29 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     if (lines.length < 3) return false
 
     const [rawTopLevel, rawGitDir, rawCommonDir] = lines
-    const resolveFromRepo = (value: string): string => resolveGitPath(resolved, value, platform)
-    const [canonicalTop, canonicalGitDir, canonicalCommonDir] = await Promise.all([
-      canonical(resolveFromRepo(rawTopLevel!)).catch(() => null),
-      canonical(resolveFromRepo(rawGitDir!)).catch(() => null),
-      canonical(resolveFromRepo(rawCommonDir!)).catch(() => null),
-    ])
-    if (canonicalTop === null || canonicalGitDir === null || canonicalCommonDir === null) {
-      return false
-    }
-
-    if (!samePath(canonicalTop, resolved, platform)) return false
-    if (!samePath(canonicalGitDir, canonicalCommonDir, platform)) return false
-    if (isInside(canonicalGitDir, canonicalOwnerRoot, platform)) return true
-    if (entryKind === 'file') {
-      const moduleRoots = await getEnclosingModuleRoots()
-      if (moduleRoots.some((root) => isInside(canonicalGitDir, root, platform))) return true
-    }
-    return false
+    const enclosingModuleRoots = await getEnclosingModuleRoots()
+    return nativeProbeExplicitRepo({
+      resolved,
+      canonicalOwnerRoot,
+      rawTopLevel: rawTopLevel!,
+      rawGitDir: rawGitDir!,
+      rawCommonDir: rawCommonDir!,
+      enclosingModuleRoots,
+      platform,
+    })
   }
 
-  interface ListedWorktree {
-    path: string
-    head: string | null
-    branch: string | null
-    bare: boolean
-    detached: boolean
-    prunable: boolean
-  }
+  type ListedWorktree = NativeListedWorktree
 
   async function listWorktrees(projectPath: string): Promise<ListedWorktree[]> {
     const result = await git(projectPath, ['worktree', 'list', '--porcelain', '-z'])
     if (!ok(result)) throw gitError('git worktree list', result)
-    const listed: ListedWorktree[] = []
-    let current: ListedWorktree | null = null
-    for (const field of result.stdout.split('\0')) {
-      if (field.startsWith('worktree ')) {
-        current = {
-          path: field.slice('worktree '.length),
-          head: null,
-          branch: null,
-          bare: false,
-          detached: false,
-          prunable: false,
-        }
-        listed.push(current)
-      } else if (current && field.startsWith('HEAD ')) {
-        const oid = field.slice('HEAD '.length).trim()
-        current.head = COMMIT_OID_RE.test(oid) ? oid : null
-      } else if (current && field.startsWith('branch refs/heads/')) {
-        current.branch = field.slice('branch refs/heads/'.length)
-      } else if (current && field === 'bare') {
-        current.bare = true
-      } else if (current && field === 'detached') {
-        current.detached = true
-      } else if (current && (field === 'prunable' || field.startsWith('prunable '))) {
-        current.prunable = true
-      }
-    }
+    const listed = await nativeParseWorktreeList(
+      result.stdout,
+      platform,
+      deps.realpath === undefined,
+    )
+    if (deps.realpath === undefined) return listed
     return Promise.all(
       listed.map(async (entry) => ({
         ...entry,
@@ -700,27 +567,27 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
   }
 
   async function rootFor(projectPath: string, root: string | null): Promise<string> {
-    if (root !== null) {
-      await mkdir(root, { recursive: true })
-      return canonical(root)
-    }
     const name = folderName(projectPath, platform)
-    const beside = p.join(p.dirname(projectPath), `${name}-worktrees`)
-    try {
-      await mkdir(beside, { recursive: true })
-      await access(beside, constants.W_OK)
-      return await canonical(beside)
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS') throw error
+    const beside = root === null ? p.join(p.dirname(projectPath), `${name}-worktrees`) : undefined
+    const fallback =
+      root === null
+        ? p.join(
+            homeDir,
+            '.kettu',
+            'worktrees',
+            `${name}-${createHash('sha256').update(pathKey(projectPath, platform)).digest('hex').slice(0, 8)}`,
+          )
+        : undefined
+    const res = await nativeEnsureRoot({
+      root,
+      ...(beside === undefined ? {} : { beside }),
+      ...(fallback === undefined ? {} : { fallback }),
+      platform,
+    })
+    if (!res.ok || res.root === undefined) {
+      throw nativeErrnoError(res.errorCode, res.errorMessage)
     }
-    const hash = createHash('sha256')
-      .update(pathKey(projectPath, platform))
-      .digest('hex')
-      .slice(0, 8)
-    const fallback = p.join(homeDir, '.kettu', 'worktrees', `${name}-${hash}`)
-    await mkdir(fallback, { recursive: true })
-    return canonical(fallback)
+    return res.root
   }
 
   async function symbolicRefShort(cwd: string, ref: string): Promise<string | null> {
@@ -1669,29 +1536,11 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
   ): Promise<number> {
     const result = await git(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])
     if (!ok(result)) throw gitError('git status', result)
-    const fields = result.stdout.split('\0')
-    let count = 0
-    for (let i = 0; i < fields.length; i++) {
-      const field = fields[i]!
-      if (field === '') continue
-      const isRenameOrCopy = field[0] === 'R' || field[0] === 'C'
-      // Skip unstaged-only submodule dirtiness for child worktrees tracked independently in this
-      // task folder; staged gitlink updates (`field[0] !== ' '`) are still counted.
-      if (
-        managedChildPaths &&
-        managedChildPaths.size > 0 &&
-        field[0] === ' ' &&
-        field[1] === 'M' &&
-        field.length > 3
-      ) {
-        const rel = field.slice(3).replace(/\\/g, '/').replace(/\/+$/, '')
-        if (managedChildPaths.has(platform === 'win32' ? rel.toLowerCase() : rel)) continue
-      }
-      count++
-      // A rename or copy is followed by the path it came from.
-      if (isRenameOrCopy) i++
-    }
-    return count
+    return nativeCountStatusEntries(
+      result.stdout,
+      managedChildPaths ? [...managedChildPaths] : [],
+      platform,
+    )
   }
 
   async function isAncestor(cwd: string, a: string, b: string): Promise<boolean> {
@@ -2123,26 +1972,14 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     // If a plain-folder symlink occupies `targetPath`, remove the symlink first; allow an existing
     // empty directory (such as a superproject's unpopulated submodule mountpoint), and refuse real
     // files or non-empty directories.
-    let hadEmptyDir = false
-    try {
-      const info = await lstat(targetPath)
-      if (info.isSymbolicLink()) {
-        await unlink(targetPath)
-      } else if (info.isDirectory()) {
-        const entries = await readdir(targetPath)
-        if (entries.length > 0) {
-          throw new HostError('conflict', t('worktree.targetExists', { path: targetPath }))
-        }
-        hadEmptyDir = true
-      } else {
-        throw new HostError('conflict', t('worktree.targetExists', { path: targetPath }))
-      }
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    const preparedTarget = await nativePrepareAddTarget(targetPath, platform)
+    if (preparedTarget.status === 'conflict') {
+      throw new HostError('conflict', t('worktree.targetExists', { path: targetPath }))
     }
-
-    await mkdir(p.dirname(targetPath), { recursive: true })
+    if (preparedTarget.status === 'error') {
+      throw nativeErrnoError(preparedTarget.errorCode, preparedTarget.errorMessage)
+    }
+    const hadEmptyDir = preparedTarget.status === 'empty_dir'
     const preAdd = await captureWorktreePreAddState(repo, branch, targetPath)
     const attempt: RollbackWorktreeTarget = {
       repo,
@@ -2318,17 +2155,14 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
   }
 
   async function isIntact(record: WorktreeRecord): Promise<boolean> {
-    if (!(await isDirectory(record.path))) return false
-    if (record.cwd && !(await isDirectory(record.cwd))) return false
-    if (record.repositories && record.repositories.length > 0) {
-      for (const entry of record.repositories) {
-        if (!(await isDirectory(entry.path))) return false
-        const verified = await verifyWorktreeDotGit(entry.path, platform)
-        if (!verified.ok) return false
-      }
-      return true
-    }
-    return (await verifyWorktreeDotGit(record.path, platform)).ok
+    return nativeIsIntact({
+      path: record.path,
+      ...(record.cwd === undefined ? {} : { cwd: record.cwd }),
+      ...(record.repositories && record.repositories.length > 0
+        ? { repositories: record.repositories.map((entry) => entry.path) }
+        : {}),
+      platform,
+    })
   }
 
   return {

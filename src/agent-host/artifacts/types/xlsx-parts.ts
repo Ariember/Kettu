@@ -1,8 +1,7 @@
 // The parts of an .xlsx file ExcelJS does not write: a sheet's filter criteria and its charts,
 // added to the file ExcelJS wrote. Reading them back is in the shared xlsx reader.
 
-import JSZip from 'jszip'
-import { readText, relsPath } from '@shared/office-xml'
+import { child, children, parseXml, relsPath, resolvePart } from '@shared/office-xml'
 import {
   CHART_HEIGHT,
   CHART_WIDTH,
@@ -22,7 +21,10 @@ import {
   type Workbook,
   type WorkbookSheet,
 } from '@shared/artifact-sheet'
-import { columnPx, EMU_PER_PX, rowPx, sheetParts } from '@shared/xlsx-read'
+import { columnPx, EMU_PER_PX, rowPx } from '@shared/xlsx-read'
+import { readZipEntry } from '../../native-zip'
+import { writeZipBuffer } from '../../native-zip-write'
+import { OFFICE_ZIP_LIMITS, withOfficeZip } from '../office-zip'
 
 const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 const PKG_REL = 'http://schemas.openxmlformats.org/package/2006/relationships'
@@ -198,24 +200,83 @@ function relsXml(rels: { id: string; type: string; target: string }[]): string {
   )
 }
 
+interface ZipPart {
+  path: string
+  kind: 'file' | 'directory'
+  data: Buffer
+}
+
+function readPartText(parts: ReadonlyMap<string, ZipPart>, partPath: string): string | null {
+  const part = parts.get(partPath)
+  if (!part || part.kind !== 'file') return null
+  return part.data.toString('utf8')
+}
+
+function writePartText(parts: Map<string, ZipPart>, partPath: string, text: string): void {
+  parts.set(partPath, { path: partPath, kind: 'file', data: Buffer.from(text, 'utf8') })
+}
+
+function readPartRelations(
+  parts: ReadonlyMap<string, ZipPart>,
+  partPath: string,
+): Map<string, string> {
+  const out = new Map<string, string>()
+  const xml = readPartText(parts, relsPath(partPath))
+  const root = xml ? parseXml(xml) : null
+  for (const rel of children(root, 'Relationship')) {
+    if (rel.attrs.Id && rel.attrs.Target && rel.attrs.TargetMode !== 'External') {
+      out.set(rel.attrs.Id, resolvePart(partPath, rel.attrs.Target))
+    }
+  }
+  return out
+}
+
+function readSheetParts(parts: ReadonlyMap<string, ZipPart>): { name: string; part: string }[] {
+  const xml = readPartText(parts, 'xl/workbook.xml')
+  const root = xml ? parseXml(xml) : null
+  const rels = readPartRelations(parts, 'xl/workbook.xml')
+  return children(child(root, 'sheets'), 'sheet').flatMap((sheet) => {
+    const part = rels.get(sheet.attrs.id ?? '')
+    return part && sheet.attrs.name ? [{ name: sheet.attrs.name, part }] : []
+  })
+}
+
+async function readZipParts(bytes: Uint8Array): Promise<Map<string, ZipPart>> {
+  return withOfficeZip(bytes, async (reader, entries) => {
+    const parts = new Map<string, ZipPart>()
+    let remaining = OFFICE_ZIP_LIMITS.maxTotalBytes
+    for (const entry of entries.values()) {
+      if (entry.kind !== 'file' && entry.kind !== 'directory') {
+        throw new Error(`Unsupported entry kind "${entry.kind}" in xlsx archive.`)
+      }
+      const data =
+        entry.kind === 'directory' ? Buffer.alloc(0) : await readZipEntry(reader, entry, remaining)
+      remaining -= data.byteLength
+      parts.set(entry.path, { path: entry.path, kind: entry.kind, data })
+    }
+    return parts
+  })
+}
+
 /** Adds a relationship to a part's rels, made when it has none; its id. */
-async function addRelation(
-  zip: JSZip,
+function addRelation(
+  parts: Map<string, ZipPart>,
   part: string,
   type: string,
   target: string,
-): Promise<string> {
+): string {
   const path = relsPath(part)
-  const xml = await readText(zip, path)
+  const xml = readPartText(parts, path)
   if (!xml) {
-    zip.file(path, relsXml([{ id: 'rId1', type, target }]))
+    writePartText(parts, path, relsXml([{ id: 'rId1', type, target }]))
     return 'rId1'
   }
   const taken = new Set([...xml.matchAll(/Id="([^"]+)"/g)].map((m) => m[1]))
   let n = taken.size + 1
   while (taken.has(`rId${n}`)) n++
   const id = `rId${n}`
-  zip.file(
+  writePartText(
+    parts,
     path,
     xml.replace(
       '</Relationships>',
@@ -235,15 +296,15 @@ const AFTER_DRAWING =
  */
 export async function addXlsxParts(bytes: Uint8Array, book: Workbook): Promise<Uint8Array> {
   if (!book.sheets.some((s) => s.filter || (s.charts?.length ?? 0) > 0)) return bytes
-  const zip = await JSZip.loadAsync(bytes)
-  const parts = await sheetParts(zip)
-  let types = (await readText(zip, '[Content_Types].xml')) ?? ''
+  const archive = await readZipParts(bytes)
+  const parts = readSheetParts(archive)
+  let types = readPartText(archive, '[Content_Types].xml') ?? ''
   let drawings = 0
   let charts = 0
   for (const [index, sheet] of book.sheets.entries()) {
     const part = parts[index]?.part
     if (!part) continue
-    let xml = await readText(zip, part)
+    let xml = readPartText(archive, part)
     if (!xml) continue
     if (sheet.filter) {
       const filter = filterXml(sheet.filter)
@@ -260,20 +321,22 @@ export async function addXlsxParts(bytes: Uint8Array, book: Workbook): Promise<U
       for (const [i, { chart, chartText }] of made.entries()) {
         charts++
         const chartPart = `xl/charts/chart${charts}.xml`
-        zip.file(chartPart, chartText)
+        writePartText(archive, chartPart, chartText)
         types = types.replace(
           '</Types>',
           `<Override PartName="/${chartPart}" ContentType="${CHART_TYPE}"/></Types>`,
         )
         anchors.push(anchorXml(sheet, chart, i + 1, `rId${i + 1}`))
       }
-      zip.file(
+      writePartText(
+        archive,
         drawingPart,
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
           '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
           `${anchors.join('')}</xdr:wsDr>`,
       )
-      zip.file(
+      writePartText(
+        archive,
         relsPath(drawingPart),
         relsXml(
           made.map((_, i) => ({
@@ -287,12 +350,17 @@ export async function addXlsxParts(bytes: Uint8Array, book: Workbook): Promise<U
         '</Types>',
         `<Override PartName="/${drawingPart}" ContentType="${DRAWING_TYPE}"/></Types>`,
       )
-      const rel = await addRelation(zip, part, 'drawing', `../drawings/drawing${drawings}.xml`)
+      const rel = addRelation(archive, part, 'drawing', `../drawings/drawing${drawings}.xml`)
       const at = AFTER_DRAWING.exec(xml)
       if (at) xml = `${xml.slice(0, at.index)}<drawing r:id="${rel}"/>${xml.slice(at.index)}`
     }
-    zip.file(part, xml)
+    writePartText(archive, part, xml)
   }
-  zip.file('[Content_Types].xml', types)
-  return new Uint8Array(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }))
+  writePartText(archive, '[Content_Types].xml', types)
+  const out = await writeZipBuffer([...archive.values()], {
+    maxEntries: OFFICE_ZIP_LIMITS.maxEntries,
+    maxTotalBytes: OFFICE_ZIP_LIMITS.maxTotalBytes,
+    maxOutputBytes: OFFICE_ZIP_LIMITS.maxTotalBytes,
+  })
+  return new Uint8Array(out.buffer, out.byteOffset, out.byteLength)
 }

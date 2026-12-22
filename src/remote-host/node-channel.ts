@@ -1,8 +1,7 @@
-// Node-native compression and synchronous AES-256-GCM for remote channels. Kept under
+// Rust compression and synchronous Node AES-256-GCM for remote channels. Kept under
 // `src/remote-host/` so browser/web bundles never pull in `node:*` modules.
 
 import { createCipheriv, createDecipheriv, createHash, createHmac } from 'node:crypto'
-import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { setCompression, type Compression } from '@shared/remote/channel'
 import {
   setPrimitives,
@@ -10,6 +9,7 @@ import {
   type AesGcm,
   type Primitives,
 } from '@shared/remote/primitives'
+import { deflateRaw, inflateRaw } from './native-codec'
 
 const AES_256_KEY_LEN = 32
 const AES_GCM_TAG_LEN = 16
@@ -21,21 +21,10 @@ function toUint8Array(buf: Buffer): Uint8Array {
     : new Uint8Array(buf)
 }
 
-/** Raw deflate (RFC 1951) backed by `node:zlib` instead of Web Streams (`Blob` + `Response`). */
+/** Raw deflate (RFC 1951) backed asynchronously by the Rust host kernel. */
 export const nodeCompression: Compression = {
-  deflate: async (body) => toUint8Array(deflateRawSync(body)),
-  inflate: async (body, limit) => {
-    if (limit < 0) return null
-    try {
-      // Node's `maxOutputLength` must be >= 1; for `limit === 0`, cap at 1 byte and check length.
-      const inflated = inflateRawSync(body, { maxOutputLength: Math.max(1, limit) })
-      if (inflated.length > limit) return null
-      return toUint8Array(inflated)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'ERR_BUFFER_TOO_LARGE') return null
-      throw error
-    }
-  },
+  deflate: (body) => deflateRaw(body),
+  inflate: (body, limit) => inflateRaw(body, limit),
 }
 
 function nodeAesGcm(key: Uint8Array): AesGcm {
@@ -97,7 +86,7 @@ export const nodePrimitives: Primitives = {
 
 let installed = false
 
-/** Registers Node-native compression and crypto primitives once per remote-host process. */
+/** Registers the host's compression and crypto primitives once per process. */
 export function installNodeRemoteRuntime(): void {
   if (installed) return
   installed = true

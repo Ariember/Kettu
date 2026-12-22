@@ -11,7 +11,12 @@ const NEWLINE: u8 = b'\n';
 const CR: u8 = b'\r';
 
 /// JavaScript Number.MAX_SAFE_INTEGER (2^53 - 1).
-const MAX_SAFE_OFFSET: u64 = 9_007_199_254_740_991;
+pub(crate) const MAX_SAFE_OFFSET: u64 = 9_007_199_254_740_991;
+
+/// Bytes before a cursor's offset hashed to detect file truncation or rewrite.
+pub(crate) const TAIL_BYTES: usize = 4096;
+/// Maximum bytes buffered for a single JSONL line before skipping it as malformed/oversized.
+pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Bound per-call JS allocations when a single chunk contains many short lines.
 const MAX_BATCH_LINES: usize = 1024;
@@ -23,12 +28,12 @@ const SHRINK_CAPACITY_THRESHOLD: usize = 128 * 1024;
 const SHRINK_TARGET_CAPACITY: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScannerError {
+pub(crate) enum ScannerError {
     InvalidStartOffset,
     OffsetOverflow,
 }
 
-fn to_napi_error(error: ScannerError) -> Error {
+pub(crate) fn to_napi_error(error: ScannerError) -> Error {
     match error {
         ScannerError::InvalidStartOffset => {
             Error::new(Status::InvalidArg, "Invalid line scanner start offset")
@@ -39,7 +44,7 @@ fn to_napi_error(error: ScannerError) -> Error {
     }
 }
 
-fn parse_start_offset(start: f64) -> std::result::Result<u64, ScannerError> {
+pub(crate) fn parse_start_offset(start: f64) -> std::result::Result<u64, ScannerError> {
     if !start.is_finite()
         || start.fract() != 0.0
         || !(0.0..=(MAX_SAFE_OFFSET as f64)).contains(&start)
@@ -49,10 +54,17 @@ fn parse_start_offset(start: f64) -> std::result::Result<u64, ScannerError> {
     Ok(start as u64)
 }
 
-fn advance_offset(offset: u64, line_bytes: usize) -> std::result::Result<u64, ScannerError> {
+pub(crate) fn advance_offset(
+    offset: u64,
+    line_bytes: usize,
+) -> std::result::Result<u64, ScannerError> {
     let len = u64::try_from(line_bytes).map_err(|_| ScannerError::OffsetOverflow)?;
+    advance_offset_u64(offset, len)
+}
+
+fn advance_offset_u64(offset: u64, line_bytes: u64) -> std::result::Result<u64, ScannerError> {
     let next = offset
-        .checked_add(len)
+        .checked_add(line_bytes)
         .and_then(|value| value.checked_add(1))
         .ok_or(ScannerError::OffsetOverflow)?;
     if next > MAX_SAFE_OFFSET {
@@ -61,9 +73,228 @@ fn advance_offset(offset: u64, line_bytes: usize) -> std::result::Result<u64, Sc
     Ok(next)
 }
 
+pub(crate) fn strip_trailing_cr(bytes: &[u8]) -> &[u8] {
+    bytes.strip_suffix(&[CR]).unwrap_or(bytes)
+}
+
 fn decode_line_slice(bytes: &[u8]) -> String {
-    let stripped = bytes.strip_suffix(&[CR]).unwrap_or(bytes);
-    String::from_utf8_lossy(stripped).into_owned()
+    String::from_utf8_lossy(strip_trailing_cr(bytes)).into_owned()
+}
+
+/// Fixed-size rolling ring buffer holding the last `TAIL_BYTES` bytes committed
+/// up to the latest complete line boundary (excluding any incomplete trailing line).
+#[derive(Clone)]
+pub(crate) struct TailRing {
+    buf: [u8; TAIL_BYTES],
+    len: usize,
+    head: usize,
+}
+
+impl TailRing {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: [0u8; TAIL_BYTES],
+            len: 0,
+            head: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if data.len() >= TAIL_BYTES {
+            self.buf.copy_from_slice(&data[data.len() - TAIL_BYTES..]);
+            self.len = TAIL_BYTES;
+            self.head = 0;
+            return;
+        }
+        if self.len < TAIL_BYTES {
+            let space = TAIL_BYTES - self.len;
+            if data.len() <= space {
+                self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+                self.len += data.len();
+            } else {
+                self.buf[self.len..TAIL_BYTES].copy_from_slice(&data[..space]);
+                let rem = data.len() - space;
+                self.buf[..rem].copy_from_slice(&data[space..]);
+                self.len = TAIL_BYTES;
+                self.head = rem;
+            }
+        } else {
+            let first = (TAIL_BYTES - self.head).min(data.len());
+            self.buf[self.head..self.head + first].copy_from_slice(&data[..first]);
+            let rem = data.len() - first;
+            if rem > 0 {
+                self.buf[..rem].copy_from_slice(&data[first..]);
+            }
+            self.head = (self.head + data.len()) % TAIL_BYTES;
+        }
+    }
+
+    pub(crate) fn as_slices(&self) -> (&[u8], &[u8]) {
+        if self.len < TAIL_BYTES {
+            (&self.buf[..self.len], &[])
+        } else {
+            (&self.buf[self.head..TAIL_BYTES], &self.buf[..self.head])
+        }
+    }
+}
+
+/// Zero-copy streaming line framer shared by native usage log readers.
+/// Tracks exact byte offsets and maintains a rolling `TAIL_BYTES` window over
+/// completed lines so cursor tail hashes need no second pass. Lines exceeding
+/// `max_line_bytes` are discarded in O(1) memory while keeping offsets and tail
+/// hashes exact.
+pub(crate) struct ByteLineFramer {
+    offset: u64,
+    carry: Vec<u8>,
+    tail: TailRing,
+    max_line_bytes: usize,
+    discarding: bool,
+    discard_len: u64,
+    discard_tail: TailRing,
+}
+
+impl ByteLineFramer {
+    pub(crate) fn new(start: u64) -> Self {
+        Self::with_limits(start, TailRing::new(), MAX_LINE_BYTES)
+    }
+
+    pub(crate) fn with_tail(start: u64, tail: TailRing) -> Self {
+        Self::with_limits(start, tail, MAX_LINE_BYTES)
+    }
+
+    fn with_limits(start: u64, tail: TailRing, max_line_bytes: usize) -> Self {
+        Self {
+            offset: start,
+            carry: Vec::new(),
+            tail,
+            max_line_bytes: max_line_bytes.max(1),
+            discarding: false,
+            discard_len: 0,
+            discard_tail: TailRing::new(),
+        }
+    }
+
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub(crate) fn tail_ring(&self) -> &TailRing {
+        &self.tail
+    }
+
+    fn clear_carry(&mut self) {
+        self.carry.clear();
+        if self.carry.capacity() > SHRINK_CAPACITY_THRESHOLD {
+            self.carry.shrink_to(SHRINK_TARGET_CAPACITY);
+        }
+    }
+
+    pub(crate) fn push_chunk<E, F>(
+        &mut self,
+        bytes: &[u8],
+        mut on_line: F,
+    ) -> std::result::Result<(), E>
+    where
+        F: FnMut(&[u8], u64) -> std::result::Result<(), E>,
+        E: From<ScannerError>,
+    {
+        let mut from: usize = 0;
+        while from < bytes.len() {
+            let rest = &bytes[from..];
+            let Some(rel_nl) = memchr(NEWLINE, rest) else {
+                if self.discarding {
+                    let add =
+                        u64::try_from(rest.len()).map_err(|_| ScannerError::OffsetOverflow)?;
+                    self.discard_len = self
+                        .discard_len
+                        .checked_add(add)
+                        .ok_or(ScannerError::OffsetOverflow)?;
+                    self.discard_tail.push(rest);
+                } else if self.carry.len().saturating_add(rest.len()) > self.max_line_bytes {
+                    let carry_len = u64::try_from(self.carry.len())
+                        .map_err(|_| ScannerError::OffsetOverflow)?;
+                    let rest_len =
+                        u64::try_from(rest.len()).map_err(|_| ScannerError::OffsetOverflow)?;
+                    self.discarding = true;
+                    self.discard_len = carry_len
+                        .checked_add(rest_len)
+                        .ok_or(ScannerError::OffsetOverflow)?;
+                    self.discard_tail = self.tail.clone();
+                    self.discard_tail.push(&self.carry);
+                    self.discard_tail.push(rest);
+                    self.clear_carry();
+                } else {
+                    self.carry.extend_from_slice(rest);
+                }
+                break;
+            };
+
+            let piece = &rest[..rel_nl];
+            if self.discarding {
+                let piece_len =
+                    u64::try_from(piece.len()).map_err(|_| ScannerError::OffsetOverflow)?;
+                let total = self
+                    .discard_len
+                    .checked_add(piece_len)
+                    .ok_or(ScannerError::OffsetOverflow)?;
+                let end = advance_offset_u64(self.offset, total)?;
+                self.discard_tail.push(piece);
+                self.discard_tail.push(&[NEWLINE]);
+                self.tail = self.discard_tail.clone();
+                self.offset = end;
+                self.discarding = false;
+                self.discard_len = 0;
+            } else if !self.carry.is_empty() {
+                let total_len = self
+                    .carry
+                    .len()
+                    .checked_add(piece.len())
+                    .ok_or(ScannerError::OffsetOverflow)?;
+                let end = advance_offset(self.offset, total_len)?;
+                if total_len > self.max_line_bytes {
+                    self.tail.push(&self.carry);
+                    self.tail.push(piece);
+                    self.tail.push(&[NEWLINE]);
+                    self.offset = end;
+                    self.clear_carry();
+                } else {
+                    self.carry.extend_from_slice(piece);
+                    self.tail.push(&self.carry);
+                    self.tail.push(&[NEWLINE]);
+                    self.offset = end;
+                    let res = on_line(strip_trailing_cr(&self.carry), end);
+                    self.clear_carry();
+                    res?;
+                }
+            } else {
+                let end = advance_offset(self.offset, piece.len())?;
+                self.tail.push(piece);
+                self.tail.push(&[NEWLINE]);
+                self.offset = end;
+                if !piece.is_empty() && piece.len() <= self.max_line_bytes {
+                    on_line(strip_trailing_cr(piece), end)?;
+                }
+            }
+
+            from += rel_nl + 1;
+        }
+        Ok(())
+    }
+
+    /// Consumes any non-empty incomplete trailing bytes left without a final newline.
+    pub(crate) fn take_incomplete_tail(&mut self) -> Option<Vec<u8>> {
+        if self.discarding || self.carry.is_empty() {
+            return None;
+        }
+        let mut tail = std::mem::take(&mut self.carry);
+        if tail.last() == Some(&CR) {
+            tail.pop();
+        }
+        Some(tail)
+    }
 }
 
 fn decode_line_owned(mut bytes: Vec<u8>) -> String {
@@ -588,5 +819,61 @@ mod tests {
         assert_eq!(scanner.state.carry.capacity(), 0);
         assert_eq!(scanner.queued.capacity(), 0);
         assert_eq!(scanner.offset(), 9);
+    }
+
+    #[test]
+    fn byte_line_framer_tracks_offsets_crlf_incomplete_tail_and_rolling_tail_ring() {
+        let mut framer = ByteLineFramer::new(0);
+        let mut seen = Vec::new();
+        framer
+            .push_chunk::<ScannerError, _>(b"one\r", |line, end| {
+                seen.push((line.to_vec(), end));
+                Ok(())
+            })
+            .unwrap();
+        framer
+            .push_chunk::<ScannerError, _>(b"\n\ntwo\npartial", |line, end| {
+                seen.push((line.to_vec(), end));
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(seen, vec![(b"one".to_vec(), 5), (b"two".to_vec(), 10)]);
+        assert_eq!(framer.offset(), 10);
+        // Rolling tail excludes incomplete "partial" bytes.
+        let (a, b) = framer.tail_ring().as_slices();
+        assert_eq!([a, b].concat(), b"one\r\n\ntwo\n");
+        assert_eq!(framer.take_incomplete_tail(), Some(b"partial".to_vec()));
+
+        // Wrap-around past TAIL_BYTES preserves exact trailing 4096 bytes.
+        let mut ring = TailRing::new();
+        let mut expected = Vec::new();
+        for chunk in [vec![b'a'; 3000], vec![b'b'; 2000], vec![b'c'; 1000]] {
+            ring.push(&chunk);
+            expected.extend_from_slice(&chunk);
+        }
+        let (s1, s2) = ring.as_slices();
+        assert_eq!([s1, s2].concat(), expected[expected.len() - TAIL_BYTES..]);
+
+        // Oversized line is discarded in O(1) memory while preserving exact offset and tail ring.
+        let mut bounded = ByteLineFramer::with_limits(0, TailRing::new(), 16);
+        let mut kept = Vec::new();
+        bounded
+            .push_chunk::<ScannerError, _>(b"ok1\n0123456789", |l, e| {
+                kept.push((l.to_vec(), e));
+                Ok(())
+            })
+            .unwrap();
+        bounded
+            .push_chunk::<ScannerError, _>(b"0123456789extra\nok2\n01234567890123456789", |l, e| {
+                kept.push((l.to_vec(), e));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(kept, vec![(b"ok1".to_vec(), 4), (b"ok2".to_vec(), 34)]);
+        assert_eq!(bounded.offset(), 34);
+        let (t1, t2) = bounded.tail_ring().as_slices();
+        assert_eq!([t1, t2].concat(), b"ok1\n01234567890123456789extra\nok2\n");
+        assert_eq!(bounded.take_incomplete_tail(), None);
     }
 }
