@@ -6,6 +6,7 @@ use std::io;
 use std::process::ExitStatus;
 use std::time::Duration;
 
+use crate::process_status::{exit_signal, os_error_code};
 use crate::ssh::ssh_client;
 use napi::bindgen_prelude::{Buffer, Env, Error, PromiseRaw, Result};
 use napi_derive::napi;
@@ -172,7 +173,7 @@ async fn execute_command(
         Err(err) => return Ok(SshCommandOutput::spawn_failed(&err)),
     };
     #[cfg(windows)]
-    let _job = crate::ssh::ssh_job(&mut child)
+    let _job = crate::pty::windows_job::WindowsJobGroup::for_child(&mut child)
         .map_err(|_| Error::from_reason("Cannot supervise SSH command"))?;
     let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(Error::from_reason("Cannot attach SSH command output"));
@@ -234,103 +235,6 @@ async fn execute_command(
         spawn_error_code: None,
         spawn_error_message: None,
     })
-}
-
-fn common_error_code(err: &io::Error) -> &'static str {
-    match err.kind() {
-        io::ErrorKind::NotFound => "ENOENT",
-        io::ErrorKind::PermissionDenied => "EACCES",
-        io::ErrorKind::InvalidInput => "EINVAL",
-        io::ErrorKind::OutOfMemory => "ENOMEM",
-        io::ErrorKind::WouldBlock => "EAGAIN",
-        io::ErrorKind::NotADirectory => "ENOTDIR",
-        io::ErrorKind::IsADirectory => "EISDIR",
-        io::ErrorKind::ResourceBusy => "EBUSY",
-        io::ErrorKind::ExecutableFileBusy => "ETXTBSY",
-        _ => "EIO",
-    }
-}
-
-#[cfg(not(unix))]
-fn exit_signal(_status: &ExitStatus) -> Option<String> {
-    None
-}
-
-#[cfg(windows)]
-fn os_error_code(err: &io::Error) -> &'static str {
-    match err.raw_os_error() {
-        Some(2 | 3) => "ENOENT",
-        Some(5) => "EACCES",
-        Some(8 | 14) => "ENOMEM",
-        Some(193) => "ENOEXEC",
-        Some(206) => "ENAMETOOLONG",
-        _ => common_error_code(err),
-    }
-}
-
-#[cfg(unix)]
-fn exit_signal(status: &ExitStatus) -> Option<String> {
-    use std::os::unix::process::ExitStatusExt;
-    let sig = status.signal()?;
-    let name = match sig {
-        libc::SIGHUP => "SIGHUP",
-        libc::SIGINT => "SIGINT",
-        libc::SIGQUIT => "SIGQUIT",
-        libc::SIGILL => "SIGILL",
-        libc::SIGTRAP => "SIGTRAP",
-        libc::SIGABRT => "SIGABRT",
-        libc::SIGBUS => "SIGBUS",
-        libc::SIGFPE => "SIGFPE",
-        libc::SIGKILL => "SIGKILL",
-        libc::SIGUSR1 => "SIGUSR1",
-        libc::SIGSEGV => "SIGSEGV",
-        libc::SIGUSR2 => "SIGUSR2",
-        libc::SIGPIPE => "SIGPIPE",
-        libc::SIGALRM => "SIGALRM",
-        libc::SIGTERM => "SIGTERM",
-        libc::SIGCHLD => "SIGCHLD",
-        libc::SIGCONT => "SIGCONT",
-        libc::SIGSTOP => "SIGSTOP",
-        libc::SIGTSTP => "SIGTSTP",
-        libc::SIGTTIN => "SIGTTIN",
-        libc::SIGTTOU => "SIGTTOU",
-        libc::SIGURG => "SIGURG",
-        libc::SIGXCPU => "SIGXCPU",
-        libc::SIGXFSZ => "SIGXFSZ",
-        libc::SIGVTALRM => "SIGVTALRM",
-        libc::SIGPROF => "SIGPROF",
-        libc::SIGSYS => "SIGSYS",
-        other => return Some(format!("SIG{other}")),
-    };
-    Some(name.to_string())
-}
-
-#[cfg(unix)]
-fn os_error_code(err: &io::Error) -> &'static str {
-    match err.raw_os_error() {
-        Some(libc::ENOENT) => "ENOENT",
-        Some(libc::EACCES) => "EACCES",
-        Some(libc::EPERM) => "EPERM",
-        Some(libc::ENOEXEC) => "ENOEXEC",
-        Some(libc::ENOTDIR) => "ENOTDIR",
-        Some(libc::EISDIR) => "EISDIR",
-        Some(libc::E2BIG) => "E2BIG",
-        Some(libc::EMFILE) => "EMFILE",
-        Some(libc::ENFILE) => "ENFILE",
-        Some(libc::ENOMEM) => "ENOMEM",
-        Some(libc::EAGAIN) => "EAGAIN",
-        Some(libc::ELOOP) => "ELOOP",
-        Some(libc::ENAMETOOLONG) => "ENAMETOOLONG",
-        Some(libc::EINVAL) => "EINVAL",
-        Some(libc::EBUSY) => "EBUSY",
-        Some(libc::ETXTBSY) => "ETXTBSY",
-        _ => common_error_code(err),
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn os_error_code(err: &io::Error) -> &'static str {
-    common_error_code(err)
 }
 
 #[cfg(test)]

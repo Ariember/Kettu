@@ -1942,7 +1942,7 @@ export async function verifyLiveDesktopCalls({
 
 if (import.meta.main) {
   const { writeFile } = await import('node:fs/promises')
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const dir = await mkdtemp(path.join(tmpdir(), 'kettu-live-desktop-calls-'))
   try {
     const entry = path.join(dir, 'entry.ts')

@@ -1,7 +1,7 @@
 // The environment agents run in: the login shell's, resolved once the way VS Code does it,
 // because apps started from the Dock or a desktop launcher get a minimal PATH.
 
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
@@ -17,6 +17,7 @@ import {
 import type { AgentId } from '@shared/thread'
 import { deleteEnv, findCommand, getEnv, pathEntries, pathProbe, type Env } from './find-command'
 import { t, translate, type HostMessage } from './i18n'
+import { runSystemCommand } from './native-exec'
 import { runTool } from './process-tree'
 import {
   withPosixToolchainPaths,
@@ -645,22 +646,20 @@ export async function probeNode(env: Env, platform: Platform): Promise<NodeProbe
     findCommand('npm', lookup),
   ])
   if (!nodePath) return { nodeVersion: null, npmPath, nodePath }
-  const answer = await new Promise<{ version: string } | { error: string }>((resolve) => {
-    execFile(
+  try {
+    const { stdout } = await runSystemCommand(nodePath, ['--version'], { env, timeoutMs: 10_000 })
+    const version = stdout.trim()
+    return version
+      ? { nodeVersion: version, npmPath, nodePath }
+      : { nodeVersion: null, npmPath, nodePath, nodeError: '' }
+  } catch (error) {
+    return {
+      nodeVersion: null,
+      npmPath,
       nodePath,
-      ['--version'],
-      { env: env as NodeJS.ProcessEnv, timeout: 10_000, windowsHide: true },
-      (error, stdout) => {
-        const version = stdout.trim()
-        // An empty error is a node that printed nothing.
-        if (error || !version) resolve({ error: error?.message ?? '' })
-        else resolve({ version })
-      },
-    )
-  })
-  return 'version' in answer
-    ? { nodeVersion: answer.version, npmPath, nodePath }
-    : { nodeVersion: null, npmPath, nodePath, nodeError: answer.error }
+      nodeError: error instanceof Error ? error.message : 'Failed to probe Node.js',
+    }
+  }
 }
 
 /** Whether a `v24.1.0`-style version satisfies a `>=22.19.0`-style requirement, or a bare `22`. */

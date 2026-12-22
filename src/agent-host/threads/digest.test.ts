@@ -213,6 +213,12 @@ describe('tool digests', () => {
 })
 
 describe('diff counts', () => {
+  it('keeps CR, empty lines and incomplete UTF-16 distinct when comparing lines', () => {
+    expect(diffCounts('a\r\n\n', 'a\n')).toEqual({ added: 1, removed: 2 })
+    expect(diffCounts('\n', '\n\n')).toEqual({ added: 1, removed: 0 })
+    expect(diffCounts('a\n\ud800\nz', 'a\n\ud801\nz\n')).toEqual({ added: 1, removed: 1 })
+  })
+
   it('counts the lines of changes far apart as the diff view does', () => {
     const before = numbered(50)
     const after = before.replace('line 3\n', 'three\n').replace('line 40\n', 'line 40\nnew\n')

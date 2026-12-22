@@ -1,16 +1,16 @@
-// Runs git and gh as child processes: never through a shell, always with a timeout.
+// Runs git, gh, glab, and related child processes through the Rust host kernel:
+// never through a shell, always with a timeout and bounded output.
 
-import { execFile, type ChildProcess, type ExecFileException } from 'node:child_process'
-import { stat } from 'node:fs/promises'
-import type { Platform } from '@shared/platform'
+import { getEnv as getEnvVariable } from '../find-command'
 import { t, tEnglish } from '../i18n'
-import {
-  descendantsOf,
-  processControl,
-  type ProcessControl,
-  type ToolOptions,
-} from '../process-tree'
 import { findWindowsExecutable } from './executable'
+import {
+  mergeExecEnv,
+  runNativeExec,
+  type ActiveExecHandle,
+  type NativeExecKernel,
+  type NativeExecResult,
+} from '../native-exec'
 
 export type ExecFailure =
   'not-found' | 'cwd-missing' | 'timeout' | 'max-buffer' | 'killed' | 'spawn'
@@ -120,71 +120,24 @@ export function classifyExecPool(file: string, args: readonly string[]): ExecPoo
   return 'local'
 }
 
-export type ExecFileFn = (
-  file: string,
-  args: readonly string[],
-  options: {
-    cwd: string | undefined
-    env: NodeJS.ProcessEnv
-    maxBuffer: number
-    windowsHide: boolean
-    encoding: 'utf8'
-  },
-  callback: (error: ExecFileException | null, stdout: string, stderr: string) => void,
-) => ChildProcess
-
 export interface CreateExecOptions {
   platform?: NodeJS.Platform
   /** Replaces the Windows lookup, for tests. */
   find?: (name: string, env: NodeJS.ProcessEnv) => Promise<string | null>
-  /** Lists and ends processes, for a command that runs out of time. */
-  control?: ProcessControl
-  /** Replaces child_process.execFile, for tests. */
-  runFile?: ExecFileFn
-  /** 子进程并发信号量上限，默认 8；传 <= 0 时自动回退默认值。 */
+  /** Replaces the native host kernel, for tests. */
+  kernel?: NativeExecKernel
+  /** Single shared concurrency limit; falls back to per-kind pools when omitted or <= 0. */
   maxConcurrency?: number
 }
 
-/**
- * Ends one or more commands and everything they started, such as the git push under
- * `gh repo create --push`, which would otherwise run on: `taskkill /T` on Windows; elsewhere
- * their descendants, listed while they still run, since children lose their parent once it is
- * gone. They share the agent host's process group, so the group is not signalled.
- */
-async function stopTree(
-  control: ProcessControl,
-  pids: number | readonly number[],
-  tools?: ToolOptions,
-): Promise<void> {
-  const roots = typeof pids === 'number' ? [pids] : pids
-  if (roots.length === 0) return
-  if (control.platform === 'win32') {
-    try {
-      await control.taskkill([...roots], tools)
-      return
-    } catch {
-      for (const pid of roots) {
-        try {
-          control.kill(pid, 'SIGKILL')
-        } catch {
-          // Already gone.
-        }
-      }
-      return
-    }
-  }
-  const rows = await control.list(tools).catch(() => [])
-  const targets = new Set<number>(roots)
-  for (const pid of roots) {
-    for (const row of descendantsOf(rows, pid)) targets.add(row.pid)
-  }
-  for (const target of targets) {
-    try {
-      control.kill(target, 'SIGKILL')
-    } catch {
-      // Already gone.
-    }
-  }
+interface ActiveNativeExecution {
+  cancel(): void
+  done: Promise<void>
+}
+
+function controlledNativeErrorMessage(error: unknown): string {
+  if (error instanceof RangeError) return 'Invalid command execution limit'
+  return 'Failed to run native command'
 }
 
 export function createExec(
@@ -192,8 +145,7 @@ export function createExec(
   {
     platform = process.platform,
     find = findWindowsExecutable,
-    control = processControl(platform as Platform),
-    runFile = (command, args, opts, cb) => execFile(command, args, opts, cb),
+    kernel,
     maxConcurrency,
   }: CreateExecOptions = {},
 ): ExecRunner {
@@ -201,7 +153,7 @@ export function createExec(
     typeof maxConcurrency === 'number' && Number.isFinite(maxConcurrency) && maxConcurrency >= 1
       ? Math.trunc(maxConcurrency)
       : null
-  const children = new Set<ChildProcess>()
+  const activeNative = new Set<ActiveNativeExecution>()
   const resolved = new Map<string, string>()
   let stopped = false
   let stopping: Promise<void> | null = null
@@ -231,6 +183,12 @@ export function createExec(
     ? [singlePool]
     : [pools.local, pools.status, pools.network, pools.gh]
 
+  function cancelledResult(signal: AbortSignal | undefined): ExecResult | null {
+    if (stopped) return failed('killed', 'The git service was disposed')
+    if (signal?.aborted) return failed('killed', 'The command was aborted')
+    return null
+  }
+
   function releaseSlot(pool: ExecPool): void {
     if (pool.active > 0) pool.active -= 1
     while (pool.active < pool.limit && pool.waiters.length > 0) {
@@ -243,8 +201,8 @@ export function createExec(
   }
 
   /**
-   * 申请一个并发槽位；若队列已满则异步等待，等待期间完整响应 `signal`、总超时与 `killAll()`，
-   * 确保任何异常路径都不会泄漏槽位或死锁。
+   * Acquires a concurrency slot, waiting asynchronously when full while honoring
+   * `signal`, queue deadline, and `killAll()` so no path leaks slots or deadlocks.
    */
   function acquireSlot(
     pool: ExecPool,
@@ -253,18 +211,8 @@ export function createExec(
     signal: AbortSignal | undefined,
     priority: ExecPriority,
   ): Promise<{ granted: true; release(): void } | { granted: false; result: ExecResult }> {
-    if (stopped) {
-      return Promise.resolve({
-        granted: false,
-        result: failed('killed', 'The git service was disposed'),
-      })
-    }
-    if (signal?.aborted) {
-      return Promise.resolve({
-        granted: false,
-        result: failed('killed', 'The command was aborted'),
-      })
-    }
+    const cancelled = cancelledResult(signal)
+    if (cancelled) return Promise.resolve({ granted: false, result: cancelled })
     const makeRelease = (): (() => void) => {
       let released = false
       return () => {
@@ -338,9 +286,9 @@ export function createExec(
 
   // On Windows the command is found here, because CreateProcess looks in the working
   // directory first and the working directory is a repository we do not trust.
-  async function commandPath(file: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  async function commandPath(file: string, env: Record<string, string>): Promise<string | null> {
     if (platform !== 'win32') return file
-    const key = `${file}\0${env.PATH ?? env.Path ?? ''}`
+    const key = `${file}\0${getEnvVariable(env, 'PATH', 'win32') ?? ''}\0${getEnvVariable(env, 'PATHEXT', 'win32') ?? '.COM;.EXE'}`
     const known = resolved.get(key)
     if (known !== undefined) return known
     const found = await find(file, env)
@@ -349,15 +297,74 @@ export function createExec(
     return found
   }
 
+  async function runNative(
+    command: string,
+    args: readonly string[],
+    cwd: string | undefined,
+    env: Record<string, string>,
+    execTimeoutMs: number,
+    messageTimeoutMs: number,
+    maxBuffer: number,
+    signal: AbortSignal | undefined,
+  ): Promise<ExecResult> {
+    const execStartedAt = Date.now()
+    let resolveDone!: () => void
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve
+    })
+    let registered: ActiveNativeExecution | null = null
+    const finishActive = (): boolean => {
+      if (registered) {
+        activeNative.delete(registered)
+        registered = null
+      }
+      resolveDone()
+      return stopped
+    }
+
+    try {
+      const outcome = await runNativeExec({
+        command,
+        args: [...args],
+        cwd,
+        env,
+        envNormalized: true,
+        platform,
+        timeoutMs: execTimeoutMs,
+        maxBuffer,
+        signal,
+        kernel,
+        registerActive: (handle: ActiveExecHandle) => {
+          if (stopped) return false
+          registered = { cancel: handle.kill, done }
+          activeNative.add(registered)
+          return true
+        },
+        unregisterActive: finishActive,
+      })
+      const durationMs = Math.max(0, Date.now() - execStartedAt)
+      return toExecResult(outcome, messageTimeoutMs, durationMs, () => resolved.clear())
+    } catch (error) {
+      finishActive()
+      const durationMs = Math.max(0, Date.now() - execStartedAt)
+      return failed('spawn', controlledNativeErrorMessage(error), durationMs)
+    }
+  }
+
   const exec: Exec = async (file, args, options) => {
-    if (stopped) return failed('killed', 'The git service was disposed')
-    if (options.signal?.aborted) return failed('killed', 'The command was aborted')
+    const earlyCancel = cancelledResult(options.signal)
+    if (earlyCancel) return earlyCancel
     const startedAt = Date.now()
-    const env = { ...getEnv(), ...CHILD_ENV, ...options.env }
-    const command = await commandPath(file, env)
-    if (command === null) return failed('not-found', `${file} was not found on PATH`)
-    if (stopped) return failed('killed', 'The git service was disposed')
-    if (options.signal?.aborted) return failed('killed', 'The command was aborted')
+    const env = mergeExecEnv([getEnv(), CHILD_ENV, options.env], platform)
+    let command: string | null
+    try {
+      command = await commandPath(file, env)
+    } catch (error) {
+      return cancelledResult(options.signal) ?? failed('spawn', controlledNativeErrorMessage(error))
+    }
+    const afterLookupCancel = cancelledResult(options.signal)
+    if (afterLookupCancel) return afterLookupCancel
+    if (command === null) return failed('not-found', 'Command was not found on PATH')
 
     const poolKind = classifyExecPool(file, args)
     // Separate queue wait from per-command execution timeout for `gh` and `git status`
@@ -378,8 +385,8 @@ export function createExec(
     if (!slot.granted) return slot.result
 
     try {
-      if (stopped) return failed('killed', 'The git service was disposed')
-      if (options.signal?.aborted) return failed('killed', 'The command was aborted')
+      const afterSlotCancel = cancelledResult(options.signal)
+      if (afterSlotCancel) return afterSlotCancel
       let execTimeoutMs: number
       if (separateQueueTimeout) {
         execTimeoutMs = options.timeoutMs
@@ -395,113 +402,16 @@ export function createExec(
         )
       }
 
-      const execStartedAt = Date.now()
-      return await new Promise<ExecResult>((resolve) => {
-        const elapsedMs = (): number => Math.max(0, Date.now() - execStartedAt)
-        let child: ChildProcess
-        let timer: ReturnType<typeof setTimeout> | undefined
-        let timedOut = false
-        let aborted = false
-        const onAbort = (): void => {
-          aborted = true
-          if (child?.pid !== undefined) {
-            void stopTree(control, child.pid)
-          } else {
-            child?.kill()
-          }
-        }
-        try {
-          child = runFile(
-            command,
-            [...args],
-            {
-              cwd: options.cwd,
-              env,
-              maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
-              windowsHide: true,
-              encoding: 'utf8',
-            },
-            (error, stdout, stderr) => {
-              clearTimeout(timer)
-              options.signal?.removeEventListener('abort', onAbort)
-              children.delete(child)
-              const durationMs = elapsedMs()
-              if (aborted) {
-                resolve({
-                  code: null,
-                  stdout,
-                  stderr,
-                  failure: 'killed',
-                  message: 'The command was aborted',
-                  durationMs,
-                })
-                return
-              }
-              if (stopped) {
-                resolve({
-                  code: null,
-                  stdout,
-                  stderr,
-                  failure: 'killed',
-                  message: 'The git service was disposed',
-                  durationMs,
-                })
-                return
-              }
-              if (!error) {
-                resolve({ code: 0, stdout, stderr, failure: null, message: '', durationMs })
-                return
-              }
-              if (timedOut) {
-                const message = `timed out after ${options.timeoutMs} ms`
-                resolve({ code: null, stdout, stderr, failure: 'timeout', message, durationMs })
-                return
-              }
-              const code: unknown = error.code
-              if (typeof code === 'number') {
-                resolve({ code, stdout, stderr, failure: null, message: error.message, durationMs })
-                return
-              }
-              void classify(error, options.cwd).then((failure) => {
-                // The cached location may be stale, such as after an uninstall.
-                if (failure === 'not-found') resolved.clear()
-                resolve({
-                  code: null,
-                  stdout,
-                  stderr,
-                  failure,
-                  message: error.message,
-                  durationMs,
-                })
-              })
-            },
-          )
-        } catch (error) {
-          resolve({
-            ...failed('spawn', error instanceof Error ? error.message : String(error)),
-            durationMs: elapsedMs(),
-          })
-          return
-        }
-        children.add(child)
-        const pid = child.pid
-        if (options.signal) {
-          if (options.signal.aborted) {
-            onAbort()
-          } else {
-            options.signal.addEventListener('abort', onAbort, { once: true })
-          }
-        }
-        if (pid !== undefined) {
-          timer = setTimeout(() => {
-            timedOut = true
-            void stopTree(control, pid)
-          }, execTimeoutMs)
-        }
-        // Nothing here reads input; a closed stdin makes a stray prompt fail instead of hang.
-        child.stdin?.on('error', () => {})
-        child.stdin?.end()
-      })
+      return await runNative(
+        command,
+        args,
+        options.cwd,
+        env,
+        execTimeoutMs,
+        options.timeoutMs,
+        options.maxBuffer ?? DEFAULT_MAX_BUFFER,
+        options.signal,
+      )
     } finally {
       slot.release()
     }
@@ -516,40 +426,66 @@ export function createExec(
           waiter.cancel(failed('killed', 'The git service was disposed'))
         }
       }
-      const pids: number[] = []
-      for (const child of children) {
-        if (child.pid !== undefined) pids.push(child.pid)
-        else child.kill()
+      const pending: Promise<void>[] = []
+      for (const entry of activeNative) {
+        entry.cancel()
+        pending.push(entry.done)
       }
-      children.clear()
-      if (pids.length === 0) return stopping ?? Promise.resolve()
-      const current = stopTree(control, pids, { quitting: true })
+      if (pending.length === 0) return stopping ?? Promise.resolve()
+      const current = Promise.allSettled(pending).then(() => undefined)
       stopping = stopping ? Promise.all([stopping, current]).then(() => undefined) : current
       return stopping
     },
   }
 }
 
-function failed(failure: ExecFailure, message: string): ExecResult {
-  return { code: null, stdout: '', stderr: '', failure, message }
-}
-
-async function classify(error: ExecFileException, cwd: string | undefined): Promise<ExecFailure> {
-  if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'max-buffer'
-  if (error.killed) return 'killed'
-  if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
-    // Node reports a missing working directory as ENOENT for the command.
-    if (cwd !== undefined && !(await isDirectory(cwd))) return 'cwd-missing'
-    return 'not-found'
+function toExecResult(
+  outcome: NativeExecResult,
+  timeoutMs: number,
+  durationMs: number,
+  onNotFound: () => void,
+): ExecResult {
+  const { stdout, stderr } = outcome
+  const fail = (failure: ExecFailure, message: string): ExecResult => ({
+    code: null,
+    stdout,
+    stderr,
+    failure,
+    message,
+    durationMs,
+  })
+  if (outcome.aborted) return fail('killed', 'The command was aborted')
+  if (outcome.killedByTeardown) return fail('killed', 'The git service was disposed')
+  if (outcome.maxBufferExceeded) return fail('max-buffer', 'Command output exceeded maxBuffer')
+  if (outcome.timedOut) return fail('timeout', `timed out after ${timeoutMs} ms`)
+  if (!outcome.spawned) {
+    if (outcome.cwdMissing) return fail('cwd-missing', 'Working directory does not exist')
+    if (outcome.spawnErrorCode === 'ENOENT' || outcome.spawnErrorCode === 'ENOTDIR') {
+      // The cached location may be stale, such as after an uninstall.
+      onNotFound()
+      return fail('not-found', outcome.spawnErrorMessage ?? 'Failed to spawn command (ENOENT)')
+    }
+    return fail('spawn', outcome.spawnErrorMessage ?? 'Failed to spawn command')
   }
-  return 'spawn'
+  if (outcome.code !== null) {
+    return { code: outcome.code, stdout, stderr, failure: null, message: '', durationMs }
+  }
+  return fail(
+    'killed',
+    outcome.signal
+      ? `Command terminated by signal ${outcome.signal}`
+      : 'The command was terminated',
+  )
 }
 
-async function isDirectory(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isDirectory()
-  } catch {
-    return false
+function failed(failure: ExecFailure, message: string, durationMs?: number): ExecResult {
+  return {
+    code: null,
+    stdout: '',
+    stderr: '',
+    failure,
+    message,
+    ...(durationMs !== undefined ? { durationMs } : {}),
   }
 }
 

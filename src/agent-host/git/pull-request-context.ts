@@ -3,7 +3,7 @@
 
 import type { ChangedFile } from '@shared/git'
 import { expectOk, GIT_TIMEOUT_MS, type Exec } from './exec'
-import { parseNameStatus, parseNumstat, withLineCounts } from './parse'
+import { parseNameStatusWithNumstat, parsePullRequestCommits } from './parse'
 
 /** The newest commits read at most; a longer branch is told apart by its files. */
 const COMMITS = 30
@@ -103,16 +103,12 @@ export async function readPullRequestContext(
     run(['diff', '--no-ext-diff', '-z', '-M', '--name-status', `${request.baseRef}...HEAD`, '--']),
     run(['diff', '--no-ext-diff', '-z', '-M', '--numstat', `${request.baseRef}...HEAD`, '--']),
   ])
-  const commits = expectOk('git log', log)
-    .stdout.split('\x1e')
-    .map((record) => {
-      const [subject = '', body = ''] = record.split('\x1f')
-      return { subject: subject.trim(), body: body.trim() }
-    })
-    .filter((commit) => commit.subject !== '')
-  const files = withLineCounts(
-    parseNameStatus(expectOk('git diff', names).stdout),
-    parseNumstat(expectOk('git diff', numbers).stdout),
-  )
+  const logStdout = expectOk('git log', log).stdout
+  const namesStdout = expectOk('git diff', names).stdout
+  const numbersStdout = expectOk('git diff', numbers).stdout
+  const [commits, files] = await Promise.all([
+    parsePullRequestCommits(logStdout),
+    parseNameStatusWithNumstat(namesStdout, numbersStdout),
+  ])
   return { branch: request.branch, base: request.base, commits, files }
 }

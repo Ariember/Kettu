@@ -1317,7 +1317,7 @@ export async function verifyLiveRemoteHub(RemoteHub, logHelpers) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const entryDir = await mkdtemp(path.join(tmpdir(), 'kettu-remote-hub-entry-'))
   try {
     const entry = path.join(entryDir, 'entry.ts')

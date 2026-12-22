@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { mkdir, readdir, readFile, writeFile, link, unlink } from 'node:fs/promises'
 import path from 'node:path'
-import { runnerImport } from 'vite'
+import { runnerImport } from './host-import.mjs'
 import { verifyComparisons } from './live-sync-comparison.test.mjs'
 
 const alias = { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') }

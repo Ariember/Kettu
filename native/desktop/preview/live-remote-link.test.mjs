@@ -520,7 +520,7 @@ export async function verifyLiveRemoteLink(deps) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const previewDir = import.meta.dirname
   const repoRoot = path.resolve(previewDir, '../../..')
   const cipherPath = path.join(previewDir, 'live-identity-cipher.ts')

@@ -3,10 +3,10 @@
 // Code runs each command in a group of its own, and a command whose CLI is killed outlives it.
 // Main imports this file too, for the agents of a host that died.
 
-import { execFile } from 'node:child_process'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import { t } from './i18n'
+import { runNativeExec } from './native-exec'
 
 export interface ProcessRow {
   pid: number
@@ -211,31 +211,27 @@ function windowsTaskkill(): string {
 }
 
 /** Runs a tool to its end. Past `timeoutMs` it is killed, and the run fails with `ETIMEDOUT`. */
-export function runTool(
+export async function runTool(
   file: string,
   args: string[],
   timeoutMs: number,
   env?: NodeJS.ProcessEnv,
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      file,
-      args,
-      {
-        windowsHide: true,
-        maxBuffer: 16 * 1024 * 1024,
-        timeout: timeoutMs,
-        killSignal: 'SIGKILL',
-        ...(env ? { env } : {}),
-      },
-      (error, stdout) => {
-        if (!error) resolve(stdout)
-        // `killed` is set only when execFile itself killed it, which here is the timeout.
-        else if (error.killed) reject(toolTimedOut(file, timeoutMs))
-        else reject(error)
-      },
-    )
+  const output = await runNativeExec({
+    command: file,
+    args,
+    env,
+    timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
   })
+  if (output.timedOut) throw toolTimedOut(file, timeoutMs)
+  if (output.maxBufferExceeded) throw new Error('Process listing exceeded its output limit')
+  if (output.code !== 0) {
+    throw Object.assign(new Error(output.spawnErrorMessage ?? 'Process tool failed'), {
+      code: output.spawnErrorCode ?? output.code,
+    })
+  }
+  return output.stdout
 }
 
 function toolTimedOut(file: string, timeoutMs: number): NodeJS.ErrnoException {

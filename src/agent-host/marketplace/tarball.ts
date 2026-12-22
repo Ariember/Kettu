@@ -2,11 +2,11 @@
 // tarball to fetch, the tarball read in memory with the commit it was made from, and its entries
 // checked before any is written: no link, nothing outside its folder, and bounded in count and size.
 
-import { promisify } from 'node:util'
-import { gunzip as gunzipCallback } from 'node:zlib'
 import { LocalizedError } from '../localized-error'
+import { NativeArchiveError, openTarBuffer, type NativeTarReaderHandle } from '../native-archive'
 
-const gunzip = promisify(gunzipCallback)
+const MAX_TARBALL_ENTRIES = 25_000
+const COMMIT_SHA = /^[0-9a-f]{40}$/
 
 /** A repository, or one folder in it at a ref, on github.com. */
 export interface GithubSource {
@@ -192,16 +192,6 @@ function mb(bytes: number): number {
   return Math.round(bytes / (1024 * 1024))
 }
 
-/** The commit a GitHub tarball's pax global header names in its `comment`. */
-export function tarCommit(tar: Buffer): string | null {
-  if (tar.length < 512 || tar[156] !== 0x67) return null
-  const size = parseInt(tar.subarray(124, 136).toString('latin1').replace(/\0.*$/, '').trim(), 8)
-  if (!Number.isSafeInteger(size) || size <= 0 || 512 + size > tar.length) return null
-  const records = tar.subarray(512, 512 + size).toString('utf8')
-  const match = /(?:^|\n)\d+ comment=([0-9a-f]{40})\n/.exec(records)
-  return match ? match[1]! : null
-}
-
 /**
  * The path of an entry inside the repository, without the archive's top folder; null when it is
  * absolute, climbs out, or holds what no file system on Kettu's platforms takes.
@@ -217,71 +207,82 @@ export function entryPath(name: string): string | null {
   return inner.join('/')
 }
 
-interface DecompressEntry {
-  path: string
-  type: string
-  data?: Buffer
-  mode?: number
-}
-
-type DecompressBuffer = (input: Buffer) => Promise<DecompressEntry[]>
-
-async function loadDecompress(): Promise<DecompressBuffer> {
-  const module = (await import('decompress')) as unknown as { default?: unknown }
-  return (module.default ?? module) as DecompressBuffer
-}
-
-/** Unpacks a `.tar.gz` in memory and checks each entry; throws when it is past the limits. */
+/** Unpacks a `.tar.gz` through the Rust archive reader and checks each entry against limits. */
 export async function readTarball(
   gz: Buffer,
   limits: Pick<TarLimits, 'unpackedBytes'>,
-  decompress?: DecompressBuffer,
 ): Promise<Tarball> {
-  let tar: Buffer
+  const files: TarFile[] = []
+  const links: string[] = []
+  let reader: NativeTarReaderHandle | null = null
   try {
-    tar = await gunzip(gz, { maxOutputLength: limits.unpackedBytes })
+    reader = await openTarBuffer(gz, {
+      format: 'gzip',
+      maxEntries: MAX_TARBALL_ENTRIES,
+      maxTotalBytes: limits.unpackedBytes,
+      maxEntryBytes: limits.unpackedBytes,
+      maxStreamBytes: limits.unpackedBytes,
+    })
+    for (;;) {
+      const entry = await reader.nextEntry()
+      if (entry === null) break
+      if (entry.kind === 'directory') continue
+      const repoPath = entryPath(entry.path)
+      if (repoPath === null) {
+        // The top folder itself names no path inside the repository.
+        if (!entry.path.replace(/\/+$/, '').includes('/') && entry.kind !== 'file') continue
+        throw new LocalizedError({
+          key: 'marketSkills.github.unsafePath',
+          params: { path: entry.path },
+        })
+      }
+      if (entry.kind === 'symlink' || entry.kind === 'link') {
+        links.push(repoPath)
+        continue
+      }
+      if (entry.kind !== 'file') continue
+      const chunks: Buffer[] = []
+      for (;;) {
+        const chunk = await reader.readChunk()
+        if (chunk === null) break
+        chunks.push(chunk)
+      }
+      const data =
+        chunks.length === 0
+          ? Buffer.alloc(0)
+          : chunks.length === 1
+            ? chunks[0]!
+            : Buffer.concat(chunks)
+      files.push({ path: repoPath, data, mode: entry.mode })
+    }
+    const rawComment = reader.paxComment()
+    const commit = rawComment && COMMIT_SHA.test(rawComment) ? rawComment : null
+    return { commit, files, links }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') {
+    if (error instanceof LocalizedError) throw error
+    if (error instanceof NativeArchiveError) {
+      if (
+        error.code === 'STREAM_TOO_LARGE' ||
+        error.code === 'TOTAL_TOO_LARGE' ||
+        error.code === 'ENTRY_TOO_LARGE'
+      ) {
+        throw new LocalizedError(
+          {
+            key: 'marketSkills.github.unpackedTooLarge',
+            params: { mb: mb(limits.unpackedBytes) },
+          },
+          { cause: error },
+        )
+      }
       throw new LocalizedError(
-        { key: 'marketSkills.github.unpackedTooLarge', params: { mb: mb(limits.unpackedBytes) } },
+        { key: 'marketSkills.github.notTarball', params: { reason: error.message } },
         { cause: error },
       )
     }
-    throw new LocalizedError(
-      { key: 'marketSkills.github.notTarball', params: { reason: (error as Error).message } },
-      { cause: error },
-    )
+    throw error
+  } finally {
+    await reader?.close()
   }
-  const entries = await (decompress ?? (await loadDecompress()))(tar)
-  return checkedEntries(entries, tarCommit(tar))
-}
-
-/** The archive's files under safe paths; any entry with an unsafe path refuses the whole archive. */
-export function checkedEntries(
-  entries: readonly DecompressEntry[],
-  commit: string | null,
-): Tarball {
-  const files: TarFile[] = []
-  const links: string[] = []
-  for (const entry of entries) {
-    if (entry.type === 'directory') continue
-    const path = entryPath(entry.path)
-    if (path === null) {
-      // The top folder itself names no path inside the repository.
-      if (!entry.path.replace(/\/+$/, '').includes('/') && entry.type !== 'file') continue
-      throw new LocalizedError({
-        key: 'marketSkills.github.unsafePath',
-        params: { path: entry.path },
-      })
-    }
-    if (entry.type === 'symlink' || entry.type === 'link') {
-      links.push(path)
-      continue
-    }
-    if (entry.type !== 'file') continue
-    files.push({ path, data: entry.data ?? Buffer.alloc(0), mode: entry.mode ?? 0o644 })
-  }
-  return { commit, files, links }
 }
 
 export interface FolderLimits {

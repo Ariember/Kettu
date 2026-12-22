@@ -198,7 +198,7 @@ export async function listNewCommits(
     ],
     { cwd, timeoutMs: GIT_TIMEOUT_MS },
   )
-  return parseLog(expectOk('git log', result).stdout)
+  return (await parseLog(expectOk('git log', result).stdout))
     .filter((line) => line.time >= sinceSeconds)
     .map(({ oid, subject }) => ({ oid, subject }))
 }

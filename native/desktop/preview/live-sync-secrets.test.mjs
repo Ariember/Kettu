@@ -4,7 +4,7 @@ import console from 'node:console'
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { runnerImport } from 'vite'
+import { runnerImport } from './host-import.mjs'
 
 const root = path.resolve(import.meta.dirname, '../../..')
 const entry = '\0virtual:sync-secrets-test'

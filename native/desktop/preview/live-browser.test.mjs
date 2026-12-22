@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
-import { runnerImport } from 'vite'
+import { runnerImport } from './host-import.mjs'
 import { WebSocketServer } from 'ws'
 
 export async function verifyBrowserConnections(executable) {

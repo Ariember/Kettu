@@ -5,7 +5,7 @@ import { Buffer } from 'node:buffer'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
-import { runnerImport } from 'vite'
+import { runnerImport } from './host-import.mjs'
 
 const shared = path.resolve(import.meta.dirname, '../../../src/shared')
 const load = async (file) =>

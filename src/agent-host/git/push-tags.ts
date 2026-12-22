@@ -1,14 +1,13 @@
 // On-demand detection of local tags (both lightweight and annotated) pointing to commits about
 // to be pushed that do not yet exist on the target remote. Never called during status polling.
 
-import { isValidTagName, type PushTag } from '@shared/git'
+import type { PushTag } from '@shared/git'
 import { expectOk, failureText, GIT_TIMEOUT_MS, type Exec, type ExecResult } from './exec'
-import { parseOidLines } from './parse'
+import { parseLocalTags, parseOidLines, parseRemoteTagNames } from './parse'
 
 const UNPUSHED_COMMIT_LIMIT = 1000
 const LS_REMOTE_TIMEOUT_MS = 15_000
 const LS_REMOTE_PATTERN_LIMIT = 50
-const OID_RE = /^[0-9a-f]{40,64}$/
 const TAGS_PREFIX = 'refs/tags/'
 
 export interface ReadUnpushedTagsOptions {
@@ -46,25 +45,7 @@ async function readLocalTags(exec: Exec, cwd: string): Promise<PushTag[]> {
     '--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objectname)%00%(*objecttype)',
     'refs/tags',
   ])
-  const stdout = expectOk('git for-each-ref', result).stdout
-  if (!stdout.trim()) return []
-
-  const tags: PushTag[] = []
-  for (const rawLine of stdout.split('\n')) {
-    const line = rawLine.replace(/\r$/, '')
-    if (!line) continue
-    const [refname = '', objectType = '', objectName = '', peeledOid = '', peeledType = ''] =
-      line.split('\0')
-    if (!refname.startsWith(TAGS_PREFIX)) continue
-    const name = refname.slice(TAGS_PREFIX.length)
-    if (!isValidTagName(name)) continue
-    if (objectType === 'commit' && OID_RE.test(objectName)) {
-      tags.push({ name, oid: objectName, annotated: false })
-    } else if (objectType === 'tag' && peeledType === 'commit' && OID_RE.test(peeledOid)) {
-      tags.push({ name, oid: peeledOid, annotated: true })
-    }
-  }
-  return tags
+  return parseLocalTags(expectOk('git for-each-ref', result).stdout)
 }
 
 async function refExists(exec: Exec, cwd: string, ref: string): Promise<boolean> {
@@ -130,19 +111,7 @@ async function readRemoteTagNames(
     onRemoteError?.(failureText(result))
     return null
   }
-  const existing = new Set<string>()
-  for (const rawLine of result.stdout.split('\n')) {
-    const line = rawLine.trim()
-    if (!line) continue
-    const tab = line.indexOf('\t')
-    if (tab < 0) continue
-    let ref = line.slice(tab + 1).trim()
-    if (ref.endsWith('^{}')) ref = ref.slice(0, -3)
-    if (ref.startsWith(TAGS_PREFIX)) {
-      existing.add(ref.slice(TAGS_PREFIX.length))
-    }
-  }
-  return existing
+  return parseRemoteTagNames(result.stdout)
 }
 
 /**

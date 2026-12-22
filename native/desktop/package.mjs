@@ -1,21 +1,11 @@
 // Build an unpacked desktop for this machine. Publish only complete directories,
 // and never replace a previous copy that may be running or hold user files.
 import { execFileSync } from 'node:child_process'
-import {
-  access,
-  copyFile,
-  mkdir,
-  mkdtemp,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  writeFile,
-} from 'node:fs/promises'
+import { access, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { build } from 'vite'
-import { buildHostKernel } from '../host-kernel/build.mjs'
+import { buildHostKernel, rustNotices } from '../host-kernel/build.mjs'
 import { copyDevices } from './preview/package-devices.mjs'
 import { copyCuaDriver } from './preview/package-cua-driver.mjs'
 import { copyPeers } from './preview/package-peers.mjs'
@@ -63,23 +53,6 @@ async function nodeLicense() {
     throw new Error('Expected the LICENSE from the matching Node.js distribution')
   }
   return text
-}
-
-async function rustNotices(packages) {
-  const entries = []
-  for (const pkg of packages) {
-    if (!pkg.source) continue
-    const dir = dirname(pkg.manifest_path)
-    const files = (await readdir(dir, { withFileTypes: true }))
-      .filter((file) => file.isFile() && /^(licen[cs]e|notice|copying)([-._]|$)/i.test(file.name))
-      .map((file) => file.name)
-    if (pkg.license_file) files.push(pkg.license_file)
-    entries.push(pkg.name + ' ' + pkg.version + '\n' + (pkg.license || pkg.license_file))
-    for (const file of [...new Set(files)].sort()) {
-      entries.push((await readFile(join(dir, file), 'utf8')).trim())
-    }
-  }
-  return entries.join('\n\n') + '\n'
 }
 
 async function assemble(dir) {

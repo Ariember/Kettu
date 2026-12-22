@@ -64,9 +64,13 @@ fn main() {
     if env::var_os("CARGO_FEATURE_VISUAL_TESTS").is_some() {
         // themes-fixture.mjs also reports each of its imported TS sources.
         println!("cargo:rerun-if-changed=preview/themes-fixture.mjs");
+        println!("cargo:rerun-if-changed=preview/host-import.mjs");
         println!("cargo:rerun-if-changed=../../src/shared/theme-fixtures");
     }
     let status = Command::new("node")
+        // The visual theme fixture builds the host kernel via Cargo. It must
+        // not wait on the target directory currently locked by this build.
+        .env_remove("CARGO_TARGET_DIR")
         .arg("assets.mjs")
         .arg(out)
         .status()

@@ -1,6 +1,7 @@
 // Run with node native/host-kernel/verify.mjs. Exercise the shipped Node ABI,
 // including the JS adapter, without opening a user profile or an agent session.
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -76,6 +77,35 @@ async function verify(dir) {
   const load = (name) => require(join(dir, name + '.cjs'))
   const { hostKernel, nativeTask } = load('kernel')
   assert.equal(hostKernel(), require(join(dir, 'kettu-host.node')))
+  const kernel = hostKernel()
+  const document = JSON.stringify({ text: 'worktree 中文 🦊'.repeat(600) })
+  const encoded = kernel.encodeEntryJson(document)
+  assert.match(encoded, /^KTGZ:/)
+  assert.equal(kernel.decodeEntryJson(encoded), document)
+  assert.equal(kernel.decodeEntryJson('KTGZ:broken'), null)
+  const scanner = new kernel.NativeLineScanner(10, 'hit')
+  const bytes = Buffer.from('skip\nhit 🦊\r\n')
+  scanner.push(bytes.subarray(0, -3))
+  const batch = scanner.push(bytes.subarray(-3))
+  assert.deepEqual(batch.texts, ['hit 🦊'])
+  assert.deepEqual(batch.ends, [10 + bytes.length])
+  assert.deepEqual(
+    await nativeTask(
+      'history.parseNameStatusWithNumstat',
+      {},
+      'R100\0old\0new\0',
+      '2\t1\t\0old\0new\0',
+    ),
+    [{ path: 'new', oldPath: 'old', status: 'renamed', insertions: 2, deletions: 1 }],
+  )
+  if (process.platform === 'win32') {
+    const { items } = await nativeTask('network.windowsAdapters', {})
+    assert.ok(Array.isArray(items))
+    for (const adapter of items) {
+      assert.ok(Number.isFinite(adapter.receivedBytes) && adapter.receivedBytes >= 0)
+      assert.ok(Number.isFinite(adapter.sentBytes) && adapter.sentBytes >= 0)
+    }
+  }
   await verifyRuntime(dir, load)
   const { compactHostDiff, prepareIncomingEdits } = load('edits')
   const { applyReverseHunks, hunksOfDiff } = load('reference')

@@ -5,14 +5,11 @@
 // Linux 下 `NoDisplay=true` / `Hidden=true` 的非菜单 `.desktop` 条目（例如 Claude Code 自动注册的
 // `claude-code-url-handler.desktop`）以及显式以 `ELECTRON_RUN_AS_NODE` 运行的 Linux CLI 包装脚本。
 
-import { execFile } from 'node:child_process'
 import { open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { promisify } from 'node:util'
 import type { Platform } from '@shared/platform'
-
-const execFileAsync = promisify(execFile)
+import { runSystemCommand } from './native-exec'
 
 const DOS_MAGIC = 0x5a4d // 'MZ'
 const PE_SIGNATURE = 0x00004550 // 'PE\0\0'
@@ -422,10 +419,10 @@ async function readBundleInfoPlistXml(bundleRoot: string): Promise<string | null
       data.subarray(0, BPLIST_MAGIC.length).equals(BPLIST_MAGIC)
     ) {
       if (process.platform !== 'darwin') return null
-      const { stdout } = await execFileAsync(
+      const { stdout } = await runSystemCommand(
         '/usr/bin/plutil',
         ['-convert', 'xml1', '-o', '-', '--', plistPath],
-        { timeout: PLUTIL_TIMEOUT_MS, maxBuffer: MAX_PLIST_BYTES },
+        { timeoutMs: PLUTIL_TIMEOUT_MS, maxBuffer: MAX_PLIST_BYTES },
       )
       return stdout
     }

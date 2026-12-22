@@ -588,7 +588,7 @@ export async function verifyLiveMarketCalls({
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const resolve = { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } }
   const [{ module: marketMod }, { module: accountMod }] = await Promise.all([
     runnerImport(path.join(import.meta.dirname, 'live-market-calls.ts'), {

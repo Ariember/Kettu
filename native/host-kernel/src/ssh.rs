@@ -50,23 +50,6 @@ pub(crate) fn ssh_client(
     Ok(client)
 }
 
-#[cfg(windows)]
-pub(crate) fn ssh_job(
-    child: &mut tokio::process::Child,
-) -> io::Result<Option<crate::pty::windows_job::WindowsJobGroup>> {
-    use crate::pty::windows_job::WindowsJobGroup;
-    let job = WindowsJobGroup::create()?;
-    let handle = child
-        .raw_handle()
-        .ok_or_else(|| io::Error::other("Missing SSH process handle"))?;
-    match job.assign_process(handle) {
-        Ok(()) => Ok(Some(job)),
-        // Short commands can exit before the host has assigned them.
-        Err(_) if child.try_wait()?.is_some() => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
 #[derive(Clone)]
 #[napi(object, object_from_js = false, use_nullable = true)]
 pub struct SshExitStatus {
@@ -99,7 +82,8 @@ pub async fn spawn_ssh(
         .spawn()
         .map_err(|err| Error::from_reason(format_spawn_error(&err)))?;
     #[cfg(windows)]
-    let job = ssh_job(&mut child).map_err(|err| Error::from_reason(format_spawn_error(&err)))?;
+    let job = crate::pty::windows_job::WindowsJobGroup::for_child(&mut child)
+        .map_err(|err| Error::from_reason(format_spawn_error(&err)))?;
     let pid = child.id().unwrap_or(0);
     let (Some(stdin), Some(stdout), Some(mut stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())

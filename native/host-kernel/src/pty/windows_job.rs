@@ -3,7 +3,7 @@
 // Copyright (c) Ariember <zzzfraternity@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Modified for Kettu: extracted WindowsJobGroup for ConPTY and SSH process-tree cleanup.
+// Modified for Kettu: extracted WindowsJobGroup for ConPTY and managed child process cleanup.
 
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -25,6 +25,19 @@ pub(crate) struct WindowsJobGroup {
 }
 
 impl WindowsJobGroup {
+    pub(crate) fn for_child(child: &mut tokio::process::Child) -> io::Result<Option<Self>> {
+        let job = Self::create()?;
+        let handle = child
+            .raw_handle()
+            .ok_or_else(|| io::Error::other("Missing child process handle"))?;
+        match job.assign_process(handle) {
+            Ok(()) => Ok(Some(job)),
+            // Short commands can exit before the host has assigned them.
+            Err(_) if child.try_wait()?.is_some() => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     pub(crate) fn create() -> io::Result<Self> {
         let handle = unsafe { CreateJobObjectW(null(), null()) };
         if handle.is_null() {

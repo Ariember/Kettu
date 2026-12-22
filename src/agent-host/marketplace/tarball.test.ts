@@ -1,16 +1,16 @@
 import { gzipSync } from 'node:zlib'
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 import { githubSkillUpdateUrl } from '@shared/marketplace'
+import { openTarBuffer } from '../native-archive'
 import { COMMIT, tarball } from '../testing/tarball'
 import {
-  checkedEntries,
   entryPath,
   folderFiles,
   githubOriginUrl,
   githubSource,
   readTarball,
   tarballUrl,
-  tarCommit,
+  type Tarball,
 } from './tarball'
 
 describe('githubSource', () => {
@@ -157,7 +157,13 @@ describe('readTarball', () => {
       { name: 'skills-main/skills/pdf/scripts/run.py', data: 'print(1)' },
       { name: 'skills-main/skills/pdf/link', type: '2', link: '/etc/passwd' },
     ])
-    expect(tarCommit(tar)).toBe(COMMIT)
+    const reader = await openTarBuffer(tar, { format: 'tar' })
+    try {
+      await reader.nextEntry()
+      expect(reader.paxComment()).toBe(COMMIT)
+    } finally {
+      await reader.close()
+    }
     const read = await readTarball(gzipSync(tar), { unpackedBytes: 1024 * 1024 })
     expect(read.commit).toBe(COMMIT)
     expect(read.files.map((file) => file.path).sort()).toEqual([
@@ -180,18 +186,45 @@ describe('readTarball', () => {
       /not a tarball/,
     )
   })
+
+  it('indexes hardlinks alongside symlinks and rejects corrupt tar or truncated gzip streams', async () => {
+    const tar = tarball([
+      { name: 'repo-main/skills/a/SKILL.md', data: 'ok' },
+      { name: 'repo-main/skills/a/hard', type: '1', link: 'repo-main/skills/a/SKILL.md' },
+      { name: 'repo-main/skills/a/sym', type: '2', link: 'SKILL.md' },
+    ])
+    const read = await readTarball(gzipSync(tar), { unpackedBytes: 1024 * 1024 })
+    expect(read.files.map((file) => file.path)).toEqual(['skills/a/SKILL.md'])
+    expect(read.links).toEqual(['skills/a/hard', 'skills/a/sym'])
+
+    const badChecksum = Buffer.from(tar)
+    badChecksum[512 * 2]! ^= 0x01
+    await expect(
+      readTarball(gzipSync(badChecksum), { unpackedBytes: 1024 * 1024 }),
+    ).rejects.toThrow(/not a tarball/)
+
+    const validGz = gzipSync(tar)
+    await expect(
+      readTarball(validGz.subarray(0, validGz.length - 5), { unpackedBytes: 1024 * 1024 }),
+    ).rejects.toThrow(/not a tarball/)
+  })
 })
 
 describe('folderFiles', () => {
-  const read = checkedEntries(
-    [
-      { path: 'r/skills/a/SKILL.md', type: 'file', data: Buffer.from('a') },
-      { path: 'r/skills/a/big.bin', type: 'file', data: Buffer.alloc(2048) },
-      { path: 'r/skills/b/SKILL.md', type: 'file', data: Buffer.from('b') },
-      { path: 'r/skills/b/out', type: 'symlink' },
-    ],
-    null,
-  )
+  let read: Tarball
+  beforeAll(async () => {
+    read = await readTarball(
+      gzipSync(
+        tarball([
+          { name: 'r/skills/a/SKILL.md', data: 'a' },
+          { name: 'r/skills/a/big.bin', data: 'x'.repeat(2048) },
+          { name: 'r/skills/b/SKILL.md', data: 'b' },
+          { name: 'r/skills/b/out', type: '2', link: 'SKILL.md' },
+        ]),
+      ),
+      { unpackedBytes: 1024 * 1024 },
+    )
+  })
 
   it("takes one folder's files by their paths inside it", () => {
     expect(

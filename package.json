@@ -56,7 +56,6 @@
   },
   "dependencies": {
     "agent-device": "0.22.7",
-    "decompress": "4.2.1",
     "node-datachannel": "0.33.7"
   },
   "devDependencies": {

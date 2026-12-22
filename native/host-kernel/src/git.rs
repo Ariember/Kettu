@@ -302,7 +302,7 @@ fn is_numstat_token(token: &str) -> bool {
     token == "-" || (!token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn parse_numstat_map(output: &str) -> HashMap<&str, (Option<u64>, Option<u64>)> {
+pub(crate) fn parse_numstat_map(output: &str) -> HashMap<&str, (Option<u64>, Option<u64>)> {
     let mut counts = HashMap::new();
     let mut iter = output.split('\0');
     while let Some(record) = iter.next() {

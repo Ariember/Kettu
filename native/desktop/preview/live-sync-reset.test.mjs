@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { runnerImport } from 'vite'
+import { runnerImport } from './host-import.mjs'
 
 export async function verifyVaultReset({ root, fakeSettings, cipher, keyFileName }) {
   const entry = '\0virtual:sync-reset'

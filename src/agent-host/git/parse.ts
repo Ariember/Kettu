@@ -1,15 +1,17 @@
-// Pure parsers for the machine-readable output of git, gh, and glab.
+// Parsers for the machine-readable output of git, gh, and glab.
 
+import { isValidTagName } from '@shared/git'
 import type {
   BranchGraphRef,
   BranchGraphRefKind,
   ChangedFile,
-  ChangeStatus,
   GitLabRepository,
   GitRemoteHost,
+  PushTag,
   PushTarget,
 } from '@shared/git'
 import { LocalizedError } from '../localized-error'
+import { nativeTask } from '../native-kernel'
 
 export interface PorcelainStatus {
   /** Null on an unborn branch. */
@@ -53,18 +55,12 @@ export interface LogLine {
 }
 
 /** Parses `git log --format=%H%x00%s%x00%at` (or `%ct`), one commit per line. */
-export function parseLog(output: string): LogLine[] {
-  const lines: LogLine[] = []
-  for (const line of output.split('\n')) {
-    const [oid, subject, time] = line.split('\0')
-    if (!oid || subject === undefined || time === undefined) continue
-    lines.push({ oid, subject: subject.replace(/\r$/, ''), time: Number(time) || 0 })
-  }
-  return lines
+export function parseLog(output: string): Promise<LogLine[]> {
+  return nativeTask<LogLine[]>('history.parseLog', {}, output)
 }
 
-export function parseOidLines(output: string): string[] {
-  return output.split('\n').filter((line) => /^[0-9a-f]{40,64}$/.test(line.trim()))
+export function parseOidLines(output: string): Promise<string[]> {
+  return nativeTask<string[]>('history.parseOidLines', {}, output)
 }
 
 /** Parses `git config -z --get-regexp ...`: records of `key\nvalue` ended by NUL. */
@@ -499,83 +495,14 @@ export function isNoPullRequestMessage(stderr: string): boolean {
   return /no pull requests? found/i.test(stderr)
 }
 
-function statusOfLetter(letter: string): ChangeStatus {
-  switch (letter) {
-    case 'A':
-      return 'added'
-    case 'D':
-      return 'deleted'
-    case 'R':
-      return 'renamed'
-    case 'C':
-      return 'copied'
-    case 'T':
-      return 'typechange'
-    case 'U':
-      return 'conflicted'
-    default:
-      return 'modified'
-  }
-}
-
-/** Parses `--name-status -z`: a status record (`M`, `R100`, ...), then one path, or two for a rename or copy. */
-export function parseNameStatus(output: string): ChangedFile[] {
-  const records = output.split('\0')
-  const files: ChangedFile[] = []
-  for (let i = 0; i < records.length; i++) {
-    const code = records[i]!.trim()
-    if (!/^[A-Z]\d*$/.test(code)) continue
-    const status = statusOfLetter(code[0]!)
-    if (status === 'renamed' || status === 'copied') {
-      const oldPath = records[++i]
-      const path = records[++i]
-      if (oldPath && path) files.push({ path, oldPath, status, insertions: null, deletions: null })
-    } else {
-      const path = records[++i]
-      if (path) files.push({ path, oldPath: null, status, insertions: null, deletions: null })
-    }
-  }
-  return files
-}
-
-export interface NumstatEntry {
-  path: string
-  /** Null for a binary file. */
-  insertions: number | null
-  deletions: number | null
-}
-
-/** Parses `--numstat -z`; a rename's record has an empty path followed by the old and new paths. */
-export function parseNumstat(output: string): NumstatEntry[] {
-  const records = output.split('\0')
-  const entries: NumstatEntry[] = []
-  for (let i = 0; i < records.length; i++) {
-    const match = /^\n?(-|\d+)\t(-|\d+)\t(.*)$/s.exec(records[i]!)
-    if (!match) continue
-    let path = match[3]!
-    if (path === '') {
-      i += 2
-      path = records[i] ?? ''
-    }
-    if (!path) continue
-    const binary = match[1] === '-'
-    entries.push({
-      path,
-      insertions: binary ? null : Number(match[1]),
-      deletions: binary ? null : Number(match[2]),
-    })
-  }
-  return entries
-}
-
-/** Adds the line counts of `numstat` to the files they name. */
-export function withLineCounts(files: ChangedFile[], numstat: NumstatEntry[]): ChangedFile[] {
-  const counts = new Map(numstat.map((entry) => [entry.path, entry]))
-  return files.map((file) => {
-    if (file.status === 'untracked') return file
-    const count = counts.get(file.path)
-    return count ? { ...file, insertions: count.insertions, deletions: count.deletions } : file
-  })
+/**
+ * Parses `--name-status -z` and merges line counts from `--numstat -z` in the native host kernel.
+ */
+export function parseNameStatusWithNumstat(
+  nameStatus: string,
+  numstat: string,
+): Promise<ChangedFile[]> {
+  return nativeTask<ChangedFile[]>('history.parseNameStatusWithNumstat', {}, nameStatus, numstat)
 }
 
 /** Normalizes a repository-relative path for case- and Unicode-normalization alias matching. */
@@ -652,27 +579,9 @@ export function parseExactCommitRefOid(output: string, expectedRef: string): str
   return null
 }
 
-function parseParentOids(raw: string): string[] {
-  const trimmed = raw.trim()
-  if (!trimmed) return []
-  return trimmed.split(/\s+/).filter((oid) => OID_RE.test(oid))
-}
-
 /** Parses `git show -s --format=%H%x00%P%x00%an%x00%ae%x00%at%x00%B`. */
-export function parseCommitHeader(output: string): CommitHeader | null {
-  const [oid, parentsRaw, authorName, authorEmail, time, ...rest] = output.split('\0')
-  if (!oid || !OID_RE.test(oid.trim())) return null
-  const message = rest.join('\0').replace(/\r\n/g, '\n').trim()
-  const newline = message.indexOf('\n')
-  return {
-    oid: oid.trim(),
-    parents: parseParentOids(parentsRaw ?? ''),
-    authorName: authorName ?? '',
-    authorEmail: authorEmail ?? '',
-    time: Number(time) || 0,
-    subject: newline < 0 ? message : message.slice(0, newline).trim(),
-    body: newline < 0 ? '' : message.slice(newline + 1).trim(),
-  }
+export function parseCommitHeader(output: string): Promise<CommitHeader | null> {
+  return nativeTask<CommitHeader | null>('history.parseCommitHeader', {}, output)
 }
 
 export interface GraphLogEntry {
@@ -686,23 +595,8 @@ export interface GraphLogEntry {
 }
 
 /** Parses `git log --format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x1e`. */
-export function parseBranchGraphLog(output: string): GraphLogEntry[] {
-  const entries: GraphLogEntry[] = []
-  for (const rawRecord of output.split('\x1e')) {
-    const record = rawRecord.replace(/^\r?\n+|\r?\n+$/g, '')
-    if (!record) continue
-    const [oid, parentsRaw, authorName, authorEmail, time, ...subjectRest] = record.split('\0')
-    if (!oid || !OID_RE.test(oid.trim()) || time === undefined) continue
-    entries.push({
-      oid: oid.trim(),
-      parents: parseParentOids(parentsRaw ?? ''),
-      authorName: authorName ?? '',
-      authorEmail: (authorEmail ?? '').trim(),
-      time: Number(time) || 0,
-      subject: subjectRest.join('\0').replace(/\r$/, ''),
-    })
-  }
-  return entries
+export function parseBranchGraphLog(output: string): Promise<GraphLogEntry[]> {
+  return nativeTask<GraphLogEntry[]>('history.parseBranchGraphLog', {}, output)
 }
 
 const REF_KIND_ORDER: Record<BranchGraphRefKind, number> = {
@@ -723,43 +617,21 @@ function compareGraphRefs(a: BranchGraphRef, b: BranchGraphRef): number {
  * Parses `git for-each-ref --format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00`
  * for `refs/heads`, `refs/remotes`, and `refs/tags`, grouping refs by their target commit OID.
  */
-export function parseBranchGraphRefs(
+export async function parseBranchGraphRefs(
   output: string,
   currentBranch: string | null,
   detachedHeadOid: string | null,
-): Map<string, BranchGraphRef[]> {
+): Promise<Map<string, BranchGraphRef[]>> {
+  const entries = await nativeTask<[string, BranchGraphRef[]][]>(
+    'history.parseBranchGraphRefs',
+    { currentBranch, detachedHeadOid },
+    output,
+  )
   const byOid = new Map<string, BranchGraphRef[]>()
-  const pushRef = (oid: string, ref: BranchGraphRef): void => {
-    const list = byOid.get(oid)
-    if (list) list.push(ref)
-    else byOid.set(oid, [ref])
+  for (const [oid, refs] of entries) {
+    if (refs.length > 1) refs.sort(compareGraphRefs)
+    byOid.set(oid, refs)
   }
-
-  for (const rawRecord of output.split(/\0\r?\n/)) {
-    const record = rawRecord.replace(/^\r?\n+/, '')
-    if (!record) continue
-    const [refname = '', oid = '', peeledOid = '', symref = ''] = record.split('\0')
-    if (symref !== '') continue
-    const targetOid = (peeledOid || oid).trim()
-    if (!OID_RE.test(targetOid)) continue
-
-    if (refname.startsWith('refs/heads/')) {
-      const name = refname.slice('refs/heads/'.length)
-      pushRef(targetOid, { name, kind: 'local', current: name === currentBranch })
-    } else if (refname.startsWith('refs/remotes/')) {
-      const name = refname.slice('refs/remotes/'.length)
-      pushRef(targetOid, { name, kind: 'remote', current: false })
-    } else if (refname.startsWith('refs/tags/')) {
-      const name = refname.slice('refs/tags/'.length)
-      pushRef(targetOid, { name, kind: 'tag', current: false })
-    }
-  }
-
-  if (detachedHeadOid && OID_RE.test(detachedHeadOid)) {
-    pushRef(detachedHeadOid, { name: 'HEAD', kind: 'head', current: true })
-  }
-
-  for (const list of byOid.values()) list.sort(compareGraphRefs)
   return byOid
 }
 
@@ -768,17 +640,30 @@ export interface AuthoredLogLine extends LogLine {
 }
 
 /** Parses `git log --format=%H%x00%s%x00%at%x00%an`, one commit per line. */
-export function parseAuthoredLog(output: string): AuthoredLogLine[] {
-  const lines: AuthoredLogLine[] = []
-  for (const line of output.split('\n')) {
-    const [oid, subject, time, author] = line.split('\0')
-    if (!oid || subject === undefined || time === undefined) continue
-    lines.push({
-      oid,
-      subject: subject.replace(/\r$/, ''),
-      time: Number(time) || 0,
-      author: (author ?? '').replace(/\r$/, ''),
-    })
-  }
-  return lines
+export function parseAuthoredLog(output: string): Promise<AuthoredLogLine[]> {
+  return nativeTask<AuthoredLogLine[]>('history.parseAuthoredLog', {}, output)
+}
+
+export interface PullRequestCommit {
+  subject: string
+  body: string
+}
+
+/** Parses `git log --format=%s%x1f%b%x1e` into trimmed non-empty commit messages. */
+export function parsePullRequestCommits(output: string): Promise<PullRequestCommit[]> {
+  return nativeTask<PullRequestCommit[]>('history.parsePullRequestCommits', {}, output)
+}
+
+/**
+ * Parses `git for-each-ref --format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objectname)%00%(*objecttype)`
+ * for `refs/tags` into validated commit-pointing local tags.
+ */
+export async function parseLocalTags(output: string): Promise<PushTag[]> {
+  const tags = await nativeTask<PushTag[]>('history.parseLocalTags', {}, output)
+  return tags.filter((tag) => isValidTagName(tag.name))
+}
+
+/** Parses `git ls-remote --tags` output into a set of remote tag names, stripping `^{}` suffixes. */
+export async function parseRemoteTagNames(output: string): Promise<Set<string>> {
+  return new Set(await nativeTask<string[]>('history.parseRemoteTagNames', {}, output))
 }

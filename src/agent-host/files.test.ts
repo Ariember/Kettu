@@ -1078,6 +1078,68 @@ describe('FilesService nested repositories', () => {
     expect(listed.paths.filter((p) => p.startsWith('aaa-repo/'))).toHaveLength(6)
     expect(listed.paths.filter((p) => p.startsWith('zzz-repo/'))).toHaveLength(6)
   })
+
+  it('orders astral and fullwidth filenames by JS UTF-16 code units across walk, git list, and listFolder', async () => {
+    const exec = createExec(() => process.env).exec
+    const { root, files } = await setup(noGit)
+    const names = ['\uFF01-fullwidth.txt', '\u{1F600}-emoji.txt', '\uE000-pua.txt', 'a.txt']
+    await mkdir(path.join(root, 'sub'))
+    for (const name of names) {
+      await writeFile(path.join(root, name), '')
+      await writeFile(path.join(root, 'sub', name), '')
+    }
+    const expected = ['\u{1F600}-emoji.txt', '\uE000-pua.txt', '\uFF01-fullwidth.txt']
+
+    const walked = await files.list(root)
+    expect(walked.paths.filter((p) => !p.includes('/'))).toEqual(['a.txt', ...expected])
+    expect(await files.listFolder(root, 'sub')).toEqual({
+      files: ['sub/a.txt', ...expected.map((name) => `sub/${name}`)],
+      folders: [],
+      truncated: false,
+    })
+
+    const repo = await setup(exec)
+    await initRepo(exec, repo.root)
+    for (const name of names) await writeFile(path.join(repo.root, name), '')
+    const gitListed = await repo.files.list(repo.root)
+    expect(gitListed.paths).toEqual(['a.txt', ...expected])
+  })
+
+  it('enforces walk depth, folder budget, root-overflow external symlinks, and root error semantics', async () => {
+    const { root, outside, files } = await setup(noGit)
+    await rejectsWith(files.list(path.join(root, 'missing-root')), 'not_found')
+    const plainFile = path.join(root, 'not-a-dir.txt')
+    await writeFile(plainFile, 'x')
+    await rejectsWith(files.list(plainFile), 'not_found')
+
+    const bounded = new FilesService({
+      exec: noGit,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      media: async () => null,
+      describeMedia: async () => null,
+      trash: async () => {},
+      limits: { list: 3, depth: 1, folders: 2 },
+    })
+    const tree = path.join(root, 'tree')
+    await mkdir(path.join(tree, 'a', 'too-deep'), { recursive: true })
+    await writeFile(path.join(tree, 'a', 'shallow.txt'), '')
+    await writeFile(path.join(tree, 'a', 'too-deep', 'hidden.txt'), '')
+    for (let i = 0; i < 6; i++) {
+      await writeFile(path.join(tree, `00-root-${i}.txt`), '')
+    }
+    await mkdir(path.join(tree, 'e1'))
+    await mkdir(path.join(tree, 'e2'))
+    await mkdir(path.join(tree, 'e3'))
+    await symlink(outside, path.join(tree, 'zzz-ext'))
+
+    const listed = await bounded.list(tree)
+    expect(listed.truncated).toBe(true)
+    expect(listed.paths).toHaveLength(3)
+    expect(listed.paths).toContain('a/shallow.txt')
+    expect(listed.paths).not.toContain('a/too-deep/hidden.txt')
+    expect(listed.folders).toEqual(['e1', 'e2'])
+    expect(listed.externalSymlinks).toEqual(['zzz-ext'])
+  })
 })
 
 describe('FilesService read and write size limits', () => {

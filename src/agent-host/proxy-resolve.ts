@@ -2,7 +2,6 @@
 // Resolves proxies in order: explicit environment / Settings › Advanced overrides (honoring
 // HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY), then the OS proxy when configured.
 
-import { execFile } from 'node:child_process'
 import http from 'node:http'
 import https from 'node:https'
 import net, { BlockList, isIP } from 'node:net'
@@ -11,6 +10,7 @@ import type { Duplex } from 'node:stream'
 import tls from 'node:tls'
 import type { Platform } from '@shared/platform'
 import { getEnv, type Env } from './find-command'
+import { runSystemCommand } from './native-exec'
 
 export type SystemProxyResolver = (url: string) => Promise<string | null>
 
@@ -406,18 +406,8 @@ export function parseMacScutilProxy(output: string, url: URL): string | null {
   return null
 }
 
-function execText(command: string, args: string[], timeoutMs: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      command,
-      args,
-      { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', maxBuffer: 256 * 1024 },
-      (error, stdout) => {
-        if (error) reject(error)
-        else resolve(stdout)
-      },
-    )
-  })
+async function execText(command: string, args: string[], timeoutMs: number): Promise<string> {
+  return (await runSystemCommand(command, args, { timeoutMs, maxBuffer: 256 * 1024 })).stdout
 }
 
 let cachedOsProxy: {
@@ -443,8 +433,8 @@ export async function readOsSystemProxy(
     let data: WindowsInternetSettings | string | null = null
     try {
       if (platform === 'win32') {
-        const root = process.env.SystemRoot
-        const regExe = root ? path.win32.join(root, 'System32', 'reg.exe') : 'reg.exe'
+        const root = process.env.SystemRoot || process.env.windir || 'C:\\Windows'
+        const regExe = path.win32.join(root, 'System32', 'reg.exe')
         const stdout = await execText(
           regExe,
           ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],

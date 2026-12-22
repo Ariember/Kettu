@@ -1,8 +1,7 @@
-import type { ChildProcess, ExecFileException } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HostError } from '../errors'
-import type { ProcessControl } from '../process-tree'
-import { createExec, GH_TIMEOUT_MS, type Exec, type ExecFileFn, type ExecResult } from './exec'
+import { createExec, GH_TIMEOUT_MS, type Exec, type ExecResult } from './exec'
+import { createTimedGitExecHarness } from './fake-native-exec'
 import {
   REFERENCE_RETRY_DELAY_MS,
   viewIssueByUrl,
@@ -93,71 +92,6 @@ function sampleStackJson(number = 42): string {
   })
 }
 
-function createFakeProcessHarness(durationFor: (args: readonly string[]) => number | 'hang') {
-  let nextPid = 10_000
-  let inFlight = 0
-  let maxInFlight = 0
-  const startedAt: number[] = []
-  const killHandlers = new Map<number, () => void>()
-
-  const control: ProcessControl = {
-    platform: 'darwin',
-    async list() {
-      return []
-    },
-    kill(pid) {
-      killHandlers.get(pid)?.()
-    },
-    async taskkill() {},
-    async delay() {},
-  }
-
-  const runFile: ExecFileFn = (_file, args, _options, callback) => {
-    const pid = ++nextPid
-    inFlight += 1
-    if (inFlight > maxInFlight) maxInFlight = inFlight
-    startedAt.push(Date.now())
-    let settled = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-
-    const finish = (error: ExecFileException | null, stdout: string) => {
-      if (settled) return
-      settled = true
-      if (timer !== undefined) clearTimeout(timer)
-      killHandlers.delete(pid)
-      inFlight -= 1
-      callback(error, stdout, '')
-    }
-
-    const onKill = () => {
-      const err = Object.assign(new Error('killed'), { killed: true }) as ExecFileException
-      finish(err, '')
-    }
-    killHandlers.set(pid, onKill)
-
-    const duration = durationFor(args)
-    if (duration !== 'hang') {
-      timer = setTimeout(() => finish(null, `ok:${args.join(' ')}`), duration)
-    }
-
-    return {
-      pid,
-      kill: () => {
-        onKill()
-        return true
-      },
-      stdin: null,
-    } as unknown as ChildProcess
-  }
-
-  return {
-    control,
-    runFile,
-    startedAt,
-    getMaxInFlight: () => maxInFlight,
-  }
-}
-
 describe('createExec gh pool queue wait vs execution timeout', () => {
   afterEach(() => {
     vi.useRealTimers()
@@ -168,11 +102,10 @@ describe('createExec gh pool queue wait vs execution timeout', () => {
     vi.setSystemTime(0)
     // 9 concurrent gh commands behind GH_POOL_LIMIT=3: 3 waves * 6s = 18s (> 10s GH_TIMEOUT_MS).
     // Each command takes 6s (< 10s), so all 9 must succeed without queue starvation or half-budget kills.
-    const harness = createFakeProcessHarness(() => 6_000)
+    const harness = createTimedGitExecHarness(() => 6_000)
     const runner = createExec(() => ({}), {
       platform: 'darwin',
-      control: harness.control,
-      runFile: harness.runFile,
+      kernel: harness.kernel,
     })
 
     const tasks = Array.from({ length: 9 }, (_, i) =>
@@ -189,21 +122,20 @@ describe('createExec gh pool queue wait vs execution timeout', () => {
     expect(harness.startedAt.slice(3, 6)).toEqual([6_000, 6_000, 6_000])
     expect(harness.startedAt.slice(6, 9)).toEqual([12_000, 12_000, 12_000])
 
-    runner.killAll()
+    await runner.killAll()
   })
 
   it('still enforces per-command execution timeout from slot grant and queueTimeoutMs in queue', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(0)
-    const harness = createFakeProcessHarness((args) => {
+    const harness = createTimedGitExecHarness(({ args }) => {
       if (args[0] === 'slow') return 6_000
       if (args[0] === 'hang') return 'hang'
       return 100
     })
     const runner = createExec(() => ({}), {
       platform: 'darwin',
-      control: harness.control,
-      runFile: harness.runFile,
+      kernel: harness.kernel,
     })
 
     // Occupy all 3 gh slots for 6s.
@@ -238,7 +170,7 @@ describe('createExec gh pool queue wait vs execution timeout', () => {
     const fillerResults = await Promise.all(fillers)
     expect(fillerResults.every((r) => r.failure === null && r.code === 0)).toBe(true)
 
-    runner.killAll()
+    await runner.killAll()
   })
 })
 

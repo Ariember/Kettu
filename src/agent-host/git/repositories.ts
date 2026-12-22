@@ -2,9 +2,8 @@
 // background concurrency, adaptive TTL backoff for slow repos, cached git config, and degraded
 // untracked scanning on large or slow repositories. None of them is watched.
 
-import { readFile, stat } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
 import type { ProjectRepositorySource, RepositorySummary } from '@shared/git'
+import { nativeTask } from '../native-kernel'
 import { GIT_TIMEOUT_MS, type Exec, type ExecPriority, type ExecResult } from './exec'
 import {
   parseConfigEntries,
@@ -40,8 +39,6 @@ export const LARGE_INDEX_BYTES = 10 * 1024 * 1024
 /** Interval after which a duration-degraded repo probes full untracked status again. */
 export const DEGRADED_REPROBE_MS = 10 * 60_000
 
-const MAX_DOT_GIT_FILE_BYTES = 4096
-
 const FAILED: RepositorySummaryGitPart = {
   branch: null,
   upstream: null,
@@ -53,19 +50,20 @@ const FAILED: RepositorySummaryGitPart = {
   failed: true,
 }
 
-export interface SummaryStat {
+interface NativeFileMetadata {
   size: number
   mtimeMs: number
-  isDirectory(): boolean
-  isFile(): boolean
 }
 
-export interface SummaryFs {
-  stat(path: string): Promise<SummaryStat>
-  readFile(path: string, encoding: 'utf8'): Promise<string>
+interface NativeSummaryMetadata {
+  indexBytes: number
+  configStats: (NativeFileMetadata | null)[]
 }
 
-const DEFAULT_FS: SummaryFs = { stat, readFile }
+interface SummaryMetadata {
+  indexBytes: number
+  configSig: string
+}
 
 export interface ReadRepositorySummaryOptions {
   /** Skip untracked directory traversal (used for large or slow repositories). */
@@ -199,67 +197,19 @@ export async function readRepositorySummary(
   return (await readRepositorySummaryDetailed(exec, root, gitlabOptions, options)).value
 }
 
-async function resolveGitPaths(
+async function readSummaryMetadata(
   root: string,
-  fs: SummaryFs,
-): Promise<{ gitDir: string; commonDir: string } | null> {
-  const dotGit = join(root, '.git')
-  let info: SummaryStat
-  try {
-    info = await fs.stat(dotGit)
-  } catch {
-    return null
-  }
-  if (info.isDirectory()) return { gitDir: dotGit, commonDir: dotGit }
-  if (!info.isFile() || info.size === 0 || info.size > MAX_DOT_GIT_FILE_BYTES) return null
-  let content: string
-  try {
-    content = await fs.readFile(dotGit, 'utf8')
-  } catch {
-    return null
-  }
-  const firstLine =
-    content
-      .replace(/^\uFEFF/, '')
-      .split(/\r?\n/, 1)[0]
-      ?.trim() ?? ''
-  const match = /^gitdir:\s*(.+)$/i.exec(firstLine)
-  const pointer = match?.[1]?.trim()
-  if (!pointer) return null
-  const gitDir = resolve(root, pointer)
-  let commonDir = gitDir
-  const commonFile = join(gitDir, 'commondir')
-  try {
-    const commonStat = await fs.stat(commonFile)
-    if (commonStat.isFile() && commonStat.size > 0 && commonStat.size <= MAX_DOT_GIT_FILE_BYTES) {
-      const commonRaw = (await fs.readFile(commonFile, 'utf8'))
-        .replace(/^\uFEFF/, '')
-        .split(/\r?\n/, 1)[0]
-        ?.trim()
-      if (commonRaw) commonDir = resolve(gitDir, commonRaw)
-    }
-  } catch {
-    // Non-worktree gitdir has no commondir file.
-  }
-  return { gitDir, commonDir }
-}
-
-async function statSignature(path: string, fs: SummaryFs): Promise<string> {
-  try {
-    const info = await fs.stat(path)
-    return `${info.mtimeMs}:${info.size}`
-  } catch {
-    return 'missing'
-  }
-}
-
-async function readIndexSize(gitDir: string, fs: SummaryFs): Promise<number> {
-  try {
-    const info = await fs.stat(join(gitDir, 'index'))
-    return info.isFile() ? info.size : 0
-  } catch {
-    return 0
-  }
+  globalConfigPaths: readonly string[],
+): Promise<SummaryMetadata | null> {
+  const meta = await nativeTask<NativeSummaryMetadata | null>('gitMetadata.summaryMetadata', {
+    root,
+    globalConfigPaths,
+  })
+  if (meta === null) return null
+  const configSig = meta.configStats
+    .map((entry) => (entry ? `${entry.mtimeMs}:${entry.size}` : 'missing'))
+    .join('|')
+  return { indexBytes: meta.indexBytes, configSig }
 }
 
 function lruSet<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
@@ -300,8 +250,8 @@ export interface RepositorySummariesOptions {
   largeIndexBytes?: number
   /** Override for degraded untracked re-probe interval in milliseconds. */
   degradedReprobeMs?: number
-  /** Filesystem hooks, overridable in tests. */
-  fs?: SummaryFs
+  /** Tests can provide metadata for a simulated repository. */
+  metadata?: typeof readSummaryMetadata
   /** Global git config file paths, overridable in tests. */
   globalConfigFiles?: () => string[]
 }
@@ -331,7 +281,7 @@ export function createRepositorySummaries(
   getGitlabOptions?: () => Promise<ParseGitlabRemoteOptions | undefined>,
   options: RepositorySummariesOptions = {},
 ): RepositorySummaryReader {
-  const fs = options.fs ?? DEFAULT_FS
+  const metadata = options.metadata ?? readSummaryMetadata
   const getGlobalConfigFiles = options.globalConfigFiles ?? globalConfigFiles
   const largeIndexBytes = options.largeIndexBytes ?? LARGE_INDEX_BYTES
   const degradedReprobeMs = options.degradedReprobeMs ?? DEGRADED_REPROBE_MS
@@ -411,24 +361,19 @@ export function createRepositorySummaries(
         if (afterWait !== null) return afterWait
 
         const gen = generations.get(key) ?? 0
-        const [gitlabOptions, gitPaths] = await Promise.all([
+        const [gitlabOptions, summaryMeta] = await Promise.all([
           Promise.resolve(getGitlabOptions?.()),
-          resolveGitPaths(root, fs),
+          metadata(root, getGlobalConfigFiles()),
         ])
 
         let configSig: string | null = null
         let cachedConfigEntries: [string, string][] | undefined
         let isLargeIndex = false
-        if (gitPaths !== null) {
-          const configPaths = [join(gitPaths.commonDir, 'config'), ...getGlobalConfigFiles()]
-          const [sigParts, indexBytes] = await Promise.all([
-            Promise.all(configPaths.map((path) => statSignature(path, fs))),
-            readIndexSize(gitPaths.gitDir, fs),
-          ])
-          configSig = sigParts.join('|')
+        if (summaryMeta !== null) {
+          configSig = summaryMeta.configSig
           const hit = configCache.get(key)
           if (hit && hit.signature === configSig) cachedConfigEntries = hit.entries
-          isLargeIndex = indexBytes >= largeIndexBytes
+          isLargeIndex = summaryMeta.indexBytes >= largeIndexBytes
         }
 
         const priorTelemetry = telemetry.get(key)

@@ -1,5 +1,6 @@
 //! Native host-kernel operations for file content search (`files.*`).
 
+use crate::js_text::is_js_whitespace;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{self, File};
@@ -84,24 +85,6 @@ fn clamp_non_negative_usize(value: i64) -> usize {
 
 fn clamp_non_negative_u64(value: i64) -> u64 {
     if value <= 0 { 0 } else { value as u64 }
-}
-
-/// Matches ECMAScript `/\s/` character class exactly (Unicode White_Space minus U+0085, plus U+FEFF).
-fn is_js_whitespace(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0009}'..='\u{000D}'
-            | '\u{0020}'
-            | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
-            | '\u{FEFF}'
-    )
 }
 
 fn is_ascii_js_whitespace(byte: u8) -> bool {

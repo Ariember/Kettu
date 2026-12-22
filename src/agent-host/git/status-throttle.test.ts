@@ -1,7 +1,7 @@
-import type { ChildProcess, ExecFileException } from 'node:child_process'
+import { mkdir, mkdtemp, rm, truncate, utimes, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ProcessControl } from '../process-tree'
 import { createFakeNativeKernel } from '../testing/native-watch'
 import {
   classifyExecPool,
@@ -9,10 +9,10 @@ import {
   GIT_TIMEOUT_MS,
   STATUS_GIT_POOL_LIMIT,
   type Exec,
-  type ExecFileFn,
   type ExecOptions,
   type ExecResult,
 } from './exec'
+import { createTimedGitExecHarness } from './fake-native-exec'
 import {
   createRepositorySummaries,
   DEGRADED_REPROBE_MS,
@@ -24,8 +24,6 @@ import {
   SUMMARY_CONCURRENCY,
   SUMMARY_FAILURE_FAST_MS,
   summaryCacheTtlMs,
-  type SummaryFs,
-  type SummaryStat,
 } from './repositories'
 import { createGitService, editRefreshDelayMs, statusFreshMs, watcherCooldownMs } from './service'
 import { shouldIgnore } from './watch'
@@ -59,101 +57,6 @@ function porcelainOutput(opts?: {
   const behind = opts?.behind ?? 0
   const entries = (opts?.entries ?? []).map((e) => `${e}\0`).join('')
   return `# branch.oid ${oid}\0# branch.head ${branch}\0# branch.upstream ${upstream}\0# branch.ab +${ahead} -${behind}\0${entries}`
-}
-
-function createFakeProcessHarness(
-  durationFor: (file: string, args: readonly string[], cwd: string | undefined) => number | 'hang',
-) {
-  let nextPid = 20_000
-  const inFlightByKind = { status: 0, local: 0, other: 0 }
-  const maxInFlightByKind = { status: 0, local: 0, other: 0 }
-  const events: Array<{ kind: string; args: string[]; startedAt: number; cwd?: string }> = []
-  const killHandlers = new Map<number, () => void>()
-
-  const control: ProcessControl = {
-    platform: 'darwin',
-    async list() {
-      return []
-    },
-    kill(pid) {
-      killHandlers.get(pid)?.()
-    },
-    async taskkill() {},
-    async delay() {},
-  }
-
-  const runFile: ExecFileFn = (file, args, options, callback) => {
-    const pid = ++nextPid
-    const pool = classifyExecPool(file, args)
-    const bucket = pool === 'status' ? 'status' : pool === 'local' ? 'local' : 'other'
-    inFlightByKind[bucket] += 1
-    if (inFlightByKind[bucket] > maxInFlightByKind[bucket]) {
-      maxInFlightByKind[bucket] = inFlightByKind[bucket]
-    }
-    events.push({ kind: pool, args: [...args], startedAt: Date.now(), cwd: options.cwd })
-    let settled = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-
-    const finish = (error: ExecFileException | null, stdout: string) => {
-      if (settled) return
-      settled = true
-      if (timer !== undefined) clearTimeout(timer)
-      killHandlers.delete(pid)
-      inFlightByKind[bucket] -= 1
-      callback(error, stdout, '')
-    }
-
-    const onKill = () => {
-      const err = Object.assign(new Error('killed'), { killed: true }) as ExecFileException
-      finish(err, '')
-    }
-    killHandlers.set(pid, onKill)
-
-    const duration = durationFor(file, args, options.cwd)
-    if (duration !== 'hang') {
-      timer = setTimeout(() => finish(null, `ok:${args.join(' ')}`), duration)
-    }
-
-    return {
-      pid,
-      kill: () => {
-        onKill()
-        return true
-      },
-      stdin: null,
-    } as unknown as ChildProcess
-  }
-
-  return {
-    control,
-    runFile,
-    events,
-    maxInFlightByKind,
-  }
-}
-
-function createFakeFs(
-  entries: Map<string, { kind: 'dir' | 'file'; size?: number; mtimeMs?: number; content?: string }>,
-): SummaryFs {
-  return {
-    async stat(path): Promise<SummaryStat> {
-      const entry = entries.get(path)
-      if (!entry) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-      return {
-        size: entry.size ?? (entry.content ? Buffer.byteLength(entry.content) : 0),
-        mtimeMs: entry.mtimeMs ?? 1_000,
-        isDirectory: () => entry.kind === 'dir',
-        isFile: () => entry.kind === 'file',
-      }
-    },
-    async readFile(path): Promise<string> {
-      const entry = entries.get(path)
-      if (!entry || entry.kind !== 'file' || entry.content === undefined) {
-        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-      }
-      return entry.content
-    },
-  }
 }
 
 function createControllableWatch() {
@@ -203,11 +106,10 @@ describe('createExec dedicated git status pool, queue budget, and priority', () 
     vi.useFakeTimers()
     vi.setSystemTime(0)
 
-    const harness = createFakeProcessHarness((_file, args) => (args[0] === 'status' ? 6_000 : 50))
+    const harness = createTimedGitExecHarness(({ args }) => (args[0] === 'status' ? 6_000 : 50))
     const runner = createExec(() => ({}), {
       platform: 'darwin',
-      control: harness.control,
-      runFile: harness.runFile,
+      kernel: harness.kernel,
     })
 
     // Launch 6 slow git status calls (3 waves of 2 = 18s > 10s GIT_TIMEOUT_MS) and 4 local config calls.
@@ -244,18 +146,17 @@ describe('createExec dedicated git status pool, queue budget, and priority', () 
     const statusStarts = harness.events.filter((e) => e.kind === 'status').map((e) => e.startedAt)
     expect(statusStarts).toEqual([0, 0, 6_000, 6_000, 12_000, 12_000])
 
-    runner.killAll()
+    await runner.killAll()
   })
 
   it('schedules normal-priority git status ahead of queued low-priority background scans', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(0)
 
-    const harness = createFakeProcessHarness(() => 1_000)
+    const harness = createTimedGitExecHarness(() => 1_000)
     const runner = createExec(() => ({}), {
       platform: 'darwin',
-      control: harness.control,
-      runFile: harness.runFile,
+      kernel: harness.kernel,
     })
 
     // Occupy both status slots immediately.
@@ -286,118 +187,6 @@ describe('createExec dedicated git status pool, queue budget, and priority', () 
     expect(order.slice(3)).toEqual(['bg-1', 'bg-2'])
 
     await runner.killAll()
-  })
-
-  it('killAll() terminates descendant processes on POSIX and reports killed (#6923)', async () => {
-    const childPid = 41_001
-    const grandchildPid = 41_002
-    const killed: Array<{ target: number; signal: NodeJS.Signals | 0 }> = []
-    let listOptions: { quitting?: boolean } | undefined
-    let finishChild:
-      ((error: ExecFileException | null, stdout: string, stderr: string) => void) | null = null
-
-    const control: ProcessControl = {
-      platform: 'darwin',
-      async list(options) {
-        listOptions = options
-        return [
-          { pid: childPid, ppid: process.pid, pgid: process.pid, startedAt: 1_000 },
-          { pid: grandchildPid, ppid: childPid, pgid: process.pid, startedAt: 1_100 },
-        ]
-      },
-      kill(target, signal) {
-        killed.push({ target, signal })
-        if (target === childPid) {
-          finishChild?.(
-            Object.assign(new Error('killed'), {
-              killed: false,
-              signal: 'SIGKILL',
-            }) as ExecFileException,
-            '',
-            '',
-          )
-        }
-      },
-      async taskkill() {},
-      async delay() {},
-    }
-
-    const runFile: ExecFileFn = (_file, _args, _options, callback) => {
-      finishChild = callback
-      return {
-        pid: childPid,
-        kill: () => {
-          throw new Error('direct child.kill() should not be used when pid is present')
-        },
-        stdin: null,
-      } as unknown as ChildProcess
-    }
-
-    const runner = createExec(() => ({}), { platform: 'darwin', control, runFile })
-    const running = runner.exec('gh', ['repo', 'create', '--push'], { timeoutMs: 120_000 })
-    await vi.waitFor(() => expect(finishChild).not.toBeNull())
-
-    await runner.killAll()
-    const result = await running
-
-    expect(listOptions).toEqual({ quitting: true })
-    expect(killed).toEqual([
-      { target: childPid, signal: 'SIGKILL' },
-      { target: grandchildPid, signal: 'SIGKILL' },
-    ])
-    expect(result.failure).toBe('killed')
-    expect(result.message).toBe('The git service was disposed')
-  })
-
-  it('killAll() terminates process trees via taskkill on Windows and reports killed (#6923)', async () => {
-    const childPid = 52_001
-    const taskkillCalls: Array<{ pids: number[]; options: { quitting?: boolean } | undefined }> = []
-    let finishChild:
-      ((error: ExecFileException | null, stdout: string, stderr: string) => void) | null = null
-
-    const control: ProcessControl = {
-      platform: 'win32',
-      async list() {
-        return []
-      },
-      kill() {},
-      async taskkill(pids, options) {
-        taskkillCalls.push({ pids, options })
-        finishChild?.(
-          Object.assign(new Error('terminated'), { code: 1, killed: false }) as ExecFileException,
-          '',
-          '',
-        )
-      },
-      async delay() {},
-    }
-
-    const runFile: ExecFileFn = (_file, _args, _options, callback) => {
-      finishChild = callback
-      return {
-        pid: childPid,
-        kill: () => {
-          throw new Error('direct child.kill() should not be used when pid is present')
-        },
-        stdin: null,
-      } as unknown as ChildProcess
-    }
-
-    const runner = createExec(() => ({}), {
-      platform: 'win32',
-      find: async () => 'C:\\Program Files\\GitHub CLI\\gh.exe',
-      control,
-      runFile,
-    })
-    const running = runner.exec('gh', ['repo', 'create', '--push'], { timeoutMs: 120_000 })
-    await vi.waitFor(() => expect(finishChild).not.toBeNull())
-
-    await runner.killAll()
-    const result = await running
-
-    expect(taskkillCalls).toEqual([{ pids: [childPid], options: { quitting: true } }])
-    expect(result.failure).toBe('killed')
-    expect(result.message).toBe('The git service was disposed')
   })
 })
 
@@ -439,7 +228,7 @@ describe('createRepositorySummaries concurrency, adaptive TTL, config cache, and
       () => clock,
       (root) => root,
       undefined,
-      { fs: createFakeFs(new Map()) },
+      { metadata: async () => null },
     )
 
     // Pre-seed repo-cached so it must return immediately without waiting on the queue.
@@ -509,7 +298,7 @@ describe('createRepositorySummaries concurrency, adaptive TTL, config cache, and
       () => clock,
       (root) => root,
       undefined,
-      { fs: createFakeFs(new Map()) },
+      { metadata: async () => null },
     )
     const target = [{ root: '/slow-repo', name: 'slow-repo', source: 'root' as const }]
 
@@ -555,17 +344,16 @@ describe('createRepositorySummaries concurrency, adaptive TTL, config cache, and
     expect(statusArgsSeen[4]).toContain('--untracked-files=normal')
   })
 
-  it('immediately skips untracked scan when .git/index exceeds LARGE_INDEX_BYTES', async () => {
-    const repo = '/big-monorepo'
+  it('immediately skips untracked scan when .git/index exceeds LARGE_INDEX_BYTES', async ({
+    onTestFinished,
+  }) => {
+    const repo = await mkdtemp(join(tmpdir(), 'kettu-large-index-'))
+    onTestFinished(() => rm(repo, { recursive: true, force: true }))
     const dotGit = join(repo, '.git')
-    const fsEntries = new Map<
-      string,
-      { kind: 'dir' | 'file'; size?: number; mtimeMs?: number; content?: string }
-    >([
-      [dotGit, { kind: 'dir' }],
-      [join(dotGit, 'index'), { kind: 'file', size: LARGE_INDEX_BYTES + 1024, mtimeMs: 500 }],
-      [join(dotGit, 'config'), { kind: 'file', size: 120, mtimeMs: 500 }],
-    ])
+    await mkdir(dotGit)
+    await writeFile(join(dotGit, 'index'), '')
+    await truncate(join(dotGit, 'index'), LARGE_INDEX_BYTES + 1024)
+    await writeFile(join(dotGit, 'config'), '')
 
     const statusCalls: string[][] = []
     const exec: Exec = async (_file, args) => {
@@ -582,7 +370,7 @@ describe('createRepositorySummaries concurrency, adaptive TTL, config cache, and
       () => clock,
       (root) => root,
       undefined,
-      { fs: createFakeFs(fsEntries), globalConfigFiles: () => [] },
+      { globalConfigFiles: () => [] },
     )
 
     await summaries([{ root: repo, name: 'big', source: 'root' }])
@@ -595,21 +383,22 @@ describe('createRepositorySummaries concurrency, adaptive TTL, config cache, and
     expect(statusCalls).toHaveLength(1)
   })
 
-  it('caches git config by .git/config signature across linked worktrees and refreshes on mtime change', async () => {
-    const wtRoot = resolve('/worktrees/wt-1')
-    const wtGitDir = resolve('/repos/main/.git/worktrees/wt-1')
-    const commonDir = resolve('/repos/main/.git')
+  it('caches git config by .git/config signature across linked worktrees and refreshes on mtime change', async ({
+    onTestFinished,
+  }) => {
+    const root = await mkdtemp(join(tmpdir(), 'kettu-linked-summary-'))
+    onTestFinished(() => rm(root, { recursive: true, force: true }))
+    const wtRoot = join(root, 'worktrees', 'wt-1')
+    const commonDir = join(root, 'main', '.git')
+    const wtGitDir = join(commonDir, 'worktrees', 'wt-1')
     const configPath = join(commonDir, 'config')
-
-    const fsEntries = new Map<
-      string,
-      { kind: 'dir' | 'file'; size?: number; mtimeMs?: number; content?: string }
-    >([
-      [join(wtRoot, '.git'), { kind: 'file', content: `gitdir: ${wtGitDir}\n` }],
-      [join(wtGitDir, 'commondir'), { kind: 'file', content: '../..\n' }],
-      [join(wtGitDir, 'index'), { kind: 'file', size: 1024, mtimeMs: 100 }],
-      [configPath, { kind: 'file', size: 100, mtimeMs: 1_000 }],
-    ])
+    await mkdir(wtRoot, { recursive: true })
+    await mkdir(wtGitDir, { recursive: true })
+    await writeFile(join(wtRoot, '.git'), `gitdir: ${wtGitDir}\n`)
+    await writeFile(join(wtGitDir, 'commondir'), '../..\n')
+    await writeFile(join(wtGitDir, 'index'), '')
+    await writeFile(configPath, 'config')
+    await utimes(configPath, 1000, 1000)
 
     let configCalls = 0
     let remoteUrl = 'git@github.com:KettuAI/Kettu.git'
@@ -628,7 +417,7 @@ describe('createRepositorySummaries concurrency, adaptive TTL, config cache, and
       () => clock,
       (root) => root,
       undefined,
-      { fs: createFakeFs(fsEntries), globalConfigFiles: () => [] },
+      { globalConfigFiles: () => [] },
     )
     const target = [{ root: wtRoot, name: 'wt-1', source: 'root' as const }]
 
@@ -644,7 +433,7 @@ describe('createRepositorySummaries concurrency, adaptive TTL, config cache, and
     expect(second[0]?.github).toEqual({ owner: 'KettuAI', repo: 'Kettu' })
 
     // Update .git/config mtime and remote URL -> must re-read git config.
-    fsEntries.set(configPath, { kind: 'file', size: 112, mtimeMs: 2_000 })
+    await utimes(configPath, 2000, 2000)
     remoteUrl = 'git@github.com:KettuAI/ios.git'
     summaries.invalidate(wtRoot)
     const third = await summaries(target)
@@ -676,7 +465,7 @@ describe('createRepositorySummaries concurrency, adaptive TTL, config cache, and
       () => clock,
       (root) => root,
       undefined,
-      { fs: createFakeFs(new Map()) },
+      { metadata: async () => null },
     )
     const target = [{ root: '/race-repo', name: 'race', source: 'root' as const }]
 
@@ -730,7 +519,7 @@ describe('createRepositorySummaries concurrency, adaptive TTL, config cache, and
       () => clock,
       (root) => root,
       undefined,
-      { fs: createFakeFs(new Map()) },
+      { metadata: async () => null },
     )
     const target = [{ root: '/in-flight-repo', name: 'race', source: 'root' as const }]
 
@@ -791,7 +580,7 @@ describe('createRepositorySummaries concurrency, adaptive TTL, config cache, and
       () => clock,
       (root) => root,
       undefined,
-      { fs: createFakeFs(new Map()) },
+      { metadata: async () => null },
     )
     const target = [{ root: '/timeout-repo', name: 'timeout-repo', source: 'root' as const }]
 

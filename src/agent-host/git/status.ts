@@ -1,10 +1,11 @@
 // One status refresh: the commands of the design's table, run for one project folder.
 
 import { createHash } from 'node:crypto'
-import { lstat, stat, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { CommitSummary, GitStatus } from '@shared/git'
+import { mapLimit } from '../map-limit'
+import { nativeTask } from '../native-kernel'
 import {
   CommandError,
   expectOk,
@@ -80,7 +81,7 @@ const UNPUSHED_LIMIT = 1000
 const NOT_A_REPOSITORY = /not a git repository|must be run in a work tree/i
 // The Changes list stops at 500 files; past this many, paths count but their files are not read.
 export const FINGERPRINT_FILES = 1000
-// Caps simultaneous lstat calls so a dirty repo cannot saturate Node's libuv threadpool.
+// Limits injected lstat probes. The native implementation receives the whole batch.
 export const FINGERPRINT_STAT_CONCURRENCY = 32
 const UNTRACKED_LIST_MAX_BUFFER = 1024 * 1024
 
@@ -372,24 +373,27 @@ function changeCounts(
   }
 }
 
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  if (items.length === 0) return []
-  const results = new Array<R>(items.length)
-  let nextIndex = 0
-  const workerCount = Math.min(Math.max(1, concurrency), items.length)
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
-        const index = nextIndex++
-        results[index] = await fn(items[index]!)
-      }
-    }),
-  )
-  return results
+interface NativeFileMetadata {
+  size: number
+  mtimeMs: number
+}
+
+async function statMetadataBatch(
+  paths: readonly string[],
+  followSymlinks: boolean,
+  root?: string,
+): Promise<(NativeFileMetadata | null)[]> {
+  if (paths.length === 0) return []
+  return nativeTask<(NativeFileMetadata | null)[]>('gitMetadata.statBatch', {
+    ...(root !== undefined ? { root } : {}),
+    paths,
+    followSymlinks,
+  })
+}
+
+async function readFileSignatures(paths: readonly string[]): Promise<string[]> {
+  const entries = await statMetadataBatch(paths, true)
+  return entries.map((entry) => (entry ? `${entry.mtimeMs}:${entry.size}` : 'missing'))
 }
 
 // Never throws: a file or listing that cannot be read only makes the comparison coarser.
@@ -398,7 +402,6 @@ async function readFingerprint(
   info: RepoInfo,
   snapshot: PorcelainStatusSnapshot,
 ): Promise<string> {
-  const statFile = ctx.lstat ?? lstat
   let statPaths: string[]
   let trailingUntracked: string[] = []
   let trailingUntrackedStart = 0
@@ -429,14 +432,21 @@ async function readFingerprint(
         : snapshot.trackedStatPaths
   }
 
-  const looked = await mapWithConcurrency(statPaths, FINGERPRINT_STAT_CONCURRENCY, async (path) => {
-    try {
-      const file = await statFile(join(info.root, path))
-      return `${file.size}:${file.mtimeMs}`
-    } catch {
-      return 'missing'
-    }
-  })
+  let looked: string[]
+  if (ctx.lstat) {
+    const statFile = ctx.lstat
+    looked = await mapLimit(statPaths, FINGERPRINT_STAT_CONCURRENCY, async (path) => {
+      try {
+        const file = await statFile(join(info.root, path))
+        return `${file.size}:${file.mtimeMs}`
+      } catch {
+        return 'missing'
+      }
+    })
+  } else {
+    const entries = await statMetadataBatch(statPaths, false, info.root)
+    looked = entries.map((entry) => (entry ? `${entry.size}:${entry.mtimeMs}` : 'missing'))
+  }
 
   const hash = createHash('sha1')
   if (snapshot.recordsBlob) hash.update(snapshot.recordsBlob)
@@ -459,12 +469,8 @@ function git(ctx: StatusContext, args: string[]): Promise<ExecResult> {
 }
 
 async function exists(path: string): Promise<boolean> {
-  try {
-    await stat(path)
-    return true
-  } catch {
-    return false
-  }
+  const [entry] = await statMetadataBatch([path], true)
+  return entry != null
 }
 
 async function resolveRepo(ctx: StatusContext): Promise<RepoInfo | null> {
@@ -545,7 +551,7 @@ async function readBaseRefsSignature(
       paths.add(join(info.commonDir, 'refs', 'heads', ...baseRef.split('/')))
     }
   }
-  return (await Promise.all([...paths].map(fileSignature))).join('|')
+  return (await readFileSignatures([...paths])).join('|')
 }
 
 // Where the user's own settings live, such as push.default; system-wide ones are not watched.
@@ -562,7 +568,7 @@ export async function readCachedConfig(
   info: RepoInfo,
 ): Promise<{ signature: string; entries: [string, string][] }> {
   const signature = (
-    await Promise.all([join(info.commonDir, 'config'), ...globalConfigFiles()].map(fileSignature))
+    await readFileSignatures([join(info.commonDir, 'config'), ...globalConfigFiles()])
   ).join('|')
   if (ctx.cache.config?.signature === signature) return ctx.cache.config
   const result = await ctx.exec('git', ['config', '-z', '--get-regexp', GIT_CONFIG_PATTERN], {
@@ -585,12 +591,8 @@ async function readConfig(ctx: StatusContext, info: RepoInfo): Promise<[string, 
 }
 
 export async function fileSignature(path: string): Promise<string> {
-  try {
-    const info = await stat(path)
-    return `${info.mtimeMs}:${info.size}`
-  } catch {
-    return 'missing'
-  }
+  const [signature] = await readFileSignatures([path])
+  return signature ?? 'missing'
 }
 
 async function readShortstat(
@@ -689,11 +691,15 @@ async function readCommits(
       ? git(ctx, ['rev-list', `--max-count=${UNPUSHED_LIMIT}`, `${upstreamRef}..HEAD`, '--'])
       : null,
   ])
-  const notPushed = new Set(
-    unpushed ? parseOidLines(expectOk('git rev-list', unpushed).stdout) : [],
-  )
+  const unpushedStdout = unpushed ? expectOk('git rev-list', unpushed).stdout : null
+  const logStdout = expectOk('git log', log).stdout
+  const [unpushedOids, lines] = await Promise.all([
+    unpushedStdout !== null ? parseOidLines(unpushedStdout) : Promise.resolve<string[]>([]),
+    parseLog(logStdout),
+  ])
+  const notPushed = new Set(unpushedOids)
   const rangeIsUnpushed = baseRef === null
-  return parseLog(expectOk('git log', log).stdout).map((line) => ({
+  return lines.map((line) => ({
     oid: line.oid,
     subject: line.subject,
     authoredAt: line.time * 1000,
@@ -702,63 +708,19 @@ async function readCommits(
 }
 
 async function readOperation(gitDir: string): Promise<GitStatus['operation']> {
-  const has = (name: string): Promise<boolean> => exists(join(gitDir, name))
-  const [rebaseMerge, rebaseApply, applying, merge, cherryPick, revert] = await Promise.all([
-    has('rebase-merge'),
-    has('rebase-apply'),
-    has(join('rebase-apply', 'applying')),
-    has('MERGE_HEAD'),
-    has('CHERRY_PICK_HEAD'),
-    has('REVERT_HEAD'),
-  ])
-  if (rebaseMerge) return rebase(await readStep(gitDir, 'rebase-merge', 'msgnum', 'end'))
-  // rebase-apply is also where `git am` keeps its state, which is not an operation we show.
-  if (rebaseApply && !applying)
-    return rebase(await readStep(gitDir, 'rebase-apply', 'next', 'last'))
-  if (merge) return { kind: 'merge' }
-  if (cherryPick) return { kind: 'cherry-pick' }
-  if (revert) return { kind: 'revert' }
-  return null
-}
-
-function rebase(step: [number, number] | undefined): GitStatus['operation'] {
-  return step ? { kind: 'rebase', step } : { kind: 'rebase' }
-}
-
-async function readStep(
-  gitDir: string,
-  dir: string,
-  currentFile: string,
-  totalFile: string,
-): Promise<[number, number] | undefined> {
-  const [current, total] = await Promise.all([
-    readNumber(join(gitDir, dir, currentFile)),
-    readNumber(join(gitDir, dir, totalFile)),
-  ])
-  return current !== null && total !== null && total > 0 ? [current, total] : undefined
-}
-
-async function readNumber(path: string): Promise<number | null> {
-  try {
-    const value = Number.parseInt((await readFile(path, 'utf8')).trim(), 10)
-    return Number.isFinite(value) ? value : null
-  } catch {
-    return null
-  }
+  return nativeTask<GitStatus['operation']>('gitMetadata.readOperation', { gitDir })
 }
 
 async function readLastFetchedAt(info: RepoInfo): Promise<number | null> {
-  const paths = new Set([join(info.gitDir, 'FETCH_HEAD'), join(info.commonDir, 'FETCH_HEAD')])
+  const fetchHead = join(info.gitDir, 'FETCH_HEAD')
+  const commonFetchHead = join(info.commonDir, 'FETCH_HEAD')
+  const paths = fetchHead === commonFetchHead ? [fetchHead] : [fetchHead, commonFetchHead]
+  const entries = await statMetadataBatch(paths, true)
   let latest: number | null = null
-  await Promise.all(
-    [...paths].map(async (path) => {
-      try {
-        const time = Math.floor((await stat(path)).mtimeMs)
-        if (latest === null || time > latest) latest = time
-      } catch {
-        // No fetch has run here.
-      }
-    }),
-  )
+  for (const entry of entries) {
+    if (!entry) continue
+    const time = Math.floor(entry.mtimeMs)
+    if (latest === null || time > latest) latest = time
+  }
   return latest
 }

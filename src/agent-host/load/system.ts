@@ -11,7 +11,6 @@
 // network. On macOS a volume's free space adds the purgeable space Finder counts as available,
 // which `statfs` leaves out.
 
-import { execFile } from 'node:child_process'
 import { access, readdir, readFile, readlink, stat, statfs } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -19,12 +18,10 @@ import type { HostBattery, HostBatteryPowerState, HostLoad, HostPowerLoad } from
 import type { MemoryState } from '@shared/idle-release'
 import type { Platform } from '@shared/platform'
 import { readMemory, type MemoryReading } from '../idle-release'
+import { runSystemCommand } from '../native-exec'
 import {
-  parseWindowsNetworkSnapshot,
   resolveWindowsNetstatPath,
-  resolveWindowsPowerShellPath,
   selectWindowsNetworkCounters,
-  WINDOWS_NET_ONESHOT_SCRIPT,
   WindowsNetworkSampler,
   windowsNetworkRates,
   type WindowsNetworkAdapter,
@@ -796,12 +793,8 @@ export function parseWindowsBatteryPower(text: string): HostPowerLoad | null {
 const WINDOWS_BATTERY_STATUS_PS =
   'Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus -ErrorAction SilentlyContinue | Select-Object Charging,Discharging,ChargeRate,DischargeRate | ConvertTo-Json -Compress'
 
-function run(file: string, args: string[], timeout = 5_000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout, windowsHide: true }, (error, stdout) =>
-      error ? reject(error) : resolve(stdout),
-    )
-  })
+async function run(file: string, args: string[], timeoutMs = 5_000): Promise<string> {
+  return (await runSystemCommand(file, args, { timeoutMs })).stdout
 }
 
 /** The whole disks, which have a device under `/sys/block`, unlike loop, RAM and mapped ones. */
@@ -923,10 +916,8 @@ const BATTERY_MS = 10_000
 const WIN_POWER_MS = 60_000
 /** Windows 降级回退到 netstat.exe -e 时拉起子进程的最小间隔（毫秒），短于此窗口复用上次计数器与时间戳。 */
 const WIN_NETSTAT_MIN_MS = 5_000
-/** Windows 按接口 PowerShell 采样失败后的冷却时间（毫秒），冷却期间直接使用 netstat -e 兜底。 */
+/** Cooldown (ms) after a Windows native network adapter read fails; falls back to netstat -e meanwhile. */
 const WIN_NET_SAMPLER_COOLDOWN_MS = 60_000
-/** Windows 单次 PowerShell 网络快照命令超时（毫秒）。 */
-const WIN_NET_ONESHOT_TIMEOUT_MS = 5_000
 
 /** Each volume's space available to important files, null where it could not be read. */
 async function macAvailable(paths: string[]): Promise<(number | null)[]> {
@@ -952,6 +943,11 @@ interface Volume {
   total: number
 }
 
+type WindowsAdaptersProbe =
+  | { status: 'ok'; adapters: WindowsNetworkAdapter[] }
+  | { status: 'cancelled' }
+  | { status: 'failed' }
+
 /** What reading the computer needs from the host. */
 export interface SystemReaderDeps {
   platform: Platform
@@ -965,7 +961,7 @@ export interface SystemReaderDeps {
   /** Optional container-limit probe override (defaults to detecting Linux container markers). */
   readContainerLimits?: (platform: Platform) => Promise<ContainerLimits | null>
   readCommand?: (file: string, args: string[], timeoutMs?: number) => Promise<string>
-  /** Windows 平台按接口采集网络适配器的可注入钩子（默认使用按需常驻 PowerShell 采样器）。 */
+  /** Injectable Windows network adapter probe (defaults to the native Rust host kernel). */
   readWindowsNetwork?: () => Promise<WindowsNetworkAdapter[] | null>
   log(level: 'warn', message: string): void
 }
@@ -992,13 +988,15 @@ export class SystemReader {
   private raplUnavailable = false
   private winPowerUnavailable = false
   private winPowerRead: { at: number; power: Promise<HostPowerLoad | null> } | null = null
-  /** Windows 按需常驻网络采样器，无观察者时在 forget() 中释放。 */
+  /** Native Windows network adapter sampler, closed and released in `forget()` when idle. */
   private winNetSampler: WindowsNetworkSampler | null = null
-  /** Windows 按接口采样失败后的冷却起始时间，0 表示未处于冷却中。 */
+  /** Bumped in `forget()` so cancelled in-flight reads do not trigger cooldown or fallback. */
+  private winNetGeneration = 0
+  /** Timestamp when Windows native adapter sampling last failed; 0 when not cooling down. */
   private winNetSamplerFailedAt = 0
-  /** Windows 降级到 netstat.exe -e 时保留的真实采样点（连同原始时间戳，避免节流造成速率倍增）。 */
+  /** Cached `netstat.exe -e` snapshot with its real capture timestamp during fallback throttling. */
   private winNetstatRead: Counters | null = null
-  /** Windows 最近一次有效算出的网络速率，用于在 netstat -e 节流窗口内平滑沿用。 */
+  /** Most recent valid Windows network rate, reused across throttled `netstat -e` frames. */
   private winLastNetworkRate: { at: number; rate: [number, number] } | null = null
 
   constructor(private readonly deps: SystemReaderDeps) {
@@ -1018,6 +1016,7 @@ export class SystemReader {
     this.raplUnavailable = false
     this.winPowerUnavailable = false
     this.winPowerRead = null
+    this.winNetGeneration++
     this.winNetSampler?.close()
     this.winNetSampler = null
     this.winNetSamplerFailedAt = 0
@@ -1147,13 +1146,13 @@ export class SystemReader {
     return rate
   }
 
-  /** 采集网络计数器：Windows 返回带真实采样时间戳的 Counters，其余平台走原有通用逻辑。 */
+  /** Samples network counters: Windows returns native per-adapter counters or throttled netstat fallback. */
   private async networkCounters(): Promise<Counters | null> {
     if (this.deps.platform === 'win32') {
       try {
         return await this.windowsNetworkCounters()
-      } catch (error) {
-        this.warnOnce('network', `Could not read the network counters: ${(error as Error).message}`)
+      } catch {
+        this.warnOnce('network', 'Could not read the Windows network counters.')
         return null
       }
     }
@@ -1175,67 +1174,68 @@ export class SystemReader {
   }
 
   /**
-   * Windows 网络计数器采集：
-   * 1. 优先按接口读取并过滤虚拟 / TUN / VPN / 容器 / 回环适配器（全过滤时在内部按三级兜底保留有效网卡）；
-   * 2. 若按接口采样超时、失败或受环境策略限制无有效结果，进入冷却并安全降级回退至 `netstat.exe -e`。
+   * Windows network counter sampling:
+   * 1. Reads per-adapter counters from the native Rust host kernel and filters virtual, TUN, VPN,
+   *    container and loopback interfaces (with three-tier selection fallback inside);
+   * 2. When native reading fails or yields no usable adapters, logs a sanitized warning, enters
+   *    cooldown, and falls back to `netstat.exe -e`.
    */
   private async windowsNetworkCounters(): Promise<Counters | null> {
-    const adapters = await this.readWindowsAdapters()
-    if (adapters && adapters.length > 0) {
-      const values = selectWindowsNetworkCounters(adapters)
+    const generation = this.winNetGeneration
+    const probe = await this.readWindowsAdapters(generation)
+    if (probe.status === 'cancelled' || generation !== this.winNetGeneration) return null
+    if (probe.status === 'ok') {
+      const values = selectWindowsNetworkCounters(probe.adapters)
       if (values.size > 0) {
         this.winNetSamplerFailedAt = 0
         this.winNetstatRead = null
+        this.failed.delete('windows-network')
+        this.failed.delete('network')
         return { at: Date.now(), values }
       }
+      this.recordWindowsNetworkFailure()
     }
 
-    // 注入了纯 readWindowsNetwork 且未注入 readCommand 时，在非 Windows 宿主机单测下不尝试执行真实 netstat.exe
+    // In non-Windows tests that inject only `readWindowsNetwork`, skip invoking real `netstat.exe`.
     if (this.deps.readWindowsNetwork && !this.deps.readCommand && process.platform !== 'win32') {
       return null
     }
-    return this.windowsNetstatFallback()
+    return this.windowsNetstatFallback(generation)
   }
 
-  /** 读取 Windows 全量网络适配器快照；处于失败冷却期时直接跳过，避免反复拉起失败子进程。 */
-  private async readWindowsAdapters(): Promise<WindowsNetworkAdapter[] | null> {
-    if (this.deps.readWindowsNetwork) {
-      return this.deps.readWindowsNetwork().catch(() => null)
-    }
+  private recordWindowsNetworkFailure(): void {
+    this.winNetSamplerFailedAt = Date.now()
+    this.warnOnce(
+      'windows-network',
+      'Could not read Windows network adapters natively; falling back to netstat.',
+    )
+  }
+
+  /** Reads a Windows adapter snapshot, skipping native calls during the failure cooldown window. */
+  private async readWindowsAdapters(generation: number): Promise<WindowsAdaptersProbe> {
     const now = Date.now()
     if (
       this.winNetSamplerFailedAt > 0 &&
       now - this.winNetSamplerFailedAt < WIN_NET_SAMPLER_COOLDOWN_MS
     ) {
-      return null
+      return { status: 'failed' }
     }
 
-    let adapters: WindowsNetworkAdapter[] | null
-    if (this.deps.readCommand) {
-      try {
-        const text = await this.exec(
-          resolveWindowsPowerShellPath(),
-          ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_NET_ONESHOT_SCRIPT],
-          WIN_NET_ONESHOT_TIMEOUT_MS,
-        )
-        adapters = parseWindowsNetworkSnapshot(text)
-      } catch {
-        adapters = null
-      }
-    } else {
-      this.winNetSampler ??= new WindowsNetworkSampler()
-      adapters = await this.winNetSampler.sample()
-    }
+    this.winNetSampler ??= new WindowsNetworkSampler(
+      this.deps.readWindowsNetwork ? { readAdapters: this.deps.readWindowsNetwork } : undefined,
+    )
+    const adapters = await this.winNetSampler.sample()
+    if (generation !== this.winNetGeneration) return { status: 'cancelled' }
 
     if (!adapters || adapters.length === 0) {
-      this.winNetSamplerFailedAt = Date.now()
-      return null
+      this.recordWindowsNetworkFailure()
+      return { status: 'failed' }
     }
-    return adapters
+    return { status: 'ok', adapters }
   }
 
-  /** Windows 降级路径：通过 `netstat.exe -e` 读取总计字节数，并严格保留采样时的真实时间戳。 */
-  private async windowsNetstatFallback(): Promise<Counters> {
+  /** Windows fallback: reads aggregate bytes via `netstat.exe -e`, preserving the original timestamp. */
+  private async windowsNetstatFallback(generation: number): Promise<Counters | null> {
     const now = Date.now()
     if (
       this.winNetstatRead &&
@@ -1245,6 +1245,7 @@ export class SystemReader {
       return this.winNetstatRead
     }
     const values = parseNetstatE(await this.exec(resolveWindowsNetstatPath(), ['-e']))
+    if (generation !== this.winNetGeneration) return null
     const reading: Counters = { at: Date.now(), values }
     if (values.size > 0) this.winNetstatRead = reading
     return reading

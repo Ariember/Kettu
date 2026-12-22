@@ -615,7 +615,7 @@ export async function verifyLiveDrafts({
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const dir = await mkdtemp(path.join(tmpdir(), 'kettu-live-drafts-entry-'))
   try {
     const entry = path.join(dir, 'entry.ts')

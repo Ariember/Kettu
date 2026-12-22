@@ -12,6 +12,7 @@ import type {
   ToolEntry,
   ToolInputDigest,
 } from '@shared/thread'
+import { hostKernel } from '../native-kernel'
 
 // Inline card calls (permissions, plans, questions, elicitations, and Kettu's workflow cards)
 // read their own rawInput and content inline instead of unfolding a ToolBody.
@@ -31,8 +32,6 @@ export const DIGEST_INPUT_BYTES = 2 * 1024
 export const DIGEST_OUTPUT_BYTES = 1024
 /** A diff whose old and new text are together this long or shorter stays whole: most edits. */
 export const DIGEST_DIFF_BYTES = 8 * 1024
-/** The steps comparing a diff's lines may take, a few milliseconds, before its counts are null. */
-export const DIFF_WORK = 2_000_000
 
 /** 标记某个快照/分页对象已经在 worker 侧完成工具摘要，宿主线程直接 O(1) 跳过二次遍历。 */
 const alreadyDigestedPages = new WeakSet<object>()
@@ -114,13 +113,6 @@ function digestInput(input: string): ToolInputDigest | null {
 }
 
 /** A text's lines, a final line break ending the last rather than starting another. */
-function lines(text: string): string[] {
-  if (text === '') return []
-  const all = text.split('\n')
-  if (all.at(-1) === '') all.pop()
-  return all
-}
-
 function lineCount(text: string): number {
   if (text === '') return 0
   let count = text.endsWith('\n') ? 0 : 1
@@ -133,57 +125,8 @@ export function diffCounts(
   oldText: string | null,
   newText: string,
 ): { added: number | null; removed: number | null } {
-  const after = lines(newText)
-  if (oldText === null) return { added: after.length, removed: 0 }
-  const before = lines(oldText)
-  let start = 0
-  while (start < before.length && start < after.length && before[start] === after[start]) start++
-  let end = 0
-  while (
-    end < before.length - start &&
-    end < after.length - start &&
-    before[before.length - 1 - end] === after[after.length - 1 - end]
-  ) {
-    end++
-  }
-  const a = before.slice(start, before.length - end)
-  const b = after.slice(start, after.length - end)
-  const distance = editDistance(a, b)
-  if (distance === null) return { added: null, removed: null }
-  const common = (a.length + b.length - distance) / 2
-  return { added: b.length - common, removed: a.length - common }
-}
-
-/**
- * The fewest lines to remove and add to turn `a` into `b`, by Myers' O(ND) algorithm; null past
- * `DIFF_WORK` steps. Node's `util.diff` would also do, but it keeps a copy of its frontier for
- * every step, so a rewritten file of a few thousand lines takes hundreds of megabytes, with no
- * bound on its time.
- */
-function editDistance(a: readonly string[], b: readonly string[]): number | null {
-  const n = a.length
-  const m = b.length
-  if (n === 0 || m === 0) return n + m
-  const max = n + m
-  const offset = max + 1
-  // The furthest x reached on each diagonal k = x - y, at index offset + k.
-  const reach = new Int32Array(2 * max + 3)
-  let work = 0
-  for (let d = 0; d <= max; d++) {
-    for (let k = -d; k <= d; k += 2) {
-      const down = k === -d || (k !== d && reach[offset + k - 1]! < reach[offset + k + 1]!)
-      const from = down ? reach[offset + k + 1]! : reach[offset + k - 1]! + 1
-      let x = from
-      let y = x - k
-      while (x < n && y < m && a[x] === b[y]) {
-        x++
-        y++
-      }
-      work += 1 + x - from
-      reach[offset + k] = x
-      if (x >= n && y >= m) return d
-    }
-    if (work > DIFF_WORK) return null
-  }
-  return max
+  if (!oldText) return { added: lineCount(newText), removed: 0 }
+  if (!newText) return { added: 0, removed: lineCount(oldText) }
+  if (oldText === newText) return { added: 0, removed: 0 }
+  return hostKernel().diffCounts(oldText, newText) ?? { added: null, removed: null }
 }

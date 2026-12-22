@@ -1196,7 +1196,7 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const runnerOpts = {
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',

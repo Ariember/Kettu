@@ -10,6 +10,11 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+base64 = "0.22"
+bzip2 = "0.6"
+crc32fast = "1"
+flate2 = "1"
+memchr = "2"
 napi = { version = "3", default-features = false, features = ["napi8", "dyn-symbols", "tokio_rt"] }
 napi-derive = "3"
 notify = "9"
@@ -28,6 +33,9 @@ napi-build = "2"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Globalization",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_Console",

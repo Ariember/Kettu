@@ -1,10 +1,10 @@
 import { lstat, mkdtemp, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { crc32, gzipSync } from 'node:zlib'
+import { crc32, deflateRawSync, gzipSync } from 'node:zlib'
 import JSZip from 'jszip'
 import { afterEach, describe, expect, it } from 'vitest'
-import { extractArchive, normalizeArchiveEntry } from './archive-install'
+import { extractArchive, extractSingleTarGzEntry, normalizeArchiveEntry } from './archive-install'
 
 const dirs: string[] = []
 
@@ -37,7 +37,7 @@ function withExternalFileAttributes(zipBuffer: Buffer, attributes: number): Buff
 
 interface TestTarEntry {
   name: string
-  type?: '0' | '1' | '2' | '5'
+  type?: '0' | '1' | '2' | '5' | 'L' | 'K' | 'x' | 'g'
   content?: Buffer | string
   mode?: number
   linkname?: string
@@ -48,12 +48,12 @@ function buildTar(entries: readonly TestTarEntry[]): Buffer {
   const blocks: Buffer[] = []
   for (const entry of entries) {
     const type = entry.type ?? '0'
-    const data =
-      type === '0'
-        ? Buffer.isBuffer(entry.content)
-          ? entry.content
-          : Buffer.from(entry.content ?? '', 'utf8')
-        : Buffer.alloc(0)
+    const hasData = type === '0' || type === 'L' || type === 'K' || type === 'x' || type === 'g'
+    const data = hasData
+      ? Buffer.isBuffer(entry.content)
+        ? entry.content
+        : Buffer.from(entry.content ?? '', 'utf8')
+      : Buffer.alloc(0)
     const header = Buffer.alloc(512, 0)
     Buffer.from(entry.name, 'utf8').copy(header, 0, 0, 100)
     const mode = entry.mode ?? (type === '5' ? 0o755 : 0o644)
@@ -83,59 +83,149 @@ function buildTar(entries: readonly TestTarEntry[]): Buffer {
   return Buffer.concat(blocks)
 }
 
+function buildPaxRecord(key: string, value: string): Buffer {
+  const body = ` ${key}=${value}\n`
+  let len = Buffer.byteLength(body, 'utf8') + 1
+  for (;;) {
+    const full = `${len}${body}`
+    const actual = Buffer.byteLength(full, 'utf8')
+    if (actual === len) return Buffer.from(full, 'utf8')
+    len = actual
+  }
+}
+
+// Deterministic bzip2-compressed tar fixtures so tests run cross-platform without system `bzip2`.
+const VALID_BZ2 = Buffer.from(
+  'QlpoOTFBWSZTWXRU3PkAAFPfgcqQaAP/gAAHRgF+555wABAoiDAA2AYDRkNBhANANNAAGA0ZDQYQDQDTQAAkkIp5qnoaT1Gyh5QaeKepoybamRszb827rGkMDVcnJ8RJFjuEX8kWxGNwje61yVKIpIYEUfb0b+Gtg+clCUr3zoddoOvY0GIYFaLmQKtDCBcfrLHOdArsKGqHxgoNxYkbHwnfa/JsE1Km9yYI1KhhnOEYq9HNLMeNT6/y81qac10XfMdF+/P+lANoeDFSrBl3aMuqiiE+FjGqMVQiUpMSiVr0Quwu5IpwoSDoqbny',
+  'base64',
+)
+const TRAVERSAL_BZ2 = Buffer.from(
+  'QlpoOTFBWSZTWctfN4kAABrdgMmAQAP9gAAIdiHe0AgIIABUZiaPUaNDaj0TEHkEokNAaeoAGgEaTX4SVEBli6cuqoegKC7KzF6jPEmUQycgwTWJbkGi7uipT38U8yNAZH40BOFKsLuSKcKEhlr5vEg=',
+  'base64',
+)
+const HARDLINK_BZ2 = Buffer.from(
+  'QlpoOTFBWSZTWcu3hVYAAE1bgMmAQAH3gAJAbq3ewAiIIAB0EqamQAAAA0PUEpINGgPUAA0AueOPgZpBGAijxRwLQjiQEYAwnmXKtoI0QGGJAML2uSK2lmFg6qKURAuOk87zXtr9XtXyR7Pj5RBfRVdcYAfi7kinChIZdvCqwA==',
+  'base64',
+)
+const BOMB_BZ2 = Buffer.from(
+  'QlpoOTFBWSZTWZ60ZqAAAi/fgOiAQAFdgBAAAEBwI54ACAggAEhkp+qGajEeoABJU0NGQNDTT1PU+4mmRsgAK9TFnyeQAYht6IlMAY0RClD0iEY8IAAeiQACwPva30ZoM7vkjRAAH4u5IpwoSE9aM1AA',
+  'base64',
+)
+
 interface TestZipEntry {
   name: string
   content?: Buffer | string
   unixMode?: number
+  deflate?: boolean
+  compressionMethod?: number
+  flags?: number
+  crcOverride?: number
+  declaredUncompressedSize?: number
+  trailingData?: Buffer
 }
 
-/** Builds a raw stored ZIP buffer preserving exact filenames and Unix mode bits (including `..` and symlinks). */
-function buildRawZip(entries: readonly TestZipEntry[]): Buffer {
+/** Builds a raw ZIP buffer preserving exact filenames and Unix mode bits (including `..` and symlinks). */
+function buildRawZip(entries: readonly TestZipEntry[], options?: { zip64?: boolean }): Buffer {
+  const zip64 = options?.zip64 === true
   const localParts: Buffer[] = []
   const centralParts: Buffer[] = []
   let offset = 0
 
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name, 'utf8')
-    const data = Buffer.isBuffer(entry.content)
+    const rawData = Buffer.isBuffer(entry.content)
       ? entry.content
       : Buffer.from(entry.content ?? '', 'utf8')
-    const crc = crc32(data) >>> 0
+    const method = entry.compressionMethod ?? (entry.deflate ? 8 : 0)
+    const data = entry.deflate ? deflateRawSync(rawData) : rawData
+    const payload = entry.trailingData ? Buffer.concat([data, entry.trailingData]) : data
+    const crc = (entry.crcOverride ?? crc32(rawData)) >>> 0
+    const declaredUncomp = entry.declaredUncompressedSize ?? rawData.length
     const unixMode = entry.unixMode ?? (entry.name.endsWith('/') ? 0o040755 : 0o100644)
     const externalAttrs = (unixMode << 16) >>> 0
+    const flags = entry.flags ?? 0x0800
+    const versionNeeded = zip64 ? 45 : 20
+
+    const localExtra = zip64 ? Buffer.alloc(20) : Buffer.alloc(0)
+    if (zip64) {
+      localExtra.writeUInt16LE(0x0001, 0)
+      localExtra.writeUInt16LE(16, 2)
+      localExtra.writeBigUInt64LE(BigInt(declaredUncomp), 4)
+      localExtra.writeBigUInt64LE(BigInt(payload.length), 12)
+    }
 
     const local = Buffer.alloc(30)
     local.writeUInt32LE(0x04034b50, 0)
-    local.writeUInt16LE(20, 4)
-    local.writeUInt16LE(0x0800, 6) // UTF-8 filename flag
-    local.writeUInt16LE(0, 8) // store
+    local.writeUInt16LE(versionNeeded, 4)
+    local.writeUInt16LE(flags, 6)
+    local.writeUInt16LE(method, 8)
     local.writeUInt32LE(crc, 14)
-    local.writeUInt32LE(data.length, 18)
-    local.writeUInt32LE(data.length, 22)
+    local.writeUInt32LE(zip64 ? 0xffffffff : payload.length, 18)
+    local.writeUInt32LE(zip64 ? 0xffffffff : declaredUncomp, 22)
     local.writeUInt16LE(nameBuf.length, 26)
-    local.writeUInt16LE(0, 28)
-    localParts.push(local, nameBuf, data)
+    local.writeUInt16LE(localExtra.length, 28)
+    localParts.push(local, nameBuf, localExtra, payload)
+
+    const cdExtra = zip64 ? Buffer.alloc(28) : Buffer.alloc(0)
+    if (zip64) {
+      cdExtra.writeUInt16LE(0x0001, 0)
+      cdExtra.writeUInt16LE(24, 2)
+      cdExtra.writeBigUInt64LE(BigInt(declaredUncomp), 4)
+      cdExtra.writeBigUInt64LE(BigInt(payload.length), 12)
+      cdExtra.writeBigUInt64LE(BigInt(offset), 20)
+    }
 
     const cd = Buffer.alloc(46)
     cd.writeUInt32LE(0x02014b50, 0)
-    cd.writeUInt16LE((3 << 8) | 20, 4) // Unix made-by
-    cd.writeUInt16LE(20, 6)
-    cd.writeUInt16LE(0x0800, 8)
-    cd.writeUInt16LE(0, 10)
+    cd.writeUInt16LE((3 << 8) | versionNeeded, 4) // Unix made-by
+    cd.writeUInt16LE(versionNeeded, 6)
+    cd.writeUInt16LE(flags, 8)
+    cd.writeUInt16LE(method, 10)
     cd.writeUInt32LE(crc, 16)
-    cd.writeUInt32LE(data.length, 20)
-    cd.writeUInt32LE(data.length, 24)
+    cd.writeUInt32LE(zip64 ? 0xffffffff : payload.length, 20)
+    cd.writeUInt32LE(zip64 ? 0xffffffff : declaredUncomp, 24)
     cd.writeUInt16LE(nameBuf.length, 28)
-    cd.writeUInt16LE(0, 30)
+    cd.writeUInt16LE(cdExtra.length, 30)
     cd.writeUInt16LE(0, 32)
     cd.writeUInt32LE(externalAttrs, 38)
-    cd.writeUInt32LE(offset, 42)
-    centralParts.push(cd, nameBuf)
+    cd.writeUInt32LE(zip64 ? 0xffffffff : offset, 42)
+    centralParts.push(cd, nameBuf, cdExtra)
 
-    offset += local.length + nameBuf.length + data.length
+    offset += local.length + nameBuf.length + localExtra.length + payload.length
   }
 
   const cdBuf = Buffer.concat(centralParts)
+  if (zip64) {
+    const z64EocdOffset = offset + cdBuf.length
+    const z64Eocd = Buffer.alloc(56)
+    z64Eocd.writeUInt32LE(0x06064b50, 0)
+    z64Eocd.writeBigUInt64LE(44n, 4)
+    z64Eocd.writeUInt16LE(45, 12)
+    z64Eocd.writeUInt16LE(45, 14)
+    z64Eocd.writeUInt32LE(0, 16)
+    z64Eocd.writeUInt32LE(0, 20)
+    z64Eocd.writeBigUInt64LE(BigInt(entries.length), 24)
+    z64Eocd.writeBigUInt64LE(BigInt(entries.length), 32)
+    z64Eocd.writeBigUInt64LE(BigInt(cdBuf.length), 40)
+    z64Eocd.writeBigUInt64LE(BigInt(offset), 48)
+
+    const z64Locator = Buffer.alloc(20)
+    z64Locator.writeUInt32LE(0x07064b50, 0)
+    z64Locator.writeUInt32LE(0, 4)
+    z64Locator.writeBigUInt64LE(BigInt(z64EocdOffset), 8)
+    z64Locator.writeUInt32LE(1, 16)
+
+    const eocd = Buffer.alloc(22)
+    eocd.writeUInt32LE(0x06054b50, 0)
+    eocd.writeUInt16LE(0xffff, 8)
+    eocd.writeUInt16LE(0xffff, 10)
+    eocd.writeUInt32LE(0xffffffff, 12)
+    eocd.writeUInt32LE(0xffffffff, 16)
+    eocd.writeUInt16LE(0, 20)
+
+    return Buffer.concat([...localParts, cdBuf, z64Eocd, z64Locator, eocd])
+  }
+
   const eocd = Buffer.alloc(22)
   eocd.writeUInt32LE(0x06054b50, 0)
   eocd.writeUInt16LE(entries.length, 8)
@@ -482,5 +572,270 @@ describe('extractArchive', () => {
     if (process.platform !== 'win32') {
       expect((await stat(path.join(zipOut, 'libexec', 'agent-bin'))).mode & 0o777).toBe(0o755)
     }
+  })
+
+  it('extracts valid .tar.bz2 archives and rejects traversal, hardlinks, bombs, and corruption', async () => {
+    const dir = await tempDir()
+    const outsideTarget = path.join(dir, 'outside-bz2.txt')
+
+    const validBz2 = path.join(dir, 'valid.tar.bz2')
+    const validOut = path.join(dir, 'valid-bz2-out')
+    await writeFile(validBz2, VALID_BZ2)
+    await extractArchive(validBz2, validOut)
+
+    expect(await readFile(path.join(validOut, 'libexec', 'agent-bin'), 'utf8')).toContain(
+      'echo bz2',
+    )
+    expect((await lstat(path.join(validOut, 'bin', 'agent'))).isSymbolicLink()).toBe(true)
+    expect(await readlink(path.join(validOut, 'bin', 'agent'))).toBe(
+      process.platform === 'win32' ? '..\\libexec\\agent-bin' : '../libexec/agent-bin',
+    )
+    expect(await readFile(path.join(validOut, 'bin', 'agent'), 'utf8')).toContain('echo bz2')
+    expect(await readFile(path.join(validOut, 'lib', 'libdemo.so'), 'utf8')).toBe('bz2-so-bytes')
+    if (process.platform !== 'win32') {
+      expect((await stat(path.join(validOut, 'libexec', 'agent-bin'))).mode & 0o777).toBe(0o755)
+      expect((await stat(path.join(validOut, 'lib', 'libdemo.so.1'))).mode & 0o777).toBe(0o644)
+    }
+
+    const traversalBz2 = path.join(dir, 'traversal.tar.bz2')
+    await writeFile(traversalBz2, TRAVERSAL_BZ2)
+    await expect(extractArchive(traversalBz2, path.join(dir, 'nest', 'out'))).rejects.toThrow()
+    await expect(stat(outsideTarget)).rejects.toThrow()
+
+    const hardlinkBz2 = path.join(dir, 'hardlink.tar.bz2')
+    await writeFile(hardlinkBz2, HARDLINK_BZ2)
+    await expect(extractArchive(hardlinkBz2, path.join(dir, 'hl-bz2-out'))).rejects.toThrow(
+      /hardlink/i,
+    )
+
+    const bombBz2 = path.join(dir, 'bomb.tar.bz2')
+    await writeFile(bombBz2, BOMB_BZ2)
+    await expect(
+      extractArchive(bombBz2, path.join(dir, 'bomb-bz2-out'), { maxTotalBytes: 4096 }),
+    ).rejects.toThrow(/size limit/i)
+
+    const corruptBz2 = Buffer.from(VALID_BZ2)
+    corruptBz2[Math.floor(corruptBz2.length / 2)]! ^= 0xff
+    const corruptBz2File = path.join(dir, 'corrupt.tar.bz2')
+    await writeFile(corruptBz2File, corruptBz2)
+    await expect(
+      extractArchive(corruptBz2File, path.join(dir, 'corrupt-bz2-out')),
+    ).rejects.toThrow()
+  })
+
+  it('leaves an existing staging file intact when exclusive creation fails', async () => {
+    const dir = await tempDir()
+    const file = path.join(dir, 'release.tar.gz')
+    const staged = path.join(dir, 'agent')
+    await writeFile(file, gzipSync(buildTar([{ name: 'agent', content: 'next' }])))
+    await writeFile(staged, 'original')
+    await expect(extractSingleTarGzEntry(file, staged, 'agent')).rejects.toMatchObject({
+      code: 'EEXIST',
+    })
+    expect(await readFile(staged, 'utf8')).toBe('original')
+  })
+
+  it('extracts uncompressed .tar archives with PAX and GNU LongName/LongLink headers', async () => {
+    const dir = await tempDir()
+    const longDir = 'segment/'.repeat(15)
+    const gnuLongFile = `${longDir}gnu-target.txt`
+    const paxLongFile = `${longDir}pax-target.txt`
+    const gnuLinkName = `${longDir}gnu-link`
+
+    const rawTar = buildTar([
+      { name: '././@LongLink', type: 'L', content: `${gnuLongFile}\0` },
+      { name: 'truncated', type: '0', content: 'gnu-body', mode: 0o644 },
+      { name: '././@LongLink', type: 'L', content: `${gnuLinkName}\0` },
+      { name: '././@LongLink', type: 'K', content: 'gnu-target.txt\0' },
+      { name: 'truncated-link', type: '2', linkname: 'short' },
+      { name: 'PaxHeader', type: 'x', content: buildPaxRecord('path', paxLongFile) },
+      { name: 'short', type: '0', content: 'pax-body', mode: 0o755 },
+    ])
+
+    const tarFile = path.join(dir, 'extended.tar')
+    const out = path.join(dir, 'extended-out')
+    await writeFile(tarFile, rawTar)
+    await extractArchive(tarFile, out)
+
+    expect(await readFile(path.join(out, ...gnuLongFile.split('/')), 'utf8')).toBe('gnu-body')
+    expect(await readFile(path.join(out, ...gnuLinkName.split('/')), 'utf8')).toBe('gnu-body')
+    expect(await readFile(path.join(out, ...paxLongFile.split('/')), 'utf8')).toBe('pax-body')
+  })
+
+  it('rejects corrupted, truncated, bad-checksum, malformed-PAX, and unknown archives', async () => {
+    const dir = await tempDir()
+
+    const badChecksumTar = buildTar([{ name: 'good.txt', content: 'ok' }])
+    badChecksumTar[0]! ^= 0x01
+    const badChecksumFile = path.join(dir, 'bad-checksum.tar.gz')
+    await writeFile(badChecksumFile, gzipSync(badChecksumTar))
+    await expect(extractArchive(badChecksumFile, path.join(dir, 'out-checksum'))).rejects.toThrow(
+      /checksum/i,
+    )
+
+    const validGz = gzipSync(buildTar([{ name: 'good.txt', content: 'hello' }]))
+    const truncGzFile = path.join(dir, 'truncated.tar.gz')
+    await writeFile(truncGzFile, validGz.subarray(0, validGz.length - 6))
+    await expect(extractArchive(truncGzFile, path.join(dir, 'out-trunc-gz'))).rejects.toThrow()
+
+    const validTar = buildTar([{ name: 'good.txt', content: 'hello world' }])
+    const truncTarFile = path.join(dir, 'truncated-entry.tar.gz')
+    await writeFile(truncTarFile, gzipSync(validTar.subarray(0, 516)))
+    await expect(extractArchive(truncTarFile, path.join(dir, 'out-trunc-tar'))).rejects.toThrow()
+
+    const badPaxTar = buildTar([
+      { name: 'PaxHeader', type: 'x', content: '999 path=broken\n' },
+      { name: 'a.txt', content: 'ok' },
+    ])
+    const badPaxFile = path.join(dir, 'bad-pax.tar.gz')
+    await writeFile(badPaxFile, gzipSync(badPaxTar))
+    await expect(extractArchive(badPaxFile, path.join(dir, 'out-bad-pax'))).rejects.toThrow(/PAX/i)
+
+    const garbageFile = path.join(dir, 'garbage.bin')
+    await writeFile(garbageFile, Buffer.from('not an archive at all'))
+    await expect(extractArchive(garbageFile, path.join(dir, 'out-garbage'))).rejects.toThrow(
+      /unsupported|corrupted/i,
+    )
+  })
+
+  it('extracts ZIP64 store and deflate archives with permissions and symlinks, and enforces ZIP64 bounds', async () => {
+    const dir = await tempDir()
+    const payload = Buffer.alloc(128 * 1024, 0x6b)
+
+    const validZip64 = path.join(dir, 'valid-zip64.zip')
+    await writeFile(
+      validZip64,
+      buildRawZip(
+        [
+          { name: 'libexec/', unixMode: 0o040755 },
+          { name: 'libexec/agent-bin', content: payload, unixMode: 0o100755, deflate: true },
+          { name: 'readme.txt', content: 'zip64-stored\n', unixMode: 0o100644 },
+          { name: 'bin/agent', content: '../libexec/agent-bin', unixMode: 0o120777 },
+        ],
+        { zip64: true },
+      ),
+    )
+
+    const out = path.join(dir, 'zip64-out')
+    await extractArchive(validZip64, out)
+
+    expect(await readFile(path.join(out, 'libexec', 'agent-bin'))).toEqual(payload)
+    expect(await readFile(path.join(out, 'readme.txt'), 'utf8')).toBe('zip64-stored\n')
+    expect((await lstat(path.join(out, 'bin', 'agent'))).isSymbolicLink()).toBe(true)
+    expect(await readFile(path.join(out, 'bin', 'agent'))).toEqual(payload)
+    if (process.platform !== 'win32') {
+      expect((await stat(path.join(out, 'libexec', 'agent-bin'))).mode & 0o777).toBe(0o755)
+    }
+
+    const slipZip64 = path.join(dir, 'slip-zip64.zip')
+    await writeFile(
+      slipZip64,
+      buildRawZip([{ name: '../../outside-zip64.txt', content: 'pwn', deflate: true }], {
+        zip64: true,
+      }),
+    )
+    await expect(extractArchive(slipZip64, path.join(dir, 'nest', 'zip64-slip'))).rejects.toThrow()
+    await expect(stat(path.join(dir, 'outside-zip64.txt'))).rejects.toThrow()
+
+    await expect(
+      extractArchive(validZip64, path.join(dir, 'zip64-limit-out'), { maxTotalBytes: 4096 }),
+    ).rejects.toThrow(/size limit/i)
+  })
+
+  it('validates every page of the ZIP directory before creating output', async () => {
+    const dir = await tempDir()
+    const archive = path.join(dir, 'paged.zip')
+    const output = path.join(dir, 'target')
+    const firstPage = Array.from({ length: 256 }, (_, i) => ({
+      name: `part-${i}.txt`,
+      content: 'part',
+    }))
+    await writeFile(
+      archive,
+      buildRawZip([...firstPage, { name: '../outside.txt', content: 'outside' }]),
+    )
+    await expect(extractArchive(archive, output)).rejects.toThrow()
+    await expect(stat(output)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(stat(path.join(dir, 'outside.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('rejects bytes beyond the end of a ZIP deflate stream even when the output has a valid CRC', async () => {
+    const dir = await tempDir()
+    const archive = path.join(dir, 'trailing.zip')
+    await writeFile(
+      archive,
+      buildRawZip([
+        {
+          name: 'content',
+          content: 'complete',
+          deflate: true,
+          trailingData: Buffer.from([1, 2, 3]),
+        },
+      ]),
+    )
+    await expect(extractArchive(archive, path.join(dir, 'target'))).rejects.toThrow(
+      /compressed size mismatch/i,
+    )
+  })
+
+  it('rejects ZIP CRC-32 mismatches, forged deflate sizes, unsupported methods, encryption, and truncation', async () => {
+    const dir = await tempDir()
+
+    const badCrcStore = path.join(dir, 'bad-crc-store.zip')
+    await writeFile(
+      badCrcStore,
+      buildRawZip([{ name: 'a.txt', content: 'hello', crcOverride: 0xdeadbeef }]),
+    )
+    await expect(extractArchive(badCrcStore, path.join(dir, 'out-crc-store'))).rejects.toThrow(
+      /CRC-32/i,
+    )
+
+    const badCrcDeflate = path.join(dir, 'bad-crc-deflate.zip')
+    await writeFile(
+      badCrcDeflate,
+      buildRawZip([{ name: 'a.txt', content: 'hello', deflate: true, crcOverride: 0xdeadbeef }]),
+    )
+    await expect(extractArchive(badCrcDeflate, path.join(dir, 'out-crc-deflate'))).rejects.toThrow(
+      /CRC-32/i,
+    )
+
+    const forgedDeflate = path.join(dir, 'forged-size.zip')
+    await writeFile(
+      forgedDeflate,
+      buildRawZip([
+        {
+          name: 'bomb.bin',
+          content: Buffer.alloc(32 * 1024, 0x41),
+          deflate: true,
+          declaredUncompressedSize: 16,
+        },
+      ]),
+    )
+    await expect(
+      extractArchive(forgedDeflate, path.join(dir, 'out-forged'), { maxTotalBytes: 4096 }),
+    ).rejects.toThrow(/size|declared/i)
+
+    const unsupportedMethod = path.join(dir, 'bad-method.zip')
+    await writeFile(
+      unsupportedMethod,
+      buildRawZip([{ name: 'a.txt', content: 'hello', compressionMethod: 99 }]),
+    )
+    await expect(extractArchive(unsupportedMethod, path.join(dir, 'out-method'))).rejects.toThrow(
+      /compression method/i,
+    )
+
+    const encryptedZip = path.join(dir, 'encrypted.zip')
+    await writeFile(
+      encryptedZip,
+      buildRawZip([{ name: 'secret.txt', content: 'hello', flags: 0x0801 }]),
+    )
+    await expect(extractArchive(encryptedZip, path.join(dir, 'out-enc'))).rejects.toThrow(
+      /encrypted/i,
+    )
+
+    const validZip = buildRawZip([{ name: 'a.txt', content: 'hello world', deflate: true }])
+    const truncatedZip = path.join(dir, 'truncated.zip')
+    await writeFile(truncatedZip, validZip.subarray(0, validZip.length - 10))
+    await expect(extractArchive(truncatedZip, path.join(dir, 'out-trunc'))).rejects.toThrow()
   })
 })

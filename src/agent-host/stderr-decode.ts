@@ -1,18 +1,15 @@
 // Decodes child-process output streams without corrupting Windows ANSI/OEM code-page messages
 // (such as `cmd.exe`'s CP936/GBK errors) while leaving valid UTF-8 output untouched.
 
-import { execFileSync } from 'node:child_process'
-import path from 'node:path'
 import type { Platform } from '@shared/platform'
-import { getEnv, type Env } from './find-command'
+import type { Env } from './find-command'
+import { hostKernel } from './native-kernel'
 
 const UTF8_FATAL = new TextDecoder('utf-8', { fatal: true })
 const UTF8_LOOSE = new TextDecoder('utf-8', { fatal: false })
 const NEWLINE = 0x0a
 /** Caps buffered unterminated bytes so a non-UTF-8 stream without newlines never grows unbounded. */
 const MAX_PENDING_BYTES = 8 * 1024
-const REG_TIMEOUT_MS = 1_500
-const CODEPAGE_REG_KEY = 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage'
 
 /** Maps Windows ANSI/OEM code page numbers to WHATWG TextDecoder labels supported by Node/ICU. */
 const CODE_PAGE_ENCODINGS: Readonly<Record<number, string>> = {
@@ -39,20 +36,6 @@ const CODE_PAGE_ENCODINGS: Readonly<Record<number, string>> = {
 export function codePageToEncoding(codePage: number): string | null {
   if (!Number.isInteger(codePage) || codePage <= 0) return null
   return CODE_PAGE_ENCODINGS[codePage] ?? null
-}
-
-/** Parses `reg.exe query HKLM\...\Nls\CodePage /v <ACP|OEMCP>` output into a code page number. */
-export function parseWindowsCodePageRegOutput(output: string): number | null {
-  for (const rawLine of output.split(/\r?\n/)) {
-    const match = /^\s*(?:OEMCP|ACP)\s+REG_(?:SZ|DWORD)\s+(0x[0-9a-f]+|\d+)\s*$/i.exec(rawLine)
-    if (!match?.[1]) continue
-    const token = match[1]
-    const parsed = /^0x/i.test(token)
-      ? Number.parseInt(token.slice(2), 16)
-      : Number.parseInt(token, 10)
-    if (Number.isInteger(parsed) && parsed > 0) return parsed
-  }
-  return null
 }
 
 /** Infers the standard Windows single/multi-byte ANSI encoding from a BCP-47 / POSIX locale tag. */
@@ -152,31 +135,15 @@ export function localeToWindowsEncoding(locale: string): string {
 export interface WindowsCodePageDeps {
   /** Overrides `process.platform` when testing code-page probing cross-platform. */
   hostPlatform?: Platform
-  /** Queries `HKLM\...\Nls\CodePage` value (`OEMCP` or `ACP`) and returns raw `reg.exe` stdout. */
-  queryRegistry?(valueName: 'OEMCP' | 'ACP'): string | null
-  /** Locale override used when the Windows registry lookup is unavailable or maps to UTF-8. */
+  /** Injected OEM and ANSI code pages in preference order. */
+  codePages?: readonly number[]
+  /** Locale to use if neither code page has a supported legacy decoder. */
   locale?: string
-  /** Optional process environment for `SystemRoot` and locale fallback. */
+  /** Optional process environment for locale fallback. */
   env?: Env
 }
 
 let cachedWindowsEncoding: string | null = null
-
-function queryWindowsRegistryCodePage(valueName: 'OEMCP' | 'ACP', env?: Env): string | null {
-  const systemRoot =
-    (env ? getEnv(env, 'SystemRoot', 'win32') : process.env.SystemRoot)?.trim() || 'C:\\Windows'
-  const regExe = path.win32.join(systemRoot, 'System32', 'reg.exe')
-  try {
-    return execFileSync(regExe, ['query', CODEPAGE_REG_KEY, '/v', valueName], {
-      encoding: 'utf8',
-      timeout: REG_TIMEOUT_MS,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    })
-  } catch {
-    return null
-  }
-}
 
 function runtimeLocale(env?: Env): string {
   const fromEnv = env?.LC_ALL?.trim() || env?.LC_CTYPE?.trim() || env?.LANG?.trim() || ''
@@ -190,9 +157,8 @@ function runtimeLocale(env?: Env): string {
 
 /**
  * Resolves the fallback single/multi-byte encoding used when Windows child output is not valid
- * UTF-8 (for example, `cmd.exe` writing CP936/GBK errors). Queries `HKLM\...\Nls\CodePage` once
- * per process on real Windows hosts (`OEMCP` first since console/cmd.exe uses OEMCP, then `ACP`),
- * and falls back to the runtime locale.
+ * UTF-8 (for example, `cmd.exe` writing CP936/GBK errors). Ask Windows once for
+ * its OEM and ANSI pages and use the runtime locale for unsupported pages.
  */
 export function detectWindowsFallbackEncoding(deps?: WindowsCodePageDeps): string {
   const useCache = deps === undefined
@@ -202,11 +168,8 @@ export function detectWindowsFallbackEncoding(deps?: WindowsCodePageDeps): strin
   let resolved: string | null = null
 
   if (hostPlatform === 'win32') {
-    const query = deps?.queryRegistry ?? ((name) => queryWindowsRegistryCodePage(name, deps?.env))
-    for (const valueName of ['OEMCP', 'ACP'] as const) {
-      const raw = query(valueName)
-      const cp = raw === null ? null : parseWindowsCodePageRegOutput(raw)
-      const enc = cp === null ? null : codePageToEncoding(cp)
+    for (const cp of deps?.codePages ?? hostKernel().windowsCodePages()) {
+      const enc = codePageToEncoding(cp)
       if (enc && enc !== 'utf-8') {
         resolved = enc
         break
@@ -243,7 +206,7 @@ export interface DecodeChildOutputOptions {
   platform: Platform
   /** Explicit non-UTF-8 fallback encoding (e.g. `'gb18030'`); probed automatically on Windows. */
   fallbackEncoding?: string
-  /** Optional environment passed to the locale/registry fallback resolver. */
+  /** Optional environment passed to the locale fallback resolver. */
   env?: Env
 }
 

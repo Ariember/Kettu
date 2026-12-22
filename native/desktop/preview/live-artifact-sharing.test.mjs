@@ -263,7 +263,7 @@ export async function verifyLiveArtifactSharing({ LiveArtifactSharing, sharingSn
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const { module } = await runnerImport(join(import.meta.dirname, 'live-artifact-sharing.ts'), {
     resolve: { alias: { '@shared': resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',

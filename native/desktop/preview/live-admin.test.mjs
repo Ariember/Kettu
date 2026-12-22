@@ -430,7 +430,7 @@ export async function verifyLiveAdmin(AdminService) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const { module } = await runnerImport(path.join(import.meta.dirname, 'live-admin.ts'), {
     resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
     logLevel: 'silent',

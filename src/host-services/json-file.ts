@@ -1,64 +1,51 @@
-import { mkdir, open, readFile, rename } from 'node:fs/promises'
-import { basename, dirname, extname, join } from 'node:path'
+import { hostKernel } from '../agent-host/native-kernel'
 import { describeError, type Logger } from './log'
+
+export interface NativeStateFileKernel {
+  readStateFile(path: string): Promise<string>
+  writeStateFileAtomic(path: string, data: string, mode?: number): Promise<void>
+  quarantineStateFile(path: string, now?: number): Promise<string>
+}
 
 export type JsonReadResult =
   { kind: 'missing' } | { kind: 'ok'; value: unknown } | { kind: 'unreadable'; reason: string }
 
 /** Reads and parses a JSON file. A missing file is not an error; a malformed one is reported. */
 export async function readJsonFile(path: string): Promise<JsonReadResult> {
+  const kernel = hostKernel()
   let text: string
   try {
-    text = await readFile(path, 'utf8')
+    text = await kernel.readStateFile(path)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'missing' }
     return { kind: 'unreadable', reason: describeError(error) }
   }
   try {
     return { kind: 'ok', value: JSON.parse(text) as unknown }
-  } catch (error) {
-    return { kind: 'unreadable', reason: `Invalid JSON: ${(error as Error).message}` }
+  } catch {
+    // Keep JSON.parse in JS for number/key semantics, and avoid quoting raw file
+    // content that V8 SyntaxError messages can include for secret files.
+    return { kind: 'unreadable', reason: 'Invalid JSON' }
   }
 }
 
 /** Moves a file that failed to parse or validate aside, as `<name>.corrupt-<timestamp>.json`. */
 export async function quarantineFile(path: string, now = Date.now()): Promise<string> {
-  const extension = extname(path)
-  const target = join(dirname(path), `${basename(path, extension)}.corrupt-${now}${extension}`)
-  await rename(path, target)
-  return target
+  if (!Number.isSafeInteger(now)) {
+    throw new RangeError('Invalid quarantine timestamp')
+  }
+  return hostKernel().quarantineStateFile(path, now)
 }
 
-const RENAME_RETRIES = 5
-
 /**
- * Writes through `<file>.tmp`, fsync and rename, so a crash mid-write keeps the previous file.
+ * Writes through a unique sibling temporary file, fsync and rename. Overlapping saves can only publish complete files.
  * With `mode`, as 0o600 for a file only the user may read, the file has it before any data does.
  */
 export async function writeFileAtomic(path: string, data: string, mode?: number): Promise<void> {
-  await mkdir(dirname(path), { recursive: true })
-  const temporary = `${path}.tmp`
-  const handle = await open(temporary, 'w', mode)
-  try {
-    // A temporary file left by a crash keeps its own mode, which open does not change.
-    if (mode !== undefined) await handle.chmod(mode)
-    await handle.writeFile(data, 'utf8')
-    await handle.sync()
-  } finally {
-    await handle.close()
+  if (mode !== undefined && (!Number.isInteger(mode) || mode < 0 || mode > 0xffff_ffff)) {
+    throw new RangeError('Invalid file mode')
   }
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await rename(temporary, path)
-      return
-    } catch (error) {
-      // Windows refuses the rename while a scanner or indexer briefly holds the target open.
-      const code = (error as NodeJS.ErrnoException).code
-      const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
-      if (!transient || attempt >= RENAME_RETRIES) throw error
-      await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)))
-    }
-  }
+  await hostKernel().writeStateFileAtomic(path, data, mode)
 }
 
 const MAX_RETRY_MS = 60_000

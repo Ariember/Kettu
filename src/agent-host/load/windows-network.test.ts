@@ -1,23 +1,19 @@
-import { EventEmitter } from 'node:events'
-import { PassThrough } from 'node:stream'
-import type { ChildProcess } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { SystemReader } from './system'
 import {
   isWindowsAdapterUp,
   isWindowsExplicitVirtualOrTunnelAdapter,
   isWindowsLoopbackAdapter,
   isWindowsPhysicalAdapter,
   parseWindowsNetworkSnapshot,
+  readWindowsNetworkAdapters,
   resolveWindowsNetstatPath,
-  resolveWindowsPowerShellPath,
   resolveWindowsSystemRoot,
   selectWindowsNetworkAdapters,
   selectWindowsNetworkCounters,
-  WINDOWS_NET_ONESHOT_SCRIPT,
-  WINDOWS_NET_SAMPLER_SCRIPT,
   WindowsNetworkSampler,
   windowsNetworkRates,
-  type SpawnProcess,
+  type NativeTaskRunner,
   type WindowsNetworkAdapter,
 } from './windows-network'
 
@@ -38,75 +34,44 @@ function adapter(overrides: Partial<WindowsNetworkAdapter> = {}): WindowsNetwork
   }
 }
 
-interface FakeChildHandle {
-  child: ChildProcess
-  stdout: PassThrough
-  stderr: PassThrough
-  stdinChunks: string[]
-  killed: boolean
-  emitExit: (code?: number | null) => void
-  emitError: (error: Error) => void
+function netstatOutput(received: number, sent: number): string {
+  return [
+    'Interface Statistics',
+    '',
+    '                           Received            Sent',
+    '',
+    `Bytes                 ${received}     ${sent}`,
+    'Unicast packets               1000            500',
+  ].join('\r\n')
 }
 
-function createFakeChild(): FakeChildHandle {
-  const emitter = new EventEmitter()
-  const stdin = new PassThrough()
-  const stdout = new PassThrough()
-  const stderr = new PassThrough()
-  const stdinChunks: string[] = []
-  stdin.on('data', (chunk: Buffer | string) => {
-    stdinChunks.push(typeof chunk === 'string' ? chunk : chunk.toString('utf8'))
+function deferred<T>(): {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason?: unknown) => void
+} {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
   })
-
-  const handle: FakeChildHandle = {
-    child: null as unknown as ChildProcess,
-    stdout,
-    stderr,
-    stdinChunks,
-    killed: false,
-    emitExit: (code = 0) => {
-      Object.defineProperty(child, 'exitCode', { value: code, configurable: true })
-      emitter.emit('exit', code, null)
-    },
-    emitError: (error: Error) => {
-      emitter.emit('error', error)
-    },
-  }
-
-  const child = Object.assign(emitter, {
-    stdin,
-    stdout,
-    stderr,
-    exitCode: null as number | null,
-    killed: false,
-    kill: () => {
-      handle.killed = true
-      Object.defineProperty(child, 'killed', { value: true, configurable: true })
-      return true
-    },
-  }) as unknown as ChildProcess
-  handle.child = child
-  return handle
+  return { promise, resolve, reject }
 }
 
-describe('Windows 路径与 PowerShell 脚本安全约束', () => {
-  it('大小写不敏感地解析 SystemRoot / windir 环境变量并生成可执行路径', () => {
+describe('Windows 路径解析', () => {
+  it('大小写不敏感地解析 SystemRoot / windir 环境变量并生成 netstat 可执行路径', () => {
     expect(resolveWindowsSystemRoot({ SystemRoot: 'D:\\Windows' })).toBe('D:\\Windows')
     expect(resolveWindowsSystemRoot({ SYSTEMROOT: 'E:\\Win11' })).toBe('E:\\Win11')
     expect(resolveWindowsSystemRoot({ windir: 'F:\\WINNT' })).toBe('F:\\WINNT')
     expect(resolveWindowsSystemRoot({})).toBe('C:\\Windows')
 
-    expect(resolveWindowsPowerShellPath({ SYSTEMROOT: 'D:\\Windows' })).toBe(
-      'D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
-    )
     expect(resolveWindowsNetstatPath({ windir: 'D:\\Windows' })).toBe(
       'D:\\Windows\\System32\\netstat.exe',
     )
-  })
-
-  it('PowerShell 脚本不含双引号、反引号与换行，避免 Windows argv 转义问题', () => {
-    expect(WINDOWS_NET_SAMPLER_SCRIPT).not.toMatch(/["`\r\n]/)
-    expect(WINDOWS_NET_ONESHOT_SCRIPT).not.toMatch(/["`\r\n]/)
+    expect(resolveWindowsNetstatPath({ SYSTEMROOT: 'E:\\Win11' })).toBe(
+      'E:\\Win11\\System32\\netstat.exe',
+    )
   })
 })
 
@@ -142,7 +107,7 @@ describe('Windows 物理与虚拟 / TUN / VPN 适配器精准过滤', () => {
     expect(isWindowsLoopbackAdapter(adapter())).toBe(false)
   })
 
-  it('精准过滤常见代理 TUN / VPN / Hyper-V / WSL / VMware / VirtualBox / Docker 虚拟适配器（即使缺失 CIM 元数据）', () => {
+  it('精准过滤常见代理 TUN / VPN / Hyper-V / WSL / VMware / VirtualBox / Docker 虚拟适配器（即使缺失元数据）', () => {
     const virtualCases: Partial<WindowsNetworkAdapter>[] = [
       // Clash / Mihomo / sing-box / v2rayN / Wintun
       {
@@ -170,7 +135,7 @@ describe('Windows 物理与虚拟 / TUN / VPN 适配器精准过滤', () => {
         description: 'Wintun Userspace Tunnel',
         interfaceType: 53,
       },
-      // Tailscale / WireGuard / OpenVPN / WARP / ZeroTier / EasyTier / 企业 VPN
+      // Tailscale / WireGuard / OpenVPN / WARP / ZeroTier / EasyTier / enterprise VPN
       {
         name: 'Tailscale',
         description: 'Tailscale Tunnel',
@@ -332,7 +297,7 @@ describe('Windows 物理与虚拟 / TUN / VPN 适配器精准过滤', () => {
     }
   })
 
-  it('依靠 CIM HardwareInterface=false 与 SWD/ROOT PnP 总线排除未知名称的冷门代理 TUN', () => {
+  it('依靠 HardwareInterface=false 与 SWD/ROOT PnP 总线排除未知名称的冷门代理 TUN', () => {
     const unknownTun = adapter({
       id: '{22222222-2222-2222-2222-222222222222}',
       name: '公司内网加速',
@@ -344,6 +309,19 @@ describe('Windows 物理与虚拟 / TUN / VPN 适配器精准过滤', () => {
     })
     expect(isWindowsExplicitVirtualOrTunnelAdapter(unknownTun)).toBe(true)
     expect(isWindowsPhysicalAdapter(unknownTun)).toBe(false)
+
+    // Without PnP metadata (as returned by MIB_IF_ROW2), hardwareInterface=false still excludes it.
+    const nativeUnknownTun = adapter({
+      id: '{33333333-3333-3333-3333-333333333333}',
+      name: '公司内网加速',
+      description: 'Acme SoftNIC Driver',
+      interfaceType: 6,
+      hardwareInterface: false,
+      virtual: null,
+      pnpDeviceId: null,
+      hidden: null,
+    })
+    expect(isWindowsPhysicalAdapter(nativeUnknownTun)).toBe(false)
   })
 
   it('代理开启场景（物理网卡 + Wintun + WSL 同传同份流量）仅保留物理网卡，速率不翻倍', () => {
@@ -430,8 +408,16 @@ describe('Windows 物理与虚拟 / TUN / VPN 适配器精准过滤', () => {
     ).toEqual([10_000_000, 2_000_000])
   })
 
+  it('按大写稳定标识去重重复适配器记录并取较大计数', () => {
+    const counters = selectWindowsNetworkCounters([
+      adapter({ id: '{abcd}', receivedBytes: 1_000, sentBytes: 900 }),
+      adapter({ id: '{ABCD}', receivedBytes: 2_500, sentBytes: 400 }),
+    ])
+    expect([...counters.entries()]).toEqual([['{ABCD}', [2_500, 900]]])
+  })
+
   it('纯云主机 / VM 环境下执行二级与三级安全兜底，绝不恒显示 0 B/s 且仍排除 Loopback', () => {
-    // 二级兜底：Azure / Hyper-V Guest 主网卡被标为 Virtual=true，同时开启了 Tailscale TUN
+    // Tier 2 fallback: Azure / Hyper-V Guest main NIC marked non-hardware alongside Tailscale TUN.
     const vmMain = adapter({
       id: '{VM-MAIN}',
       name: '以太网',
@@ -466,7 +452,7 @@ describe('Windows 物理与虚拟 / TUN / VPN 适配器精准过滤', () => {
     const tier2 = selectWindowsNetworkAdapters([vmMain, vmTun, vmLoopback])
     expect(tier2.map((item) => item.id)).toEqual(['{VM-MAIN}'])
 
-    // 三级终极兜底：极端容器/沙箱中所有活跃非 Loopback 网卡都触发了明确虚拟特征
+    // Tier 3 fallback: sandbox where all active non-loopback NICs match explicit virtual rules.
     const sandboxOnly = adapter({
       id: '{SANDBOX-NIC}',
       name: 'vEthernet (Cloud)',
@@ -518,7 +504,7 @@ describe('Windows 物理与虚拟 / TUN / VPN 适配器精准过滤', () => {
       '{UP-CLOUD}',
     ])
 
-    // 全部 Down（断网）时，回退至物理网卡以便平滑展示 0 B/s
+    // When all adapters are down, fall back to physical NICs so throughput stays smoothly at 0 B/s.
     const downTun = adapter({
       id: '{DOWN-TUN}',
       name: 'Clash',
@@ -532,7 +518,7 @@ describe('Windows 物理与虚拟 / TUN / VPN 适配器精准过滤', () => {
     ])
   })
 
-  it('兼容识别各类状态字符串与 CIM 数值状态', () => {
+  it('兼容识别各类状态字符串与数值状态', () => {
     expect(isWindowsAdapterUp('Up')).toBe(true)
     expect(isWindowsAdapterUp('up')).toBe(true)
     expect(isWindowsAdapterUp(1)).toBe(true)
@@ -546,11 +532,10 @@ describe('Windows 物理与虚拟 / TUN / VPN 适配器精准过滤', () => {
 })
 
 describe('parseWindowsNetworkSnapshot 解析健壮性', () => {
-  it('解析 PowerShell 5.1 转义中文、多空格接口名、大整数字段及单对象/数组格式', () => {
-    // 模拟 PowerShell 5.1 ConvertTo-Json 对中文转义（\u4ee5\u592a\u7f51 = 以太网）
-    const ps51Output =
+  it('解析转义中文、多空格接口名、大整数字段及单对象/数组格式', () => {
+    const snapshotJson =
       '{"items":[{"id":"{a1}","name":"\\u4ee5\\u592a\\u7f51  2","description":"Realtek PCIe 2.5GbE Family Controller","status":"Up","interfaceType":6,"receivedBytes":"9007199254740000","sentBytes":123456789,"hardwareInterface":true,"virtual":false,"pnpDeviceId":"PCI\\\\VEN_10EC&DEV_8125","hidden":false},{"id":"{bad-neg}","name":"Bad","description":"Broken","receivedBytes":-10,"sentBytes":20}]}'
-    const parsed = parseWindowsNetworkSnapshot(ps51Output)
+    const parsed = parseWindowsNetworkSnapshot(snapshotJson)
     expect(parsed).toEqual([
       {
         id: '{a1}',
@@ -567,7 +552,6 @@ describe('parseWindowsNetworkSnapshot 解析健壮性', () => {
       },
     ])
 
-    // 单对象解包（PowerShell 单元素管道常见行为）
     const singleObj = JSON.stringify({
       items: {
         id: '{single}',
@@ -579,7 +563,6 @@ describe('parseWindowsNetworkSnapshot 解析健壮性', () => {
     })
     expect(parseWindowsNetworkSnapshot(singleObj)).toHaveLength(1)
 
-    // 裸数组与非法 JSON
     expect(parseWindowsNetworkSnapshot('[]')).toEqual([])
     expect(parseWindowsNetworkSnapshot('')).toBeNull()
     expect(parseWindowsNetworkSnapshot('Get-CimInstance : Access denied')).toBeNull()
@@ -600,7 +583,7 @@ describe('windowsNetworkRates 差分与异常处理', () => {
       values: new Map<string, [number, number]>([
         ['{ETH}', [9_000, 2_500]],
         ['{WIFI}', [4_000, 3_000]],
-        // 刚插上的 USB 网卡：首帧不计入差值
+        // Newly attached USB NIC must not spike on its first frame.
         ['{USB}', [50_000_000, 10_000_000]],
       ]),
     }
@@ -619,12 +602,11 @@ describe('windowsNetworkRates 差分与异常处理', () => {
       at: 2_000,
       values: new Map<string, [number, number]>([
         ['{ETH}', [30_000, 8_000]], // +20_000 rx, +4_000 tx -> 10_000 / 2_000 B/s
-        ['{WIFI}', [200, 100]], // 重置回绕 -> 钳制为 0 / 0
+        ['{WIFI}', [200, 100]], // Reset/wrap clamped to 0 / 0
       ]),
     }
     expect(windowsNetworkRates(from, to)).toEqual([10_000, 2_000])
 
-    // 仅单张网卡回绕时返回 [0, 0] 而非负数或尖峰
     expect(
       windowsNetworkRates(
         { at: 0, values: new Map([['{WIFI}', [5_000_000, 1_000_000]]]) },
@@ -642,160 +624,318 @@ describe('windowsNetworkRates 差分与异常处理', () => {
   })
 })
 
-describe('WindowsNetworkSampler 常驻协议与生命周期', () => {
+describe('原生接口读取与 WindowsNetworkSampler 生命周期', () => {
   afterEach(() => {
     vi.useRealTimers()
   })
 
-  it('懒启动唯一 PowerShell 子进程并在多轮采样中复用，支持拆包/粘包/杂音过滤与 UTF-8 中文', async () => {
-    const handles: FakeChildHandle[] = []
-    const spawnProcess: SpawnProcess = vi.fn(() => {
-      const h = createFakeChild()
-      handles.push(h)
-      return h.child
-    })
-    let now = 10_000
-    const sampler = new WindowsNetworkSampler({
-      env: { SystemRoot: 'C:\\Windows' },
-      spawnProcess,
-      now: () => now,
-      metaRefreshMs: 60_000,
-    })
+  it('readWindowsNetworkAdapters 通过 nativeTask 读取并规范化结果', async () => {
+    const calls: [string, unknown][] = []
+    const runNativeTask: NativeTaskRunner = async <T>(method: string, input: unknown) => {
+      calls.push([method, input])
+      return {
+        items: [
+          {
+            id: '{A1B2C3D4-0000-0000-0000-000000000001}',
+            name: '以太网',
+            description: 'Realtek PCIe 2.5GbE Family Controller',
+            receivedBytes: 12_345,
+            sentBytes: 6_789,
+            status: 'Up',
+            interfaceType: 6,
+            hardwareInterface: true,
+          },
+          {
+            id: '{BAD}',
+            name: 'Corrupt',
+            description: 'Negative counters',
+            receivedBytes: -1,
+            sentBytes: 10,
+          },
+        ],
+      } as T
+    }
 
-    // 第 1 轮采样：模拟杂音行 + UTF-8 中文拆包
+    const result = await readWindowsNetworkAdapters(runNativeTask)
+    expect(calls).toEqual([['network.windowsAdapters', {}]])
+    expect(result).toEqual([
+      {
+        id: '{A1B2C3D4-0000-0000-0000-000000000001}',
+        name: '以太网',
+        description: 'Realtek PCIe 2.5GbE Family Controller',
+        receivedBytes: 12_345,
+        sentBytes: 6_789,
+        status: 'Up',
+        interfaceType: 6,
+        hardwareInterface: true,
+        virtual: null,
+        pnpDeviceId: null,
+        hidden: null,
+      },
+    ])
+  })
+
+  it('并发采样去重并在完成后允许后续独立采样', async () => {
+    const first = deferred<WindowsNetworkAdapter[] | null>()
+    const readAdapters = vi
+      .fn<() => Promise<WindowsNetworkAdapter[] | null>>()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce([adapter({ id: '{A}', receivedBytes: 5_000, sentBytes: 1_500 })])
+
+    const sampler = new WindowsNetworkSampler({ readAdapters })
+
     const p1 = sampler.sample()
-    expect(spawnProcess).toHaveBeenCalledTimes(1)
-    expect(handles[0]!.stdinChunks.join('')).toBe('SAMPLE 1\n')
+    const p2 = sampler.sample()
+    expect(readAdapters).toHaveBeenCalledTimes(1)
 
-    const payload1 = JSON.stringify({
-      items: [adapter({ id: '{A}', name: '以太网', receivedBytes: 1_000, sentBytes: 500 })],
-    })
-    const line1 = `KETTU_NET_OK 1 ${payload1}\r\n`
-    const mid = Math.floor(line1.length / 2)
-    handles[0]!.stdout.write('WARNING: benign module banner\r\n')
-    handles[0]!.stdout.write(line1.slice(0, mid))
-    handles[0]!.stdout.write(line1.slice(mid))
-
-    const r1 = await p1
+    first.resolve([adapter({ id: '{A}', name: '以太网', receivedBytes: 1_000, sentBytes: 500 })])
+    const [r1, r2] = await Promise.all([p1, p2])
     expect(r1?.[0]?.name).toBe('以太网')
     expect(r1?.[0]?.receivedBytes).toBe(1_000)
+    expect(r2).toEqual(r1)
 
-    // 第 2 轮热采样（2s 后）：复用同一子进程，发送 SAMPLE 2
-    now += 2_000
-    const p2 = sampler.sample()
-    expect(spawnProcess).toHaveBeenCalledTimes(1)
-    expect(handles[0]!.stdinChunks.join('')).toContain('SAMPLE 2\n')
-    handles[0]!.stdout.write(
-      `KETTU_NET_OK 2 ${JSON.stringify({ items: [adapter({ id: '{A}', name: '以太网', receivedBytes: 5_000, sentBytes: 1_500 })] })}\n`,
-    )
-    const r2 = await p2
-    expect(r2?.[0]?.receivedBytes).toBe(5_000)
-
-    // 第 3 轮（超过 60s）：自动发送 REFRESH 3 刷新 CIM 元数据
-    now += 61_000
-    const p3 = sampler.sample()
-    expect(handles[0]!.stdinChunks.join('')).toContain('REFRESH 3\n')
-    handles[0]!.stdout.write(
-      `KETTU_NET_OK 3 ${JSON.stringify({ items: [adapter({ id: '{A}', name: '以太网', receivedBytes: 9_000, sentBytes: 2_500 })] })}\n`,
-    )
-    const r3 = await p3
-    expect(r3?.[0]?.receivedBytes).toBe(9_000)
-
-    // close() 发送 QUIT 优雅关闭
-    sampler.close()
-    expect(handles[0]!.stdinChunks.join('')).toContain('QUIT\n')
-  })
-
-  it('发现缺失 CIM 元数据的新接口后在冷却期满自动触发 REFRESH', async () => {
-    const handles: FakeChildHandle[] = []
-    let now = 1_000
-    const sampler = new WindowsNetworkSampler({
-      spawnProcess: () => {
-        const h = createFakeChild()
-        handles.push(h)
-        return h.child
-      },
-      now: () => now,
-      metaRefreshMs: 60_000,
-      metaMissingRetryMs: 10_000,
-    })
-
-    // 首次返回一张缺元数据的新接口
-    const p1 = sampler.sample()
-    handles[0]!.stdout.write(
-      `KETTU_NET_OK 1 ${JSON.stringify({
-        items: [
-          adapter({
-            id: '{NEW-TUN}',
-            name: 'NewTun',
-            hardwareInterface: null,
-            virtual: null,
-            pnpDeviceId: null,
-          }),
-        ],
-      })}\n`,
-    )
-    await p1
-
-    // 5s 后未满 10s，仍发 SAMPLE
-    now += 5_000
-    const p2 = sampler.sample()
-    expect(handles[0]!.stdinChunks.at(-1)).toBe('SAMPLE 2\n')
-    handles[0]!.stdout.write(
-      `KETTU_NET_OK 2 ${JSON.stringify({
-        items: [
-          adapter({
-            id: '{NEW-TUN}',
-            name: 'NewTun',
-            hardwareInterface: null,
-            virtual: null,
-            pnpDeviceId: null,
-          }),
-        ],
-      })}\n`,
-    )
-    await p2
-
-    // 再过 6s（距上次刷新 11s >= 10s），自动发 REFRESH
-    now += 6_000
-    const p3 = sampler.sample()
-    expect(handles[0]!.stdinChunks.at(-1)).toBe('REFRESH 3\n')
-    handles[0]!.stdout.write(`KETTU_NET_OK 3 ${JSON.stringify({ items: [adapter()] })}\n`)
-    await p3
+    const r3 = await sampler.sample()
+    expect(readAdapters).toHaveBeenCalledTimes(2)
+    expect(r3?.[0]?.receivedBytes).toBe(5_000)
 
     sampler.close()
   })
 
-  it('子进程返回错误、超时或异常退出时安全销毁并返回 null', async () => {
+  it('超时、异常与 close() 取消均安全返回 null 且迟到响应不污染后续采样', async () => {
     vi.useFakeTimers()
-    const handles: FakeChildHandle[] = []
-    const sampler = new WindowsNetworkSampler({
-      spawnProcess: () => {
-        const h = createFakeChild()
-        handles.push(h)
-        return h.child
-      },
-      firstTimeoutMs: 500,
-      timeoutMs: 300,
+    const hung = deferred<WindowsNetworkAdapter[] | null>()
+    const cancelled = deferred<WindowsNetworkAdapter[] | null>()
+    const readAdapters = vi
+      .fn<() => Promise<WindowsNetworkAdapter[] | null>>()
+      .mockReturnValueOnce(hung.promise)
+      .mockResolvedValueOnce([adapter({ id: '{FRESH}', receivedBytes: 2_000, sentBytes: 800 })])
+      .mockRejectedValueOnce(new Error('GetIfTable2Ex failed'))
+      .mockImplementationOnce(() => {
+        throw new Error('sync failure')
+      })
+      .mockReturnValueOnce(cancelled.promise)
+      .mockResolvedValueOnce([
+        adapter({ id: '{AFTER-CLOSE}', receivedBytes: 9_000, sentBytes: 3_000 }),
+      ])
+
+    const sampler = new WindowsNetworkSampler({ readAdapters, timeoutMs: 300 })
+
+    // Timeout returns null; late resolution from timed-out call must not taint the next read.
+    const timedOut = sampler.sample()
+    await vi.advanceTimersByTimeAsync(350)
+    expect(await timedOut).toBeNull()
+
+    const freshPromise = sampler.sample()
+    hung.resolve([adapter({ id: '{STALE}', receivedBytes: 999, sentBytes: 999 })])
+    const fresh = await freshPromise
+    expect(fresh?.[0]?.id).toBe('{FRESH}')
+
+    // Rejected promise and synchronous throw both resolve cleanly to null.
+    expect(await sampler.sample()).toBeNull()
+    expect(await sampler.sample()).toBeNull()
+
+    // close() cancels an in-flight read immediately and ignores its eventual resolution.
+    const inFlight = sampler.sample()
+    sampler.close()
+    expect(await inFlight).toBeNull()
+    cancelled.resolve([adapter({ id: '{IGNORED}' })])
+
+    // Sampling again after close() works cleanly.
+    const resumed = await sampler.sample()
+    expect(resumed?.[0]?.id).toBe('{AFTER-CLOSE}')
+  })
+})
+
+describe('SystemReader Windows 网络采样、冷却、netstat 回退与无观察者生命周期', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('正常路径优先使用原生适配器快照并过滤虚拟/TUN/回环，不触发 netstat 或 PowerShell', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(10_000)
+
+    const wifiId = '{11111111-1111-1111-1111-111111111111}'
+    const frames: WindowsNetworkAdapter[][] = [
+      [
+        adapter({ id: wifiId, name: 'WLAN', receivedBytes: 10_000, sentBytes: 2_000 }),
+        adapter({
+          id: '{TUN}',
+          name: 'Mihomo',
+          description: 'Wintun Userspace Tunnel',
+          interfaceType: 53,
+          hardwareInterface: false,
+          receivedBytes: 10_000,
+          sentBytes: 2_000,
+        }),
+      ],
+      [
+        adapter({ id: wifiId, name: 'WLAN', receivedBytes: 30_000, sentBytes: 6_000 }),
+        adapter({
+          id: '{TUN}',
+          name: 'Mihomo',
+          description: 'Wintun Userspace Tunnel',
+          interfaceType: 53,
+          hardwareInterface: false,
+          receivedBytes: 30_000,
+          sentBytes: 6_000,
+        }),
+      ],
+    ]
+    let index = 0
+    const readWindowsNetwork = vi.fn(async () => frames[index++] ?? null)
+    const readCommand = vi.fn(async (file: string) => {
+      if (file.toLowerCase().endsWith('powershell.exe')) return ''
+      throw new Error(`unexpected command: ${file}`)
+    })
+    const logs: string[] = []
+
+    const reader = new SystemReader({
+      platform: 'win32',
+      folders: () => [],
+      onBattery: () => null,
+      readMemory: async () => ({ state: 'plenty', available: 50 }),
+      readContainerLimits: async () => null,
+      readWindowsNetwork,
+      readCommand,
+      log: (_level, message) => logs.push(message),
     })
 
-    // 超时场景：销毁卡死进程并返回 null
-    const timedOut = sampler.sample()
-    await vi.advanceTimersByTimeAsync(600)
-    expect(await timedOut).toBeNull()
-    expect(handles[0]!.killed).toBe(true)
+    const s1 = await reader.sample()
+    await vi.advanceTimersByTimeAsync(2_000)
+    const s2 = await reader.sample()
+    const load = await reader.read(s1, s2)
 
-    // 下次采样自动重建进程；返回 KETTU_NET_ERR 时返回 null
-    const errored = sampler.sample()
-    expect(handles).toHaveLength(2)
-    handles[1]!.stdout.write('KETTU_NET_ERR 2\n')
-    expect(await errored).toBeNull()
+    expect(load.network).toEqual({ receivePerSecond: 10_000, sendPerSecond: 2_000 })
+    expect(readWindowsNetwork).toHaveBeenCalledTimes(2)
+    expect(
+      readCommand.mock.calls.filter(([file]) => file.toLowerCase().endsWith('netstat.exe')),
+    ).toHaveLength(0)
+    expect(logs).toEqual([])
+  })
 
-    // 进程异常退出时返回 null
-    const crashed = sampler.sample()
-    handles[1]!.emitExit(1)
-    expect(await crashed).toBeNull()
+  it('原生读取失败时记录不泄露信息的告警，回退 netstat -e 并遵守冷却、节流与恢复', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(100_000)
 
-    sampler.close()
+    let nativeAvailable = false
+    let nativeRx = 500_000
+    let nativeTx = 100_000
+    const readWindowsNetwork = vi.fn(async () => {
+      if (!nativeAvailable) throw new Error('secret-token-should-not-leak C:\\Users\\alice')
+      const current = [
+        adapter({
+          id: '{ETH-RECOVERY}',
+          name: 'Ethernet',
+          receivedBytes: nativeRx,
+          sentBytes: nativeTx,
+        }),
+      ]
+      nativeRx += 40_000
+      nativeTx += 10_000
+      return current
+    })
+
+    let netstatCalls = 0
+    const netstatFrames = [netstatOutput(1_000, 500), netstatOutput(11_000, 2_500)]
+    const readCommand = vi.fn(async (file: string, args: string[]) => {
+      if (file.toLowerCase().endsWith('powershell.exe')) return ''
+      if (file.toLowerCase().endsWith('netstat.exe') && args[0] === '-e') {
+        return netstatFrames[Math.min(netstatCalls++, netstatFrames.length - 1)]!
+      }
+      throw new Error(`unexpected command: ${file}`)
+    })
+    const logs: string[] = []
+
+    const reader = new SystemReader({
+      platform: 'win32',
+      folders: () => [],
+      onBattery: () => null,
+      readMemory: async () => ({ state: 'plenty', available: 50 }),
+      readContainerLimits: async () => null,
+      readWindowsNetwork,
+      readCommand,
+      log: (_level, message) => logs.push(message),
+    })
+
+    // First two samples establish the netstat -e rate while native is in cooldown.
+    const s1 = await reader.sample()
+    expect(readWindowsNetwork).toHaveBeenCalledTimes(1)
+    expect(logs).toHaveLength(1)
+    expect(logs[0]).not.toContain('secret-token')
+    expect(logs[0]).not.toContain('alice')
+
+    await vi.advanceTimersByTimeAsync(2_000)
+    const s2 = await reader.sample()
+    // Cooldown prevents re-invoking native during the 60s window.
+    expect(readWindowsNetwork).toHaveBeenCalledTimes(1)
+    expect(netstatCalls).toBe(2)
+
+    const load1 = await reader.read(s1, s2)
+    expect(load1.network).toEqual({ receivePerSecond: 5_000, sendPerSecond: 1_000 })
+
+    // Within 5s netstat throttle window, netstat.exe is not re-spawned and last rate is preserved.
+    await vi.advanceTimersByTimeAsync(2_000)
+    const s3 = await reader.sample()
+    expect(netstatCalls).toBe(2)
+    const load2 = await reader.read(s2, s3)
+    expect(load2.network).toEqual({ receivePerSecond: 5_000, sendPerSecond: 1_000 })
+
+    // After the 60s cooldown expires, native reading is retried and takes over again.
+    nativeAvailable = true
+    await vi.advanceTimersByTimeAsync(60_000)
+    const s4 = await reader.sample()
+    await vi.advanceTimersByTimeAsync(2_000)
+    const s5 = await reader.sample()
+    const load3 = await reader.read(s4, s5)
+
+    expect(readWindowsNetwork).toHaveBeenCalledTimes(3)
+    expect(load3.network).toEqual({ receivePerSecond: 20_000, sendPerSecond: 5_000 })
+  })
+
+  it('forget() 取消进行中采样且不触发回退，双路径失败仅输出脱敏告警', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(200_000)
+
+    const inFlight = deferred<WindowsNetworkAdapter[] | null>()
+    const readWindowsNetwork = vi
+      .fn<() => Promise<WindowsNetworkAdapter[] | null>>()
+      .mockReturnValueOnce(inFlight.promise)
+      .mockResolvedValueOnce([adapter({ id: '{LOOP-ONLY}', interfaceType: 24 })])
+    const readCommand = vi.fn(async (file: string) => {
+      if (file.toLowerCase().endsWith('powershell.exe')) return ''
+      throw new Error('sensitive-netstat-path C:\\secret\\netstat.exe')
+    })
+    const logs: string[] = []
+
+    const reader = new SystemReader({
+      platform: 'win32',
+      folders: () => [],
+      onBattery: () => null,
+      readMemory: async () => ({ state: 'plenty', available: 50 }),
+      readContainerLimits: async () => null,
+      readWindowsNetwork,
+      readCommand,
+      log: (_level, message) => logs.push(message),
+    })
+
+    // forget() mid-sample cancels cleanly without warning or invoking netstat.exe.
+    const pendingSample = reader.sample()
+    reader.forget()
+    const cancelledSample = await pendingSample
+    expect(cancelledSample.network).toBeNull()
+    expect(logs).toEqual([])
+    expect(readCommand).not.toHaveBeenCalled()
+    inFlight.resolve([adapter()])
+
+    // Next watch starts fresh (no cooldown); loopback-only native + failing netstat both stay sanitized.
+    const failedSample = await reader.sample()
+    expect(failedSample.network).toBeNull()
+    expect(readWindowsNetwork).toHaveBeenCalledTimes(2)
+    expect(logs.length).toBeGreaterThanOrEqual(1)
+    for (const entry of logs) {
+      expect(entry).not.toContain('sensitive-netstat-path')
+      expect(entry).not.toContain('secret')
+    }
   })
 })

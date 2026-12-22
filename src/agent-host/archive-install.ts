@@ -5,7 +5,7 @@
 // `tar`, which reads neither .zip nor, without bzip2, .tar.bz2 on Linux.
 
 import { createHash, randomBytes } from 'node:crypto'
-import { createReadStream, createWriteStream } from 'node:fs'
+import { createWriteStream } from 'node:fs'
 import {
   chmod,
   lstat,
@@ -25,9 +25,7 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as WebReadableStream } from 'node:stream/web'
-import { crc32, createGunzip, createInflateRaw } from 'node:zlib'
-import type { DecompressFile } from 'decompress'
-import JSZip from 'jszip'
+import { setImmediate as yieldToHost } from 'node:timers/promises'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import {
@@ -40,6 +38,20 @@ import {
 import type { Env } from './find-command'
 import { staleInstalls } from './harness-versions'
 import { t } from './i18n'
+import {
+  NativeArchiveError,
+  openTarFile,
+  type NativeTarEntry,
+  type NativeTarFormat,
+  type NativeTarOpenOptions,
+  type NativeTarReaderHandle,
+} from './native-archive'
+import {
+  openZipFile,
+  type NativeZipEntry,
+  type NativeZipOpenOptions,
+  type NativeZipReaderHandle,
+} from './native-zip'
 import { proxyFetch } from './proxy-fetch'
 
 const MIB = 1024 * 1024
@@ -52,14 +64,6 @@ const DEFAULT_MAX_ENTRY_BYTES = 512 * MIB
 const MAX_ARCHIVE_PATH_CHARS = 4_096
 const MAX_META_BLOCK_BYTES = 64 * 1024
 const MAX_SYMLINK_HOPS = 40
-const TAR_BLOCK_BYTES = 512
-const ZIP_TYPE_MASK = 0o170000
-const ZIP_REGULAR = 0o100000
-const ZIP_DIRECTORY = 0o040000
-const ZIP_SYMLINK = 0o120000
-const ZIP_EOCD_SIG = 0x06054b50
-const ZIP_CD_SIG = 0x02014b50
-const ZIP_LOCAL_SIG = 0x04034b50
 
 export interface ArchiveExtractLimits {
   maxEntries?: number
@@ -112,7 +116,13 @@ interface ArchiveRecord {
   installedAt: number
 }
 
-type DecompressInMemory = (input: Buffer) => Promise<DecompressFile[]>
+export interface ArchiveEntryLike {
+  path: string
+  type: 'file' | 'directory' | 'symlink' | 'link'
+  mode?: number
+  data?: Buffer
+  linkname?: string
+}
 
 function platformPath(platform: Platform): typeof path.posix {
   return platform === 'win32' ? path.win32 : path.posix
@@ -149,20 +159,10 @@ function formatSize(bytes: number): string {
 }
 
 /**
- * Loads `decompress` for in-memory decoding of legacy `.tar.bz2` archives only.
- * Never passes an `output` path so `decompress` never writes directly to disk.
+ * Reclassifies archive directory entries that lack Unix or DOS directory attributes and are
+ * marked solely by a trailing slash so they are not written as regular files beside children.
  */
-async function loadDecompressInMemory(): Promise<DecompressInMemory> {
-  const module = (await import('decompress')) as unknown as { default?: DecompressInMemory }
-  return module.default ?? (module as unknown as DecompressInMemory)
-}
-
-/**
- * Reclassifies zip directory entries that lack Unix or DOS directory attributes: `decompress-unzip`
- * only checks `IFDIR` and `externalFileAttributes === 16`, so entries marked solely by a trailing
- * slash arrive as files and fail with `EISDIR` when written beside their children.
- */
-export function normalizeArchiveEntry<T extends DecompressFile>(entry: T): T {
+export function normalizeArchiveEntry<T extends ArchiveEntryLike>(entry: T): T {
   if (entry.type !== 'file' || !/[\\/]$/.test(entry.path)) return entry
   const trimmed = entry.path.replace(/[\\/]+$/, '')
   return {
@@ -552,341 +552,65 @@ async function materializePendingSymlinks(
   await verifyExtractedSymlinksOnDisk(realOutput, symlinks)
 }
 
-/** Buffered streaming reader over a Node Readable with strict total decompressed byte capping. */
-class BoundedStreamReader {
-  private readonly iterator: AsyncIterator<Buffer>
-  private buf: Buffer = Buffer.alloc(0)
-  private offset = 0
-  private eof = false
-  private totalRead = 0
-
-  constructor(
-    private readonly stream: Readable,
-    private readonly maxStreamBytes: number,
-  ) {
-    this.iterator = stream[Symbol.asyncIterator]() as AsyncIterator<Buffer>
-  }
-
-  private async pullMore(): Promise<boolean> {
-    if (this.eof) return false
-    const next = await this.iterator.next()
-    if (next.done || !next.value) {
-      this.eof = true
-      return false
-    }
-    const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value)
-    if (chunk.length === 0) return this.pullMore()
-    this.totalRead += chunk.length
-    if (this.totalRead > this.maxStreamBytes) {
-      this.stream.destroy()
-      throw new Error('Archive exceeds maximum decompressed size limit.')
-    }
-    this.buf = chunk
-    this.offset = 0
-    return true
-  }
-
-  async readExact(count: number): Promise<Buffer | null> {
-    if (count === 0) return Buffer.alloc(0)
-    const parts: Buffer[] = []
-    let remaining = count
-    while (remaining > 0) {
-      if (this.offset >= this.buf.length) {
-        const hasMore = await this.pullMore()
-        if (!hasMore) {
-          if (remaining === count) return null
-          throw new Error('Unexpected end of archive stream.')
-        }
-      }
-      const take = Math.min(remaining, this.buf.length - this.offset)
-      parts.push(this.buf.subarray(this.offset, this.offset + take))
-      this.offset += take
-      remaining -= take
-    }
-    return parts.length === 1 ? Buffer.from(parts[0]!) : Buffer.concat(parts, count)
-  }
-
-  async pipeExact(count: number, onChunk: (chunk: Buffer) => Promise<void>): Promise<void> {
-    let remaining = count
-    while (remaining > 0) {
-      if (this.offset >= this.buf.length) {
-        const hasMore = await this.pullMore()
-        if (!hasMore) throw new Error('Unexpected end of archive entry.')
-      }
-      const take = Math.min(remaining, this.buf.length - this.offset)
-      const slice = this.buf.subarray(this.offset, this.offset + take)
-      this.offset += take
-      remaining -= take
-      await onChunk(slice)
-    }
-  }
-
-  async skipExact(count: number): Promise<void> {
-    let remaining = count
-    while (remaining > 0) {
-      if (this.offset >= this.buf.length) {
-        const hasMore = await this.pullMore()
-        if (!hasMore) throw new Error('Unexpected end of archive stream.')
-      }
-      const take = Math.min(remaining, this.buf.length - this.offset)
-      this.offset += take
-      remaining -= take
-    }
+function tarOpenOptions(format: NativeTarFormat, limits: ResolvedLimits): NativeTarOpenOptions {
+  return {
+    format,
+    maxEntries: limits.maxEntries,
+    maxTotalBytes: limits.maxTotalBytes,
+    maxEntryBytes: limits.maxEntryBytes,
+    // Allow tar 512-byte headers and padding overhead on top of maxTotalBytes.
+    maxStreamBytes: limits.maxTotalBytes + limits.maxEntries * 1024 + MIB,
+    maxMetaBytes: MAX_META_BLOCK_BYTES,
   }
 }
 
-function isAllZeroBlock(block: Buffer): boolean {
-  for (let i = 0; i < block.length; i++) {
-    if (block[i] !== 0) return false
+function classifyTarInstallEntry(entry: NativeTarEntry): ArchiveEntryKind {
+  if (entry.kind === 'link') {
+    throw new Error(`Refusing to extract hardlink entry "${entry.path}".`)
   }
-  return true
-}
-
-function readTarString(buf: Buffer, start: number, end: number): string {
-  let nul = start
-  while (nul < end && buf[nul] !== 0) nul++
-  return buf.subarray(start, nul).toString('utf8')
-}
-
-function parseTarNumber(buf: Buffer, start: number, end: number): number {
-  const first = buf[start]!
-  // GNU base-256 binary encoding for numbers exceeding 11 octal digits.
-  if ((first & 0x80) !== 0) {
-    let value = first & 0x7f
-    for (let i = start + 1; i < end; i++) {
-      value = value * 256 + buf[i]!
-      if (!Number.isSafeInteger(value)) {
-        throw new Error('Archive entry size overflows safe integer range.')
-      }
-    }
-    return value
+  if (entry.kind === 'file' || entry.kind === 'directory' || entry.kind === 'symlink') {
+    return entry.kind
   }
-  const raw = readTarString(buf, start, end).trim()
-  if (raw === '') return 0
-  if (!/^[0-7]+$/.test(raw)) {
-    throw new Error(`Invalid octal value in tar header: "${raw}"`)
-  }
-  return parseInt(raw, 8)
+  throw new Error(
+    `Refusing to extract unsupported tar entry type "${entry.rawType}" ("${entry.path}").`,
+  )
 }
 
-function verifyTarChecksum(header: Buffer): void {
-  const expected = parseTarNumber(header, 148, 156)
-  let unsignedSum = 0
-  let signedSum = 0
-  for (let i = 0; i < TAR_BLOCK_BYTES; i++) {
-    const byte = i >= 148 && i < 156 ? 0x20 : header[i]!
-    unsignedSum += byte
-    signedSum += byte > 127 ? byte - 256 : byte
-  }
-  if (expected !== unsignedSum && expected !== signedSum) {
-    throw new Error('Invalid tar header checksum.')
-  }
-}
-
-interface PaxOverrides {
-  path?: string
-  linkpath?: string
-  size?: number
-}
-
-function parsePaxRecords(payload: Buffer): PaxOverrides {
-  const overrides: PaxOverrides = {}
-  let offset = 0
-  while (offset < payload.length) {
-    const space = payload.indexOf(0x20, offset)
-    if (space <= offset) break
-    const lenStr = payload.subarray(offset, space).toString('ascii')
-    const recordLen = Number(lenStr)
-    if (!Number.isSafeInteger(recordLen) || recordLen <= 0 || offset + recordLen > payload.length) {
-      throw new Error('Malformed PAX extended header in tar archive.')
-    }
-    const end = offset + recordLen
-    const bodyEnd = payload[end - 1] === 0x0a ? end - 1 : end
-    const body = payload.subarray(space + 1, bodyEnd)
-    const eq = body.indexOf(0x3d)
-    if (eq > 0) {
-      const key = body.subarray(0, eq).toString('utf8')
-      const value = body.subarray(eq + 1).toString('utf8')
-      if (key === 'path') overrides.path = value
-      else if (key === 'linkpath') overrides.linkpath = value
-      else if (key === 'size') {
-        const parsed = Number(value)
-        if (!Number.isSafeInteger(parsed) || parsed < 0) {
-          throw new Error('Invalid PAX entry size in tar archive.')
-        }
-        overrides.size = parsed
-      }
-    }
-    offset = end
-  }
-  return overrides
-}
-
-interface ParsedTarEntry {
-  rawPath: string
-  type: ArchiveEntryKind
-  mode: number
-  size: number
-  linkname?: string
-}
-
-/**
- * Streams a TAR stream entry-by-entry with full USTAR, GNU LongName/LongLink, and PAX support.
- * Rejects hardlinks, device/FIFO entries, malformed headers, and size/entry bombs.
- */
-async function streamTarEntries(
-  source: Readable,
-  limits: ResolvedLimits,
-  onEntry: (
-    entry: ParsedTarEntry,
-    validated: ValidatedArchivePath,
-    reader: BoundedStreamReader,
-  ) => Promise<void>,
-): Promise<void> {
-  // Allow tar 512-byte headers and padding overhead on top of maxTotalBytes.
-  const maxStreamBytes = limits.maxTotalBytes + limits.maxEntries * 1024 + MIB
-  const reader = new BoundedStreamReader(source, maxStreamBytes)
-  let entryCount = 0
-  let totalFileBytes = 0
-  let gnuLongName: string | null = null
-  let gnuLongLink: string | null = null
-  let paxNext: PaxOverrides | null = null
-
-  for (;;) {
-    const header = await reader.readExact(TAR_BLOCK_BYTES)
-    if (header === null || isAllZeroBlock(header)) break
-    verifyTarChecksum(header)
-
-    const typeByte = header[156]!
-    const typeChar = typeByte === 0 ? '0' : String.fromCharCode(typeByte)
-    const headerSize = parseTarNumber(header, 124, 136)
-    const padding = (TAR_BLOCK_BYTES - (headerSize % TAR_BLOCK_BYTES)) % TAR_BLOCK_BYTES
-
-    if (typeChar === 'L' || typeChar === 'K' || typeChar === 'x' || typeChar === 'g') {
-      if (headerSize > MAX_META_BLOCK_BYTES) {
-        throw new Error('Archive metadata header exceeds safety limit.')
-      }
-      const metaBuf = await reader.readExact(headerSize)
-      if (metaBuf === null) throw new Error('Unexpected end of archive metadata entry.')
-      if (padding > 0) await reader.skipExact(padding)
-      if (typeChar === 'L') {
-        gnuLongName = metaBuf.toString('utf8').replace(/\0+$/, '')
-      } else if (typeChar === 'K') {
-        gnuLongLink = metaBuf.toString('utf8').replace(/\0+$/, '')
-      } else if (typeChar === 'x') {
-        paxNext = { ...(paxNext ?? {}), ...parsePaxRecords(metaBuf) }
-      }
-      // Global PAX headers ('g', e.g. git archive commit comment) are intentionally ignored.
-      continue
-    }
-
-    const baseName = readTarString(header, 0, 100)
-    const magic = header.subarray(257, 262).toString('ascii')
-    const prefix = magic === 'ustar' ? readTarString(header, 345, 500) : ''
-    const defaultPath = prefix ? `${prefix}/${baseName}` : baseName
-    const rawPath = paxNext?.path ?? gnuLongName ?? defaultPath
-    const rawLink = paxNext?.linkpath ?? gnuLongLink ?? readTarString(header, 157, 257)
-    const size = paxNext?.size ?? headerSize
-    const dataPadding = (TAR_BLOCK_BYTES - (size % TAR_BLOCK_BYTES)) % TAR_BLOCK_BYTES
-    const mode = parseTarNumber(header, 100, 108)
-
-    gnuLongName = null
-    gnuLongLink = null
-    paxNext = null
-
-    entryCount++
-    if (entryCount > limits.maxEntries) {
-      throw new Error(`Archive exceeds maximum entry count (${limits.maxEntries}).`)
-    }
-
-    if (typeChar === '1') {
-      throw new Error(`Refusing to extract hardlink entry "${rawPath}".`)
-    }
-    let type: ArchiveEntryKind
-    if (typeChar === '5' || (typeChar === '0' && rawPath.endsWith('/') && size === 0)) {
-      type = 'directory'
-    } else if (typeChar === '0') {
-      type = 'file'
-    } else if (typeChar === '2') {
-      type = 'symlink'
-    } else {
-      throw new Error(
-        `Refusing to extract unsupported tar entry type "${typeChar}" ("${rawPath}").`,
-      )
-    }
-
-    const validated = validateArchiveEntryPath(rawPath, type === 'directory')
-    if (size > limits.maxEntryBytes) {
-      throw new Error(`Archive entry "${rawPath}" exceeds maximum file size limit.`)
-    }
-    if (type === 'file') {
-      totalFileBytes += size
-      if (totalFileBytes > limits.maxTotalBytes) {
-        throw new Error('Archive exceeds maximum total decompressed size limit.')
-      }
-    }
-
-    await onEntry(
-      {
-        rawPath,
-        type,
-        mode,
-        size,
-        ...(type === 'symlink' ? { linkname: rawLink } : {}),
-      },
-      validated,
-      reader,
-    )
-
-    if (dataPadding > 0) await reader.skipExact(dataPadding)
-  }
-}
-
-async function extractTarFileSafely(
+async function extractTarArchiveSafely(
   file: string,
   output: string,
-  gzipped: boolean,
   limits: ResolvedLimits,
 ): Promise<void> {
-  await mkdir(output, { recursive: true })
-  const realOutput = await realpath(output)
-  const registry = new EntryRegistry()
-  const pendingSymlinks: PendingSymlink[] = []
-
-  const fileStream = createReadStream(file)
-  const tarSource: Readable = gzipped ? createGunzip() : fileStream
-  if (gzipped) {
-    fileStream.on('error', (err) => tarSource.destroy(err))
-    fileStream.pipe(tarSource as ReturnType<typeof createGunzip>)
-  }
-
+  const reader = await openTarFile(file, tarOpenOptions('auto', limits))
   try {
-    await streamTarEntries(tarSource, limits, async (entry, validated, reader) => {
-      if (validated.kind === 'root') {
-        if (entry.size > 0) await reader.skipExact(entry.size)
-        return
-      }
-      const status = registry.register(validated.relPath, validated.parts, entry.type)
-      if (status === 'duplicate_dir') {
-        if (entry.size > 0) await reader.skipExact(entry.size)
-        return
-      }
+    await mkdir(output, { recursive: true })
+    const realOutput = await realpath(output)
+    const registry = new EntryRegistry()
+    const pendingSymlinks: PendingSymlink[] = []
 
-      if (entry.type === 'directory') {
-        if (entry.size > 0) await reader.skipExact(entry.size)
+    for (;;) {
+      const entry = await reader.nextEntry()
+      if (entry === null) break
+      const type = classifyTarInstallEntry(entry)
+      const validated = validateArchiveEntryPath(entry.path, type === 'directory')
+      if (validated.kind === 'root') continue
+
+      const status = registry.register(validated.relPath, validated.parts, type)
+      if (status === 'duplicate_dir') continue
+
+      if (type === 'directory') {
         await ensureSafeDirectory(realOutput, validated.parts)
-        return
+        continue
       }
 
-      if (entry.type === 'symlink') {
-        if (entry.size > 0) await reader.skipExact(entry.size)
+      if (type === 'symlink') {
         const safeTarget = validateRelativeSymlinkTarget(validated.parts, entry.linkname ?? '')
         pendingSymlinks.push({
           relPath: validated.relPath,
           parts: validated.parts,
           target: safeTarget,
         })
-        return
+        continue
       }
 
       await ensureSafeParentDir(realOutput, validated.parts)
@@ -897,402 +621,58 @@ async function extractTarFileSafely(
       const mode = safeFileMode(entry.mode)
       const fh = await open(dest, 'wx', mode)
       try {
-        await reader.pipeExact(entry.size, (chunk) => writeFullBuffer(fh, chunk))
+        for (;;) {
+          const chunk = await reader.readChunk()
+          if (chunk === null) break
+          await writeFullBuffer(fh, chunk)
+        }
         if (process.platform !== 'win32' && mode === 0o755) {
           await fh.chmod(0o755)
         }
       } finally {
         await fh.close()
       }
-    })
+    }
 
     await materializePendingSymlinks(realOutput, pendingSymlinks)
   } finally {
-    tarSource.destroy()
-    fileStream.destroy()
+    await reader.close()
   }
 }
 
-interface ZipCdEntry {
-  rawName: string
-  validated: ValidatedArchivePath
-  type: ArchiveEntryKind
-  rawMode: number
-  compressionMethod: number
-  expectedCrc: number
-  compressedSize: number
-  uncompressedSize: number
-  localHeaderOffset: number
+function zipOpenOptions(limits: ResolvedLimits): NativeZipOpenOptions {
+  return {
+    maxEntries: limits.maxEntries,
+    maxTotalBytes: limits.maxTotalBytes,
+    maxEntryBytes: limits.maxEntryBytes,
+  }
 }
 
-/**
- * Parses and validates the raw ZIP central directory before any extraction occurs.
- * Returns `null` only for ZIP64 archives (which fall back to JSZip).
- */
-function parseZipCentralDirectory(buf: Buffer, limits: ResolvedLimits): ZipCdEntry[] | null {
-  const minOffset = Math.max(0, buf.length - 22 - 0xffff)
-  let eocdOffset = -1
-  for (let i = buf.length - 22; i >= minOffset; i--) {
-    if (buf.readUInt32LE(i) === ZIP_EOCD_SIG) {
-      const commentLen = buf.readUInt16LE(i + 20)
-      if (i + 22 + commentLen === buf.length) {
-        eocdOffset = i
-        break
-      }
-    }
+function classifyZipInstallEntry(entry: NativeZipEntry): ArchiveEntryKind {
+  if (entry.kind === 'file' || entry.kind === 'directory' || entry.kind === 'symlink') {
+    return entry.kind
   }
-  if (eocdOffset < 0) {
-    throw new Error('Invalid ZIP archive: missing end of central directory record.')
-  }
-
-  const totalEntries = buf.readUInt16LE(eocdOffset + 10)
-  const cdSize = buf.readUInt32LE(eocdOffset + 12)
-  const cdOffset = buf.readUInt32LE(eocdOffset + 16)
-  // Delegate ZIP64 archives to the JSZip fallback.
-  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
-    return null
-  }
-  if (cdOffset + cdSize > eocdOffset) {
-    throw new Error('Malformed ZIP central directory bounds.')
-  }
-  if (totalEntries > limits.maxEntries) {
-    throw new Error(`Archive exceeds maximum entry count (${limits.maxEntries}).`)
-  }
-
-  const registry = new EntryRegistry()
-  const entries: ZipCdEntry[] = []
-  let declaredTotal = 0
-  let count = 0
-  let pos = cdOffset
-
-  while (pos < cdOffset + cdSize) {
-    if (pos + 46 > cdOffset + cdSize || buf.readUInt32LE(pos) !== ZIP_CD_SIG) {
-      throw new Error('Malformed ZIP central directory header.')
-    }
-    count++
-    if (count > limits.maxEntries) {
-      throw new Error(`Archive exceeds maximum entry count (${limits.maxEntries}).`)
-    }
-    const compressionMethod = buf.readUInt16LE(pos + 10)
-    const expectedCrc = buf.readUInt32LE(pos + 16)
-    const compressedSize = buf.readUInt32LE(pos + 20)
-    const uncompressedSize = buf.readUInt32LE(pos + 24)
-    const nameLen = buf.readUInt16LE(pos + 28)
-    const extraLen = buf.readUInt16LE(pos + 30)
-    const commentLen = buf.readUInt16LE(pos + 32)
-    const externalAttrs = buf.readUInt32LE(pos + 38)
-    const localHeaderOffset = buf.readUInt32LE(pos + 42)
-    const entryEnd = pos + 46 + nameLen + extraLen + commentLen
-    if (entryEnd > cdOffset + cdSize) {
-      throw new Error('Malformed ZIP central directory entry length.')
-    }
-    if (
-      compressedSize === 0xffffffff ||
-      uncompressedSize === 0xffffffff ||
-      localHeaderOffset === 0xffffffff
-    ) {
-      return null
-    }
-
-    const rawName = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
-    const rawMode = (externalAttrs >>> 16) & 0xffff
-    const typeBits = rawMode & ZIP_TYPE_MASK
-    const dosDir = (externalAttrs & 0x10) !== 0
-
-    let type: ArchiveEntryKind
-    if (typeBits === ZIP_SYMLINK) {
-      type = 'symlink'
-    } else if (
-      rawName.endsWith('/') ||
-      (uncompressedSize === 0 && (typeBits === ZIP_DIRECTORY || dosDir))
-    ) {
-      type = 'directory'
-    } else if (typeBits === 0 || typeBits === ZIP_REGULAR) {
-      type = 'file'
-    } else {
-      throw new Error(`Refusing to extract unsupported ZIP entry type for "${rawName}".`)
-    }
-
-    const validated = validateArchiveEntryPath(rawName, type === 'directory')
-    if (validated.kind === 'entry') {
-      const reg = registry.register(validated.relPath, validated.parts, type)
-      if (reg === 'ok') {
-        if (type === 'file') {
-          if (uncompressedSize > limits.maxEntryBytes) {
-            throw new Error(`Archive entry "${rawName}" exceeds maximum file size limit.`)
-          }
-          declaredTotal += uncompressedSize
-          if (declaredTotal > limits.maxTotalBytes) {
-            throw new Error('Archive exceeds maximum total decompressed size limit.')
-          }
-        }
-        entries.push({
-          rawName,
-          validated,
-          type,
-          rawMode,
-          compressionMethod,
-          expectedCrc,
-          compressedSize,
-          uncompressedSize,
-          localHeaderOffset,
-        })
-      }
-    }
-
-    pos = entryEnd
-  }
-
-  return entries
+  throw new Error(`Refusing to extract unsupported ZIP entry type for "${entry.path}".`)
 }
 
-function zipEntryCompressedSlice(buf: Buffer, entry: ZipCdEntry): Buffer {
-  const lh = entry.localHeaderOffset
-  if (lh + 30 > buf.length || buf.readUInt32LE(lh) !== ZIP_LOCAL_SIG) {
-    throw new Error(`Malformed ZIP local file header for "${entry.rawName}".`)
-  }
-  const localNameLen = buf.readUInt16LE(lh + 26)
-  const localExtraLen = buf.readUInt16LE(lh + 28)
-  const dataStart = lh + 30 + localNameLen + localExtraLen
-  const dataEnd = dataStart + entry.compressedSize
-  if (dataEnd > buf.length) {
-    throw new Error(`Truncated ZIP entry payload for "${entry.rawName}".`)
-  }
-  return buf.subarray(dataStart, dataEnd)
-}
-
-async function streamZipCdEntryToSink(
-  buf: Buffer,
-  entry: ZipCdEntry,
+async function readZipEntryUtf8(
+  reader: NativeZipReaderHandle,
+  index: number,
   maxBytes: number,
-  onChunk: (chunk: Buffer) => Promise<void>,
-): Promise<number> {
-  const compressed = zipEntryCompressedSlice(buf, entry)
-  if (entry.compressionMethod === 0) {
-    if (compressed.byteLength > maxBytes) {
-      throw new Error('Archive exceeds maximum total decompressed size limit.')
+): Promise<string> {
+  await reader.openEntry(index, maxBytes)
+  const chunks: Buffer[] = []
+  let total = 0
+  for (;;) {
+    const chunk = await reader.readChunk()
+    if (chunk === null) break
+    total += chunk.byteLength
+    if (total > maxBytes) {
+      throw new Error('Archive symlink target exceeds maximum length.')
     }
-    if (crc32(compressed) >>> 0 !== entry.expectedCrc >>> 0) {
-      throw new Error(`Archive entry "${entry.rawName}" failed CRC-32 check.`)
-    }
-    if (compressed.byteLength > 0) await onChunk(compressed)
-    return compressed.byteLength
+    chunks.push(chunk)
   }
-  if (entry.compressionMethod !== 8) {
-    throw new Error(
-      `Unsupported ZIP compression method ${entry.compressionMethod} for "${entry.rawName}".`,
-    )
-  }
-
-  const inflate = createInflateRaw()
-  const source = Readable.from([compressed])
-  source.on('error', (err) => inflate.destroy(err))
-  source.pipe(inflate)
-
-  let written = 0
-  let crc = 0
-  try {
-    for await (const raw of inflate) {
-      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
-      written += chunk.byteLength
-      if (written > maxBytes) {
-        inflate.destroy()
-        throw new Error('Archive exceeds maximum total decompressed size limit.')
-      }
-      crc = crc32(chunk, crc)
-      await onChunk(chunk)
-    }
-  } finally {
-    inflate.destroy()
-    source.destroy()
-  }
-
-  if (crc >>> 0 !== entry.expectedCrc >>> 0) {
-    throw new Error(`Archive entry "${entry.rawName}" failed CRC-32 check.`)
-  }
-  return written
-}
-
-interface JsZipDeclared {
-  _data?: { uncompressedSize?: number; crc32?: number }
-}
-
-/** Reads a legacy EventEmitter JSZip nodeStream with backpressure, CRC-32, and strict byte cap. */
-function drainJsZipNodeStream(
-  entry: JSZip.JSZipObject,
-  maxBytes: number,
-  checkCrc: boolean,
-  onChunk: (chunk: Buffer) => Promise<void>,
-): Promise<number> {
-  const expectedCrc = (entry as unknown as JsZipDeclared)._data?.crc32
-  const source = entry.nodeStream('nodebuffer')
-  return new Promise<number>((resolve, reject) => {
-    let settled = false
-    let written = 0
-    let crc = 0
-    let chain: Promise<void> = Promise.resolve()
-
-    const fail = (err: Error): void => {
-      if (settled) return
-      settled = true
-      source.pause()
-      ;(source as unknown as { destroy?: () => void }).destroy?.()
-      reject(err)
-    }
-
-    source.on('data', (raw: Buffer | Uint8Array) => {
-      if (settled) return
-      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
-      written += chunk.byteLength
-      if (written > maxBytes) {
-        fail(new Error('Archive exceeds maximum total decompressed size limit.'))
-        return
-      }
-      if (checkCrc) crc = crc32(chunk, crc)
-      source.pause()
-      chain = chain
-        .then(() => onChunk(chunk))
-        .then(
-          () => {
-            if (!settled) source.resume()
-          },
-          (err) => fail(err instanceof Error ? err : new Error(String(err))),
-        )
-    })
-    source.on('error', (err: Error) => fail(err))
-    source.on('end', () => {
-      chain.then(
-        () => {
-          if (settled) return
-          if (checkCrc && typeof expectedCrc === 'number' && expectedCrc >>> 0 !== crc >>> 0) {
-            fail(new Error(`Archive entry "${entry.name}" failed CRC-32 check.`))
-            return
-          }
-          settled = true
-          resolve(written)
-        },
-        (err) => fail(err instanceof Error ? err : new Error(String(err))),
-      )
-    })
-  })
-}
-
-async function extractZip64WithJsZip(
-  zipBuf: Buffer,
-  output: string,
-  limits: ResolvedLimits,
-): Promise<void> {
-  const zip = await JSZip.loadAsync(zipBuf, { checkCRC32: false, createFolders: false })
-  const entries = Object.values(zip.files)
-  if (entries.length > limits.maxEntries) {
-    throw new Error(`Archive exceeds maximum entry count (${limits.maxEntries}).`)
-  }
-
-  const registry = new EntryRegistry()
-  let declaredTotal = 0
-  const planned: {
-    entry: JSZip.JSZipObject
-    type: ArchiveEntryKind
-    mode: number
-    validated: ValidatedArchivePath
-  }[] = []
-
-  for (const entry of entries) {
-    const rawName = entry.unsafeOriginalName ?? entry.name
-    const rawMode = typeof entry.unixPermissions === 'number' ? entry.unixPermissions : 0
-    const typeBits = rawMode & ZIP_TYPE_MASK
-    const initialDir = entry.dir || rawName.endsWith('/')
-    const validated = validateArchiveEntryPath(rawName, initialDir)
-    if (validated.kind === 'root') continue
-
-    let type: ArchiveEntryKind
-    if (typeBits === ZIP_SYMLINK) {
-      type = 'symlink'
-    } else if (typeBits === ZIP_DIRECTORY || initialDir) {
-      type = 'directory'
-    } else if (typeBits === 0 || typeBits === ZIP_REGULAR) {
-      type = 'file'
-    } else {
-      throw new Error(`Refusing to extract unsupported ZIP entry type for "${rawName}".`)
-    }
-
-    if (
-      entry.unsafeOriginalName !== undefined &&
-      validated.relPath !== entry.name.replace(/\/+$/, '')
-    ) {
-      throw new Error(`Archive entry path escapes extraction root: "${rawName.slice(0, 120)}"`)
-    }
-
-    const reg = registry.register(validated.relPath, validated.parts, type)
-    if (reg === 'duplicate_dir') continue
-
-    if (type === 'file') {
-      const declaredSize = (entry as unknown as JsZipDeclared)._data?.uncompressedSize
-      if (typeof declaredSize === 'number') {
-        if (declaredSize < 0 || declaredSize > limits.maxEntryBytes) {
-          throw new Error(`Archive entry "${rawName}" exceeds maximum file size limit.`)
-        }
-        declaredTotal += declaredSize
-        if (declaredTotal > limits.maxTotalBytes) {
-          throw new Error('Archive exceeds maximum total decompressed size limit.')
-        }
-      }
-    }
-
-    planned.push({ entry, type, mode: rawMode, validated })
-  }
-
-  const pendingSymlinks: PendingSymlink[] = []
-  for (const item of planned) {
-    if (item.type !== 'symlink') continue
-    const chunks: Buffer[] = []
-    await drainJsZipNodeStream(item.entry, MAX_ARCHIVE_PATH_CHARS, false, async (chunk) => {
-      chunks.push(chunk)
-    })
-    const safeTarget = validateRelativeSymlinkTarget(
-      item.validated.parts,
-      Buffer.concat(chunks).toString('utf8'),
-    )
-    pendingSymlinks.push({
-      relPath: item.validated.relPath,
-      parts: item.validated.parts,
-      target: safeTarget,
-    })
-  }
-  verifyLogicalSymlinkChains(pendingSymlinks)
-
-  await mkdir(output, { recursive: true })
-  const realOutput = await realpath(output)
-  let actualTotalBytes = 0
-
-  for (const item of planned) {
-    if (item.type === 'symlink') continue
-    if (item.type === 'directory') {
-      await ensureSafeDirectory(realOutput, item.validated.parts)
-      continue
-    }
-    await ensureSafeParentDir(realOutput, item.validated.parts)
-    const dest = path.resolve(realOutput, ...item.validated.parts)
-    if (!isStrictlyInside(realOutput, dest)) {
-      throw new Error(`Archive file escapes extraction root: "${item.validated.relPath}"`)
-    }
-    const mode = safeFileMode(item.mode)
-    const fh = await open(dest, 'wx', mode)
-    try {
-      const budget = Math.min(limits.maxEntryBytes, limits.maxTotalBytes - actualTotalBytes)
-      const written = await drainJsZipNodeStream(item.entry, budget, true, (chunk) =>
-        writeFullBuffer(fh, chunk),
-      )
-      actualTotalBytes += written
-      if (process.platform !== 'win32' && mode === 0o755) {
-        await fh.chmod(0o755)
-      }
-    } finally {
-      await fh.close()
-    }
-  }
-
-  await materializePendingSymlinks(realOutput, pendingSymlinks)
+  return Buffer.concat(chunks).toString('utf8')
 }
 
 async function extractZipFileSafely(
@@ -1300,185 +680,116 @@ async function extractZipFileSafely(
   output: string,
   limits: ResolvedLimits,
 ): Promise<void> {
-  const zipBuf = await readFile(file)
-  const cdEntries = parseZipCentralDirectory(zipBuf, limits)
-  if (cdEntries === null) {
-    await extractZip64WithJsZip(zipBuf, output, limits)
-    return
-  }
+  const reader = await openZipFile(file, zipOpenOptions(limits))
+  try {
+    const registry = new EntryRegistry()
+    let declaredTotal = 0
+    const planned: {
+      entry: NativeZipEntry
+      type: ArchiveEntryKind
+      validated: ValidatedArchivePath
+    }[] = []
 
-  // Validate every symlink target and chained symlink resolution before creating any file on disk.
-  const pendingSymlinks: PendingSymlink[] = []
-  for (const entry of cdEntries) {
-    if (entry.type !== 'symlink') continue
-    const chunks: Buffer[] = []
-    await streamZipCdEntryToSink(zipBuf, entry, MAX_ARCHIVE_PATH_CHARS, async (chunk) => {
-      chunks.push(chunk)
-    })
-    const safeTarget = validateRelativeSymlinkTarget(
-      entry.validated.parts,
-      Buffer.concat(chunks).toString('utf8'),
-    )
-    pendingSymlinks.push({
-      relPath: entry.validated.relPath,
-      parts: entry.validated.parts,
-      target: safeTarget,
-    })
-  }
-  verifyLogicalSymlinkChains(pendingSymlinks)
-
-  await mkdir(output, { recursive: true })
-  const realOutput = await realpath(output)
-  let actualTotalBytes = 0
-
-  for (const entry of cdEntries) {
-    if (entry.type === 'symlink') continue
-    if (entry.type === 'directory') {
-      await ensureSafeDirectory(realOutput, entry.validated.parts)
-      continue
-    }
-
-    await ensureSafeParentDir(realOutput, entry.validated.parts)
-    const dest = path.resolve(realOutput, ...entry.validated.parts)
-    if (!isStrictlyInside(realOutput, dest)) {
-      throw new Error(`Archive file escapes extraction root: "${entry.validated.relPath}"`)
-    }
-    const mode = safeFileMode(entry.rawMode)
-    const fh = await open(dest, 'wx', mode)
-    try {
-      const budget = Math.min(limits.maxEntryBytes, limits.maxTotalBytes - actualTotalBytes)
-      const written = await streamZipCdEntryToSink(zipBuf, entry, budget, (chunk) =>
-        writeFullBuffer(fh, chunk),
-      )
-      actualTotalBytes += written
-      if (process.platform !== 'win32' && mode === 0o755) {
-        await fh.chmod(0o755)
+    for (let offset = 0; ;) {
+      const entries = reader.entries(offset)
+      if (entries.length === 0) break
+      if (offset > 0) await yieldToHost()
+      offset += entries.length
+      if (offset > limits.maxEntries) {
+        throw new Error(`Archive exceeds maximum entry count (${limits.maxEntries}).`)
       }
-    } finally {
-      await fh.close()
-    }
-  }
+      for (const entry of entries) {
+        const type = classifyZipInstallEntry(entry)
+        const validated = validateArchiveEntryPath(entry.path, type === 'directory')
+        if (validated.kind === 'root') continue
 
-  await materializePendingSymlinks(realOutput, pendingSymlinks)
-}
+        const reg = registry.register(validated.relPath, validated.parts, type)
+        if (reg === 'duplicate_dir') continue
 
-async function extractTarBz2Safely(
-  file: string,
-  output: string,
-  limits: ResolvedLimits,
-): Promise<void> {
-  const compressed = await readFile(file)
-  const decompress = await loadDecompressInMemory()
-  const rawEntries = await decompress(compressed)
-  if (rawEntries.length > limits.maxEntries) {
-    throw new Error(`Archive exceeds maximum entry count (${limits.maxEntries}).`)
-  }
+        if (type === 'file') {
+          if (entry.uncompressedSize > limits.maxEntryBytes) {
+            throw new Error(`Archive entry "${entry.path}" exceeds maximum file size limit.`)
+          }
+          declaredTotal += entry.uncompressedSize
+          if (declaredTotal > limits.maxTotalBytes) {
+            throw new Error('Archive exceeds maximum total decompressed size limit.')
+          }
+        }
 
-  const registry = new EntryRegistry()
-  const normalized = rawEntries.map((entry) => normalizeArchiveEntry(entry))
-  let totalBytes = 0
-  const validatedEntries: {
-    entry: DecompressFile
-    type: ArchiveEntryKind
-    validated: ValidatedArchivePath
-  }[] = []
-
-  for (const entry of normalized) {
-    if (entry.type === 'link') {
-      throw new Error(`Refusing to extract hardlink entry "${entry.path}".`)
-    }
-    if (entry.type !== 'file' && entry.type !== 'directory' && entry.type !== 'symlink') {
-      throw new Error(`Refusing to extract unsupported archive entry "${entry.path}".`)
-    }
-    const validated = validateArchiveEntryPath(entry.path, entry.type === 'directory')
-    if (validated.kind === 'root') continue
-    const reg = registry.register(validated.relPath, validated.parts, entry.type)
-    if (reg === 'duplicate_dir') continue
-    if (entry.type === 'file') {
-      const size = entry.data?.byteLength ?? 0
-      if (size > limits.maxEntryBytes) {
-        throw new Error(`Archive entry "${entry.path}" exceeds maximum file size limit.`)
-      }
-      totalBytes += size
-      if (totalBytes > limits.maxTotalBytes) {
-        throw new Error('Archive exceeds maximum total decompressed size limit.')
+        planned.push({ entry, type, validated })
       }
     }
-    validatedEntries.push({ entry, type: entry.type, validated })
-  }
 
-  await mkdir(output, { recursive: true })
-  const realOutput = await realpath(output)
-  const pendingSymlinks: PendingSymlink[] = []
-
-  for (const { entry, type, validated } of validatedEntries) {
-    if (type === 'directory') {
-      await ensureSafeDirectory(realOutput, validated.parts)
-      continue
-    }
-    if (type === 'symlink') {
-      const safeTarget = validateRelativeSymlinkTarget(validated.parts, entry.linkname ?? '')
+    // Validate every symlink target and chained symlink resolution before creating any file on disk.
+    const pendingSymlinks: PendingSymlink[] = []
+    for (const item of planned) {
+      if (item.type !== 'symlink') continue
+      const rawTarget = await readZipEntryUtf8(reader, item.entry.index, MAX_ARCHIVE_PATH_CHARS)
+      const safeTarget = validateRelativeSymlinkTarget(item.validated.parts, rawTarget)
       pendingSymlinks.push({
-        relPath: validated.relPath,
-        parts: validated.parts,
+        relPath: item.validated.relPath,
+        parts: item.validated.parts,
         target: safeTarget,
       })
-      continue
     }
-    await ensureSafeParentDir(realOutput, validated.parts)
-    const dest = path.resolve(realOutput, ...validated.parts)
-    if (!isStrictlyInside(realOutput, dest)) {
-      throw new Error(`Archive file escapes extraction root: "${validated.relPath}"`)
-    }
-    const mode = safeFileMode(entry.mode)
-    const fh = await open(dest, 'wx', mode)
-    try {
-      await writeFullBuffer(fh, entry.data ?? Buffer.alloc(0))
-      if (process.platform !== 'win32' && mode === 0o755) {
-        await fh.chmod(0o755)
-      }
-    } finally {
-      await fh.close()
-    }
-  }
+    verifyLogicalSymlinkChains(pendingSymlinks)
 
-  await materializePendingSymlinks(realOutput, pendingSymlinks)
+    await mkdir(output, { recursive: true })
+    const realOutput = await realpath(output)
+
+    for (const item of planned) {
+      if (item.type === 'symlink') continue
+      if (item.type === 'directory') {
+        await ensureSafeDirectory(realOutput, item.validated.parts)
+        continue
+      }
+
+      await ensureSafeParentDir(realOutput, item.validated.parts)
+      const dest = path.resolve(realOutput, ...item.validated.parts)
+      if (!isStrictlyInside(realOutput, dest)) {
+        throw new Error(`Archive file escapes extraction root: "${item.validated.relPath}"`)
+      }
+      await reader.openEntry(item.entry.index)
+      const mode = safeFileMode(item.entry.mode)
+      const fh = await open(dest, 'wx', mode)
+      try {
+        for (;;) {
+          const chunk = await reader.readChunk()
+          if (chunk === null) break
+          await writeFullBuffer(fh, chunk)
+        }
+        if (process.platform !== 'win32' && mode === 0o755) {
+          await fh.chmod(0o755)
+        }
+      } finally {
+        await fh.close()
+      }
+    }
+
+    await materializePendingSymlinks(realOutput, pendingSymlinks)
+  } finally {
+    await reader.close()
+  }
 }
 
-async function detectArchiveFormat(file: string): Promise<'gzip' | 'zip' | 'bzip2' | 'tar'> {
+async function isZipFile(file: string): Promise<boolean> {
   const fh = await open(file, 'r')
-  const header = Buffer.alloc(TAR_BLOCK_BYTES)
+  const header = Buffer.alloc(4)
   let bytesRead: number
   try {
-    const res = await fh.read(header, 0, TAR_BLOCK_BYTES, 0)
+    const res = await fh.read(header, 0, 4, 0)
     bytesRead = res.bytesRead
   } finally {
     await fh.close()
   }
-  if (bytesRead >= 2 && header[0] === 0x1f && header[1] === 0x8b) return 'gzip'
-  if (
+  return (
     bytesRead >= 4 &&
     header[0] === 0x50 &&
     header[1] === 0x4b &&
     ((header[2] === 0x03 && header[3] === 0x04) ||
       (header[2] === 0x05 && header[3] === 0x06) ||
       (header[2] === 0x07 && header[3] === 0x08))
-  ) {
-    return 'zip'
-  }
-  if (bytesRead >= 3 && header[0] === 0x42 && header[1] === 0x5a && header[2] === 0x68) {
-    return 'bzip2'
-  }
-  if (bytesRead >= TAR_BLOCK_BYTES) {
-    if (header.subarray(257, 262).toString('ascii') === 'ustar') return 'tar'
-    try {
-      verifyTarChecksum(header)
-      return 'tar'
-    } catch {
-      // Fall through to unsupported error below.
-    }
-  }
-  throw new Error('Unsupported or corrupted archive format.')
+  )
 }
 
 /**
@@ -1492,20 +803,11 @@ export async function extractArchive(
   limits?: ArchiveExtractLimits,
 ): Promise<void> {
   const resolvedLimits = resolveLimits(limits)
-  const format = await detectArchiveFormat(file)
-  if (format === 'zip') {
+  if (await isZipFile(file)) {
     await extractZipFileSafely(file, output, resolvedLimits)
     return
   }
-  if (format === 'gzip') {
-    await extractTarFileSafely(file, output, true, resolvedLimits)
-    return
-  }
-  if (format === 'tar') {
-    await extractTarFileSafely(file, output, false, resolvedLimits)
-    return
-  }
-  await extractTarBz2Safely(file, output, resolvedLimits)
+  await extractTarArchiveSafely(file, output, resolvedLimits)
 }
 
 /**
@@ -1531,77 +833,75 @@ export async function extractSingleTarGzEntry(
   }
 
   const resolvedLimits = resolveLimits(limits)
-  const format = await detectArchiveFormat(archiveFile)
-  if (format !== 'gzip') {
-    throw new Error('Expected a gzip-compressed tar archive.')
+  let reader: NativeTarReaderHandle
+  try {
+    reader = await openTarFile(archiveFile, tarOpenOptions('gzip', resolvedLimits))
+  } catch (error) {
+    if (error instanceof NativeArchiveError && error.code === 'UNSUPPORTED_FORMAT') {
+      throw new Error('Expected a gzip-compressed tar archive.', { cause: error })
+    }
+    throw error
   }
 
   const registry = new EntryRegistry()
   const pendingSymlinks: PendingSymlink[] = []
-  let matched = false
+  let staged = false
   let matchedTopLevel = false
 
-  const fileStream = createReadStream(archiveFile)
-  const gunzip = createGunzip()
-  fileStream.on('error', (err) => gunzip.destroy(err))
-  fileStream.pipe(gunzip)
-
   try {
-    await streamTarEntries(gunzip, resolvedLimits, async (entry, validated, reader) => {
-      if (validated.kind === 'root') {
-        if (entry.size > 0) await reader.skipExact(entry.size)
-        return
-      }
-      const reg = registry.register(validated.relPath, validated.parts, entry.type)
-      if (reg === 'duplicate_dir') {
-        if (entry.size > 0) await reader.skipExact(entry.size)
-        return
-      }
+    for (;;) {
+      const entry = await reader.nextEntry()
+      if (entry === null) break
+      const type = classifyTarInstallEntry(entry)
+      const validated = validateArchiveEntryPath(entry.path, type === 'directory')
+      if (validated.kind === 'root') continue
 
-      if (entry.type === 'symlink') {
-        if (entry.size > 0) await reader.skipExact(entry.size)
+      const reg = registry.register(validated.relPath, validated.parts, type)
+      if (reg === 'duplicate_dir') continue
+
+      if (type === 'symlink') {
         const safeTarget = validateRelativeSymlinkTarget(validated.parts, entry.linkname ?? '')
         pendingSymlinks.push({
           relPath: validated.relPath,
           parts: validated.parts,
           target: safeTarget,
         })
-        return
+        continue
       }
 
-      if (entry.type !== 'file') {
-        if (entry.size > 0) await reader.skipExact(entry.size)
-        return
-      }
+      if (type !== 'file') continue
 
       const isTopLevel = validated.parts.length === 1 && validated.parts[0] === entryName
       const isNested = validated.parts.length === 2 && validated.parts[1] === entryName
-      if ((!isTopLevel && !isNested) || (matched && (matchedTopLevel || !isTopLevel))) {
-        await reader.skipExact(entry.size)
-        return
+      if ((!isTopLevel && !isNested) || (staged && (matchedTopLevel || !isTopLevel))) {
+        continue
       }
 
-      if (matched) {
+      if (staged) {
         await rm(stagedFile, { force: true })
+        staged = false
       }
       const fh = await open(stagedFile, 'wx', 0o600)
+      staged = true
       try {
-        await reader.pipeExact(entry.size, (chunk) => writeFullBuffer(fh, chunk))
+        for (;;) {
+          const chunk = await reader.readChunk()
+          if (chunk === null) break
+          await writeFullBuffer(fh, chunk)
+        }
       } finally {
         await fh.close()
       }
-      matched = true
       matchedTopLevel = isTopLevel
-    })
+    }
 
     verifyLogicalSymlinkChains(pendingSymlinks)
-    return matched
+    return staged
   } catch (error) {
-    await rm(stagedFile, { force: true }).catch(() => {})
+    if (staged) await rm(stagedFile, { force: true })
     throw error
   } finally {
-    gunzip.destroy()
-    fileStream.destroy()
+    await reader.close()
   }
 }
 

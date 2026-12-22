@@ -13,9 +13,7 @@ import { parseChangesSnapshot } from './native-status'
 import {
   parseAuthoredLog,
   parseCommitHeader,
-  parseNameStatus,
-  parseNumstat,
-  withLineCounts,
+  parseNameStatusWithNumstat,
   type PorcelainFiles,
 } from './parse'
 
@@ -49,11 +47,11 @@ export async function readCommitDetails(
     show('--format=', '-z', '-M', '--diff-merges=first-parent', '--name-status'),
     show('--format=', '-z', '-M', '--diff-merges=first-parent', '--numstat'),
   ])
-  const parsed = parseCommitHeader(expectOk('git show', header).stdout)
+  const parsed = await parseCommitHeader(expectOk('git show', header).stdout)
   if (!parsed) throw new LocalizedError({ key: 'git.unexpected.show', params: { oid } })
-  const files = withLineCounts(
-    parseNameStatus(expectOk('git show', names).stdout),
-    parseNumstat(expectOk('git show', numbers).stdout),
+  const files = await parseNameStatusWithNumstat(
+    expectOk('git show', names).stdout,
+    expectOk('git show', numbers).stdout,
   )
   return {
     oid: parsed.oid,
@@ -106,7 +104,7 @@ export async function readIncoming(exec: Exec, cwd: string, ref: string): Promis
     `HEAD..${ref}`,
     '--',
   ])
-  return parseAuthoredLog(expectOk('git log', result).stdout).map((line) => ({
+  return (await parseAuthoredLog(expectOk('git log', result).stdout)).map((line) => ({
     oid: line.oid,
     subject: line.subject,
     authoredAt: line.time * 1000,

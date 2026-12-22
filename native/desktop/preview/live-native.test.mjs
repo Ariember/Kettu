@@ -1699,7 +1699,7 @@ export async function verifyLiveNative(deps) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const previewDir = import.meta.dirname
   const repoRoot = path.resolve(previewDir, '../../..')
   const toImportPath = (filePath) => JSON.stringify(filePath.replace(/\\/g, '/'))

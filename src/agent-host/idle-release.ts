@@ -1,7 +1,6 @@
 // When idle Claude Code sessions let their agent go: the host's setting, the system's memory read
 // once a minute, and the Claude Code versions whose resumes lost the prompt cache.
 
-import { execFile } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import os from 'node:os'
 import type {
@@ -12,6 +11,7 @@ import type {
 } from '@shared/idle-release'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
+import { runSystemCommand } from './native-exec'
 
 const MINUTE = 60_000
 export const MEMORY_READ_MS = MINUTE
@@ -45,12 +45,8 @@ function byShare(available: number): MemoryState {
   return available >= CRITICAL_PERCENT ? 'tight' : 'critical'
 }
 
-function sysctl(names: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile('/usr/sbin/sysctl', ['-n', ...names], { timeout: 5_000 }, (error, stdout) =>
-      error ? reject(error) : resolve(stdout),
-    )
-  })
+async function sysctl(names: string[]): Promise<string> {
+  return (await runSystemCommand('/usr/sbin/sysctl', ['-n', ...names], { timeoutMs: 5_000 })).stdout
 }
 
 /**

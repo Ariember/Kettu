@@ -80,7 +80,7 @@ export async function readBranchGraphRefs(
     : null
   const detached = headOid !== null && currentBranch === null
 
-  const refsByOid = parseBranchGraphRefs(
+  const refsByOid = await parseBranchGraphRefs(
     expectOk('git for-each-ref', rawRefs).stdout,
     currentBranch,
     detached ? headOid : null,
@@ -141,7 +141,7 @@ export async function readBranchGraph(
     }
   }
 
-  const parsed = parseBranchGraphLog(expectOk('git log', log).stdout)
+  const parsed = await parseBranchGraphLog(expectOk('git log', log).stdout)
   const hasMore = parsed.length > limit
   const pageEntries = hasMore ? parsed.slice(0, limit) : parsed
   const commits: BranchGraphCommit[] = pageEntries.map((entry) => ({

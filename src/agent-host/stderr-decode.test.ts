@@ -1,13 +1,13 @@
 import os from 'node:os'
 import { describe, expect, it } from 'vitest'
 import { spawnAgent } from './agent-process'
+import { hostKernel } from './native-kernel'
 import {
   ChildOutputDecoder,
   codePageToEncoding,
   decodeChildOutput,
   detectWindowsFallbackEncoding,
   localeToWindowsEncoding,
-  parseWindowsCodePageRegOutput,
 } from './stderr-decode'
 
 // Exact GBK bytes emitted by Chinese Windows `cmd.exe` for "命令行太长。" (Issue #7456).
@@ -30,20 +30,14 @@ describe('Windows code-page detection and mapping', () => {
     expect(codePageToEncoding(0)).toBeNull()
   })
 
-  it('parses reg.exe HKLM\\...\\Nls\\CodePage output in decimal or hex', () => {
-    const regSz = [
-      '',
-      'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage',
-      '    OEMCP    REG_SZ    936',
-      '',
-    ].join('\r\n')
-    expect(parseWindowsCodePageRegOutput(regSz)).toBe(936)
-
-    const regDword = '    ACP    REG_DWORD    0x3a8\r\n'
-    expect(parseWindowsCodePageRegOutput(regDword)).toBe(936)
-    expect(
-      parseWindowsCodePageRegOutput('ERROR: The system was unable to find the key.'),
-    ).toBeNull()
+  it('reports both Windows system code pages without launching reg.exe', () => {
+    const pages = hostKernel().windowsCodePages()
+    if (process.platform === 'win32') {
+      expect(pages).toHaveLength(2)
+      expect(pages.every((page) => Number.isInteger(page) && page > 0)).toBe(true)
+    } else {
+      expect(pages).toEqual([])
+    }
   })
 
   it('maps locale tags to standard Windows ANSI encodings', () => {
@@ -57,11 +51,11 @@ describe('Windows code-page detection and mapping', () => {
     expect(localeToWindowsEncoding('en-US')).toBe('windows-1252')
   })
 
-  it('prefers OEMCP then ACP from registry on Windows, falling back to locale', () => {
+  it('prefers OEMCP then ACP on Windows, falling back to locale', () => {
     expect(
       detectWindowsFallbackEncoding({
         hostPlatform: 'win32',
-        queryRegistry: (name) => (name === 'OEMCP' ? '    OEMCP    REG_SZ    936\r\n' : null),
+        codePages: [936],
         locale: 'en-US',
       }),
     ).toBe('gb18030')
@@ -70,8 +64,7 @@ describe('Windows code-page detection and mapping', () => {
     expect(
       detectWindowsFallbackEncoding({
         hostPlatform: 'win32',
-        queryRegistry: (name) =>
-          name === 'OEMCP' ? '    OEMCP    REG_SZ    437\r\n' : '    ACP    REG_SZ    1252\r\n',
+        codePages: [437, 1252],
         locale: 'zh-CN',
       }),
     ).toBe('windows-1252')
@@ -80,17 +73,16 @@ describe('Windows code-page detection and mapping', () => {
     expect(
       detectWindowsFallbackEncoding({
         hostPlatform: 'win32',
-        queryRegistry: (name) =>
-          name === 'OEMCP' ? '    OEMCP    REG_SZ    866\r\n' : '    ACP    REG_SZ    1251\r\n',
+        codePages: [866, 1251],
         locale: 'ru-RU',
       }),
     ).toBe('ibm866')
 
-    // Falls back to locale when registry lookup fails or reports 65001 (UTF-8 beta).
+    // Falls back to locale when both code pages report 65001 (UTF-8 beta).
     expect(
       detectWindowsFallbackEncoding({
         hostPlatform: 'win32',
-        queryRegistry: () => '    ACP    REG_SZ    65001\r\n',
+        codePages: [65001, 65001],
         locale: 'zh-CN',
       }),
     ).toBe('gb18030')

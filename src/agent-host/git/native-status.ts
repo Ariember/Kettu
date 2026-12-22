@@ -49,8 +49,9 @@ export async function parseChangesSnapshot(
   const nativeLimit = limit !== null && Number.isInteger(limit) && limit >= 0 ? limit : null
   const parsed = await nativeTask<NativeChangesOutput>(
     'git.parseChanges',
-    { limit: nativeLimit, numstat },
+    { limit: nativeLimit },
     porcelain,
+    numstat,
   )
   const files = limit !== null && nativeLimit === null ? parsed.files.slice(0, limit) : parsed.files
   return materializeChanges(parsed, files)

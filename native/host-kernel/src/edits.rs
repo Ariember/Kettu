@@ -1,9 +1,24 @@
 //! Pass large file bodies directly through N-API without JSON-escaping them
 //! on the event loop. Only the compact, verified hunks travel back.
 use crate::diff::{CompactDiffOptions, DiffHunk, compact_diff};
-use napi::bindgen_prelude::{AsyncTask, Env, Error, Result, Task};
+use napi::bindgen_prelude::{AsyncTask, Env, Error, Result, Task, Utf16String};
 use napi_derive::napi;
 use serde::Serialize;
+
+#[napi(object, object_from_js = false)]
+pub struct DiffCounts {
+    pub added: u32,
+    pub removed: u32,
+}
+
+#[napi]
+pub fn diff_counts(before: Utf16String, after: Utf16String) -> Option<DiffCounts> {
+    let (added, removed) = crate::diff::digest_counts(&before, &after)?;
+    Some(DiffCounts {
+        added: added.try_into().ok()?,
+        removed: removed.try_into().ok()?,
+    })
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

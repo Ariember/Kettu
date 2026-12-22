@@ -4,7 +4,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, renameSync, statfsSync } from 'node:fs'
 import path from 'node:path'
-import { gunzipSync, gzipSync } from 'node:zlib'
 import { AUTOFIX_PHASES, type AutoFixPhase, type AutoFixWatch } from '@shared/autofix'
 import { RUNTIME_VERSION } from '@shared/artifact-capabilities'
 import { ARTIFACT_ENTRY } from '@shared/artifact-files'
@@ -57,6 +56,7 @@ import type { RuntimeCall } from '../artifacts/runtime/calls'
 import type { RoutineCall, RoutineCalls, RoutineRunStats } from '../routines/calls'
 import { indexedMessage, type IndexedMessage } from '../search/messages'
 import { isDiskFullError } from '../disk-full'
+import { hostKernel } from '../native-kernel'
 import {
   openSqlite,
   type SqliteDatabase,
@@ -180,20 +180,13 @@ function encodeStoredEntryJson(
   ) {
     return json
   }
-  const raw = Buffer.from(json, 'utf8')
-  const compressed = gzipSync(raw, { level: 3 })
-  const encoded = `${ENTRY_GZIP_PREFIX}${compressed.toString('base64')}`
-  return encoded.length < json.length * 0.85 ? encoded : json
+  return hostKernel().encodeEntryJson(json) ?? json
 }
 
 function decodeStoredEntryJson(value: SqliteOutputValue | undefined): string | null {
   if (typeof value !== 'string') return null
   if (!value.startsWith(ENTRY_GZIP_PREFIX)) return value
-  try {
-    return gunzipSync(Buffer.from(value.slice(ENTRY_GZIP_PREFIX.length), 'base64')).toString('utf8')
-  } catch {
-    return null
-  }
+  return hostKernel().decodeEntryJson(value)
 }
 
 function entryMentionsText(value: unknown, text: string): boolean {

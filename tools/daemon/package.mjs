@@ -132,6 +132,7 @@ export async function packageDaemon({
   )
   must(path.join(build, 'daemon', 'kettu-host.node'), 'The Rust host kernel')
   must(path.join(build, 'daemon', 'LICENSE-Pinara'), 'The terminal license')
+  must(path.join(build, 'daemon', 'rust-notices.txt'), 'The Rust dependency notices')
   const stage = await mkdtemp(path.join(os.tmpdir(), 'kettu-daemon-package-'))
   try {
     const dir = path.join(stage, name)

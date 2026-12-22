@@ -52,7 +52,7 @@ export default defineConfig({
       name: 'kettu:daemon-kernel',
       async writeBundle({ dir }) {
         if (!dir) throw new Error('Missing daemon output directory')
-        await buildHostKernel(dir)
+        await buildHostKernel(dir, { notices: true })
       },
     },
     ssh2PureJs(),

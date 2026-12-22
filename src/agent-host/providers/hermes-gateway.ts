@@ -5,12 +5,13 @@
 // left behind. Nothing here ever stops a daemon that is not recorded in a home of Kettu's own, and
 // a recorded process is only signalled once it proves to be the gateway of that very home.
 
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import { spawnArguments } from '../agent-process'
 import { deleteEnv, needsShell, type Env } from '../find-command'
+import { runNativeExec } from '../native-exec'
 import { runTool } from '../process-tree'
 
 /** A process a harness starts on its own for a session on a model provider and leaves running. */
@@ -361,15 +362,16 @@ export async function stopLeftoverGateways(
   return stopped
 }
 
-function execPs(args: readonly string[]): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile(
-      'ps',
-      [...args],
-      { timeout: 5_000, env: { ...process.env, LC_ALL: 'C' }, maxBuffer: 4 << 20 },
-      (error, stdout) => resolve(error ? null : stdout.trim() || null),
-    )
+async function execPs(args: readonly string[]): Promise<string | null> {
+  const { code, stdout } = await runNativeExec({
+    command: 'ps',
+    args: [...args],
+    timeoutMs: 5_000,
+    env: { ...process.env, LC_ALL: 'C' },
+    maxBuffer: 4 << 20,
   })
+  // A process can disappear between the listing and its identity check.
+  return code === 0 ? stdout.trim() || null : null
 }
 
 /**

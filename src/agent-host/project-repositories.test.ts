@@ -11,6 +11,8 @@ import {
   deepDiscoverRepositories,
   discoverCodeWorkspaceSuggestions,
   discoverRepositories,
+  gitEntry,
+  isInRepository,
   MAX_DISCOVERED_REPOSITORIES,
   normalizeRepositoryPath,
   ProjectRepositoryIndex,
@@ -221,6 +223,54 @@ describe('discoverRepositories', () => {
     const wtResult = await discoverRepositories(superWorktree, { platform: PLATFORM, exec })
     expect(wtResult.inRepository).toBe(true)
     expect(wtResult.repositories).toEqual(['packages/sub-b', 'sub-a'])
+  })
+
+  it('probes gitEntry/isInRepository and rejects symlinked gitdir escapes or module-root pointers', async () => {
+    const base = await realpath(await tempFolder('kettu-discover-gitdir-boundary-'))
+    const superRepo = path.join(base, 'super')
+    const externalRepo = path.join(base, 'external-repo')
+    const plainDir = path.join(base, 'plain')
+    await makeRepo(superRepo)
+    await makeRepo(externalRepo)
+    await mkdir(plainDir, { recursive: true })
+    await writeFile(path.join(externalRepo, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+
+    const modulesDir = path.join(superRepo, '.git', 'modules')
+    const validMod = path.join(modulesDir, 'valid-sub')
+    await mkdir(validMod, { recursive: true })
+    await writeFile(path.join(validMod, 'HEAD'), 'ref: refs/heads/main\n')
+    await writeFile(path.join(modulesDir, 'HEAD'), 'ref: refs/heads/fake\n')
+    await symlink(path.join(externalRepo, '.git'), path.join(modulesDir, 'escaped-mod'))
+
+    await mkdir(path.join(superRepo, 'valid-sub'), { recursive: true })
+    await writeFile(
+      path.join(superRepo, 'valid-sub', '.git'),
+      'gitdir: ../.git/modules/valid-sub\n',
+    )
+    await mkdir(path.join(superRepo, 'escaped-sub'), { recursive: true })
+    await writeFile(
+      path.join(superRepo, 'escaped-sub', '.git'),
+      'gitdir: ../.git/modules/escaped-mod\n',
+    )
+    await mkdir(path.join(superRepo, 'root-ptr-sub'), { recursive: true })
+    await writeFile(path.join(superRepo, 'root-ptr-sub', '.git'), 'gitdir: ../.git/modules\n')
+
+    const nestedPlain = path.join(superRepo, 'nested', 'deep')
+    await mkdir(nestedPlain, { recursive: true })
+
+    expect(await gitEntry(superRepo)).toBe('directory')
+    expect(await gitEntry(path.join(superRepo, 'valid-sub'))).toBe('file')
+    expect(await gitEntry(plainDir)).toBeNull()
+    expect(await isInRepository(nestedPlain, PLATFORM)).toBe(true)
+    expect(await isInRepository(plainDir, PLATFORM)).toBe(false)
+
+    const shallow = await discoverRepositories(superRepo, { platform: PLATFORM })
+    expect(shallow.inRepository).toBe(true)
+    expect(shallow.repositories).toEqual(['valid-sub'])
+
+    const deep = await deepDiscoverRepositories(superRepo, { platform: PLATFORM })
+    expect(deep.inRepository).toBe(true)
+    expect(deep.repositories).toEqual(['valid-sub'])
   })
 })
 
@@ -598,6 +648,58 @@ describe('deepDiscoverRepositories (#3434)', () => {
     expect(result.inRepository).toBe(true)
     expect(result.cancelled).toBe(false)
     expect(result.repositories).toEqual(['groups/tier1/sub-deep', 'sub-outer'])
+  })
+
+  it('handles pre-aborted signals, exact maxDirs boundary without extra children, and limit truncation', async () => {
+    const base = await realpath(await tempFolder('kettu-deep-boundaries-'))
+    const project = path.join(base, 'workspace')
+    await mkdir(path.join(project, 'plain-a'), { recursive: true })
+    await mkdir(path.join(project, 'plain-b'), { recursive: true })
+    await makeRepo(path.join(project, 'repo-1'))
+    await makeRepo(path.join(project, 'repo-2'))
+    await makeRepo(path.join(project, 'repo-3'))
+
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const cancelled = await deepDiscoverRepositories(project, {
+      platform: PLATFORM,
+      signal: preAborted.signal,
+    })
+    expect(cancelled).toEqual({
+      inRepository: false,
+      repositories: [],
+      scannedDirs: 0,
+      maxDirs: DEEP_DISCOVERY_MAX_DIRS,
+      maxDepth: DEEP_DISCOVERY_MAX_DEPTH,
+      truncated: false,
+      cancelled: true,
+    })
+
+    // Exact directory count with no deeper eligible children must not report truncation.
+    const exact = await deepDiscoverRepositories(project, {
+      platform: PLATFORM,
+      maxDirs: 5,
+    })
+    expect(exact.scannedDirs).toBe(5)
+    expect(exact.truncated).toBe(false)
+    expect(exact.repositories).toEqual(['repo-1', 'repo-2', 'repo-3'])
+
+    // Adding one eligible child under an expandable directory at the maxDirs cap flips truncated to true.
+    await mkdir(path.join(project, 'plain-b', 'child'), { recursive: true })
+    const fullWithChild = await deepDiscoverRepositories(project, {
+      platform: PLATFORM,
+      maxDirs: 5,
+    })
+    expect(fullWithChild.scannedDirs).toBe(5)
+    expect(fullWithChild.truncated).toBe(true)
+
+    // Limiting returned repositories keeps the sorted prefix and marks truncated.
+    const limited = await deepDiscoverRepositories(project, {
+      platform: PLATFORM,
+      limit: 2,
+    })
+    expect(limited.truncated).toBe(true)
+    expect(limited.repositories).toEqual(['repo-1', 'repo-2'])
   })
 })
 

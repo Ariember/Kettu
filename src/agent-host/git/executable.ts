@@ -1,26 +1,12 @@
 // Finds a command on Windows without the working-directory-first search of CreateProcess,
 // so a git.exe inside a repository is never run in place of the installed one.
 
-import { stat } from 'node:fs/promises'
 import { win32 } from 'node:path'
+import { getEnv } from '../find-command'
+import { nativeTask } from '../native-kernel'
 
-export type IsFile = (path: string) => Promise<boolean>
-
-export async function isRegularFile(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isFile()
-  } catch {
-    return false
-  }
-}
-
-// Node refuses to start .bat and .cmd files without a shell, and the service never uses one.
+// Only native executables can be launched directly. Never use a shell for batch files.
 const RUNNABLE_EXTENSIONS = ['.com', '.exe']
-
-function variable(env: NodeJS.ProcessEnv, name: string): string | undefined {
-  const key = Object.keys(env).find((candidate) => candidate.toLowerCase() === name.toLowerCase())
-  return key === undefined ? undefined : env[key]
-}
 
 /**
  * Looks `name` up in the directories of `PATH`, trying the extensions of `PATHEXT` that can
@@ -29,26 +15,29 @@ function variable(env: NodeJS.ProcessEnv, name: string): string | undefined {
 export async function findWindowsExecutable(
   name: string,
   env: NodeJS.ProcessEnv,
-  isFile: IsFile = isRegularFile,
 ): Promise<string | null> {
-  const pathext = (variable(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD')
+  const pathext = (getEnv(env, 'PATHEXT', 'win32') ?? '.COM;.EXE')
     .split(';')
     .map((extension) => extension.trim().toLowerCase())
-  const extensions = RUNNABLE_EXTENSIONS.filter((extension) => pathext.includes(extension))
-  const hasExtension = RUNNABLE_EXTENSIONS.includes(win32.extname(name).toLowerCase())
-  const suffixes = hasExtension ? [''] : extensions
-
-  const directories = win32.isAbsolute(name)
-    ? ['']
-    : (variable(env, 'PATH') ?? '')
+  // A fully specified executable also works with an empty PATHEXT.
+  const ext = win32.extname(name).toLowerCase()
+  const pathExts = RUNNABLE_EXTENSIONS.includes(ext)
+    ? [ext]
+    : RUNNABLE_EXTENSIONS.filter((extension) => pathext.includes(extension))
+  if (!pathExts.length) return null
+  const pathDirs = win32.isAbsolute(name)
+    ? []
+    : (getEnv(env, 'PATH', 'win32') ?? '')
         .split(';')
         .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
-        .filter((entry) => entry !== '' && win32.isAbsolute(entry))
-  for (const directory of directories) {
-    for (const suffix of suffixes) {
-      const candidate = directory === '' ? name + suffix : win32.join(directory, name + suffix)
-      if (await isFile(candidate)) return candidate
-    }
-  }
-  return null
+        .filter((entry) => win32.isAbsolute(entry))
+        .map((entry) => win32.normalize(entry))
+  const { matches } = await nativeTask<{ matches: string[] }>('detect.find_commands', {
+    platform: 'win32',
+    command: name,
+    pathDirs,
+    pathExts,
+    limit: 1,
+  })
+  return matches[0] ?? null
 }

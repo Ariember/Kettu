@@ -1,12 +1,18 @@
 import { createRequire } from 'node:module'
 import { basename, dirname, resolve } from 'node:path'
+import type { NativeStateFileKernel } from '../host-services/json-file'
 import type { NativeSshKernel } from '../remote-host/native-ssh'
 import type { NativeStreamKernel } from '../remote-host/native-stream'
 import type { PorcelainStatusSnapshot } from './git/parse'
+import type { NativeArchiveKernel } from './native-archive'
+import type { NativeExecKernel } from './native-exec'
 import type { NativeSqliteKernel } from './native-sqlite'
 import type { NativeWatchKernel } from './native-watch'
+import type { NativeZipKernel } from './native-zip'
+import type { NativeMessageDiffKernel } from './search/native-diff'
 import type { NativeCommandKernel } from './ssh/native-command'
 import type { CompactDiffOptions } from './threads/native-diff'
+import type { NativeUsageKernel } from './usage/native-lines'
 
 // Test bundles and Windows development hosts load an immutable build outside
 // their disposable directories. Shipped hosts always load the adjacent addon.
@@ -33,16 +39,26 @@ export interface ScreenHandle {
 
 export interface HostKernel
   extends
+    NativeArchiveKernel,
+    NativeZipKernel,
+    NativeExecKernel,
+    NativeStateFileKernel,
     NativeSqliteKernel,
     NativeWatchKernel,
+    NativeMessageDiffKernel,
+    NativeUsageKernel,
     NativeSshKernel,
     NativeStreamKernel,
     NativeCommandKernel {
   lockProfile(file: string): Promise<{ close(): Promise<void> } | null>
-  runTask(method: string, input: string, stdout?: string): Promise<string>
+  runTask(method: string, input: string, stdout?: string, numstat?: string | null): Promise<string>
   parseStatus(output: string, fingerprintLimit?: number): Promise<PorcelainStatusSnapshot>
+  windowsCodePages(): number[]
+  encodeEntryJson(json: string): string | null
+  decodeEntryJson(raw: string): string | null
   compactEdit(before: string, after: string): Promise<string | null>
   compactEditSync(before: string, after: string, options?: CompactDiffOptions): string | null
+  diffCounts(before: string, after: string): { added: number; removed: number } | null
   spawnPty(
     file: string,
     args: string[],
@@ -83,8 +99,13 @@ export function normalizeProcessEnv(env?: NodeJS.ProcessEnv): Record<string, str
 
 // Pass large NUL-delimited stdout verbatim. JSON escaping each record on the
 // main thread can cost more than the actual parsing.
-export function nativeTask<T>(method: string, input: unknown, stdout?: string): Promise<T> {
+export function nativeTask<T>(
+  method: string,
+  input: unknown,
+  stdout?: string,
+  numstat?: string | null,
+): Promise<T> {
   return hostKernel()
-    .runTask(method, JSON.stringify(input), stdout)
+    .runTask(method, JSON.stringify(input), stdout, numstat)
     .then((json) => JSON.parse(json) as T)
 }

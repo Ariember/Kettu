@@ -1,8 +1,14 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushBeforeExit, JsonFileWriter, writeFileAtomic } from './json-file'
+import {
+  flushBeforeExit,
+  JsonFileWriter,
+  quarantineFile,
+  readJsonFile,
+  writeFileAtomic,
+} from './json-file'
 import type { Logger } from './log'
 
 interface RecordedLog {
@@ -413,5 +419,93 @@ describe('flushBeforeExit', () => {
       ),
     ).resolves.toBeUndefined()
     expect(errors).toEqual([])
+  })
+})
+
+describe('readJsonFile, writeFileAtomic, and quarantineFile', () => {
+  it('distinguishes missing, valid JSON, malformed JSON without leaking secrets, and EISDIR', async () => {
+    const missingFile = join(dir, 'missing.json')
+    expect(await readJsonFile(missingFile)).toEqual({ kind: 'missing' })
+
+    const validFile = join(dir, 'nested', 'state.json')
+    await writeFileAtomic(
+      validFile,
+      `${JSON.stringify({ user: '张三', count: 42, nested: { ok: true } }, null, 2)}\n`,
+      0o600,
+    )
+    expect(await readJsonFile(validFile)).toEqual({
+      kind: 'ok',
+      value: { user: '张三', count: 42, nested: { ok: true } },
+    })
+
+    const malformedFile = join(dir, 'malformed.json')
+    await writeFile(malformedFile, 'TOP_SECRET_MARKER_NOT_JSON', 'utf8')
+    const malformed = await readJsonFile(malformedFile)
+    expect(malformed.kind).toBe('unreadable')
+    if (malformed.kind === 'unreadable') {
+      expect(malformed.reason.startsWith('Invalid JSON')).toBe(true)
+      expect(malformed.reason).not.toContain('TOP_SECRET_MARKER')
+    }
+
+    const asDir = join(dir, 'as-dir.json')
+    await mkdir(asDir)
+    const dirRead = await readJsonFile(asDir)
+    expect(dirRead.kind).toBe('unreadable')
+    if (dirRead.kind === 'unreadable') {
+      expect(dirRead.reason.startsWith('Invalid JSON')).toBe(false)
+      expect(dirRead.reason).toContain('EISDIR')
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'enforces file mode even when a stale .tmp file already exists with looser permissions',
+    async () => {
+      const file = join(dir, 'secrets.json')
+      const tmp = `${file}.tmp`
+      await writeFile(tmp, 'stale-data', { encoding: 'utf8', mode: 0o644 })
+      await chmod(tmp, 0o644)
+
+      await writeFileAtomic(file, '{"secret":true}\n', 0o600)
+      expect((await stat(file)).mode & 0o777).toBe(0o600)
+      expect(await readFile(file, 'utf8')).toBe('{"secret":true}\n')
+      await expect(stat(tmp)).rejects.toMatchObject({ code: 'ENOENT' })
+    },
+  )
+
+  it('refuses to follow a leftover .tmp symlink and preserves both target and existing file', async () => {
+    const file = join(dir, 'config.json')
+    const victim = join(dir, 'victim.txt')
+    const tmp = `${file}.tmp`
+    await writeFile(file, '{"keep":true}\n', 'utf8')
+    await writeFile(victim, 'untouched', 'utf8')
+
+    try {
+      await symlink(victim, tmp)
+    } catch (error) {
+      if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM') {
+        return
+      }
+      throw error
+    }
+
+    await expect(writeFileAtomic(file, '{"secret":"LEAK_CHECK"}\n', 0o600)).rejects.toMatchObject({
+      code: 'ELOOP',
+    })
+    expect(await readFile(victim, 'utf8')).toBe('untouched')
+    expect(await readFile(file, 'utf8')).toBe('{"keep":true}\n')
+  })
+
+  it('quarantines corrupt files with Node-compatible naming and reports ENOENT when missing', async () => {
+    const file = join(dir, 'settings.json')
+    await writeFile(file, '{corrupt', 'utf8')
+
+    const moved = await quarantineFile(file, 1_700_000_000_000)
+    expect(moved).toBe(join(dir, 'settings.corrupt-1700000000000.json'))
+    expect(await readFile(moved, 'utf8')).toBe('{corrupt')
+    expect(await readJsonFile(file)).toEqual({ kind: 'missing' })
+
+    await expect(quarantineFile(file, 1_700_000_000_001)).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
   })
 })

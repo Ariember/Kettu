@@ -11,7 +11,8 @@ import {
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { gunzipSync, gzipSync } from 'node:zlib'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { isPending } from '@shared/artifact-comments'
 import type { ContextBreakdown } from '@shared/context'
 import type { LastRequest } from '@shared/model-requests'
@@ -19,7 +20,8 @@ import type { OutputSpeed } from '@shared/output-speed'
 import type { ContentRef, SessionView, ThreadEntry } from '@shared/thread'
 import { WORKFLOW_SOURCES } from '@shared/workflow'
 import { contentHash, contentPath } from '../artifacts/content'
-import { schemaAt, SCHEMA_VERSION, ThreadDb, ThreadDbError } from './db'
+import { hostKernel } from '../native-kernel'
+import { COMPRESS_ENTRY_MIN_CHARS, schemaAt, SCHEMA_VERSION, ThreadDb, ThreadDbError } from './db'
 import {
   changesStored,
   EMPTY_SESSION,
@@ -3842,6 +3844,275 @@ describe("the thread database's token counts", () => {
     expect(rawOf('tool-real-blob')).toContain('"blob"')
     expect(rawOf('reply-real-blob').startsWith('{')).toBe(true)
     expect(rawOf('reply-real-blob')).toContain(bigBlobHash)
+    raw.close()
+  })
+
+  it('interoperates bidirectionally with legacy node:zlib KTGZ rows and uncompressed legacy JSON', () => {
+    const file = tempFile()
+    const db = open(file)
+    const rustWritten: ThreadEntry = {
+      kind: 'agent',
+      id: 'reply-rust-ktgz',
+      markdown:
+        'Rust KTGZ reply with CJK 中文, emoji 😀, and https://github.com/KettuAI/Kettu/pull/9101.\n'.repeat(
+          150,
+        ),
+      attachments: [],
+      streaming: false,
+    }
+    const legacyNodeLvl3: ThreadEntry = {
+      ...(tool('tool-node-zlib-3') as Extract<ThreadEntry, { kind: 'tool' }>),
+      title: 'Legacy node:zlib level 3',
+      toolKind: 'execute',
+      locations: [{ path: '/repo/legacy-zlib.ts' }],
+      content: [{ type: 'markdown', markdown: 'LEGACY_ZLIB_L3 中文 😀\n'.repeat(300) }],
+    }
+    const legacyNodeLvl9: ThreadEntry = {
+      kind: 'thought',
+      id: 'thought-node-zlib-9',
+      markdown: 'LEGACY_ZLIB_L9 reasoning line.\n'.repeat(300),
+      streaming: false,
+    }
+    const legacyPlaintext: ThreadEntry = {
+      ...(tool('tool-legacy-plain') as Extract<ThreadEntry, { kind: 'tool' }>),
+      title: 'Legacy uncompressed row',
+      toolKind: 'read',
+      content: [{ type: 'markdown', markdown: 'LEGACY_PLAINTEXT_LARGE_ROW\n'.repeat(300) }],
+    }
+
+    db.write('s-interop', {
+      head,
+      entries: [
+        { pos: 0, entry: rustWritten },
+        { pos: 1, entry: tool('tool-node-zlib-3') },
+        {
+          pos: 2,
+          entry: { kind: 'thought', id: 'thought-node-zlib-9', markdown: 'x', streaming: false },
+        },
+        { pos: 3, entry: tool('tool-legacy-plain') },
+      ],
+    })
+    db.close()
+
+    // Verify Rust-written KTGZ decodes cleanly with node:zlib and inject legacy rows directly.
+    const raw = new DatabaseSync(file)
+    const rustRaw = String(
+      raw.prepare('SELECT json FROM entries WHERE entry_id = ?').get('reply-rust-ktgz')!.json,
+    )
+    expect(rustRaw.startsWith('KTGZ:')).toBe(true)
+    const decodedByNode = gunzipSync(Buffer.from(rustRaw.slice(5), 'base64')).toString('utf8')
+    expect(JSON.parse(decodedByNode)).toEqual(rustWritten)
+
+    const update = raw.prepare('UPDATE entries SET json = ? WHERE session_id = ? AND entry_id = ?')
+    const gz3 = gzipSync(Buffer.from(JSON.stringify(legacyNodeLvl3), 'utf8'), { level: 3 })
+    const gz9 = gzipSync(Buffer.from(JSON.stringify(legacyNodeLvl9), 'utf8'), { level: 9 })
+    update.run(`KTGZ:${gz3.toString('base64')}`, 's-interop', 'tool-node-zlib-3')
+    update.run(`KTGZ:${gz9.toString('base64')}`, 's-interop', 'thought-node-zlib-9')
+    update.run(JSON.stringify(legacyPlaintext), 's-interop', 'tool-legacy-plain')
+    raw.close()
+
+    const reopened = open(file)
+    try {
+      const expected = [rustWritten, legacyNodeLvl3, legacyNodeLvl9, legacyPlaintext]
+      expect(reopened.page('s-interop', null)?.entries).toEqual(expected)
+      expect(reopened.load('s-interop')?.entries.map((item) => item.entry)).toEqual(expected)
+      expect(reopened.entry('s-interop', 'tool-node-zlib-3')?.entry).toEqual(legacyNodeLvl3)
+      expect(reopened.entry('s-interop', 'thought-node-zlib-9')?.entry).toEqual(legacyNodeLvl9)
+      expect(reopened.entry('s-interop', 'tool-legacy-plain')?.entry).toEqual(legacyPlaintext)
+      expect(reopened.mentions('s-interop', '/repo/legacy-zlib.ts')).toBe(true)
+      expect(reopened.outputs('s-interop')?.outputs.references).toEqual([
+        'https://github.com/KettuAI/Kettu/pull/9101',
+      ])
+      const indexed = reopened.messagesIn('s-interop', 0, 10)
+      expect(
+        indexed.some((m) => m.entryId === 'tool-node-zlib-3' && m.text.includes('LEGACY_ZLIB_L3')),
+      ).toBe(true)
+      expect(
+        indexed.some(
+          (m) => m.entryId === 'thought-node-zlib-9' && m.text.includes('LEGACY_ZLIB_L9'),
+        ),
+      ).toBe(true)
+    } finally {
+      reopened.close()
+    }
+  })
+
+  it('handles corrupted and truncated KTGZ rows gracefully without leaking payload content', () => {
+    const file = tempFile()
+    const db = open(file)
+    const secretCanary = 'TOP_SECRET_CANARY_DO_NOT_LEAK_9911'
+    const healthy: ThreadEntry = {
+      kind: 'agent',
+      id: 'reply-healthy',
+      markdown: 'Healthy reply stays readable.',
+      attachments: [],
+      streaming: false,
+    }
+    const baseEntry: ThreadEntry = {
+      ...(tool('tool-truncated') as Extract<ThreadEntry, { kind: 'tool' }>),
+      content: [{ type: 'markdown', markdown: `${secretCanary}\n`.repeat(300) }],
+    }
+    db.write('s-corrupt', {
+      head,
+      entries: [
+        { pos: 0, entry: healthy },
+        { pos: 1, entry: tool('tool-empty-ktgz') },
+        { pos: 2, entry: tool('tool-bad-b64') },
+        { pos: 3, entry: baseEntry },
+        { pos: 4, entry: tool('tool-trailing') },
+        { pos: 5, entry: tool('tool-non-utf8') },
+      ],
+    })
+    db.close()
+
+    const raw = new DatabaseSync(file)
+    const validRaw = String(
+      raw.prepare('SELECT json FROM entries WHERE entry_id = ?').get('tool-truncated')!.json,
+    )
+    expect(validRaw.startsWith('KTGZ:')).toBe(true)
+    const validGz = Buffer.from(validRaw.slice(5), 'base64')
+    const trailingBytes = Buffer.concat([validGz, Buffer.from('extra-junk')])
+    const withTrailing = `KTGZ:${trailingBytes.toString('base64')}`
+    const nonUtf8Gz = `KTGZ:${gzipSync(Buffer.from([0xff, 0xfe, 0x80, 0x81])).toString('base64')}`
+
+    const update = raw.prepare('UPDATE entries SET json = ? WHERE session_id = ? AND entry_id = ?')
+    update.run('KTGZ:', 's-corrupt', 'tool-empty-ktgz')
+    update.run(`KTGZ:!!!${secretCanary}!!!`, 's-corrupt', 'tool-bad-b64')
+    update.run(validRaw.slice(0, 24), 's-corrupt', 'tool-truncated')
+    update.run(withTrailing, 's-corrupt', 'tool-trailing')
+    update.run(nonUtf8Gz, 's-corrupt', 'tool-non-utf8')
+    raw.close()
+
+    logs.length = 0
+    const reopened = open(file)
+    try {
+      expect(reopened.entry('s-corrupt', 'reply-healthy')?.entry).toEqual(healthy)
+      expect(reopened.entry('s-corrupt', 'tool-empty-ktgz')).toBeNull()
+      expect(reopened.entry('s-corrupt', 'tool-bad-b64')).toBeNull()
+      expect(reopened.entry('s-corrupt', 'tool-truncated')).toBeNull()
+      expect(reopened.entry('s-corrupt', 'tool-trailing')).toBeNull()
+      expect(reopened.entry('s-corrupt', 'tool-non-utf8')).toBeNull()
+
+      // Pages are atomic. Direct reads and indexing can still use intact rows.
+      expect(reopened.page('s-corrupt', 1)?.entries).toEqual([healthy])
+      expect(reopened.page('s-corrupt', null)).toBeNull()
+      expect(reopened.loadEncoded('s-corrupt')).toBeNull()
+      expect(reopened.mentions('s-corrupt', secretCanary)).toBe(false)
+      expect(reopened.messagesIn('s-corrupt', 0, 10).map((m) => m.entryId)).toEqual([
+        'reply-healthy',
+      ])
+      expect(reopened.outputs('s-corrupt')?.outputs.reply).toBe('Healthy reply stays readable.')
+
+      expect(logs.some((item) => item.level === 'error')).toBe(true)
+      for (const item of logs) {
+        expect(item.message).not.toContain(secretCanary)
+        expect(item.message).not.toContain('KTGZ:')
+      }
+    } finally {
+      reopened.close()
+    }
+  })
+
+  it('keeps uncompressed plaintext rows off the native bridge and uses UTF-16 lengths for threshold and ratio', () => {
+    const file = tempFile()
+    const db = open(file)
+    const kernel = hostKernel()
+    const encodeSpy = vi.spyOn(kernel, 'encodeEntryJson')
+    const decodeSpy = vi.spyOn(kernel, 'decodeEntryJson')
+    const blobHash = 'c'.repeat(64)
+
+    try {
+      // 3000 CJK chars exceed 9 KB in UTF-8 bytes but stay below 4096 UTF-16 code units.
+      const cjkUnderUtf16: ThreadEntry = {
+        ...(tool('tool-cjk-3k') as Extract<ThreadEntry, { kind: 'tool' }>),
+        content: [{ type: 'markdown', markdown: '中'.repeat(3_000) }],
+      }
+      expect(JSON.stringify(cjkUnderUtf16).length).toBeLessThan(COMPRESS_ENTRY_MIN_CHARS)
+      expect(Buffer.byteLength(JSON.stringify(cjkUnderUtf16), 'utf8')).toBeGreaterThan(
+        COMPRESS_ENTRY_MIN_CHARS * 2,
+      )
+
+      const smallAscii: ThreadEntry = {
+        ...(tool('tool-small') as Extract<ThreadEntry, { kind: 'tool' }>),
+        content: [{ type: 'markdown', markdown: 'small plaintext' }],
+      }
+      const streamingBig: ThreadEntry = {
+        kind: 'agent',
+        id: 'agent-streaming-big',
+        markdown: 'STREAMING_LINE\n'.repeat(500),
+        attachments: [],
+        streaming: true,
+      }
+      const blobBig: ThreadEntry = {
+        ...(tool('tool-blob-big') as Extract<ThreadEntry, { kind: 'tool' }>),
+        content: [
+          { type: 'markdown', markdown: 'BLOB_TEXT_LINE\n'.repeat(500) },
+          { type: 'ref', ref: { kind: 'image', mimeType: 'image/png', blob: blobHash } },
+        ],
+      }
+
+      db.write('s-plain-fastpath', {
+        head,
+        blobs: [{ hash: blobHash, mime: 'image/png', data: new Uint8Array([9, 8, 7]) }],
+        entries: [
+          { pos: 0, entry: smallAscii },
+          { pos: 1, entry: cjkUnderUtf16 },
+          { pos: 2, entry: streamingBig },
+          { pos: 3, entry: blobBig },
+        ],
+      })
+      expect(encodeSpy).not.toHaveBeenCalled()
+
+      expect(db.page('s-plain-fastpath', null)?.entries).toHaveLength(4)
+      expect(db.entry('s-plain-fastpath', 'tool-cjk-3k')?.entry).toEqual(cjkUnderUtf16)
+      expect(db.load('s-plain-fastpath')?.entries).toHaveLength(4)
+      expect(db.messagesIn('s-plain-fastpath', 0, 10).length).toBeGreaterThan(0)
+      expect(decodeSpy).not.toHaveBeenCalled()
+
+      // Surrogate pairs count as 2 UTF-16 code units each: 2100 emojis exceed 4096 UTF-16 units.
+      const emojiOverUtf16: ThreadEntry = {
+        ...(tool('tool-emoji-utf16') as Extract<ThreadEntry, { kind: 'tool' }>),
+        content: [{ type: 'markdown', markdown: '😀'.repeat(2_100) }],
+      }
+      // Pseudo-random CJK where base64(gzip(utf8)) is < 85% of UTF-8 bytes
+      // yet >= 85% of UTF-16 code units.
+      let seed = 0x9e3779b9
+      let randomCjk = ''
+      for (let i = 0; i < 4_200; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+        randomCjk += String.fromCharCode(0x4e00 + (seed >>> 22))
+      }
+      const cjkIncompressible: ThreadEntry = {
+        ...(tool('tool-cjk-ratio') as Extract<ThreadEntry, { kind: 'tool' }>),
+        content: [{ type: 'markdown', markdown: randomCjk }],
+      }
+
+      db.write('s-utf16', {
+        head,
+        entries: [
+          { pos: 0, entry: emojiOverUtf16 },
+          { pos: 1, entry: cjkIncompressible },
+        ],
+      })
+      expect(encodeSpy).toHaveBeenCalledTimes(2)
+      expect(encodeSpy.mock.results[0]?.value).toEqual(expect.stringMatching(/^KTGZ:/))
+      expect(encodeSpy.mock.results[1]?.value).toBeNull()
+
+      expect(db.entry('s-utf16', 'tool-emoji-utf16')?.entry).toEqual(emojiOverUtf16)
+      expect(db.entry('s-utf16', 'tool-cjk-ratio')?.entry).toEqual(cjkIncompressible)
+      expect(decodeSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      encodeSpy.mockRestore()
+      decodeSpy.mockRestore()
+      db.close()
+    }
+
+    const raw = new DatabaseSync(file)
+    const rawOf = (id: string): string =>
+      String(raw.prepare('SELECT json FROM entries WHERE entry_id = ?').get(id)!.json)
+    expect(rawOf('tool-cjk-3k').startsWith('{')).toBe(true)
+    expect(rawOf('tool-emoji-utf16').startsWith('KTGZ:')).toBe(true)
+    expect(rawOf('tool-cjk-ratio').startsWith('{')).toBe(true)
     raw.close()
   })
 

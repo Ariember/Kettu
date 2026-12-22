@@ -1666,7 +1666,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
+  const { runnerImport } = await import('./host-import.mjs')
   const alias = { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') }
   const load = (file) => runnerImport(file, { resolve: { alias }, logLevel: 'silent' })
   const [syncMod, settingsMod, schemaMod, cryptoMod, backendMod, domainMod, providerMod] =

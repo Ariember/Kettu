@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use crate::js_text::utf16_len;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -178,21 +179,6 @@ pub fn run(op: &str, input: Value) -> Result<Value, String> {
     }
 }
 
-/// Counts UTF-16 code units to match JavaScript `String.prototype.length`.
-#[inline]
-fn utf16_len(s: &str) -> usize {
-    if s.is_ascii() {
-        return s.len();
-    }
-    let mut units = 0usize;
-    for &b in s.as_bytes() {
-        // Every UTF-8 leading byte contributes 1 UTF-16 unit; 4-byte leaders
-        // (U+10000..U+10FFFF) contribute a second unit for the surrogate pair.
-        units += usize::from((b & 0xC0) != 0x80) + usize::from(b >= 0xF0);
-    }
-    units
-}
-
 fn hunk_lines_to_text(lines: &[&str], at_end: bool) -> String {
     if at_end {
         return lines.join("\n");
@@ -216,15 +202,15 @@ fn hunk_text_to_lines(text: &str, at_end: bool) -> Vec<&str> {
     body.split('\n').collect()
 }
 
-/// Core bounded Myers shortest-edit-script solver over arbitrary `PartialEq` slices.
-///
-/// Mirrors the exact diagonal order, `v` tie-breaking (`<`), windowed trace storage,
-/// and backtracking order of `diffLinesMyers` in `src/shared/diff-hunks.ts`.
-fn myers_core<T: PartialEq>(
+/// Only callers reconstructing an edit script need a copy of each frontier.
+/// The thread digest asks for the distance alone and caps comparisons per edit.
+fn myers_distance<T: PartialEq>(
     mid_old: &[T],
     mid_new: &[T],
     max_d: usize,
-) -> Option<Vec<DiffLineOpType>> {
+    max_work: usize,
+    mut trace: Option<&mut Vec<i32>>,
+) -> Option<usize> {
     let n = mid_old.len();
     let m = mid_new.len();
     let n_i32 = i32::try_from(n).ok()?;
@@ -234,13 +220,12 @@ fn myers_core<T: PartialEq>(
 
     let offset = max_d as isize;
     let mut v = vec![0i32; v_len];
-    // Store only the active diagonal window [offset - d ..= offset + d] per depth d
-    // in a flat buffer: depth d occupies [d * d .. (d + 1) * (d + 1)].
-    let mut trace: Vec<i32> = Vec::new();
-
-    let mut found_d: Option<usize> = None;
+    let mut work = 0usize;
     for d in 0..=max_d {
-        trace.extend_from_slice(&v[max_d - d..=max_d + d]);
+        if let Some(rows) = trace.as_mut() {
+            // Depth d occupies [d * d .. (d + 1) * (d + 1)].
+            rows.extend_from_slice(&v[max_d - d..=max_d + d]);
+        }
         let d_i = d as isize;
         let mut k = -d_i;
         while k <= d_i {
@@ -254,27 +239,39 @@ fn myers_core<T: PartialEq>(
                 v[(offset + k - 1) as usize] + 1
             };
             let mut y = x - (k as i32);
+            let start = x;
             while x < n_i32 && y < m_i32 && mid_old[x as usize] == mid_new[y as usize] {
                 x += 1;
                 y += 1;
             }
             v[(offset + k) as usize] = x;
             if x >= n_i32 && y >= m_i32 {
-                found_d = Some(d);
-                break;
+                return Some(d);
             }
+            work += 1 + (x - start) as usize;
             k += 2;
         }
-        if found_d.is_some() {
-            break;
+        // Finish a whole frontier before stopping, as the thread worker did.
+        if work > max_work {
+            return None;
         }
     }
+    None
+}
 
-    let found_d = found_d?;
+/// Match the diagonal order and tie-breaking of `diffLinesMyers` in the shared protocol.
+pub(crate) fn myers_core<T: PartialEq>(
+    mid_old: &[T],
+    mid_new: &[T],
+    max_d: usize,
+) -> Option<Vec<DiffLineOpType>> {
+    let mut trace = Vec::new();
+    let found_d = myers_distance(mid_old, mid_new, max_d, usize::MAX, Some(&mut trace))?;
+    let (n, m) = (mid_old.len(), mid_new.len());
 
     let mut mid_ops = Vec::with_capacity(n.max(m) + found_d);
-    let mut x = n_i32;
-    let mut y = m_i32;
+    let mut x = n as i32;
+    let mut y = m as i32;
     for d in (1..=found_d).rev() {
         let row_start = d * d;
         let prev = &trace[row_start..row_start + 2 * d + 1];
@@ -311,19 +308,7 @@ fn myers_core<T: PartialEq>(
     Some(mid_ops)
 }
 
-/// Computes bounded Myers edit operations without cloning line strings.
-fn diff_lines_myers_ops(
-    old_lines: &[&str],
-    new_lines: &[&str],
-    options: Option<&MyersDiffOptions>,
-) -> Option<Vec<DiffLineOpType>> {
-    let max_lines = options
-        .and_then(|o| o.max_lines)
-        .unwrap_or(DIFF_MAX_LINES as f64);
-    let max_d_budget = options
-        .and_then(|o| o.max_d)
-        .unwrap_or(DIFF_MAX_MYERS_D as f64);
-
+pub(crate) fn common_edges<T: PartialEq>(old_lines: &[T], new_lines: &[T]) -> (usize, usize) {
     let mut prefix = 0usize;
     let min_len = old_lines.len().min(new_lines.len());
     while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
@@ -338,6 +323,53 @@ fn diff_lines_myers_ops(
         suffix += 1;
     }
 
+    (prefix, suffix)
+}
+
+pub fn digest_counts(before: &[u16], after: &[u16]) -> Option<(usize, usize)> {
+    const MAX_WORK: usize = 2_000_000;
+    const LF: u16 = b'\n' as u16;
+    // Keep CR and unpaired surrogates. A final LF terminates the preceding line.
+    fn lines(text: &[u16]) -> Vec<&[u16]> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        text.strip_suffix(&[LF])
+            .unwrap_or(text)
+            .split(|&c| c == LF)
+            .collect()
+    }
+    let old = lines(before);
+    let new = lines(after);
+    let (prefix, suffix) = common_edges(&old, &new);
+    let a = &old[prefix..old.len() - suffix];
+    let b = &new[prefix..new.len() - suffix];
+    if a.is_empty() || b.is_empty() {
+        return Some((b.len(), a.len()));
+    }
+    // Reaching depth d already costs at least d * (d + 1) / 2 steps.
+    let max_d = (a.len() + b.len()).min((2 * MAX_WORK).isqrt());
+    if a.len().abs_diff(b.len()) > max_d {
+        return None;
+    }
+    let distance = myers_distance(a, b, max_d, MAX_WORK, None)?;
+    let common = (a.len() + b.len() - distance) / 2;
+    Some((b.len() - common, a.len() - common))
+}
+
+/// Computes bounded Myers edit operations without cloning line strings.
+fn diff_lines_myers_ops(
+    old_lines: &[&str],
+    new_lines: &[&str],
+    options: Option<&MyersDiffOptions>,
+) -> Option<Vec<DiffLineOpType>> {
+    let max_lines = options
+        .and_then(|o| o.max_lines)
+        .unwrap_or(DIFF_MAX_LINES as f64);
+    let max_d_budget = options
+        .and_then(|o| o.max_d)
+        .unwrap_or(DIFF_MAX_MYERS_D as f64);
+    let (prefix, suffix) = common_edges(old_lines, new_lines);
     let mid_old = &old_lines[prefix..old_lines.len() - suffix];
     let mid_new = &new_lines[prefix..new_lines.len() - suffix];
     let n = mid_old.len();

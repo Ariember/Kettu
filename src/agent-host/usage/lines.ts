@@ -8,14 +8,15 @@ import { open, stat } from 'node:fs/promises'
 import { pipeline } from 'node:stream'
 import { createZstdDecompress } from 'node:zlib'
 import type { FileCursor } from './model'
+import { createLineScanner, type NativeUsageKernel } from './native-lines'
 
 /** The bytes before a cursor's offset that must still match for the file to count as appended. */
 export const TAIL_BYTES = 4096
-const NEWLINE = 0x0a
 /** How far a zstd log may inflate; a larger one is left unread, as a damaged one is. */
 export const MAX_INFLATED = 2 ** 30
 /** The inflated chunk size: the line loop yields to the worker's requests between chunks. */
 const ZSTD_CHUNK = 1 << 18
+const SCAN_CHUNK = 1 << 20
 
 /** A log's bytes: a plain file read in place, or a compressed one inflated as it is read. */
 export interface ByteSource {
@@ -42,7 +43,7 @@ export function fileSource(path: string, length: number): ByteSource {
     chunks(start, signal) {
       if (start >= length) return emptyChunks()
       // `end` is inclusive; bytes appended after `stat` are left for the next scan.
-      return createReadStream(path, { start, end: length - 1, highWaterMark: 1 << 20, signal })
+      return createReadStream(path, { start, end: length - 1, highWaterMark: SCAN_CHUNK, signal })
     },
   }
 }
@@ -52,7 +53,9 @@ export function bufferSource(buffer: Buffer): ByteSource {
     length: buffer.length,
     read: (position, size) => Promise.resolve(buffer.subarray(position, position + size)),
     async *chunks(start) {
-      if (start < buffer.length) yield buffer.subarray(start)
+      for (let at = start; at < buffer.length; at += SCAN_CHUNK) {
+        yield buffer.subarray(at, at + SCAN_CHUNK)
+      }
     },
   }
 }
@@ -179,6 +182,8 @@ export interface EachLineOptions {
   /** Only lines holding these bytes are decoded and passed on; the rest are skipped unread. */
   contains?: string
   signal?: AbortSignal
+  /** Explicit native usage kernel override for targeted unit tests. */
+  kernel?: NativeUsageKernel
 }
 
 /**
@@ -191,92 +196,30 @@ export async function eachLine(
   line: (text: string, end: number) => void,
   options: EachLineOptions = {},
 ): Promise<number> {
-  const needle = options.contains ? Buffer.from(options.contains) : null
-  const overlapLen = needle && needle.length > 1 ? needle.length - 1 : 0
-  let carryParts: Buffer[] = []
-  let carryLen = 0
-  let carryMatched = false
-  let carryTail: Buffer | null = null
+  const { contains, signal, kernel } = options
+  signal?.throwIfAborted()
+  const scanner = createLineScanner(start, contains, kernel)
   let offset = start
-
-  const checkPieceMatchesNeedle = (piece: Buffer): boolean => {
-    if (!needle) return true
-    if (carryMatched) return true
-    if (piece.length === 0) return false
-    if (piece.indexOf(needle) >= 0) return true
-    if (carryTail && overlapLen > 0) {
-      const head = piece.subarray(0, Math.min(piece.length, overlapLen))
-      if (Buffer.concat([carryTail, head], carryTail.length + head.length).indexOf(needle) >= 0) {
-        return true
+  try {
+    for await (const rawChunk of source.chunks(offset, signal)) {
+      signal?.throwIfAborted()
+      if (rawChunk.byteLength === 0) continue
+      let batch = scanner.push(rawChunk)
+      for (;;) {
+        offset = batch.offset
+        const { texts, ends } = batch
+        for (let i = 0; i < texts.length; i++) {
+          signal?.throwIfAborted()
+          line(texts[i]!, ends[i]!)
+        }
+        if (!batch.hasMore) break
+        signal?.throwIfAborted()
+        batch = scanner.drain()
       }
     }
-    return false
+    signal?.throwIfAborted()
+    return offset
+  } finally {
+    scanner.reset()
   }
-
-  const updateCarryTail = (piece: Buffer): void => {
-    if (overlapLen === 0 || carryMatched || piece.length === 0) return
-    if (piece.length >= overlapLen) {
-      carryTail = Buffer.from(piece.subarray(piece.length - overlapLen))
-    } else if (carryTail) {
-      const joined = Buffer.concat([carryTail, piece], carryTail.length + piece.length)
-      carryTail =
-        joined.length > overlapLen
-          ? Buffer.from(joined.subarray(joined.length - overlapLen))
-          : joined
-    } else {
-      carryTail = Buffer.from(piece)
-    }
-  }
-
-  for await (const rawChunk of source.chunks(start, options.signal)) {
-    options.signal?.throwIfAborted()
-    const chunk = rawChunk as Buffer
-    let from = 0
-    for (;;) {
-      const newline = chunk.indexOf(NEWLINE, from)
-      if (newline < 0) {
-        if (from < chunk.length) {
-          const piece = from === 0 ? chunk : chunk.subarray(from)
-          if (needle && !carryMatched) {
-            if (checkPieceMatchesNeedle(piece)) {
-              carryMatched = true
-              carryTail = null
-            } else {
-              updateCarryTail(piece)
-            }
-          }
-          // Only retain unfinished slices when unfiltered or when a match is still possible.
-          // When `needle` is set and hasn't matched yet, slices are still needed in case a later
-          // chunk matches; concatenating only once at the delimiter keeps copies O(n) linear.
-          carryParts.push(piece)
-          carryLen += piece.length
-        }
-        break
-      }
-      const piece = chunk.subarray(from, newline)
-      if (carryParts.length > 0) {
-        const totalLen = carryLen + piece.length
-        const end = offset + totalLen + 1
-        const matched = !needle || carryMatched || checkPieceMatchesNeedle(piece)
-        if (totalLen > 0 && matched) {
-          if (piece.length > 0) carryParts.push(piece)
-          const joined = Buffer.concat(carryParts, totalLen)
-          line(joined.toString('utf8').replace(/\r$/, ''), end)
-        }
-        carryParts = []
-        carryLen = 0
-        carryMatched = false
-        carryTail = null
-        offset = end
-      } else {
-        const end = offset + piece.length + 1
-        if (piece.length > 0 && (!needle || piece.indexOf(needle) >= 0)) {
-          line(piece.toString('utf8').replace(/\r$/, ''), end)
-        }
-        offset = end
-      }
-      from = newline + 1
-    }
-  }
-  return offset
 }

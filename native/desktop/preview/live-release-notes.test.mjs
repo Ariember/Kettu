@@ -4,7 +4,7 @@ import console from 'node:console'
 import { mkdtemp, rm, writeFile, link } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { runnerImport } from 'vite'
+import { runnerImport } from './host-import.mjs'
 
 const {
   module: { InstalledReleaseNotes },

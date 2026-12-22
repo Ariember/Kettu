@@ -3,11 +3,11 @@
 // Node.js installation (e.g. `<installRoot>\v24.22.2\opencode.cmd` -> `node_modules\@opencode\cli\...`),
 // so install-source detection recognizes npm/yarn global installs behind NVM 2.0 proxies.
 
-import { execFile } from 'node:child_process'
 import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { getEnv, type Env } from './find-command'
 import { shimTarget as cmdShimTarget } from './installed-cli'
+import { runNativeExec } from './native-exec'
 import type { NodeProbe } from './shell-env'
 import { compareVersions, normalizeVersion } from './versions'
 
@@ -236,18 +236,15 @@ export function parseWindowsNvmSettingsRoot(text: string): string | null {
   return null
 }
 
-function execRegQuery(regExe: string, key: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile(
-      regExe,
-      ['query', key],
-      { timeout: REG_QUERY_TIMEOUT_MS, windowsHide: true, encoding: 'utf8', maxBuffer: 256 * 1024 },
-      (error, stdout) => {
-        if (error || !stdout) resolve(null)
-        else resolve(stdout)
-      },
-    )
+async function execRegQuery(regExe: string, key: string): Promise<string | null> {
+  const { code, stdout } = await runNativeExec({
+    command: regExe,
+    args: ['query', key],
+    timeoutMs: REG_QUERY_TIMEOUT_MS,
+    maxBuffer: 256 * 1024,
   })
+  // NVM policy and preference keys are optional. Ignore partial output on failure.
+  return code === 0 && stdout ? stdout : null
 }
 
 /**
@@ -257,8 +254,9 @@ function execRegQuery(regExe: string, key: string): Promise<string | null> {
  */
 export async function readWindowsNvmRegistry(env: Env): Promise<WindowsNvmRegistryConfig | null> {
   if (process.platform !== 'win32') return null
-  const systemRoot = envDir(env, 'SystemRoot')
-  const regExe = systemRoot ? path.win32.join(systemRoot, 'System32', 'reg.exe') : 'reg.exe'
+  const systemRoot = envDir(env, 'SystemRoot') ?? envDir(process.env, 'SystemRoot')
+  if (!systemRoot) return null
+  const regExe = path.win32.join(systemRoot, 'System32', 'reg.exe')
   const [policyOut, prefOut] = await Promise.all([
     execRegQuery(regExe, NVM_POLICY_REG_KEY),
     execRegQuery(regExe, NVM_PREF_REG_KEY),

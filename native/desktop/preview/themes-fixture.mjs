@@ -4,7 +4,7 @@ import console from 'node:console'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path, { join } from 'node:path'
-import { runnerImport } from 'vite'
+import { runnerImport } from './host-import.mjs'
 
 const shared = path.resolve(import.meta.dirname, '../../../src/shared')
 const {
